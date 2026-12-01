@@ -29,8 +29,7 @@ impl Backend for NvBackend {
         cu!(self, (self.cu.ctx_synchronize)());
         let d = self.bufs[buf.0 as usize].take().unwrap();
         self.ptq_layouts.remove(&buf.0);
-        cu!(self, (self.cu.mem_free)(d.ptr));
-        Ok(())
+        self.release(d)
     }
 
     fn size_of(&self, buf: Buf) -> Result<usize> {
@@ -73,6 +72,16 @@ impl Backend for NvBackend {
         Ok(())
     }
 
+    fn zero(&mut self, dst: View, bytes: usize) -> Result<()> {
+        self.enter()?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let p = self.ptr(dst, bytes)?;
+        cu!(self, (self.cu.memset_d8_async)(p, 0, bytes, std::ptr::null_mut()));
+        Ok(())
+    }
+
     fn sync(&mut self) -> Result<()> {
         self.enter()?;
         cu!(self, (self.cu.ctx_synchronize)());
@@ -87,12 +96,16 @@ impl Backend for NvBackend {
 
     // ----------------------------------------------------------- weights
 
+    fn reserve_weights(&mut self, bytes: usize) -> Result<()> {
+        self.reserve_pool(bytes)
+    }
+
     fn load_ptq1_0(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<PtqMat> {
         if cols % QK != 0 || rows == 0 || data.len() != ptq::mat_bytes(rows, cols) {
             return Err(shape(format!("ptq1_0 {}x{}: {} bytes", rows, cols, data.len())));
         }
         let layout = self.opts.ptq_layout;
-        let buf = self.alloc_raw(data.len(), false)?;
+        let buf = self.alloc_weights(data.len())?;
         match layout {
             PtqLayout::RowMajor => self.upload(buf.into(), data)?,
             PtqLayout::BlockMajor => {

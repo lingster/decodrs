@@ -206,6 +206,17 @@ pub trait Backend {
     /// Device-to-device copy (state snapshot / restore, KV shifts).
     /// Regions must not overlap.
     fn copy(&mut self, src: View, dst: View, bytes: usize) -> Result<()>;
+    /// Set `bytes` bytes at `dst` to zero (resetting recurrent state).
+    fn zero(&mut self, dst: View, bytes: usize) -> Result<()> {
+        let chunk = vec![0u8; bytes.min(1 << 20)];
+        let mut done = 0;
+        while done < bytes {
+            let n = chunk.len().min(bytes - done);
+            self.upload(View { buf: dst.buf, off: dst.off + done }, &chunk[..n])?;
+            done += n;
+        }
+        Ok(())
+    }
     /// Wait until every queued op has finished.
     fn sync(&mut self) -> Result<()>;
     /// `(free, total)` device memory in bytes (host RAM figures are not
@@ -213,6 +224,15 @@ pub trait Backend {
     fn mem_info(&self) -> Result<(usize, usize)>;
 
     // ----------------------------------------------------------- weights
+
+    /// Hint that about `bytes` bytes of PTQ1_0 matrices are about to be
+    /// loaded with [`Backend::load_ptq1_0`]. A backend whose allocator rounds
+    /// every allocation up (a GPU driver: 2 MiB pages) can then carve them
+    /// from one allocation; freeing the matrices releases it. Optional.
+    fn reserve_weights(&mut self, bytes: usize) -> Result<()> {
+        let _ = bytes;
+        Ok(())
+    }
 
     /// Take a PTQ1_0 matrix exactly as stored in the GGUF: `rows` rows of
     /// `cols/128` 28-byte blocks (`data.len() == rows*cols/128*28`).

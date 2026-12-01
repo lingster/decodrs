@@ -247,12 +247,11 @@ fn snapshot_restore() {
     let other = PLAIN_TEXT.tokens;
 
     gpu.eval(prefix).unwrap();
-    let free0 = gpu.backend().mem_info().unwrap().0;
+    let held0 = gpu.backend().allocated_bytes();
     let snap = gpu.snapshot().unwrap();
-    use bonsai_gpu::Backend;
-    gpu.backend_mut().sync().unwrap();
-    let free1 = gpu.backend().mem_info().unwrap().0;
-    eprintln!("\nsnapshot at position {}: {} bytes planned, {} bytes of device memory", prefix.len(), gpu.bytes_per_snapshot(), free0 - free1);
+    let held1 = gpu.backend().allocated_bytes();
+    eprintln!("\nsnapshot at position {}: {} bytes planned, {} bytes allocated", prefix.len(), gpu.bytes_per_snapshot(), held1 - held0);
+    assert_eq!(held1 - held0, gpu.bytes_per_snapshot());
     let first = gpu.eval(rest).unwrap();
     assert_eq!(gpu.n_past(), 217);
 
@@ -292,8 +291,7 @@ fn snapshot_restore() {
     let again = gpu.eval(rest).unwrap();
     assert_eq!(first, again);
     gpu.drop_snapshot(snap);
-    gpu.backend_mut().sync().unwrap();
-    assert_eq!(gpu.backend().mem_info().unwrap().0, free0, "dropping the snapshot returns its memory");
+    assert_eq!(gpu.backend().allocated_bytes(), held0, "dropping the snapshot returns its memory");
 }
 
 /// Greedy generation from a chat prompt: sensible text, and the same tokens

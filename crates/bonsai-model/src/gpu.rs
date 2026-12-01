@@ -202,21 +202,23 @@ impl SlotWidths {
     }
 }
 
+/// `blk.N.*` with `N >= n_layer`: the MTP draft head, never loaded.
+fn is_extra_block(name: &str, n_layer: usize) -> bool {
+    name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok()).is_some_and(|il| il >= n_layer)
+}
+
 /// Device memory plan for the model in `gguf`, for passes of at most `chunk`
 /// tokens. Nothing is loaded.
 pub fn mem_plan(gguf: &GgufFile, hp: &Hparams, chunk: usize) -> MemPlan {
-    let skip = |name: &str| -> bool {
-        // blocks >= n_layer are the MTP draft head
-        name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok()).is_some_and(|il| il >= hp.n_layer)
-    };
-    let weights = gguf.tensors().iter().filter(|t| !skip(&t.name)).map(|t| t.nbytes as usize).sum();
+    let weights = gguf.tensors().iter().filter(|t| !is_extra_block(&t.name, hp.n_layer)).map(|t| t.nbytes as usize).sum();
     let n_gdn = hp.recurrent.iter().filter(|r| **r).count();
     let n_attn = hp.n_layer - n_gdn;
     let state = n_gdn * (hp.conv_state_len() + hp.gdn_state_len()) * 4;
     let per_ctx_token = n_attn * 2 * hp.n_embd_kv() * 2 + hp.n_rot * 4;
     // backend scratch: f16 copy of the widest linear input, attention
     // partials (one record of head_dim + 2 per query head), mat-vec partial sums
-    let backend = chunk * (hp.n_ff * 2 + hp.n_head * (hp.n_embd_head_k + 2) * 4) + 24 * MIB;
+    // (and the device allocator rounding each of the few large buffers up to its page)
+    let backend = chunk * (hp.n_ff * 2 + hp.n_head * (hp.n_embd_head_k + 2) * 4) + 32 * MIB;
     let arena = chunk * SlotWidths::new(hp).per_token() * 4 + hp.n_vocab * 4 + backend;
     MemPlan { weights, state, per_ctx_token, arena }
 }
@@ -368,7 +370,6 @@ pub struct GpuModel<B: Backend> {
     /// until `reset` or `restore`.
     poisoned: bool,
     prof: Option<Profile>,
-    zeros: Vec<u8>,
     /// tokens per pass the arena was allocated for
     chunk_capacity: usize,
 }
@@ -660,7 +661,17 @@ impl<B: Backend> GpuModel<B> {
         ld.weights += dense_bytes;
         let mut dense_iter = dense_at.iter().map(|(_, dt, at)| Dense { w: dense.at(*at), dtype: *dt });
 
-        // ---- the big matrices, in layer order
+        // ---- the big matrices, in layer order. Announce their total first:
+        // a GPU driver rounds each allocation up to its page size, which over
+        // ~290 matrices would cost more than the reserve this model leaves.
+        let matrices: usize = g
+            .tensors()
+            .iter()
+            .filter(|t| t.ggml_type == ggml_type::PTQ1_0 && t.name != "token_embd.weight")
+            .filter(|t| !is_extra_block(&t.name, hp.n_layer))
+            .map(|t| t.nbytes as usize)
+            .sum();
+        ld.be.reserve_weights(matrices).ok(); // only a hint: without it each matrix is its own allocation
         let mut layers = Vec::with_capacity(hp.n_layer);
         let (mut ig, mut ia) = (0usize, 0usize);
         for (il, sm) in small.iter().enumerate() {
@@ -735,7 +746,6 @@ impl<B: Backend> GpuModel<B> {
             next_snapshot: 1,
             poisoned: false,
             prof: None,
-            zeros: Vec::new(),
             chunk_capacity,
         })
     }
@@ -1024,10 +1034,7 @@ impl<B: Backend> GpuModel<B> {
     }
 
     fn zero_state(&mut self) -> DevResult<()> {
-        if self.zeros.len() != self.plan.state {
-            self.zeros = vec![0u8; self.plan.state];
-        }
-        self.be.upload(self.state.into(), &self.zeros)
+        self.be.zero(self.state.into(), self.plan.state)
     }
 }
 

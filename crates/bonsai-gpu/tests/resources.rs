@@ -27,9 +27,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ptq_mma", 64, 16 * 1024),
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
     ("attention", 42, 2048),
-    // K/V-sharing variant: 6 running (m, l, acc) triples live in registers;
-    // 4 CTAs x 256 threads per SM need <= 64 regs, shared 6.3 KiB each
-    ("attention_g", 64, 8 * 1024),
+    // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;
+    // full occupancy (6 CTAs x 256 threads per SM) needs <= 42 regs and
+    // <= 16 KiB shared each (6 x 14.3 KiB < 100 KiB)
+    ("attention_g", 42, 16 * 1024),
     // gdn: one 128-thread CTA per head (shared memory is dynamic, 66 KiB at
     // launch, so one CTA per SM); anything <= 64 regs keeps it trivially resident
     ("gdn_delta", 64, 0),

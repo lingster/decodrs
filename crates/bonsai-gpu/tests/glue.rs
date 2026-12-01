@@ -96,3 +96,26 @@ fn hadamard_matches_cpu() {
         }
     }
 }
+
+#[test]
+fn zero_clears_exactly_the_range() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    let mut rng = Rng(19);
+    // the default (upload in 1 MiB pieces) and the device memset must agree,
+    // including a range longer than one piece and odd offsets
+    for (n, off, len) in [(100usize, 4usize, 40usize), (700_000, 12, 2_500_000), (64, 0, 256), (16, 8, 0)] {
+        let x = rng.normals(n, 1.0);
+        let (c, g) = both(&mut cpu, &mut nv, |be| {
+            let b = be.alloc_f32(&x).unwrap();
+            be.zero(b.at(off), len).unwrap();
+            let y = be.download_f32(b.into(), n).unwrap();
+            be.free(b).unwrap();
+            y
+        });
+        assert_eq!(c, g, "n={n} off={off} len={len}");
+        for (i, v) in g.iter().enumerate() {
+            let inside = i * 4 >= off && i * 4 < off + len;
+            assert_eq!(*v == 0.0, inside || x[i] == 0.0, "element {i} (n={n} off={off} len={len})");
+        }
+    }
+}

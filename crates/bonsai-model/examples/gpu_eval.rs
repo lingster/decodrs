@@ -210,6 +210,11 @@ fn tokens_mode<B: Backend + Send>(args: &Args, m: &mut GpuModel<B>, tok: Option<
             println!("text: {:?}", String::from_utf8_lossy(&t.decode(&generated)));
         }
     }
+    if let Ok((free, total)) = m.backend().mem_info() {
+        if free != usize::MAX {
+            eprintln!("device memory now: {:.0} MiB free of {:.0} MiB", free as f64 / MIB, total as f64 / MIB);
+        }
+    }
     let ids: Vec<String> = generated.iter().map(|t| t.to_string()).collect();
     println!("{{\"n_tokens\":{},\"seconds\":{dt},\"top\":[{}],\"generated\":[{}]}}", args.tokens.len(), items.join(","), ids.join(","));
 }
@@ -322,8 +327,17 @@ fn bench<B: Backend + Send>(args: &Args, m: &mut GpuModel<B>, tok: &Tokenizer, m
             total as f64 / MIB
         );
     }
-    println!("snapshot: {:.1} MiB, taken in {:.2} ms, restored in {:.2} ms", m.bytes_per_snapshot() as f64 / MIB, t_snap * 1e3, t_restore * 1e3);
     m.drop_snapshot(snap);
+    let t0 = Instant::now();
+    m.reset();
+    m.backend_mut().sync().ok();
+    println!(
+        "snapshot: {:.1} MiB, taken in {:.2} ms, restored in {:.2} ms; reset in {:.2} ms",
+        m.bytes_per_snapshot() as f64 / MIB,
+        t_snap * 1e3,
+        t_restore * 1e3,
+        t0.elapsed().as_secs_f64() * 1e3
+    );
 }
 
 fn main() {
