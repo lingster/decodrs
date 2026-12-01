@@ -129,11 +129,14 @@ impl Backend for NvBackend {
             DType::F16 => 1,
             DType::BF16 => 2,
         };
-        // one CTA (128 threads) per output element
+        // one CTA per output element. Each thread strides the row, and a warp
+        // cannot issue iteration i+1 before the load of iteration i returned,
+        // so wide CTAs (few iterations each) beat narrow ones on latency.
+        let block = if cols < 4096 { 128 } else if n_tok == 1 { 1024 } else { 256 };
         self.launch(
             "linear_dense",
             (rows as u32, n_tok as u32),
-            128,
+            block,
             0,
             &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind)],
         )
@@ -208,8 +211,9 @@ impl Backend for NvBackend {
             Some(w) => self.ptr_f32(w, dim)?,
             None => 0,
         };
-        // one CTA per group; small groups get one warp, big ones 8 warps
-        let block = if dim <= 512 { 32 } else { 256 };
+        // one CTA per group; threads stride the group, so wide CTAs keep the
+        // (latency-bound) load loop short: 5 iterations for the 5120 norms
+        let block = if dim <= 512 { 32 } else if dim <= 2048 { 256 } else { 1024 };
         self.launch(
             "group_norm",
             (n_groups as u32, 1),

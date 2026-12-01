@@ -28,7 +28,8 @@
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
     .param .u32 p_hd, .param .f32 p_scale, .param .u32 p_nsplit, .param .u32 p_klen)
 {
-    .reg .pred %p, %valid, %own, %lane0;
+    .reg .pred %p, %valid, %own, %lane0, %dv<8>;
+    .reg .f32 %kf<8>;
     .reg .b32 %me, %lane, %warp, %hd, %h, %sp, %tk, %nh, %j, %jend, %jj, %c, %t, %u, %r, %base;
     .reg .b64 %kb, %vb, %a, %off, %kstride;
     .reg .f32 %m, %l, %acc, %f, %ft, %s, %mnew, %pj, %v, %scale;
@@ -105,21 +106,21 @@ L_chunk:
     add.u64 %a, %a, %off;
     shl.b32 %r, %lane, 2;
     add.u32 %r, %r, %base;
+    // lane L covers dims L, L+32, .. (up to 8 for hd = 256): all key loads
+    // are issued before the first multiply so their latencies overlap
+#rep i 0 8
+    add.u32 %c, %lane, $(32 * i);
+    setp.lt.u32 %dv$(i), %c, %hd;
+    mov.f32 %kf$(i), 0f00000000;
+    @%dv$(i) ld.global.u16 %hh, [%a + $(64 * i)];
+    @%dv$(i) cvt.f32.f16 %kf$(i), %hh;
+#endrep
     mov.f32 %s, 0f00000000;
-    mov.u32 %c, %lane;
-    setp.ge.u32 %p, %c, %hd;
-    @%p bra L_dot_done;
-L_dot:
-    ld.global.u16 %hh, [%a];
-    cvt.f32.f16 %f, %hh;
-    ld.shared.f32 %ft, [%r];
-    fma.rn.f32 %s, %f, %ft, %s;
-    add.u64 %a, %a, 64;
-    add.u32 %r, %r, 128;
-    add.u32 %c, %c, 32;
-    setp.lt.u32 %p, %c, %hd;
-    @%p bra L_dot;
-L_dot_done:
+#rep i 0 8
+    mov.f32 %ft, 0f00000000;
+    @%dv$(i) ld.shared.f32 %ft, [%r + $(128 * i)];
+    fma.rn.f32 %s, %kf$(i), %ft, %s;
+#endrep
     #WARPSUM %s, %t, %ft
     mul.f32 %s, %s, %scale;
     mov.f32 %f, 0fFF800000;

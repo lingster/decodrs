@@ -1,98 +1,528 @@
-//! Micro-benchmark of the NVIDIA backend on the model's real matrix shapes.
+//! Benchmark of the NVIDIA backend on the model's real shapes.
 //!
-//!   cargo run --release -p bonsai-gpu --example bench            # summary
-//!   cargo run --release -p bonsai-gpu --example bench -- sweep   # mat-vec geometry sweep
+//! ```text
+//! cargo run --release -p bonsai-gpu --example bench                      # full report
+//! cargo run --release -p bonsai-gpu --example bench -- --json out.json   # + machine-readable timings
+//! cargo run --release -p bonsai-gpu --example bench -- --baseline base.json [--tolerance 0.25]
+//!                                   # exit status 2 if any kernel is slower than baseline*(1+tol)
+//! cargo run --release -p bonsai-gpu --example bench -- sweep [row]       # mat-vec geometry sweep
+//! cargo run --release -p bonsai-gpu --example bench -- ceiling           # raw DRAM read ceiling
+//! ```
 //!
-//! Reports µs per PTQ1_0 mat-vec (n_tok = 1), ms per 256-token batch, and what
-//! the linear layers alone imply for a full 64-layer token.
+//! The report has three parts: every PTQ1_0 matrix shape in both regimes
+//! (µs per mat-vec at n_tok = 1, ms per 256-token batch), every other kernel
+//! at its real sizes, and one full gated-delta-net layer and one full
+//! attention layer run as the actual op sequence (random weights, real
+//! shapes), from which a 64-layer token is extrapolated.
 
 use std::time::Instant;
 
-use bonsai_gpu::host::Rng;
+use bonsai_gpu::host::{self, Rng};
 use bonsai_gpu::nv::linear::MatvecTune;
 use bonsai_gpu::nv::{NvBackend, NvOptions, PtqLayout};
-use bonsai_gpu::{ptq, Backend, PtqMat};
+use bonsai_gpu::{ptq, AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat};
 
-/// (name, rows, cols, uses per GDN layer, uses per attention layer, uses per token)
-const SHAPES: &[(&str, usize, usize, usize, usize, usize)] = &[
-    ("ffn_up/gate 5120->17408", 17408, 5120, 2, 2, 0),
-    ("ffn_down 17408->5120", 5120, 17408, 1, 1, 0),
-    ("attn_qkv 5120->10240", 10240, 5120, 1, 0, 0),
-    ("attn_gate 5120->6144", 6144, 5120, 1, 0, 0),
-    ("ssm_out/attn_out 6144->5120", 5120, 6144, 1, 1, 0),
-    ("attn_q 5120->12288", 12288, 5120, 0, 1, 0),
-    ("attn_k/v 5120->1024", 1024, 5120, 0, 2, 0),
-    ("lm_head 5120->248320", 248320, 5120, 0, 0, 1),
-];
+const N_EMBD: usize = 5120;
+const N_FF: usize = 17408;
 const N_GDN: usize = 48;
 const N_ATTN: usize = 16;
+const NB: usize = 256;
 
-struct Loaded {
-    w: PtqMat,
-    x: bonsai_gpu::Buf,
-    y: bonsai_gpu::Buf,
-    bytes: usize,
+/// (name, rows, cols)
+const SHAPES: &[(&str, usize, usize)] = &[
+    ("ffn_up+gate 5120->34816", 2 * N_FF, N_EMBD),
+    ("ffn_down 17408->5120", N_EMBD, N_FF),
+    ("gdn qkv+gate 5120->16384", 16384, N_EMBD),
+    ("ssm_out/attn_out 6144->5120", N_EMBD, 6144),
+    ("attn q+k+v 5120->14336", 14336, N_EMBD),
+    ("ffn_up 5120->17408", N_FF, N_EMBD),
+    ("attn_k 5120->1024", 1024, N_EMBD),
+    ("lm_head 5120->248320", 248320, N_EMBD),
+];
+
+struct Rec {
+    name: String,
+    n_tok: usize,
+    us: f64,
 }
 
-fn load(nv: &mut NvBackend, rows: usize, cols: usize, max_tok: usize) -> Loaded {
+struct Report {
+    recs: Vec<Rec>,
+    quick: bool,
+}
+
+impl Report {
+    /// Time `f` (which queues ops, no sync): warm the card up, then best of 5
+    /// batches of `reps` back-to-back calls with one sync each. Seconds/call.
+    fn time(&self, nv: &mut NvBackend, reps: usize, mut f: impl FnMut(&mut NvBackend)) -> f64 {
+        let reps = if self.quick { reps.div_ceil(4) } else { reps };
+        let warm = Instant::now();
+        while warm.elapsed().as_secs_f64() < if self.quick { 0.05 } else { 0.2 } {
+            for _ in 0..4 {
+                f(nv);
+            }
+            nv.sync().unwrap();
+        }
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let t = Instant::now();
+            for _ in 0..reps {
+                f(nv);
+            }
+            nv.sync().unwrap();
+            best = best.min(t.elapsed().as_secs_f64() / reps as f64);
+        }
+        best
+    }
+    fn add(&mut self, name: &str, n_tok: usize, secs: f64) -> f64 {
+        self.recs.push(Rec { name: name.to_string(), n_tok, us: secs * 1e6 });
+        secs
+    }
+}
+
+fn rand_mat(nv: &mut NvBackend, rows: usize, cols: usize) -> (PtqMat, usize) {
     let mut rng = Rng(rows as u64 * 31 + cols as u64);
     let data = ptq::random_matrix_fast(&mut rng, rows, cols);
-    let w = nv.load_ptq1_0(&data, rows, cols).unwrap();
-    let xv = rng.normals(max_tok * cols, 1.0);
-    let x = nv.alloc_f32(&xv).unwrap();
-    let y = nv.alloc(max_tok * rows * 4).unwrap();
-    Loaded { w, x, y, bytes: data.len() }
+    (nv.load_ptq1_0(&data, rows, cols).unwrap(), data.len())
 }
 
-fn unload(nv: &mut NvBackend, l: Loaded) {
-    nv.free(l.w.buf).unwrap();
-    nv.free(l.x).unwrap();
-    nv.free(l.y).unwrap();
+fn rand_buf(nv: &mut NvBackend, rng: &mut Rng, n: usize, scale: f32) -> Buf {
+    let v = rng.normals(n, scale);
+    nv.alloc_f32(&v).unwrap()
 }
 
-/// Seconds per call of `linear_ptq1_0` with `n_tok` tokens (back-to-back
-/// launches, one sync at the end).
-fn time_linear(nv: &mut NvBackend, l: &Loaded, n_tok: usize, reps: usize) -> f64 {
-    // The card idles in a low power state; give it ~0.2 s of this workload
-    // before timing so clocks have ramped, then take the best of 5 batches.
-    let warm = Instant::now();
-    while warm.elapsed().as_secs_f64() < 0.2 {
-        for _ in 0..10 {
-            nv.linear_ptq1_0(&l.w, l.x.into(), l.y.into(), n_tok).unwrap();
-        }
-        nv.sync().unwrap();
-    }
-    let mut best = f64::MAX;
-    for _ in 0..5 {
-        let t = Instant::now();
-        for _ in 0..reps {
-            nv.linear_ptq1_0(&l.w, l.x.into(), l.y.into(), n_tok).unwrap();
-        }
-        nv.sync().unwrap();
-        best = best.min(t.elapsed().as_secs_f64() / reps as f64);
-    }
-    best
+fn signs(nv: &mut NvBackend, rng: &mut Rng, n: usize) -> Buf {
+    let v: Vec<f32> = (0..n).map(|_| if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 }).collect();
+    nv.alloc_f32(&v).unwrap()
 }
+
+// ------------------------------------------------------------ linears
+
+fn bench_linears(nv: &mut NvBackend, rep: &mut Report) {
+    println!("{:<30} {:>8} {:>10} {:>7} {:>11} {:>10} {:>8}", "PTQ1_0 matrix", "MB", "us/matvec", "GB/s", "plan TxJxK", "ms/256tok", "TMAC/s");
+    for &(name, rows, cols) in SHAPES {
+        let head = rows > 100000;
+        let nb = if head { 1 } else { NB };
+        let (w, bytes) = rand_mat(nv, rows, cols);
+        let mut rng = Rng(5);
+        let x = rand_buf(nv, &mut rng, nb * cols, 1.0);
+        let y = nv.alloc(nb * rows * 4).unwrap();
+        let s = rep.time(nv, if head { 20 } else { 200 }, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 1).unwrap());
+        rep.add(&format!("ptq_matvec/{}", name), 1, s);
+        let plan = nv.plan_matvec(rows, cols / 128);
+        let (bs, tmac) = if nb > 1 {
+            let bs = rep.time(nv, 3, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), nb).unwrap());
+            rep.add(&format!("ptq_mma/{}", name), nb, bs);
+            (format!("{:.2}", bs * 1e3), format!("{:.1}", (rows * cols * nb) as f64 / bs / 1e12))
+        } else {
+            ("-".into(), "-".into())
+        };
+        println!(
+            "{:<30} {:>8.1} {:>10.1} {:>7.0} {:>11} {:>10} {:>8}",
+            name,
+            bytes as f64 / 1e6,
+            s * 1e6,
+            bytes as f64 / s / 1e9,
+            format!("{}x{}x{}", plan.threads, plan.nj, plan.kc),
+            bs,
+            tmac
+        );
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
+// --------------------------------------------------------- one layer
+
+/// Buffers and weights of one synthetic layer of each kind (random data,
+/// real shapes), plus the op sequences of the qwen35 forward.
+struct Layer {
+    n_tok: usize,
+    n_past: usize,
+    // weights
+    w_qkvz: PtqMat,
+    w_ssm_out: PtqMat,
+    w_upgate: PtqMat,
+    w_down: PtqMat,
+    w_attn_qkv: PtqMat,
+    w_attn_out: PtqMat,
+    w_head: Option<PtqMat>,
+    alpha: Buf,
+    beta: Buf,
+    norm_w: Buf,
+    hnorm_w: Buf,
+    snorm_w: Buf,
+    s5: Buf,
+    s6: Buf,
+    s17: Buf,
+    conv_k: Buf,
+    conv_state: Buf,
+    dt: Buf,
+    a: Buf,
+    state: Buf,
+    cs: Buf,
+    kc: Buf,
+    vc: Buf,
+    // activations
+    h: Buf,
+    t1: Buf,
+    xh: Buf,
+    qkv: Buf,
+    z: Buf,
+    al: Buf,
+    be: Buf,
+    cv: Buf,
+    go: Buf,
+    rg: Buf,
+    up: Buf,
+    gate: Buf,
+    qf: Buf,
+    k: Buf,
+    v: Buf,
+    qn: Buf,
+    kn: Buf,
+    ao: Buf,
+    logits: Buf,
+}
+
+impl Layer {
+    fn new(nv: &mut NvBackend, n_tok: usize, n_past: usize, with_head: bool) -> Layer {
+        let mut rng = Rng(99);
+        let n_kv = n_past + n_tok;
+        let dense: Vec<u8> = (0..48 * N_EMBD).flat_map(|_| host::f32_to_bf16(rng.normal() * 0.02).to_le_bytes()).collect();
+        let alpha = nv.alloc(dense.len()).unwrap();
+        nv.upload(alpha.into(), &dense).unwrap();
+        let beta = nv.alloc(dense.len()).unwrap();
+        nv.upload(beta.into(), &dense).unwrap();
+        let pos = host::text_positions(n_past as i32, n_tok);
+        let cs_v = host::mrope_table(&pos, n_tok, [11, 11, 10, 0], 64, 1.0e7);
+        let a_v: Vec<f32> = (0..48).map(|_| -0.1 - 0.2 * rng.uniform()).collect();
+        let l = Layer {
+            n_tok,
+            n_past,
+            w_qkvz: rand_mat(nv, 16384, N_EMBD).0,
+            w_ssm_out: rand_mat(nv, N_EMBD, 6144).0,
+            w_upgate: rand_mat(nv, 2 * N_FF, N_EMBD).0,
+            w_down: rand_mat(nv, N_EMBD, N_FF).0,
+            w_attn_qkv: rand_mat(nv, 14336, N_EMBD).0,
+            w_attn_out: rand_mat(nv, N_EMBD, 6144).0,
+            w_head: if with_head { Some(rand_mat(nv, 248320, N_EMBD).0) } else { None },
+            alpha,
+            beta,
+            norm_w: rand_buf(nv, &mut rng, N_EMBD, 1.0),
+            hnorm_w: rand_buf(nv, &mut rng, 256, 1.0),
+            snorm_w: rand_buf(nv, &mut rng, 128, 1.0),
+            s5: signs(nv, &mut rng, N_EMBD),
+            s6: signs(nv, &mut rng, 6144),
+            s17: signs(nv, &mut rng, N_FF),
+            conv_k: rand_buf(nv, &mut rng, 10240 * 4, 0.5),
+            conv_state: rand_buf(nv, &mut rng, 10240 * 3, 1.0),
+            dt: rand_buf(nv, &mut rng, 48, 1.0),
+            a: nv.alloc_f32(&a_v).unwrap(),
+            state: rand_buf(nv, &mut rng, 48 * 128 * 128, 0.1),
+            cs: nv.alloc_f32(&cs_v).unwrap(),
+            kc: nv.alloc(n_kv * 1024 * 2).unwrap(),
+            vc: nv.alloc(n_kv * 1024 * 2).unwrap(),
+            h: rand_buf(nv, &mut rng, n_tok * N_EMBD, 1.0),
+            t1: nv.alloc(n_tok * N_EMBD * 4).unwrap(),
+            xh: nv.alloc(n_tok * N_EMBD * 4).unwrap(),
+            qkv: nv.alloc(n_tok * 10240 * 4).unwrap(),
+            z: nv.alloc(n_tok * 6144 * 4).unwrap(),
+            al: nv.alloc(n_tok * 48 * 4).unwrap(),
+            be: nv.alloc(n_tok * 48 * 4).unwrap(),
+            cv: nv.alloc(n_tok * 10240 * 4).unwrap(),
+            go: nv.alloc(n_tok * 6144 * 4).unwrap(),
+            rg: nv.alloc(n_tok * 6144 * 4).unwrap(),
+            up: nv.alloc(n_tok * N_FF * 4).unwrap(),
+            gate: nv.alloc(n_tok * N_FF * 4).unwrap(),
+            qf: nv.alloc(n_tok * 12288 * 4).unwrap(),
+            k: nv.alloc(n_tok * 1024 * 4).unwrap(),
+            v: nv.alloc(n_tok * 1024 * 4).unwrap(),
+            qn: nv.alloc(n_tok * 6144 * 4).unwrap(),
+            kn: nv.alloc(n_tok * 1024 * 4).unwrap(),
+            ao: nv.alloc(n_tok * 6144 * 4).unwrap(),
+            logits: nv.alloc(if with_head { 248320 * 4 } else { 4 }).unwrap(),
+        };
+        // a plausible past in the KV cache
+        if n_past > 0 {
+            let kv = rand_buf(nv, &mut rng, n_past * 1024, 1.0);
+            nv.store_f16(kv.into(), l.kc.into(), n_past * 1024).unwrap();
+            nv.store_f16(kv.into(), l.vc.into(), n_past * 1024).unwrap();
+            nv.free(kv).unwrap();
+        }
+        l
+    }
+
+    fn free(self, nv: &mut NvBackend) {
+        for b in [
+            self.w_qkvz.buf, self.w_ssm_out.buf, self.w_upgate.buf, self.w_down.buf, self.w_attn_qkv.buf, self.w_attn_out.buf, self.alpha, self.beta,
+            self.norm_w, self.hnorm_w, self.snorm_w, self.s5, self.s6, self.s17, self.conv_k, self.conv_state, self.dt, self.a, self.state, self.cs,
+            self.kc, self.vc, self.h, self.t1, self.xh, self.qkv, self.z, self.al, self.be, self.cv, self.go, self.rg, self.up, self.gate, self.qf,
+            self.k, self.v, self.qn, self.kn, self.ao, self.logits,
+        ] {
+            nv.free(b).unwrap();
+        }
+        if let Some(w) = self.w_head {
+            nv.free(w.buf).unwrap();
+        }
+    }
+
+    /// norm + Hadamard fold of the residual stream into `xh`
+    fn pre(&self, nv: &mut NvBackend) {
+        let n = self.n_tok;
+        nv.norm(NormKind::Rms, self.h.into(), N_EMBD, self.t1.into(), n, N_EMBD, Some(self.norm_w.into()), 1e-6).unwrap();
+        nv.hadamard(self.t1.into(), self.xh.into(), n, N_EMBD, 1024, Some(self.s5.into()), false).unwrap();
+    }
+
+    /// post-attention norm + SwiGLU FFN + residual
+    fn ffn(&self, nv: &mut NvBackend) {
+        let n = self.n_tok;
+        self.pre(nv);
+        nv.linear_ptq1_0_split(&self.w_upgate, self.xh.into(), &[(N_FF, self.up.into()), (N_FF, self.gate.into())], n).unwrap();
+        nv.silu_mul(self.gate.into(), self.up.into(), self.up.into(), n * N_FF).unwrap();
+        nv.hadamard(self.up.into(), self.up.into(), n, N_FF, 1024, Some(self.s17.into()), false).unwrap();
+        nv.linear_ptq1_0(&self.w_down, self.up.into(), self.t1.into(), n).unwrap();
+        nv.add(self.h.into(), self.t1.into(), self.h.into(), n * N_EMBD).unwrap();
+    }
+
+    /// One gated-delta-net layer (mixer + FFN).
+    fn gdn_layer(&self, nv: &mut NvBackend) {
+        let n = self.n_tok;
+        self.pre(nv);
+        nv.linear_ptq1_0_split(&self.w_qkvz, self.xh.into(), &[(10240, self.qkv.into()), (6144, self.z.into())], n).unwrap();
+        nv.linear_dense(self.alpha.into(), DType::BF16, 48, N_EMBD, self.t1.into(), self.al.into(), n).unwrap();
+        nv.linear_dense(self.beta.into(), DType::BF16, 48, N_EMBD, self.t1.into(), self.be.into(), n).unwrap();
+        nv.conv_silu(self.qkv.into(), self.conv_state.into(), self.conv_k.into(), self.cv.into(), n, 10240, 4).unwrap();
+        nv.gdn_delta(&GdnArgs {
+            qkv: self.cv.into(),
+            alpha: self.al.into(),
+            beta: self.be.into(),
+            dt_bias: self.dt.into(),
+            a: self.a.into(),
+            state: self.state.into(),
+            out: self.go.into(),
+            n_tok: n,
+            hk: 16,
+            hv: 48,
+            s: 128,
+            eps: 1e-6,
+        })
+        .unwrap();
+        nv.norm(NormKind::Rms, self.go.into(), 128, self.go.into(), n * 48, 128, Some(self.snorm_w.into()), 1e-6).unwrap();
+        nv.silu_mul(self.z.into(), self.go.into(), self.go.into(), n * 6144).unwrap();
+        nv.regroup_heads(self.go.into(), self.rg.into(), n, 128, 16, 3).unwrap();
+        nv.hadamard(self.rg.into(), self.rg.into(), n, 6144, 1024, Some(self.s6.into()), false).unwrap();
+        nv.linear_ptq1_0(&self.w_ssm_out, self.rg.into(), self.t1.into(), n).unwrap();
+        nv.add(self.h.into(), self.t1.into(), self.h.into(), n * N_EMBD).unwrap();
+        self.ffn(nv);
+    }
+
+    /// One full-attention layer (mixer + FFN) appending at `n_past`.
+    fn attn_layer(&self, nv: &mut NvBackend) {
+        let n = self.n_tok;
+        self.pre(nv);
+        nv.linear_ptq1_0_split(&self.w_attn_qkv, self.xh.into(), &[(12288, self.qf.into()), (1024, self.k.into()), (1024, self.v.into())], n).unwrap();
+        nv.norm(NormKind::Rms, self.qf.into(), 512, self.qn.into(), n * 24, 256, Some(self.hnorm_w.into()), 1e-6).unwrap();
+        nv.norm(NormKind::Rms, self.k.into(), 256, self.kn.into(), n * 4, 256, Some(self.hnorm_w.into()), 1e-6).unwrap();
+        nv.rope(self.qn.into(), self.cs.into(), n, 24, 256, 64).unwrap();
+        nv.rope(self.kn.into(), self.cs.into(), n, 4, 256, 64).unwrap();
+        nv.store_f16(self.kn.into(), self.kc.at(self.n_past * 2048), n * 1024).unwrap();
+        nv.store_f16(self.v.into(), self.vc.at(self.n_past * 2048), n * 1024).unwrap();
+        nv.attention(&AttnArgs {
+            q: self.qn.into(),
+            k_cache: self.kc.into(),
+            v_cache: self.vc.into(),
+            out: self.ao.into(),
+            n_tok: n,
+            n_kv: self.n_past + n,
+            n_head: 24,
+            n_head_kv: 4,
+            hd: 256,
+            scale: 1.0 / 16.0,
+        })
+        .unwrap();
+        nv.sigmoid_mul(self.qf.at_f32(256), 512, self.ao.into(), self.ao.into(), n * 24, 256).unwrap();
+        nv.hadamard(self.ao.into(), self.ao.into(), n, 6144, 1024, Some(self.s6.into()), false).unwrap();
+        nv.linear_ptq1_0(&self.w_attn_out, self.ao.into(), self.t1.into(), n).unwrap();
+        nv.add(self.h.into(), self.t1.into(), self.h.into(), n * N_EMBD).unwrap();
+        self.ffn(nv);
+    }
+
+    /// Final norm + fold + LM head on the last token.
+    fn head(&self, nv: &mut NvBackend) {
+        let last = self.h.at_f32((self.n_tok - 1) * N_EMBD);
+        nv.norm(NormKind::Rms, last, N_EMBD, self.t1.into(), 1, N_EMBD, Some(self.norm_w.into()), 1e-6).unwrap();
+        nv.hadamard(self.t1.into(), self.xh.into(), 1, N_EMBD, 1024, Some(self.s5.into()), false).unwrap();
+        nv.linear_ptq1_0(self.w_head.as_ref().unwrap(), self.xh.into(), self.logits.into(), 1).unwrap();
+    }
+
+    /// The individual non-linear kernels at this layer's sizes.
+    fn kernels(&self, nv: &mut NvBackend, rep: &mut Report) {
+        let n = self.n_tok;
+        let mut t = |rep: &mut Report, nv: &mut NvBackend, name: &str, reps: usize, f: &mut dyn FnMut(&mut NvBackend)| {
+            let s = rep.time(nv, reps, |nv| f(nv));
+            rep.add(name, n, s);
+            println!("  {:<44} {:>10.1} us", name, s * 1e6);
+        };
+        let r = if n == 1 { 300 } else { 10 };
+        t(rep, nv, "group_norm/5120", r, &mut |nv| nv.norm(NormKind::Rms, self.h.into(), N_EMBD, self.t1.into(), n, N_EMBD, Some(self.norm_w.into()), 1e-6).unwrap());
+        t(rep, nv, "group_norm/q heads 24x256", r, &mut |nv| nv.norm(NormKind::Rms, self.qf.into(), 512, self.qn.into(), n * 24, 256, Some(self.hnorm_w.into()), 1e-6).unwrap());
+        t(rep, nv, "group_norm/gdn heads 48x128", r, &mut |nv| nv.norm(NormKind::Rms, self.go.into(), 128, self.rg.into(), n * 48, 128, Some(self.snorm_w.into()), 1e-6).unwrap());
+        t(rep, nv, "hadamard/5120", r, &mut |nv| nv.hadamard(self.t1.into(), self.xh.into(), n, N_EMBD, 1024, Some(self.s5.into()), false).unwrap());
+        t(rep, nv, "hadamard/17408", r, &mut |nv| nv.hadamard(self.up.into(), self.gate.into(), n, N_FF, 1024, Some(self.s17.into()), false).unwrap());
+        t(rep, nv, "silu_mul/17408", r, &mut |nv| nv.silu_mul(self.gate.into(), self.up.into(), self.up.into(), n * N_FF).unwrap());
+        t(rep, nv, "sigmoid_mul/6144", r, &mut |nv| nv.sigmoid_mul(self.qf.at_f32(256), 512, self.ao.into(), self.ao.into(), n * 24, 256).unwrap());
+        t(rep, nv, "add_f32/5120", r, &mut |nv| nv.add(self.h.into(), self.t1.into(), self.xh.into(), n * N_EMBD).unwrap());
+        t(rep, nv, "rope/24 heads", r, &mut |nv| nv.rope(self.qn.into(), self.cs.into(), n, 24, 256, 64).unwrap());
+        t(rep, nv, "store_f16/k+v rows", r, &mut |nv| nv.store_f16(self.kn.into(), self.kc.at(self.n_past * 2048), n * 1024).unwrap());
+        t(rep, nv, "regroup_heads/6144", r, &mut |nv| nv.regroup_heads(self.go.into(), self.rg.into(), n, 128, 16, 3).unwrap());
+        t(rep, nv, "linear_dense/bf16 48x5120", r, &mut |nv| nv.linear_dense(self.alpha.into(), DType::BF16, 48, N_EMBD, self.t1.into(), self.al.into(), n).unwrap());
+        t(rep, nv, "conv_silu/10240x4", r, &mut |nv| nv.conv_silu(self.qkv.into(), self.conv_state.into(), self.conv_k.into(), self.cv.into(), n, 10240, 4).unwrap());
+        t(rep, nv, "gdn_delta/48 heads", r, &mut |nv| {
+            nv.gdn_delta(&GdnArgs { qkv: self.cv.into(), alpha: self.al.into(), beta: self.be.into(), dt_bias: self.dt.into(), a: self.a.into(), state: self.state.into(), out: self.go.into(), n_tok: n, hk: 16, hv: 48, s: 128, eps: 1e-6 })
+                .unwrap()
+        });
+        let name = format!("attention/n_kv={}", self.n_past + n);
+        t(rep, nv, &name, r, &mut |nv| {
+            nv.attention(&AttnArgs { q: self.qn.into(), k_cache: self.kc.into(), v_cache: self.vc.into(), out: self.ao.into(), n_tok: n, n_kv: self.n_past + n, n_head: 24, n_head_kv: 4, hd: 256, scale: 1.0 / 16.0 })
+                .unwrap()
+        });
+        let ids: Vec<u32> = (0..n as u32).collect();
+        // the embedding table is row-major PTQ1_0; reuse the first rows of a matrix-sized buffer
+        let table = nv.alloc(n.max(64) * 1120).unwrap();
+        t(rep, nv, "embed_ptq1_0/5120", r.min(50), &mut |nv| nv.embed_ptq1_0(table.into(), N_EMBD, &ids, self.t1.into()).unwrap());
+        nv.free(table).unwrap();
+    }
+}
+
+fn bench_layers(nv: &mut NvBackend, rep: &mut Report) -> (f64, f64) {
+    // ---- decode: one token, 1024 tokens of past in the KV cache
+    println!("\nother kernels, decode (n_tok = 1, n_past = 1023):");
+    let l = Layer::new(nv, 1, 1023, true);
+    l.kernels(nv, rep);
+    let launches0 = nv.launch_count();
+    l.gdn_layer(nv);
+    let gdn_launches = nv.launch_count() - launches0;
+    let g = rep.time(nv, 100, |nv| l.gdn_layer(nv));
+    rep.add("layer/gdn", 1, g);
+    let a = rep.time(nv, 100, |nv| l.attn_layer(nv));
+    rep.add("layer/attention n_kv=1024", 1, a);
+    let h = rep.time(nv, 20, |nv| l.head(nv));
+    rep.add("layer/final norm + lm_head", 1, h);
+    l.free(nv);
+    let tok = N_GDN as f64 * g + N_ATTN as f64 * a + h;
+    println!("\nfull op sequences, decode (n_tok = 1):");
+    println!("  gated-delta-net layer   {:>8.1} us  ({} kernel launches)", g * 1e6, gdn_launches);
+    println!("  attention layer         {:>8.1} us  (KV cache holds 1024 positions)", a * 1e6);
+    println!("  final norm + LM head    {:>8.1} us", h * 1e6);
+    println!("  => 48 GDN + 16 attention layers + head = {:.2} ms/token = {:.1} tok/s", tok * 1e3, 1.0 / tok);
+
+    // ---- prefill: 256 tokens from an empty cache
+    println!("\nother kernels, prefill (n_tok = {}):", NB);
+    let l = Layer::new(nv, NB, 0, false);
+    l.kernels(nv, rep);
+    let g = rep.time(nv, 3, |nv| l.gdn_layer(nv));
+    rep.add("layer/gdn", NB, g);
+    let a = rep.time(nv, 3, |nv| l.attn_layer(nv));
+    rep.add("layer/attention n_kv=256", NB, a);
+    l.free(nv);
+    let batch = N_GDN as f64 * g + N_ATTN as f64 * a;
+    println!("\nfull op sequences, prefill (n_tok = {}):", NB);
+    println!("  gated-delta-net layer   {:>8.2} ms", g * 1e3);
+    println!("  attention layer         {:>8.2} ms", a * 1e3);
+    println!("  => 64 layers = {:.1} ms per {}-token batch = {:.0} tok/s", batch * 1e3, NB, NB as f64 / batch);
+    (tok, NB as f64 / batch)
+}
+
+// ------------------------------------------------------------- JSON
+
+fn write_json(path: &str, nv: &NvBackend, rep: &Report, decode_s: f64, prefill_tps: f64) {
+    let i = nv.info();
+    let mut s = String::from("{\n");
+    s += "  \"schema\": 1,\n";
+    s += &format!("  \"device\": \"{}\",\n  \"sm\": \"sm_{}{}\",\n  \"driver_api\": {},\n", i.name, i.cc_major, i.cc_minor, i.driver_version);
+    s += &format!("  \"precompiled_sass\": {},\n  \"ptq_layout\": \"{:?}\",\n", i.precompiled, nv.options().ptq_layout);
+    s += "  \"kernels\": [\n";
+    for (k, r) in rep.recs.iter().enumerate() {
+        s += &format!("    {{\"name\": \"{}\", \"n_tok\": {}, \"us\": {:.3}}}{}\n", r.name, r.n_tok, r.us, if k + 1 < rep.recs.len() { "," } else { "" });
+    }
+    s += "  ],\n";
+    s += &format!("  \"derived\": {{\"decode_ms_per_token\": {:.4}, \"decode_tok_per_s\": {:.2}, \"prefill_tok_per_s\": {:.1}}}\n}}\n", decode_s * 1e3, 1.0 / decode_s, prefill_tps);
+    std::fs::write(path, s).unwrap_or_else(|e| panic!("write {}: {}", path, e));
+    println!("\nwrote {}", path);
+}
+
+/// Parse the `kernels` records of a file written by `write_json`.
+fn read_json(path: &str) -> Vec<Rec> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {}", path, e));
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let field = |key: &str| -> Option<&str> {
+            let at = line.find(key)? + key.len();
+            let rest = line[at..].trim_start_matches([':', ' ']);
+            Some(rest)
+        };
+        let (Some(n), Some(t), Some(u)) = (field("\"name\""), field("\"n_tok\""), field("\"us\"")) else { continue };
+        let name = n.trim_start_matches('"').split('"').next().unwrap().to_string();
+        let num = |s: &str| s.split(|c: char| c == ',' || c == '}').next().unwrap().trim().parse::<f64>().unwrap();
+        out.push(Rec { name, n_tok: num(t) as usize, us: num(u) });
+    }
+    out
+}
+
+/// Returns the number of regressions beyond `tol` (fractional slowdown).
+fn compare(base: &[Rec], now: &[Rec], tol: f64) -> usize {
+    println!("\nperf gate vs baseline (tolerance +{:.0} %):", tol * 100.0);
+    let mut bad = 0;
+    for b in base {
+        match now.iter().find(|r| r.name == b.name && r.n_tok == b.n_tok) {
+            Some(r) => {
+                let ratio = r.us / b.us;
+                let flag = if ratio > 1.0 + tol {
+                    bad += 1;
+                    "REGRESSION"
+                } else if ratio < 1.0 - tol {
+                    "faster"
+                } else {
+                    ""
+                };
+                if !flag.is_empty() {
+                    println!("  {:<46} n_tok={:<4} {:>10.1} -> {:>10.1} us  x{:.2}  {}", b.name, b.n_tok, b.us, r.us, ratio, flag);
+                }
+            }
+            None => {
+                bad += 1;
+                println!("  {:<46} n_tok={:<4} missing from this run", b.name, b.n_tok);
+            }
+        }
+    }
+    println!("  {} of {} baseline kernels regressed", bad, base.len());
+    bad
+}
+
+// ------------------------------------------------------ tuning modes
 
 fn sweep(layout: PtqLayout) {
     let mut o = NvOptions::default();
     o.ptq_layout = layout;
     let mut nv = NvBackend::with_options(o).expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false };
     println!("== mat-vec geometry sweep, layout {:?} ==", layout);
-    for &(name, rows, cols, ..) in &SHAPES[..3] {
-        let l = load(&mut nv, rows, cols, 1);
-        println!("{} ({:.1} MB)", name, l.bytes as f64 / 1e6);
+    for &(name, rows, cols) in &SHAPES[..5] {
+        let (w, bytes) = rand_mat(&mut nv, rows, cols);
+        let mut rng = Rng(5);
+        let x = rand_buf(&mut nv, &mut rng, cols, 1.0);
+        let y = nv.alloc(rows * 4).unwrap();
+        println!("{} ({:.1} MB)", name, bytes as f64 / 1e6);
         let mut best = (f64::MAX, MatvecTune::default());
         for threads in [256u32, 512, 768] {
-            for nj in [2u32, 4, 5, 6, 7, 8] {
+            for nj in [2u32, 4, 6, 8] {
                 let mut line = format!("  T={:4} nj={}:", threads, nj);
                 for kc in [1u32, 2, 3, 4, 6, 8] {
-                    if kc as usize > cols / 128 {
-                        continue;
-                    }
                     let tune = MatvecTune { threads, nj, kc, skip: 0 };
                     nv.set_matvec_tune(tune);
-                    let s = time_linear(&mut nv, &l, 1, 50);
+                    let s = rep.time(&mut nv, 50, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 1).unwrap());
                     line += &format!(" kc{}={:.0}", kc, s * 1e6);
                     if s < best.0 {
                         best = (s, tune);
@@ -101,9 +531,11 @@ fn sweep(layout: PtqLayout) {
                 println!("{}", line);
             }
         }
-        println!("  best {:.1} us = {:.0} GB/s with {:?}", best.0 * 1e6, l.bytes as f64 / best.0 / 1e9, best.1);
+        println!("  best {:.1} us = {:.0} GB/s with {:?}", best.0 * 1e6, bytes as f64 / best.0 / 1e9, best.1);
         nv.set_matvec_tune(MatvecTune::default());
-        unload(&mut nv, l);
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
     }
 }
 
@@ -113,7 +545,7 @@ fn ceiling() {
     let bytes = 512usize << 20;
     let buf = nv.alloc(bytes).unwrap();
     let n_rec = bytes / 28;
-    for (threads, rpt) in [(256u32, 1u32), (256, 4), (512, 4), (512, 16), (1024, 16), (256, 64), (512, 64), (1024, 64), (1024, 256)] {
+    for (threads, rpt) in [(256u32, 1u32), (256, 4), (512, 4), (512, 16), (1024, 16), (512, 64)] {
         let n_thr = n_rec / rpt as usize;
         let out = nv.alloc(n_thr * 4 + 4096).unwrap();
         let mut best = f64::MAX;
@@ -130,31 +562,14 @@ fn ceiling() {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "parts") {
-        let mut nv = NvBackend::new().expect("NVIDIA backend");
-        for &(name, rows, cols, ..) in &SHAPES[..2] {
-            let l = load(&mut nv, rows, cols, 1);
-            for (threads, nj, kc) in [(512u32, 6u32, 4u32), (512, 4, 3), (256, 8, 3), (512, 7, 1), (512, 7, 8)] {
-                let mut t = [0f64; 3];
-                for skip in 0..3 {
-                    nv.set_matvec_tune(MatvecTune { threads, nj, kc, skip });
-                    t[skip as usize] = (0..3).map(|_| time_linear(&mut nv, &l, 1, 300)).fold(f64::MAX, f64::min) * 1e6;
-                }
-                println!("{} T={} nj={} kc={}: both {:.1} us, reduce only {:.1}, matvec only {:.1}", name, threads, nj, kc, t[0], t[1], t[2]);
-            }
-            unload(&mut nv, l);
-        }
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let val = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
+    if has("sweep") {
+        sweep(if has("row") { PtqLayout::RowMajor } else { PtqLayout::BlockMajor });
         return;
     }
-    if args.iter().any(|a| a == "ceiling") {
+    if has("ceiling") {
         ceiling();
-        return;
-    }
-    if args.iter().any(|a| a == "sweep") {
-        sweep(PtqLayout::BlockMajor);
-        if args.iter().any(|a| a == "row") {
-            sweep(PtqLayout::RowMajor);
-        }
         return;
     }
     let mut nv = match NvBackend::new() {
@@ -175,59 +590,19 @@ fn main() {
         info.driver_version,
         if info.precompiled { "ptxas SASS" } else { "driver-JIT PTX" }
     );
-    println!("ptq layout: {:?}, mma from n_tok >= {}", nv.options().ptq_layout, nv.options().mma_min_tokens);
-    println!();
-    const NB: usize = 256;
-    println!(
-        "{:<30} {:>8} {:>10} {:>7} {:>11} {:>12} {:>10}",
-        "matrix", "MB", "us/matvec", "GB/s", "plan", "ms/256tok", "TMAC/s"
-    );
-    let mut tok_us = 0.0;
-    let mut tok_bytes = 0usize;
-    let mut batch_ms = 0.0;
-    for &(name, rows, cols, per_gdn, per_attn, per_tok) in SHAPES {
-        // the LM head only ever sees the last token
-        let nb = if per_tok > 0 { 1 } else { NB };
-        let l = load(&mut nv, rows, cols, nb);
-        let reps = if rows > 100000 { 20 } else { 200 };
-        let s = time_linear(&mut nv, &l, 1, reps);
-        let plan = nv.plan_matvec(rows, cols / 128);
-        let uses = per_gdn * N_GDN + per_attn * N_ATTN + per_tok;
-        tok_us += s * 1e6 * uses as f64;
-        tok_bytes += l.bytes * uses;
-        let (bs, tmac) = if nb > 1 {
-            let bs = time_linear(&mut nv, &l, nb, 3);
-            batch_ms += bs * 1e3 * uses as f64;
-            (format!("{:.2}", bs * 1e3), format!("{:.1}", (rows * cols * nb) as f64 / bs / 1e12))
-        } else {
-            batch_ms += s * 1e3;
-            ("-".into(), "-".into())
-        };
-        println!(
-            "{:<30} {:>8.1} {:>10.1} {:>7.0} {:>11} {:>12} {:>10}",
-            name,
-            l.bytes as f64 / 1e6,
-            s * 1e6,
-            l.bytes as f64 / s / 1e9,
-            format!("{}x{}x{}", plan.threads, plan.nj, plan.kc),
-            bs,
-            tmac
-        );
-        unload(&mut nv, l);
+    println!("ptq layout: {:?}, tensor-core path from n_tok >= {}\n", nv.options().ptq_layout, nv.options().mma_min_tokens);
+    let mut rep = Report { recs: Vec::new(), quick: has("--quick") };
+    bench_linears(&mut nv, &mut rep);
+    let (decode_s, prefill_tps) = bench_layers(&mut nv, &mut rep);
+    let (free, total) = nv.mem_info().unwrap();
+    println!("\ndevice memory now: {:.0} MiB free of {:.0} MiB", free as f64 / 1048576.0, total as f64 / 1048576.0);
+    if let Some(path) = val("--json") {
+        write_json(&path, &nv, &rep, decode_s, prefill_tps);
     }
-    println!();
-    println!(
-        "decode (n_tok = 1): all PTQ1_0 linears of one token = {:.2} ms ({:.2} GB of weights, {:.0} GB/s) -> {:.0} tok/s upper bound from linears alone",
-        tok_us / 1e3,
-        tok_bytes as f64 / 1e9,
-        tok_bytes as f64 / (tok_us * 1e-6) / 1e9,
-        1e6 / tok_us
-    );
-    println!(
-        "prefill (n_tok = {}): all PTQ1_0 linears of one {}-token batch = {:.1} ms -> {:.0} tok/s upper bound from linears alone",
-        NB,
-        NB,
-        batch_ms,
-        NB as f64 / (batch_ms / 1e3)
-    );
+    if let Some(path) = val("--baseline") {
+        let tol = val("--tolerance").and_then(|s| s.parse().ok()).unwrap_or(0.25);
+        if compare(&read_json(&path), &rep.recs, tol) > 0 {
+            std::process::exit(2);
+        }
+    }
 }

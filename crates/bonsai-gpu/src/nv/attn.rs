@@ -19,8 +19,9 @@ impl NvBackend {
         let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
         let po = self.ptr_f32(a.out, nt * nh * hd)?;
         // Split the key range so that a single decode token still fills the
-        // card (~2 CTAs per SM), but never below 64 keys per split.
-        let want = (2 * self.info.sm_count as usize).div_ceil(nh * nt);
+        // card (6 resident 256-thread CTAs per SM), but never below 64 keys
+        // per split.
+        let want = (6 * self.info.sm_count as usize).div_ceil(nh * nt);
         let nsplit = want.clamp(1, (a.n_kv / 64).max(1));
         let klen = a.n_kv.div_ceil(nsplit).div_ceil(8) * 8;
         let rec = hd + 2;
@@ -79,11 +80,11 @@ impl NvBackend {
             Arg::F32(a.eps),
             Arg::F32(1.0 / (s as f32).sqrt()),
         ];
-        // state [s][s] + raw k [s] + raw q [s] + 4 warps x 3 partial sums
-        let smem = (s * s * 4 + 8 * s + 48) as u32;
+        // state [s][s+1] (padded rows) + raw k [s] + raw q [s] + 4 warps x 3 partial sums
+        let smem = (s * (s + 1) * 4 + 8 * s + 48) as u32;
         if !self.gdn_smem_set {
             // 66 KiB for s = 128: above the 48 KiB default, needs the opt-in
-            self.set_max_smem("gdn_delta", (128 * 128 * 4 + 8 * 128 + 48) as u32)?;
+            self.set_max_smem("gdn_delta", (128 * 129 * 4 + 8 * 128 + 48) as u32)?;
             self.gdn_smem_set = true;
         }
         self.launch("gdn_delta", (hv as u32, 1), s as u32, smem, &args)
