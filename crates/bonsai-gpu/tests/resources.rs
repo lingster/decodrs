@@ -34,6 +34,23 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ptq_s4_p4", 80, 0),
     ("act_s4_p3", 42, 0),
     ("act_s4_p4", 42, 0),
+    // two-column decode mat-vec: its 63 KiB of (dynamic) shared memory allow
+    // one CTA per SM whatever the registers; 85 keeps CTAs of up to 768
+    // threads legal (the plans use 256 and 512)
+    ("ptq_matvec2", 85, 0),
+    ("ptq_reduce_n", 42, 0),
+    // speculative-tail gdn / conv: same budgets as the kernels they mirror
+    ("gdn_delta_spec", 64, 0),
+    ("conv_silu_spec", 42, 0),
+    // MTP head 6-bit mat-vec, 256-thread CTAs: 5 per SM need <= 51 regs for
+    // one and two columns; the 8-column (prefill) variant is compute bound
+    // and may use 85 (3 per SM)
+    ("q6_matvec1", 51, 0),
+    ("q6_matvec2", 51, 0),
+    ("q6_matvec8", 85, 0),
+    ("argmax_part", 42, 512),
+    ("argmax_final", 42, 512),
+    ("select_ge", 42, 0),
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
     ("attention", 42, 2048),
     // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;
@@ -45,6 +62,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // copier holds a block of K and V rows in registers. 7 x 32 threads fit
     // an SM up to 292 registers each, i.e. always.
     ("attn_mma", 255, 0),
+    // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
+    // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
+    ("attention_g2", 85, 30 * 1024),
     // gdn: one 128-thread CTA per head (shared memory is dynamic, 66 KiB at
     // launch, so one CTA per SM); anything <= 64 regs keeps it trivially resident
     ("gdn_delta", 64, 0),

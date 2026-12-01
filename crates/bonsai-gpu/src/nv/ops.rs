@@ -5,10 +5,34 @@ use std::ffi::c_void;
 
 use super::{cu, Arg, NvBackend, PtqLayout};
 use crate::ptq::{self, BLOCK_BYTES, QK};
-use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, NormKind, PtqMat, Result, View};
+use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, GdnSpecArgs, NormKind, PtqMat, Q6Mat, Result, View};
 
 fn shape(msg: impl Into<String>) -> Error {
     Error::Shape(msg.into())
+}
+
+impl NvBackend {
+    pub(crate) fn upload_impl(&mut self, dst: View, data: &[u8]) -> Result<()> {
+        self.enter()?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let p = self.ptr(dst, data.len())?;
+        // Synchronous copy from pageable memory: ordered after everything
+        // already queued on the default stream.
+        cu!(self, (self.cu.memcpy_htod)(p, data.as_ptr() as *const c_void, data.len()));
+        Ok(())
+    }
+
+    pub(crate) fn download_impl(&mut self, src: View, out: &mut [u8]) -> Result<()> {
+        self.enter()?;
+        if out.is_empty() {
+            return Ok(());
+        }
+        let p = self.ptr(src, out.len())?;
+        cu!(self, (self.cu.memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, p, out.len()));
+        Ok(())
+    }
 }
 
 impl Backend for NvBackend {
@@ -37,25 +61,11 @@ impl Backend for NvBackend {
     }
 
     fn upload(&mut self, dst: View, data: &[u8]) -> Result<()> {
-        self.enter()?;
-        if data.is_empty() {
-            return Ok(());
-        }
-        let p = self.ptr(dst, data.len())?;
-        // Synchronous copy from pageable memory: ordered after everything
-        // already queued on the default stream.
-        cu!(self, (self.cu.memcpy_htod)(p, data.as_ptr() as *const c_void, data.len()));
-        Ok(())
+        self.upload_impl(dst, data)
     }
 
     fn download(&mut self, src: View, out: &mut [u8]) -> Result<()> {
-        self.enter()?;
-        if out.is_empty() {
-            return Ok(());
-        }
-        let p = self.ptr(src, out.len())?;
-        cu!(self, (self.cu.memcpy_dtoh)(out.as_mut_ptr() as *mut c_void, p, out.len()));
-        Ok(())
+        self.download_impl(src, out)
     }
 
     fn copy(&mut self, src: View, dst: View, bytes: usize) -> Result<()> {
@@ -150,7 +160,12 @@ impl Backend for NvBackend {
         // one CTA per output element. Each thread strides the row, and a warp
         // cannot issue iteration i+1 before the load of iteration i returned,
         // so wide CTAs (few iterations each) beat narrow ones on latency.
-        let block = if cols < 4096 { 128 } else if n_tok == 1 { 1024 } else { 256 };
+        // Below the batch threshold every token is its own grid row of the
+        // one-token kernel at the one-token CTA width: the result for a token
+        // is then bit-identical to evaluating it alone (draft-and-verify
+        // decoding relies on that), at one launch for all of them.
+        let exact = n_tok < self.opts.mma_min_tokens;
+        let block = if cols < 4096 { 128 } else if exact { 1024 } else { 256 };
         if n_tok >= self.opts.glue_batch_min_tokens && cols % 32 == 0 && px % 16 == 0 {
             // 16 rows x 8 tokens per CTA, x chunks through shared memory
             return self.launch(
@@ -161,7 +176,7 @@ impl Backend for NvBackend {
                 &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind), Arg::U32(n_tok as u32)],
             );
         }
-        if n_tok > 1 {
+        if !exact {
             // batches: one CTA per (row, 8 tokens), each weight read once for the 8
             return self.launch(
                 "linear_dense_b",
@@ -537,5 +552,45 @@ impl Backend for NvBackend {
     fn gdn_delta(&mut self, a: &GdnArgs) -> Result<()> {
         self.enter()?;
         self.gdn_delta_impl(a)
+    }
+
+    // ------------------------------------- draft-and-verify decode, MTP head
+
+    fn conv_silu_spec(&mut self, pre: Option<View>, x: View, state: View, kernel: View, y: View, n_tok: usize, ch: usize, ks: usize, n_keep: usize) -> Result<()> {
+        self.enter()?;
+        self.conv_silu_spec_impl(pre, x, state, kernel, y, n_tok, ch, ks, n_keep)
+    }
+
+    fn gdn_delta_spec(&mut self, a: &GdnSpecArgs) -> Result<()> {
+        self.enter()?;
+        self.gdn_delta_spec_impl(a)
+    }
+
+    fn load_q6k(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {
+        self.enter()?;
+        self.load_q6k_impl(data, rows, cols)
+    }
+
+    fn linear_q6k(&mut self, w: &Q6Mat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>) -> Result<()> {
+        self.enter()?;
+        self.linear_q6k_impl(w, x, outs, n_tok, add)
+    }
+
+    fn argmax(&mut self, x: View, n: usize) -> Result<u32> {
+        self.enter()?;
+        self.argmax_impl(x, n)
+    }
+
+    fn attention_pair(&mut self, a: &AttnArgs) -> Result<()> {
+        self.enter()?;
+        self.attention_pair_impl(a)
+    }
+
+    fn top_candidates(&mut self, x: View, n: usize, k: usize) -> Result<Vec<(u32, f32)>> {
+        self.enter()?;
+        match self.top_candidates_impl(x, n, k)? {
+            Some(v) => Ok(v),
+            None => crate::host::top_candidates(&self.download_f32(x, n)?, k),
+        }
     }
 }

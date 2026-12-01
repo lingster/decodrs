@@ -29,6 +29,7 @@ pub mod cpu;
 pub mod host;
 pub mod nv;
 pub mod ptq;
+pub mod q6;
 
 use std::fmt;
 
@@ -183,6 +184,32 @@ pub struct AttnArgs {
     pub hd: usize,
     /// score scale, `1/sqrt(hd)` for qwen35.
     pub scale: f32,
+}
+
+/// Arguments of [`Backend::gdn_delta_spec`].
+#[derive(Clone, Copy, Debug)]
+pub struct GdnSpecArgs {
+    /// As for [`Backend::gdn_delta`], except that `n_tok` counts the
+    /// pre-roll token (if any) and `alpha` / `beta` hold only the gates of
+    /// the tokens *after* it, row `i` starting `i * gate_stride` floats in.
+    /// `qkv` and `out` have `n_tok` rows (the pre-roll token's first).
+    pub gdn: GdnArgs,
+    /// Distance in f32 between consecutive tokens' gate rows (`>= hv`).
+    pub gate_stride: usize,
+    /// `(alpha, beta)`, `[hv]` each: the gates of a pre-roll token 0.
+    pub pre: Option<(View, View)>,
+    /// The last token is speculative: it produces its output but the state
+    /// is left as it was before it.
+    pub spec: bool,
+}
+
+/// A dense 6-bit matrix (GGUF `Q6_K` weights, exactly) on the backend,
+/// `rows x cols`, `cols % 256 == 0`. The backend chooses the layout.
+#[derive(Clone, Copy, Debug)]
+pub struct Q6Mat {
+    pub buf: Buf,
+    pub rows: usize,
+    pub cols: usize,
 }
 
 /// The op-level GPU adapter. A different vendor implements this trait with
@@ -458,5 +485,154 @@ pub trait Backend {
         let b = self.alloc(data.len().max(1) * 4)?;
         self.upload_f32(b.into(), data)?;
         Ok(b)
+    }
+
+    // ------------------------------------- draft-and-verify decode, MTP head
+    //
+    // Speculative decoding evaluates [token, drafted token] in one pass and
+    // may throw the draft away. The recurrent ops below leave the carried
+    // state *before* the speculative token; a later pass folds an accepted
+    // draft in by replaying it as a pre-roll token (same arithmetic as if it
+    // had been evaluated normally, so the state is bit-identical).
+
+    /// [`Backend::conv_silu`] over the rows `[pre] ++ x[0..n_tok]`
+    /// (`pre: [ch]`, optional), writing one output row per input row to `y`,
+    /// and carrying the window as it is after the first `n_keep` of those
+    /// rows (`n_keep <= rows`; `n_keep == rows` without `pre` is exactly
+    /// `conv_silu`).
+    #[allow(clippy::too_many_arguments)]
+    fn conv_silu_spec(&mut self, pre: Option<View>, x: View, state: View, kernel: View, y: View, n_tok: usize, ch: usize, ks: usize, n_keep: usize) -> Result<()> {
+        let npre = pre.is_some() as usize;
+        let rows = npre + n_tok;
+        if n_keep > rows || ks < 2 {
+            return Err(Error::Shape("conv_silu_spec: n_keep exceeds the number of rows".into()));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let xs = self.alloc(rows * ch * 4)?;
+        let st = self.alloc((ch * (ks - 1) * 4).max(4))?;
+        let r = (|| {
+            if let Some(p) = pre {
+                self.copy(p, xs.into(), ch * 4)?;
+            }
+            if n_tok > 0 {
+                self.copy(x, xs.at_f32(npre * ch), n_tok * ch * 4)?;
+            }
+            if n_keep > 0 {
+                self.conv_silu(xs.into(), state, kernel, y, n_keep, ch, ks)?;
+            }
+            if n_keep < rows {
+                self.copy(state, st.into(), ch * (ks - 1) * 4)?;
+                self.conv_silu(xs.at_f32(n_keep * ch), st.into(), kernel, y.add_f32(n_keep * ch), rows - n_keep, ch, ks)?;
+            }
+            Ok(())
+        })();
+        self.free(xs)?;
+        self.free(st)?;
+        r
+    }
+
+    /// [`Backend::gdn_delta`] with an optional pre-roll token and an
+    /// optional speculative last token, see [`GdnSpecArgs`].
+    fn gdn_delta_spec(&mut self, a: &GdnSpecArgs) -> Result<()> {
+        let g = a.gdn;
+        let (l, hv, s) = (g.n_tok, g.hv, g.s);
+        let npre = a.pre.is_some() as usize;
+        if l < npre + a.spec as usize || a.gate_stride < hv {
+            return Err(Error::Shape("gdn_delta_spec: n_tok must cover the pre-roll and speculative tokens".into()));
+        }
+        if l == 0 {
+            return Ok(());
+        }
+        let al = self.alloc(l * hv * 4)?;
+        let be = self.alloc(l * hv * 4)?;
+        let st = self.alloc((hv * s * s * 4).max(4))?;
+        let r = (|| {
+            if let Some((pa, pb)) = a.pre {
+                self.copy(pa, al.into(), hv * 4)?;
+                self.copy(pb, be.into(), hv * 4)?;
+            }
+            for t in npre..l {
+                self.copy(g.alpha.add_f32((t - npre) * a.gate_stride), al.at_f32(t * hv), hv * 4)?;
+                self.copy(g.beta.add_f32((t - npre) * a.gate_stride), be.at_f32(t * hv), hv * 4)?;
+            }
+            let n_upd = l - a.spec as usize;
+            if n_upd > 0 {
+                self.gdn_delta(&GdnArgs { alpha: al.into(), beta: be.into(), n_tok: n_upd, ..g })?;
+            }
+            if a.spec {
+                let w = 2 * g.hk * s + hv * s;
+                self.copy(g.state, st.into(), hv * s * s * 4)?;
+                self.gdn_delta(&GdnArgs {
+                    qkv: g.qkv.add_f32(n_upd * w),
+                    alpha: al.at_f32(n_upd * hv),
+                    beta: be.at_f32(n_upd * hv),
+                    state: st.into(),
+                    out: g.out.add_f32(n_upd * hv * s),
+                    n_tok: 1,
+                    ..g
+                })?;
+            }
+            Ok(())
+        })();
+        self.free(al)?;
+        self.free(be)?;
+        self.free(st)?;
+        r
+    }
+
+    /// Take a `Q6_K` matrix exactly as stored in the GGUF: `rows` rows of
+    /// `cols/256` 210-byte blocks (see [`q6`]).
+    fn load_q6k(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {
+        let _ = (data, rows, cols);
+        Err(Error::Unavailable(format!("{}: Q6_K matrices are not implemented", self.name())))
+    }
+
+    /// `y[t, r] = [add[t, r] +] sum_c W[r, c] * x[t, c]` for a [`Q6Mat`],
+    /// exact f32 up to summation order. `outs` splits the rows like
+    /// [`Backend::linear_ptq1_0_split`] (1..=3 segments); `add` needs a
+    /// single segment and may be the output itself.
+    fn linear_q6k(&mut self, w: &Q6Mat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>) -> Result<()> {
+        let _ = (w, x, outs, n_tok, add);
+        Err(Error::Unavailable(format!("{}: Q6_K matrices are not implemented", self.name())))
+    }
+
+    /// [`Backend::attention`] for the one or two new queries of a decode
+    /// pass (`a.n_tok <= 2`), with the guarantee that each query's output
+    /// is **bit-identical** to a one-query `attention` call at its position
+    /// (`n_tok = 1`, `n_kv` = its position + 1), so that a draft-and-verify
+    /// pass equals two one-token passes.
+    fn attention_pair(&mut self, a: &AttnArgs) -> Result<()> {
+        if !(1..=2).contains(&a.n_tok) || a.n_kv < a.n_tok {
+            return Err(Error::Shape("attention_pair: one or two query tokens".into()));
+        }
+        let w = a.n_head * a.hd;
+        for t in 0..a.n_tok {
+            self.attention(&AttnArgs { q: a.q.add_f32(t * w), out: a.out.add_f32(t * w), n_tok: 1, n_kv: a.n_kv + 1 - a.n_tok + t, ..*a })?;
+        }
+        Ok(())
+    }
+
+    /// A superset of the `k` best of the `n` f32 at `x`, as unordered
+    /// `(index, value)` pairs, where "better" means a larger value and, on
+    /// equal values, the lower index (NaN counts as -inf). Everything a
+    /// top-k sampler needs of a row of logits without reading the whole row
+    /// back. A synchronisation point.
+    fn top_candidates(&mut self, x: View, n: usize, k: usize) -> Result<Vec<(u32, f32)>> {
+        host::top_candidates(&self.download_f32(x, n)?, k)
+    }
+
+    /// Index of the largest of `n` f32 at `x` (the lowest index on ties).
+    /// A synchronisation point.
+    fn argmax(&mut self, x: View, n: usize) -> Result<u32> {
+        let v = self.download_f32(x, n)?;
+        let mut best = 0usize;
+        for (i, f) in v.iter().enumerate() {
+            if *f > v[best] {
+                best = i;
+            }
+        }
+        Ok(best as u32)
     }
 }

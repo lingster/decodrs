@@ -6,6 +6,7 @@
 //! cargo run --release -p bonsai-gpu --example bench -- --baseline base.json [--tolerance 0.25]
 //!                                   # exit status 2 if any kernel is slower than baseline*(1+tol) + 1 us
 //! cargo run --release -p bonsai-gpu --example bench -- sweep [row]       # mat-vec geometry sweep
+//! cargo run --release -p bonsai-gpu --example bench -- sweep2 [full]     # two-column mat-vec vs one column
 //! cargo run --release -p bonsai-gpu --example bench -- ceiling           # raw DRAM read ceiling
 //! cargo run --release -p bonsai-gpu --example bench -- attn              # attention kernels vs cache depth
 //! ```
@@ -444,6 +445,105 @@ fn bench_layers(nv: &mut NvBackend, rep: &mut Report) -> (f64, f64) {
     (tok, NB as f64 / batch)
 }
 
+// ------------------------------------------- draft-and-verify decode
+
+/// The kernels of the draft-and-verify decode pass and of the MTP draft
+/// head, at the model's shapes.
+fn bench_draft(nv: &mut NvBackend, rep: &mut Report) {
+    use bonsai_gpu::{q6, GdnSpecArgs};
+    println!("\ndraft-and-verify decode kernels:");
+    let mut rng = Rng(91);
+    let t = |rep: &mut Report, nv: &mut NvBackend, name: &str, n: usize, reps: usize, f: &mut dyn FnMut(&mut NvBackend)| {
+        let s = rep.time(nv, reps, |nv| f(nv));
+        rep.add(name, n, s);
+        println!("  {:<48} n_tok={:<4} {:>10.1} us", name, n, s * 1e6);
+    };
+    // two activation columns per pass over the ternary weights
+    for &(name, rows, cols) in &[
+        ("ffn_up+gate 5120->34816", 34816usize, 5120usize),
+        ("ffn_down 17408->5120", 5120, 17408),
+        ("gdn qkv+gate 5120->16384", 16384, 5120),
+        ("ssm_out/attn_out 6144->5120", 5120, 6144),
+        ("attn q+k+v 5120->14336", 14336, 5120),
+        ("lm_head 5120->248320", 248320, 5120),
+    ] {
+        let (w, _) = rand_mat(nv, rows, cols);
+        let x = rand_buf(nv, &mut rng, 2 * cols, 1.0);
+        let y = nv.alloc(2 * rows * 4).unwrap();
+        t(rep, nv, &format!("ptq_matvec2/{}", name), 2, if rows > 100000 { 20 } else { 200 }, &mut |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+    // the draft head's 6-bit matrices
+    for &(name, rows, cols, n_tok, reps) in &[
+        ("q6_matvec/ffn gate+up 5120->34816", 34816usize, 5120usize, 1usize, 100usize),
+        ("q6_matvec/ffn_down 17408->5120", 5120, 17408, 1, 100),
+        ("q6_matvec/eh_proj half 5120->5120", 5120, 5120, 2, 100),
+        ("q6_matvec/eh_proj half 5120->5120", 5120, 5120, NB, 3),
+    ] {
+        let data = q6::random_matrix(&mut rng, rows, cols);
+        let w = nv.load_q6k(&data, rows, cols).unwrap();
+        let x = rand_buf(nv, &mut rng, n_tok * cols, 1.0);
+        let y = nv.alloc(n_tok * rows * 4).unwrap();
+        t(rep, nv, name, n_tok, reps, &mut |nv| nv.linear_q6k(&w, x.into(), &[(rows, y.into())], n_tok, None).unwrap());
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+    // attention of the decode pass over a deep cache
+    let max_kv = 8192usize;
+    let kv = rand_buf(nv, &mut rng, max_kv * 1024, 1.0);
+    let kc = nv.alloc(max_kv * 2048).unwrap();
+    let vc = nv.alloc(max_kv * 2048).unwrap();
+    nv.store_f16(kv.into(), kc.into(), max_kv * 1024).unwrap();
+    nv.store_f16(kv.into(), vc.into(), max_kv * 1024).unwrap();
+    let q = rand_buf(nv, &mut rng, 2 * 6144, 1.0);
+    let out = nv.alloc(2 * 6144 * 4).unwrap();
+    for (n_tok, n_kv) in [(2usize, 1024usize), (2, 8192), (1, 8192)] {
+        let a = AttnArgs { q: q.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok, n_kv, n_head: 24, n_head_kv: 4, hd: 256, scale: 1.0 / 16.0 };
+        t(rep, nv, &format!("attention_pair/n_kv={}", n_kv), n_tok, 100, &mut |nv| nv.attention_pair(&a).unwrap());
+    }
+    for b in [kv, kc, vc, q, out] {
+        nv.free(b).unwrap();
+    }
+    // recurrent ops: replayed draft + token + speculative token
+    let (hk, hv, sd, conv) = (16usize, 48usize, 128usize, 10240usize);
+    let qkv = rand_buf(nv, &mut rng, 3 * conv, 1.0);
+    let gates = rand_buf(nv, &mut rng, 3 * 2 * hv, 1.0);
+    let dt = rand_buf(nv, &mut rng, hv, 0.5);
+    let a_neg: Vec<f32> = rng.normals(hv, 0.3).iter().map(|v| -v.abs() - 0.05).collect();
+    let a = nv.alloc_f32(&a_neg).unwrap();
+    let state = rand_buf(nv, &mut rng, hv * sd * sd, 0.01);
+    let go = nv.alloc(3 * hv * sd * 4).unwrap();
+    let cstate = rand_buf(nv, &mut rng, conv * 3, 1.0);
+    let ck = rand_buf(nv, &mut rng, conv * 4, 0.5);
+    let cv = nv.alloc(3 * conv * 4).unwrap();
+    t(rep, nv, "conv_silu_spec/10240x4 pre+2", 3, 300, &mut |nv| nv.conv_silu_spec(Some(qkv.into()), qkv.at_f32(conv), cstate.into(), ck.into(), cv.into(), 2, conv, 4, 2).unwrap());
+    t(rep, nv, "gdn_delta_spec/48 heads pre+2", 3, 300, &mut |nv| {
+        nv.gdn_delta_spec(&GdnSpecArgs {
+            gdn: GdnArgs { qkv: qkv.into(), alpha: gates.at_f32(2 * hv), beta: gates.at_f32(3 * hv), dt_bias: dt.into(), a: a.into(), state: state.into(), out: go.into(), n_tok: 3, hk, hv, s: sd, eps: 1e-6 },
+            gate_stride: 2 * hv,
+            pre: Some((gates.into(), gates.at_f32(hv))),
+            spec: true,
+        })
+        .unwrap()
+    });
+    for b in [qkv, gates, dt, a, state, go, cstate, ck, cv] {
+        nv.free(b).unwrap();
+    }
+    // logits: the k best instead of the whole row
+    let logits: Vec<f32> = rng.normals(248320, 2.5);
+    let lb = nv.alloc_f32(&logits).unwrap();
+    t(rep, nv, "top_candidates/248320 k=20", 1, 100, &mut |nv| {
+        nv.top_candidates(lb.into(), 248320, 20).unwrap();
+    });
+    t(rep, nv, "argmax/248320", 1, 100, &mut |nv| {
+        nv.argmax(lb.into(), 248320).unwrap();
+    });
+    nv.free(lb).unwrap();
+}
+
 // ------------------------------------------------------------- JSON
 
 fn write_json(path: &str, nv: &NvBackend, rep: &Report, decode_s: f64, prefill_tps: f64) {
@@ -550,6 +650,76 @@ fn sweep(layout: PtqLayout) {
     }
 }
 
+/// The model's stacked decode shapes: one column vs two columns in one pass
+/// (`ptq_matvec2`), over the two-column kernel's threads x rows-per-thread.
+fn sweep2() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false };
+    const STACKS: &[(&str, usize, usize)] = &[
+        ("ffn gate+up 5120->34816", 34816, 5120),
+        ("ffn_down 17408->5120", 5120, 17408),
+        ("gdn qkv+gate 5120->16384", 16384, 5120),
+        ("ssm_out/attn_out 6144->5120", 5120, 6144),
+        ("attn q+k+v 5120->14336", 14336, 5120),
+        ("lm_head 5120->248320", 248320, 5120),
+    ];
+    println!("== two-column mat-vec sweep (us per launch pair; x = ratio to ONE one-column mat-vec) ==");
+    let full = std::env::args().any(|a| a == "full");
+    for &(name, rows, cols) in STACKS {
+        let (w, bytes) = rand_mat(&mut nv, rows, cols);
+        let mut rng = Rng(5);
+        let x = rand_buf(&mut nv, &mut rng, 2 * cols, 1.0);
+        let y = nv.alloc(2 * rows * 4).unwrap();
+        let reps = if rows > 100000 { 20 } else { 100 };
+        let one = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 1).unwrap());
+        let plan = nv.plan_matvec2(rows, cols / 128);
+        let two = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+        // compute only: zero strides, every row reads one cached block
+        let p1 = nv.plan_matvec(rows, cols / 128);
+        nv.set_matvec_tune(MatvecTune { threads: p1.threads, nj: p1.nj, kc: p1.kc, skip: 3 });
+        let one_c = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 1).unwrap());
+        let two_c = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+        nv.set_matvec_tune(MatvecTune { threads: p1.threads, nj: p1.nj, kc: p1.kc, skip: 4 });
+        let one_l = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 1).unwrap());
+        let two_l = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+        nv.set_matvec_tune(MatvecTune::default());
+        println!("{:<30} no DRAM, no conflicts: 1 col {:>7.1} us, 2 col {:>7.1} us; weights from L2: 1 col {:>7.1} us, 2 col {:>7.1} us", "", one_c * 1e6, two_c * 1e6, one_l * 1e6, two_l * 1e6);
+        println!(
+            "{:<30} {:>6.1} MB  1 col {:>7.1} us ({:.0} GB/s)   2 col {:>7.1} us = x{:.2}  (plan {}x{}x{})",
+            name,
+            bytes as f64 / 1e6,
+            one * 1e6,
+            bytes as f64 / one / 1e9,
+            two * 1e6,
+            two / one,
+            plan.threads,
+            plan.nj,
+            plan.kc
+        );
+        if full {
+            let mut best = (f64::MAX, MatvecTune::default());
+            for threads in [256u32, 512, 768, 1024] {
+                let mut line = format!("  T={:4}:", threads);
+                for nj in [4u32, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
+                    let tune = MatvecTune { threads, nj, kc: 0, skip: 0 };
+                    nv.set_matvec2_tune(tune);
+                    let s = rep.time(&mut nv, reps / 2, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+                    line += &format!(" nj{}={:.1}", nj, s * 1e6);
+                    if s < best.0 {
+                        best = (s, tune);
+                    }
+                }
+                println!("{}", line);
+            }
+            println!("  best {:.1} us = x{:.2} with T={} nj={}", best.0 * 1e6, best.0 / one, best.1.threads, best.1.nj);
+            nv.set_matvec2_tune(MatvecTune::default());
+        }
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
 /// Raw read ceiling: threads stream 28-byte records with 7 u32 loads each.
 fn ceiling() {
     let mut nv = NvBackend::new().expect("NVIDIA backend");
@@ -599,6 +769,33 @@ fn attn_depths() {
     }
 }
 
+/// The two queries of a draft pass: one launch of the pair kernel vs two
+/// one-query launches, by cache depth.
+fn attn_pair() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false };
+    let mut rng = Rng(77);
+    let max_kv = 32768usize;
+    let kv = rand_buf(&mut nv, &mut rng, max_kv * 1024, 1.0);
+    let kc = nv.alloc(max_kv * 2048).unwrap();
+    let vc = nv.alloc(max_kv * 2048).unwrap();
+    nv.store_f16(kv.into(), kc.into(), max_kv * 1024).unwrap();
+    nv.store_f16(kv.into(), vc.into(), max_kv * 1024).unwrap();
+    let q = rand_buf(&mut nv, &mut rng, 2 * 6144, 1.0);
+    let out = nv.alloc(2 * 6144 * 4).unwrap();
+    println!("{:>7} {:>12} {:>12} {:>12} {:>7}   (us; 24 heads, 4 KV heads, head dim 256)", "n_kv", "one query", "two launches", "pair kernel", "ratio");
+    for n_kv in [100usize, 500, 1000, 1500, 2000, 2500, 3000, 4000, 6000, 8200, 12000, 16000, 24000, 32000] {
+        let args = AttnArgs { q: q.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok: 2, n_kv, n_head: 24, n_head_kv: 4, hd: 256, scale: 1.0 / 16.0 };
+        let one = rep.time(&mut nv, 100, |nv| nv.attention(&AttnArgs { n_tok: 1, ..args }).unwrap());
+        nv.set_attention_pair_off(true);
+        let two = rep.time(&mut nv, 100, |nv| nv.attention_pair(&args).unwrap());
+        nv.set_attention_pair_off(false);
+        let pair = rep.time(&mut nv, 100, |nv| nv.attention_pair(&args).unwrap());
+        let one2 = rep.time(&mut nv, 100, |nv| nv.attention_pair(&AttnArgs { n_tok: 1, ..args }).unwrap());
+        println!("{:>7} {:>12.1} {:>12.1} {:>12.1} {:>7.2}   decode kernel, one query: {:>7.1}", n_kv, one * 1e6, two * 1e6, pair * 1e6, pair / two, one2 * 1e6);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -607,8 +804,16 @@ fn main() {
         sweep(if has("row") { PtqLayout::RowMajor } else { PtqLayout::BlockMajor });
         return;
     }
+    if has("sweep2") {
+        sweep2();
+        return;
+    }
     if has("ceiling") {
         ceiling();
+        return;
+    }
+    if has("attnpair") {
+        attn_pair();
         return;
     }
     if has("attn") {
@@ -637,6 +842,7 @@ fn main() {
     let mut rep = Report { recs: Vec::new(), quick: has("--quick") };
     bench_linears(&mut nv, &mut rep);
     let (decode_s, prefill_tps) = bench_layers(&mut nv, &mut rep);
+    bench_draft(&mut nv, &mut rep);
     let (free, total) = nv.mem_info().unwrap();
     println!("\ndevice memory now: {:.0} MiB free of {:.0} MiB", free as f64 / 1048576.0, total as f64 / 1048576.0);
     if let Some(path) = val("--json") {

@@ -10,3 +10,6 @@ bonsai-api = { path = "../bonsai-api" }
 bonsai-gguf = { path = "../bonsai-gguf" }
 bonsai-model = { path = "../bonsai-model" }
 bonsai-tok = { path = "../bonsai-tok" }
+
+[dev-dependencies]
+bonsai-gpu = { path = "../bonsai-gpu" }

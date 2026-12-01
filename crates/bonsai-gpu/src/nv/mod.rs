@@ -101,6 +101,7 @@ mod attn;
 mod batch;
 pub mod linear;
 mod ops;
+mod spec;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -152,6 +153,10 @@ pub struct NvOptions {
     /// the Hadamard folds) use their batch kernels (`kernels/glue_b.ptx`).
     /// `BONSAI_GLUE_BATCH_MIN_TOKENS`.
     pub glue_batch_min_tokens: usize,
+    /// Below `mma_min_tokens`, take activation columns two at a time with
+    /// the two-column mat-vec (same results bit for bit, weights read once).
+    /// `BONSAI_MATVEC2=0` turns it off (one launch per column).
+    pub matvec2: bool,
 }
 
 impl Default for NvOptions {
@@ -166,7 +171,8 @@ impl Default for NvOptions {
         let attn_mma_min_tokens = std::env::var("BONSAI_ATTN_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let gdn_rows_min_tokens = std::env::var("BONSAI_GDN_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
         let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens }
+        let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2 }
     }
 }
 
@@ -233,6 +239,13 @@ pub struct NvBackend {
     pub(crate) attn_tune_warps: usize,
     pub(crate) attn_mma_smem_set: bool,
     pub(crate) s4_smem_set: [bool; 2],
+    pub(crate) mv2_tune: linear::MatvecTune,
+    pub(crate) mv2_smem_set: bool,
+    pub(crate) gdn_spec_smem_set: bool,
+    pub(crate) q6_kc: u32,
+    pub(crate) attn_pair_off: bool,
+    /// current threshold distance below the maximum of `top_candidates`
+    pub(crate) top_delta: f32,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -352,6 +365,12 @@ impl NvBackend {
                 attn_tune_warps: 0,
                 attn_mma_smem_set: false,
                 s4_smem_set: [false; 2],
+                mv2_tune: Default::default(),
+                mv2_smem_set: false,
+                gdn_spec_smem_set: false,
+                q6_kc: 0,
+                attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
+                top_delta: 8.0,
             })
         }
     }
@@ -377,12 +396,20 @@ impl NvBackend {
         self.launches
     }
 
-    /// Make the context current on the calling thread if it changed.
+    /// Make the context current on the calling thread unless it already is
+    /// (another thread used this backend last, or this thread used another
+    /// backend's context in between).
     pub(crate) fn enter(&mut self) -> Result<()> {
+        thread_local! {
+            /// the context this thread made current last
+            static CURRENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
         let me = std::thread::current().id();
-        if me != self.owner {
+        let ctx = self.ctx as usize;
+        if me != self.owner || CURRENT.with(|c| c.get()) != ctx {
             cu!(self, (self.cu.ctx_set_current)(self.ctx));
             self.owner = me;
+            CURRENT.with(|c| c.set(ctx));
         }
         Ok(())
     }

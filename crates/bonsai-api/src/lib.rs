@@ -13,11 +13,15 @@ pub struct GenParams {
     pub seed: Option<u64>,
     /// Reuse the longest common token prefix with the previous request.
     pub cache_prompt: bool,
+    /// Use the model's draft head, if it has one, to evaluate two tokens per
+    /// pass where the draft is right (see [`Forward::draft`]). Never changes
+    /// which tokens are generated, only how fast.
+    pub draft: bool,
 }
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { max_tokens: 4096, temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, seed: None, cache_prompt: true }
+        Self { max_tokens: 4096, temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, seed: None, cache_prompt: true, draft: true }
     }
 }
 
@@ -39,6 +43,10 @@ pub struct GenStats {
     pub prompt_ms: f64,
     pub completion_tokens: usize,
     pub completion_ms: f64,
+    /// Tokens drafted and evaluated speculatively (one per draft pass).
+    pub draft_tokens: usize,
+    /// Drafted tokens that turned out to be the sampled token.
+    pub draft_accepted: usize,
 }
 
 /// A loaded model that can tokenize and generate. Implementations serialise
@@ -68,6 +76,19 @@ pub trait Engine: Send + Sync {
     ) -> Result<(GenStats, StopReason), String>;
 }
 
+/// The logits of one position, as a [`Forward`] hands them to a sampler.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Logits {
+    /// One value per token id (`n_vocab`).
+    Dense(Vec<f32>),
+    /// `(token id, logit)` of some of the tokens, in no particular order:
+    /// what a forward pass may return when the caller said it only needs the
+    /// `k` best (see [`Forward::eval_k`]). It holds at least those `k`
+    /// (every token when the vocabulary is smaller), each id once, and the
+    /// logits are exactly the dense ones.
+    Sparse(Vec<(u32, f32)>),
+}
+
 /// Identifier of a saved model state (see [`Forward::snapshot`]).
 pub type SnapshotId = u64;
 
@@ -91,4 +112,88 @@ pub trait Forward: Send {
     /// Only valid if the tokens up to that position are the ones it was taken with.
     fn restore(&mut self, id: SnapshotId) -> Result<(), String>;
     fn drop_snapshot(&mut self, id: SnapshotId);
+
+    // ---- draft-and-verify decoding (optional) ----
+    //
+    // A forward pass with a draft head can guess the token after the one
+    // about to be evaluated and evaluate both in one pass:
+    //
+    // ```text
+    // logits = eval(prompt)
+    // loop {
+    //     tok = sample(logits)
+    //     match draft(tok)? {
+    //         None => logits = eval(&[tok])?,
+    //         Some(d) => {
+    //             logits = eval_draft(tok, d)?;          // logits after tok
+    //             let next = sample(logits);             // the ordinary sampler
+    //             if next == d { logits = accept_draft()? }   // logits after d, for free
+    //             else { reject_draft() }                //  ... then evaluate `next`
+    //         }
+    //     }
+    // }
+    // ```
+    //
+    // The results are exactly those of one-token `eval` calls: the same
+    // logits, and after `accept_draft` / `reject_draft` the same state.
+
+    /// Guess the token that follows `token`, where `token` is the one about
+    /// to be evaluated at position `n_past()` (typically just sampled from
+    /// the last logits). `None`: no guess (no draft head, no room for two
+    /// more tokens, ...). Does not change `n_past()`.
+    fn draft(&mut self, token: u32) -> Result<Option<u32>, String> {
+        let _ = token;
+        Ok(None)
+    }
+
+    /// Evaluate `token` at position `n_past()` and, speculatively, `draft`
+    /// after it. Returns the logits after `token`, as `eval(&[token])`
+    /// would, and `n_past()` advances by one. The speculative token stays
+    /// pending until [`accept_draft`](Self::accept_draft) or
+    /// [`reject_draft`](Self::reject_draft); any other call rejects it.
+    ///
+    /// The default evaluates `token` only and remembers nothing, so that
+    /// `accept_draft` must not be relied on unless [`draft`](Self::draft)
+    /// returned a token.
+    fn eval_draft(&mut self, token: u32, draft: u32) -> Result<Vec<f32>, String> {
+        let _ = draft;
+        self.eval(&[token])
+    }
+
+    /// The pending speculative token is the right one: commit it
+    /// (`n_past()` advances by one) and return the logits after it, as
+    /// `eval(&[draft])` would have.
+    fn accept_draft(&mut self) -> Result<Vec<f32>, String> {
+        Err("no speculative token is pending".into())
+    }
+
+    /// Discard the pending speculative token, if any. Cheap.
+    fn reject_draft(&mut self) {}
+
+    // ---- logits for a top-k sampler (optional) ----
+    //
+    // A sampler with top-k = k (or a greedy one, k = 1) looks at the k best
+    // logits only, where "better" is a larger logit and, on equal logits,
+    // the lower token id (NaN counts as -inf). The `_k` variants let a
+    // forward pass return just a superset of those instead of copying
+    // `n_vocab` values to the host; `k == 0` asks for all of them. The
+    // defaults return everything.
+
+    /// [`eval`](Self::eval), for a caller that needs the `k` best logits.
+    fn eval_k(&mut self, tokens: &[u32], k: usize) -> Result<Logits, String> {
+        let _ = k;
+        self.eval(tokens).map(Logits::Dense)
+    }
+
+    /// [`eval_draft`](Self::eval_draft), for a caller that needs the `k` best logits.
+    fn eval_draft_k(&mut self, token: u32, draft: u32, k: usize) -> Result<Logits, String> {
+        let _ = k;
+        self.eval_draft(token, draft).map(Logits::Dense)
+    }
+
+    /// [`accept_draft`](Self::accept_draft), for a caller that needs the `k` best logits.
+    fn accept_draft_k(&mut self, k: usize) -> Result<Logits, String> {
+        let _ = k;
+        self.accept_draft().map(Logits::Dense)
+    }
 }
