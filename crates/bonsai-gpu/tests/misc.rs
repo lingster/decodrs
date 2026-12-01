@@ -28,7 +28,9 @@ fn linear_dense_matches_cpu() {
     let Some((mut cpu, mut nv)) = backends() else { return };
     let mut rng = Rng(32);
     // n_tok > 1 runs the 8-tokens-per-CTA kernel: partial and several groups
-    for (rows, cols, n_tok) in [(48usize, 5120usize, 1usize), (48, 5120, 5), (3, 100, 2), (1, 7, 1), (48, 5120, 8), (5, 4100, 19), (7, 300, 33)] {
+    // 16 tokens and up with cols % 32 == 0 run the tiled kernel (16 rows x 16
+    // tokens per CTA, 512-column chunks): partial groups, partial last chunk
+    for (rows, cols, n_tok) in [(48usize, 5120usize, 1usize), (48, 5120, 5), (3, 100, 2), (1, 7, 1), (48, 5120, 8), (5, 4100, 19), (7, 300, 33), (48, 5120, 64), (17, 1056, 16), (33, 96, 50), (1, 2048, 17)] {
         let wf = rng.normals(rows * cols, 0.05);
         let x = rng.normals(n_tok * cols, 2.0);
         for dt in [DType::F32, DType::F16, DType::BF16] {
@@ -56,7 +58,8 @@ fn linear_dense_matches_cpu() {
 fn conv_silu_matches_cpu() {
     let Some((mut cpu, mut nv)) = backends() else { return };
     let mut rng = Rng(33);
-    for (n_tok, ch, ks) in [(1usize, 10240usize, 4usize), (7, 300, 4), (2, 33, 4), (3, 65, 2), (40, 20, 5)] {
+    // 16 tokens and up run the batch kernels (conv_silu_b + conv_carry)
+    for (n_tok, ch, ks) in [(1usize, 10240usize, 4usize), (7, 300, 4), (2, 33, 4), (3, 65, 2), (40, 20, 5), (16, 300, 4), (17, 129, 8), (100, 257, 2), (256, 10240, 4)] {
         let x = rng.normals(n_tok * ch, 1.5);
         let st = rng.normals(ch * (ks - 1), 1.5);
         let k = rng.normals(ch * ks, 0.7);

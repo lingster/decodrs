@@ -151,6 +151,16 @@ impl Backend for NvBackend {
         // cannot issue iteration i+1 before the load of iteration i returned,
         // so wide CTAs (few iterations each) beat narrow ones on latency.
         let block = if cols < 4096 { 128 } else if n_tok == 1 { 1024 } else { 256 };
+        if n_tok >= self.opts.glue_batch_min_tokens && cols % 32 == 0 && px % 16 == 0 {
+            // 16 rows x 8 tokens per CTA, x chunks through shared memory
+            return self.launch(
+                "linear_dense_t",
+                (rows.div_ceil(16) as u32, n_tok.div_ceil(8) as u32),
+                512,
+                0,
+                &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind), Arg::U32(n_tok as u32)],
+            );
+        }
         if n_tok > 1 {
             // batches: one CTA per (row, 8 tokens), each weight read once for the 8
             return self.launch(
@@ -475,6 +485,11 @@ impl Backend for NvBackend {
             Arg::U32(ch as u32),
             Arg::U32(ks as u32),
         ];
+        if n_tok >= self.opts.glue_batch_min_tokens {
+            // one thread per (channel, 16 tokens), then the state carry
+            self.launch("conv_silu_b", (ch.div_ceil(128) as u32, n_tok.div_ceil(16) as u32), 128, 0, &args)?;
+            return self.launch_1d("conv_carry", ch, 128, &[args[0], args[1], args[4], args[5], args[6]]);
+        }
         // one thread per channel, sequential over tokens
         self.launch_1d("conv_silu", ch, 128, &args)
     }

@@ -1,0 +1,312 @@
+// Glue ops for token batches (prompt prefill).
+//
+// The one-token kernels are bound by launch overhead and are left alone; with
+// 256 tokens the same ops are bound by *global* loads: one costs ~7 SM-cycles
+// of throughput (a shared load 0.3, an FMA 0.28), and a thread that loads,
+// uses, loads again is serial at the load latency. So here every value is
+// loaded from global memory once, coalesced, and all loads of a thread are
+// issued together.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// ---------------------------------------------------------------------
+// conv_silu_b(x, state, kernel, y, n_tok, ch, ks): conv_silu for batches,
+// one thread per (channel, 16 tokens) instead of one per channel walking
+// the tokens (2048 dependent loads per thread at 256 tokens).
+//   in_c = state[c, 0..ks-1] ++ x[0..n_tok, c]
+//   y[t, c] = silu(sum_{i<ks} in_c[t+i] * kernel[c, i])   (mul, add in order)
+// The carried state is *not* updated here (other threads still read it):
+// conv_carry does that afterwards.
+//   grid.x = channel tile (ntid channels), grid.y = token group; ks <= 8.
+// ---------------------------------------------------------------------
+#def TG 16
+.visible .entry conv_silu_b(
+    .param .u64 p_x, .param .u64 p_state, .param .u64 p_kernel, .param .u64 p_y,
+    .param .u32 p_ntok, .param .u32 p_ch, .param .u32 p_ks)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %c, %t, %ntok, %ch, %ks, %ks1, %t0, %j, %e, %last;
+    .reg .b64 %x, %st, %kr, %y, %off, %a, %rowb;
+    .reg .f32 %in<24>, %kv<8>, %sum, %v, %fe;
+
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %ch, [p_ch];
+    ld.param.u32 %ks, [p_ks];
+    add.u32 %ks1, %ks, -1;
+    #GIDX %c, %t
+    setp.ge.u32 %p, %c, %ch;
+    @%p bra L_done;
+    mov.u32 %t0, %ctaid.y;
+    mul.lo.u32 %t0, %t0, $(TG);
+    mul.wide.u32 %rowb, %ch, 4;
+    ld.param.u64 %x, [p_x];
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %x, %x, %off;            // &x[0, c]
+    ld.param.u64 %y, [p_y];
+    add.u64 %y, %y, %off;
+    mul.wide.u32 %off, %t0, %ch;
+    shl.b64 %off, %off, 2;
+    add.u64 %y, %y, %off;            // &y[t0, c]
+    mul.lo.u32 %t, %c, %ks1;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %st, [p_state];
+    add.u64 %st, %st, %off;          // &state[c, 0]
+    mul.lo.u32 %t, %c, %ks;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %kr, [p_kernel];
+    add.u64 %kr, %kr, %off;          // &kernel[c, 0]
+    // inputs in_c[t0 + i], i < TG + ks - 1 (clamped to the last one that exists)
+    add.u32 %last, %ntok, %ks1;
+    add.u32 %last, %last, -1;
+#rep i 0 $(TG + 7)
+    setp.ge.s32 %p, %ks1, $(i - TG + 1);   // i < TG + ks - 1
+    add.u32 %j, %t0, $(i);
+    min.u32 %j, %j, %last;
+    setp.lt.u32 %q, %j, %ks1;
+    and.pred %q, %q, %p;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %st, %off;
+    @%q ld.global.f32 %in$(i), [%a];
+    setp.ge.u32 %q, %j, %ks1;
+    and.pred %q, %q, %p;
+    sub.u32 %e, %j, %ks1;
+    mul.wide.u32 %off, %e, %ch;
+    shl.b64 %off, %off, 2;
+    add.u64 %a, %x, %off;
+    @%q ld.global.f32 %in$(i), [%a];
+#endrep
+#rep i 0 8
+    setp.gt.u32 %p, %ks, $(i);
+    mov.f32 %kv$(i), 0f00000000;
+    @%p ld.global.f32 %kv$(i), [%kr + $(4 * i)];
+#endrep
+#rep o 0 TG
+    add.u32 %j, %t0, $(o);
+    setp.ge.u32 %p, %j, %ntok;
+    @%p bra L_done;
+    mov.f32 %sum, 0f00000000;
+#rep i 0 8
+    setp.le.u32 %p, %ks, $(i);
+    @%p bra L_sum$(o);
+    mul.rn.f32 %v, %in$(o + i), %kv$(i);
+    add.rn.f32 %sum, %sum, %v;
+#endrep
+L_sum$(o):
+    #EXPNEG %fe, %sum
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %sum, %sum, %fe;
+    st.global.f32 [%y], %sum;
+    add.u64 %y, %y, %rowb;
+#endrep
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// conv_carry(x, state, n_tok, ch, ks): state[c, :] = last ks-1 entries of
+// state[c, :] ++ x[0..n_tok, c]; one thread per channel.
+// ---------------------------------------------------------------------
+.visible .entry conv_carry(
+    .param .u64 p_x, .param .u64 p_state, .param .u32 p_ntok, .param .u32 p_ch, .param .u32 p_ks)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %c, %t, %ntok, %ch, %ks1, %i, %j, %e;
+    .reg .b64 %x, %st, %off, %a;
+    .reg .f32 %v;
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %ch, [p_ch];
+    ld.param.u32 %ks1, [p_ks];
+    add.u32 %ks1, %ks1, -1;
+    #GIDX %c, %t
+    setp.ge.u32 %p, %c, %ch;
+    @%p bra L_done;
+    ld.param.u64 %x, [p_x];
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %x, %x, %off;
+    mul.lo.u32 %t, %c, %ks1;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %st, [p_state];
+    add.u64 %st, %st, %off;
+    // ascending i: a read never trails a write
+    mov.u32 %i, 0;
+L_carry:
+    add.u32 %j, %ntok, %i;
+    setp.lt.u32 %q, %j, %ks1;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %st, %off;
+    @%q ld.global.f32 %v, [%a];
+    sub.u32 %e, %j, %ks1;
+    mul.wide.u32 %off, %e, %ch;
+    shl.b64 %off, %off, 2;
+    add.u64 %a, %x, %off;
+    @!%q ld.global.f32 %v, [%a];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %st, %off;
+    st.global.f32 [%a], %v;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %ks1;
+    @%p bra L_carry;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// linear_dense_t(w, x, y, rows, cols, kind, n_tok): dense linear for
+// batches, y[t, r] = sum_c W[r, c] x[t, c] (kind 0 = f32, 1 = f16,
+// 2 = bf16 weights).
+//
+// A CTA is 16 rows (one per warp) x TT tokens, sweeping the columns in
+// chunks of 512: the chunk of x for its TT tokens is copied to shared
+// memory once (not loaded once per row from global memory), each warp walks
+// its weight row 32 columns at a time (lane = column, coalesced) and
+// accumulates TT tokens in registers. Per token: one FMA chain per lane
+// over its columns, then a warp butterfly.
+//   grid.x = row group, grid.y = token group, 512 threads;
+//   cols % 32 == 0, x 16-byte aligned.
+// ---------------------------------------------------------------------
+#def TT 8
+.shared .align 16 .b8 ldt_sm[$(TT * 2048)];
+
+.visible .entry linear_dense_t(
+    .param .u64 p_w, .param .u64 p_x, .param .u64 p_y,
+    .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_kind, .param .u32 p_ntok)
+{
+    .reg .pred %p, %q, %isf32, %isbf, %rok, %lead;
+    .reg .b32 %me, %lane, %warp, %row, %rowc, %rows, %cols, %kind, %ntok, %t0, %c0, %t, %r, %e, %x, %z, %u, %base, %pt, %col, %esz;
+    .reg .b64 %w, %a, %off, %xb;
+    .reg .f32 %fw<16>, %ft, %acc<16>, %fx<16>, %cx<4>;
+    .reg .b32 %hw<16>;
+    .reg .b16 %h;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %cols, [p_cols];
+    ld.param.u32 %kind, [p_kind];
+    ld.param.u32 %ntok, [p_ntok];
+    setp.eq.u32 %isf32, %kind, 0;
+    setp.eq.u32 %isbf, %kind, 2;
+    mov.u32 %esz, 2;
+    selp.b32 %esz, 4, %esz, %isf32;
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    setp.eq.u32 %lead, %lane, 0;
+    mov.u32 %row, %ctaid.x;
+    shl.b32 %row, %row, 4;
+    add.u32 %row, %row, %warp;
+    setp.lt.u32 %rok, %row, %rows;
+    add.u32 %rowc, %rows, -1;
+    min.u32 %rowc, %rowc, %row;      // rows past the end recompute the last one
+    mov.u32 %t0, %ctaid.y;
+    mul.lo.u32 %t0, %t0, $(TT);
+    mov.u32 %base, ldt_sm;
+#rep j 0 TT
+    mov.f32 %acc$(j), 0f00000000;
+#endrep
+    // &W[row, lane]
+    mul.wide.u32 %off, %rowc, %cols;
+    cvt.u64.u32 %a, %lane;
+    add.u64 %off, %off, %a;
+    cvt.u64.u32 %a, %esz;
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %w, [p_w];
+    add.u64 %w, %w, %off;
+    ld.param.u64 %xb, [p_x];
+
+    mov.u32 %c0, 0;
+L_chunk:
+    bar.sync 0;                      // every warp is done with the previous chunk
+    // x[t0 .. t0+TT-1][c0 .. c0+511] -> shared: TT*128 units of 16 bytes
+    add.u32 %u, %ntok, -1;
+#rep j 0 $(TT / 4)
+    add.u32 %x, %me, $(512 * j);
+    shr.u32 %e, %x, 7;               // token within the group
+    add.u32 %e, %e, %t0;
+    min.u32 %e, %e, %u;
+    and.b32 %z, %x, 127;
+    shl.b32 %z, %z, 2;
+    add.u32 %z, %z, %c0;             // column
+    setp.lt.u32 %q, %z, %cols;
+    mul.wide.u32 %off, %e, %cols;
+    cvt.u64.u32 %a, %z;
+    add.u64 %off, %off, %a;
+    shl.b64 %off, %off, 2;
+    add.u64 %a, %xb, %off;
+    @%q ld.global.v4.f32 {%cx0, %cx1, %cx2, %cx3}, [%a];
+    shl.b32 %z, %x, 4;
+    add.u32 %z, %z, %base;
+    @%q st.shared.v4.f32 [%z], {%cx0, %cx1, %cx2, %cx3};
+#endrep
+    bar.sync 0;
+
+    // the chunk's 16 weights of this lane (columns c0 + 32 i + lane): all
+    // loads issued together, one latency for the 16
+    add.u32 %col, %c0, %lane;
+#rep i 0 16
+    mov.f32 %fw$(i), 0f00000000;
+#endrep
+    @%isf32 bra L_f32;
+#rep i 0 16
+    add.u32 %x, %col, $(32 * i);
+    setp.lt.u32 %q, %x, %cols;
+    mov.u32 %hw$(i), 0;
+    @%q ld.global.u16 %hw$(i), [%w + $(64 * i)];
+#endrep
+    @%isbf bra L_bf16;
+#rep i 0 16
+    cvt.u16.u32 %h, %hw$(i);
+    cvt.f32.f16 %fw$(i), %h;
+#endrep
+    bra L_have;
+L_bf16:
+#rep i 0 16
+    shl.b32 %hw$(i), %hw$(i), 16;
+    mov.b32 %fw$(i), %hw$(i);
+#endrep
+    bra L_have;
+L_f32:
+#rep i 0 16
+    add.u32 %x, %col, $(32 * i);
+    setp.lt.u32 %q, %x, %cols;
+    @%q ld.global.f32 %fw$(i), [%w + $(128 * i)];
+#endrep
+L_have:
+    // 16 steps of 32 columns: the tokens' x from the tile, then the FMAs
+    shl.b32 %pt, %lane, 2;
+    add.u32 %pt, %pt, %base;         // &tile[0][lane]
+#rep i 0 16
+#rep j 0 TT
+    ld.shared.f32 %fx$(j), [%pt + $(2048 * j + 128 * i)];
+#endrep
+#rep j 0 TT
+    fma.rn.f32 %acc$(j), %fw$(i), %fx$(j), %acc$(j);
+#endrep
+#endrep
+    mul.lo.u32 %z, %esz, 512;
+    cvt.u64.u32 %off, %z;
+    add.u64 %w, %w, %off;
+    add.u32 %c0, %c0, 512;
+    setp.lt.u32 %p, %c0, %cols;
+    @%p bra L_chunk;
+
+    // y[t0 + j, row]
+    mul.wide.u32 %off, %t0, %rows;
+    cvt.u64.u32 %a, %row;
+    add.u64 %off, %off, %a;
+    shl.b64 %off, %off, 2;
+    ld.param.u64 %a, [p_y];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %off, %rows, 4;
+#rep j 0 TT
+    #WARPSUM %acc$(j), %r, %ft
+    add.u32 %t, %t0, $(j);
+    setp.lt.u32 %p, %t, %ntok;
+    and.pred %p, %p, %rok;
+    and.pred %p, %p, %lead;
+    @%p st.global.f32 [%a], %acc$(j);
+    add.u64 %a, %a, %off;
+#endrep
+    ret;
+}

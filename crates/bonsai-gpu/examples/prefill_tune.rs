@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use bonsai_gpu::host::Rng;
 use bonsai_gpu::nv::NvBackend;
-use bonsai_gpu::{ptq, AttnArgs, Backend, GdnArgs};
+use bonsai_gpu::{ptq, AttnArgs, Backend, DType, GdnArgs, NormKind};
 
 /// Best-of-5 seconds per call of `f` (queued `reps` times, one sync).
 fn time(nv: &mut NvBackend, reps: usize, mut f: impl FnMut(&mut NvBackend)) -> f64 {
@@ -254,6 +254,41 @@ fn gdn() {
     }
 }
 
+/// The glue ops of a 256-token pass at the model's sizes, batch kernels
+/// against the one-token kernels looped by the old paths: us per call.
+fn glue() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let mut rng = Rng(3);
+    let n = 256usize;
+    let x = nv.alloc_f32(&rng.normals(n * 17408, 1.0)).unwrap();
+    let g = nv.alloc_f32(&rng.normals(n * 17408, 1.0)).unwrap();
+    let y = nv.alloc(n * 17408 * 4).unwrap();
+    let y2 = nv.alloc(n * 17408 * 4).unwrap();
+    let wn = nv.alloc_f32(&rng.normals(17408, 1.0)).unwrap();
+    let signs = nv.alloc_f32(&(0..17408).map(|i| if i % 3 == 0 { -1.0 } else { 1.0 }).collect::<Vec<f32>>()).unwrap();
+    let wd = nv.alloc(48 * 5120 * 2).unwrap();
+    let st = nv.alloc(10240 * 3 * 4).unwrap();
+    let ck = nv.alloc_f32(&rng.normals(10240 * 4, 0.5)).unwrap();
+    println!("{:<34} {:>10} {:>10}", "us per call, 256 tokens", "one-token", "batch");
+    let mut run = |name: &str, f: &mut dyn FnMut(&mut NvBackend)| {
+        let mut t = [0f64; 2];
+        for (i, min) in [usize::MAX, 16].into_iter().enumerate() {
+            nv.options_mut().glue_batch_min_tokens = min;
+            t[i] = time(&mut nv, 8, |nv| f(nv));
+        }
+        println!("{:<34} {:>10.1} {:>10.1}", name, t[0] * 1e6, t[1] * 1e6);
+    };
+    run("linear_dense bf16 48x5120", &mut |nv| nv.linear_dense(wd.into(), DType::BF16, 48, 5120, x.into(), y.into(), n).unwrap());
+    run("conv_silu 10240x4", &mut |nv| nv.conv_silu(x.into(), st.into(), ck.into(), y.into(), n, 10240, 4).unwrap());
+    run("norm_hadamard 5120 (+ normed)", &mut |nv| nv.norm_hadamard(x.into(), Some(y2.into()), y.into(), n, 5120, Some(wn.into()), 1e-6, 1024, Some(signs.into())).unwrap());
+    run("norm_hadamard 5120", &mut |nv| nv.norm_hadamard(x.into(), None, y.into(), n, 5120, Some(wn.into()), 1e-6, 1024, Some(signs.into())).unwrap());
+    run("gated_fold ffn 17408", &mut |nv| nv.gated_fold(x.into(), Some(g.into()), y.into(), n, 17408, 1024, Some(signs.into()), None, None).unwrap());
+    run("gated_fold gdn 6144 norm+regroup", &mut |nv| nv.gated_fold(x.into(), Some(g.into()), y.into(), n, 6144, 1024, Some(signs.into()), Some((wn.into(), 128, 1e-6)), Some((128, 16, 3))).unwrap());
+    run("hadamard 6144", &mut |nv| nv.hadamard(x.into(), y.into(), n, 6144, 1024, Some(signs.into()), false).unwrap());
+    run("norm heads 24x256 (stride 512)", &mut |nv| nv.norm(NormKind::Rms, x.into(), 512, y.into(), n * 24, 256, Some(wn.into()), 1e-6).unwrap());
+    run("sigmoid_mul 6144", &mut |nv| nv.sigmoid_mul(g.into(), 512, x.into(), y.into(), n * 24, 256).unwrap());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
@@ -264,6 +299,7 @@ fn main() {
         Some("linears") => linears(&args[1..]),
         Some("attn") => attn(),
         Some("gdn") => gdn(),
+        Some("glue") => glue(),
         _ => eprintln!("usage: prefill_tune mma-ceiling | mma-overhead | linears [n_tok]"),
     }
 }

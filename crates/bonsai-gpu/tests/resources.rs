@@ -66,6 +66,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("linear_dense", 42, 128),
     ("linear_dense_b", 42, 1024),
     ("conv_silu", 42, 0),
+    // batch glue: no shared memory; conv_silu_b keeps 23 inputs and 8 taps
+    // of its 16 tokens in registers (2 CTAs x 128 threads would fit 255)
+    ("conv_silu_b", 64, 0),
+    ("conv_carry", 42, 0),
+    // 512-thread CTAs with a 32 KiB tile and 48 values in registers (a
+    // chunk's 16 weights, 16 tokens of x, 16 accumulators): 2 per SM need <= 64
+    ("linear_dense_t", 64, 32768),
     ("add_f32", 42, 0),
     ("silu_mul", 42, 0),
     ("sigmoid_mul", 42, 0),

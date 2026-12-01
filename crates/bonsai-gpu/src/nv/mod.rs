@@ -114,6 +114,10 @@ pub struct NvOptions {
     /// `n_tok` at and above which `gdn_delta` with head dim 128 runs as one
     /// warp per state row (`gdn_prep` + `gdn_rows`). `BONSAI_GDN_ROWS_MIN_TOKENS`.
     pub gdn_rows_min_tokens: usize,
+    /// `n_tok` at and above which the glue ops (`conv_silu`, `linear_dense`,
+    /// the Hadamard folds) use their batch kernels (`kernels/glue_b.ptx`).
+    /// `BONSAI_GLUE_BATCH_MIN_TOKENS`.
+    pub glue_batch_min_tokens: usize,
 }
 
 impl Default for NvOptions {
@@ -127,7 +131,8 @@ impl Default for NvOptions {
         let act_planes = std::env::var("BONSAI_ACT_PLANES").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
         let attn_mma_min_tokens = std::env::var("BONSAI_ATTN_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let gdn_rows_min_tokens = std::env::var("BONSAI_GDN_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens }
+        let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens }
     }
 }
 
