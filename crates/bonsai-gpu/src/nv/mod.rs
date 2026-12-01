@@ -61,6 +61,7 @@ pub mod ffi;
 mod attn;
 pub mod linear;
 mod ops;
+mod spec;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -96,6 +97,10 @@ pub struct NvOptions {
     pub mma_min_tokens: usize,
     /// Spin instead of yielding while waiting in `sync`/`download`.
     pub spin: bool,
+    /// Below `mma_min_tokens`, take activation columns two at a time with
+    /// the two-column mat-vec (same results bit for bit, weights read once).
+    /// `BONSAI_MATVEC2=0` turns it off (one launch per column).
+    pub matvec2: bool,
 }
 
 impl Default for NvOptions {
@@ -106,7 +111,8 @@ impl Default for NvOptions {
             _ => PtqLayout::BlockMajor,
         };
         let mma_min_tokens = std::env::var("BONSAI_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true }
+        let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, matvec2 }
     }
 }
 
@@ -169,6 +175,10 @@ pub struct NvBackend {
     pub(crate) mv_tune: linear::MatvecTune,
     pub(crate) gdn_smem_set: bool,
     pub(crate) attn_ungrouped: bool,
+    pub(crate) mv2_tune: linear::MatvecTune,
+    pub(crate) mv2_smem_set: bool,
+    pub(crate) gdn_spec_smem_set: bool,
+    pub(crate) q6_kc: u32,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -284,6 +294,10 @@ impl NvBackend {
                 mv_tune: Default::default(),
                 gdn_smem_set: false,
                 attn_ungrouped: false,
+                mv2_tune: Default::default(),
+                mv2_smem_set: false,
+                gdn_spec_smem_set: false,
+                q6_kc: 0,
             })
         }
     }

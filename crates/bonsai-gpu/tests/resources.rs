@@ -25,6 +25,21 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // tensor-core batch kernel: 4 CTAs x 256 threads per SM need <= 64 regs
     // (65536/1024) and <= 24 KiB shared each
     ("ptq_mma", 64, 16 * 1024),
+    // two-column decode mat-vec: its 63 KiB of (dynamic) shared memory allow
+    // one CTA per SM whatever the registers; 64 keeps 1024-thread CTAs legal
+    ("ptq_matvec2", 64, 0),
+    ("ptq_reduce_n", 42, 0),
+    // speculative-tail gdn / conv: same budgets as the kernels they mirror
+    ("gdn_delta_spec", 64, 0),
+    ("conv_silu_spec", 42, 0),
+    // MTP head 6-bit mat-vec, 256-thread CTAs: 5 per SM need <= 51 regs for
+    // one and two columns; the 8-column (prefill) variant is compute bound
+    // and may use 85 (3 per SM)
+    ("q6_matvec1", 51, 0),
+    ("q6_matvec2", 51, 0),
+    ("q6_matvec8", 85, 0),
+    ("argmax_part", 42, 512),
+    ("argmax_final", 42, 512),
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
     ("attention", 42, 2048),
     // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;

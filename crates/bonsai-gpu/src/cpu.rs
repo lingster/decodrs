@@ -7,7 +7,7 @@
 
 use crate::host::{bf16_to_f32, f16_to_f32, f32_bytes, f32_to_f16, fwht};
 use crate::ptq::{self, BLOCK_BYTES, QK};
-use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, NormKind, PtqMat, Result, View};
+use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, NormKind, PtqMat, Q6Mat, Result, View};
 
 /// Plain-Rust backend. Buffers are host `Vec<u8>`s.
 #[derive(Default)]
@@ -429,5 +429,48 @@ impl Backend for CpuBackend {
         }
         self.wr(a.out, &out)?;
         self.wr(a.state, &st)
+    }
+
+    // The scalar oracle keeps a Q6_K matrix dequantised: `[rows][cols]` f32.
+    fn load_q6k(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {
+        if cols % crate::q6::QK != 0 || rows == 0 || data.len() != crate::q6::mat_bytes(rows, cols) {
+            return Err(Error::Shape(format!("q6_k {}x{}: {} bytes", rows, cols, data.len())));
+        }
+        let mut w = vec![0f32; rows * cols];
+        crate::q6::dequantize(data, &mut w);
+        let buf = self.alloc(rows * cols * 4)?;
+        self.upload(buf.into(), f32_bytes(&w))?;
+        Ok(Q6Mat { buf, rows, cols })
+    }
+
+    fn linear_q6k(&mut self, w: &Q6Mat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>) -> Result<()> {
+        if outs.is_empty() || outs.len() > 3 || outs.iter().map(|o| o.0).sum::<usize>() != w.rows || (add.is_some() && outs.len() != 1) {
+            return Err(Error::Shape("linear_q6k: 1..=3 output segments must cover the rows (one with an addend)".into()));
+        }
+        let wv = self.rd(w.buf.into(), w.rows * w.cols)?;
+        let xv = self.rd(x, n_tok * w.cols)?;
+        let av = match add {
+            Some(a) => Some(self.rd(a, n_tok * w.rows)?),
+            None => None,
+        };
+        let mut r0 = 0;
+        for (rows, y) in outs {
+            let mut out = vec![0f32; n_tok * rows];
+            for t in 0..n_tok {
+                let xt = &xv[t * w.cols..(t + 1) * w.cols];
+                for r in 0..*rows {
+                    let wr = &wv[(r0 + r) * w.cols..(r0 + r + 1) * w.cols];
+                    let mut acc = 0f64;
+                    for (a, b) in wr.iter().zip(xt) {
+                        acc += (*a as f64) * (*b as f64);
+                    }
+                    let base = av.as_ref().map(|a| a[t * w.rows + r0 + r]).unwrap_or(0.0);
+                    out[t * rows + r] = base + acc as f32;
+                }
+            }
+            self.wr(*y, &out)?;
+            r0 += rows;
+        }
+        Ok(())
     }
 }

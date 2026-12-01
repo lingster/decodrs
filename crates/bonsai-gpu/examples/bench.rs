@@ -6,6 +6,7 @@
 //! cargo run --release -p bonsai-gpu --example bench -- --baseline base.json [--tolerance 0.25]
 //!                                   # exit status 2 if any kernel is slower than baseline*(1+tol) + 1 us
 //! cargo run --release -p bonsai-gpu --example bench -- sweep [row]       # mat-vec geometry sweep
+//! cargo run --release -p bonsai-gpu --example bench -- sweep2 [full]     # two-column mat-vec vs one column
 //! cargo run --release -p bonsai-gpu --example bench -- ceiling           # raw DRAM read ceiling
 //! cargo run --release -p bonsai-gpu --example bench -- attn              # attention kernels vs cache depth
 //! ```
@@ -550,6 +551,76 @@ fn sweep(layout: PtqLayout) {
     }
 }
 
+/// The model's stacked decode shapes: one column vs two columns in one pass
+/// (`ptq_matvec2`), over the two-column kernel's threads x rows-per-thread.
+fn sweep2() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false };
+    const STACKS: &[(&str, usize, usize)] = &[
+        ("ffn gate+up 5120->34816", 34816, 5120),
+        ("ffn_down 17408->5120", 5120, 17408),
+        ("gdn qkv+gate 5120->16384", 16384, 5120),
+        ("ssm_out/attn_out 6144->5120", 5120, 6144),
+        ("attn q+k+v 5120->14336", 14336, 5120),
+        ("lm_head 5120->248320", 248320, 5120),
+    ];
+    println!("== two-column mat-vec sweep (us per launch pair; x = ratio to ONE one-column mat-vec) ==");
+    let full = std::env::args().any(|a| a == "full");
+    for &(name, rows, cols) in STACKS {
+        let (w, bytes) = rand_mat(&mut nv, rows, cols);
+        let mut rng = Rng(5);
+        let x = rand_buf(&mut nv, &mut rng, 2 * cols, 1.0);
+        let y = nv.alloc(2 * rows * 4).unwrap();
+        let reps = if rows > 100000 { 20 } else { 100 };
+        let one = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 1).unwrap());
+        let plan = nv.plan_matvec2(rows, cols / 128);
+        let two = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+        // compute only: zero strides, every row reads one cached block
+        let p1 = nv.plan_matvec(rows, cols / 128);
+        nv.set_matvec_tune(MatvecTune { threads: p1.threads, nj: p1.nj, kc: p1.kc, skip: 3 });
+        let one_c = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 1).unwrap());
+        let two_c = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+        nv.set_matvec_tune(MatvecTune { threads: p1.threads, nj: p1.nj, kc: p1.kc, skip: 4 });
+        let one_l = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 1).unwrap());
+        let two_l = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+        nv.set_matvec_tune(MatvecTune::default());
+        println!("{:<30} no DRAM, no conflicts: 1 col {:>7.1} us, 2 col {:>7.1} us; weights from L2: 1 col {:>7.1} us, 2 col {:>7.1} us", "", one_c * 1e6, two_c * 1e6, one_l * 1e6, two_l * 1e6);
+        println!(
+            "{:<30} {:>6.1} MB  1 col {:>7.1} us ({:.0} GB/s)   2 col {:>7.1} us = x{:.2}  (plan {}x{}x{})",
+            name,
+            bytes as f64 / 1e6,
+            one * 1e6,
+            bytes as f64 / one / 1e9,
+            two * 1e6,
+            two / one,
+            plan.threads,
+            plan.nj,
+            plan.kc
+        );
+        if full {
+            let mut best = (f64::MAX, MatvecTune::default());
+            for threads in [256u32, 512, 768, 1024] {
+                let mut line = format!("  T={:4}:", threads);
+                for nj in [2u32, 3, 4, 5, 6, 7, 8] {
+                    let tune = MatvecTune { threads, nj, kc: 0, skip: 0 };
+                    nv.set_matvec2_tune(tune);
+                    let s = rep.time(&mut nv, reps / 2, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+                    line += &format!(" nj{}={:.1}", nj, s * 1e6);
+                    if s < best.0 {
+                        best = (s, tune);
+                    }
+                }
+                println!("{}", line);
+            }
+            println!("  best {:.1} us = x{:.2} with T={} nj={}", best.0 * 1e6, best.0 / one, best.1.threads, best.1.nj);
+            nv.set_matvec2_tune(MatvecTune::default());
+        }
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
 /// Raw read ceiling: threads stream 28-byte records with 7 u32 loads each.
 fn ceiling() {
     let mut nv = NvBackend::new().expect("NVIDIA backend");
@@ -605,6 +676,10 @@ fn main() {
     let val = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     if has("sweep") {
         sweep(if has("row") { PtqLayout::RowMajor } else { PtqLayout::BlockMajor });
+        return;
+    }
+    if has("sweep2") {
+        sweep2();
         return;
     }
     if has("ceiling") {
