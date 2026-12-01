@@ -1,0 +1,24 @@
+[package]
+name = "bonsai-server"
+description = "OpenAI-compatible HTTP server (llama-server compatible subset) over the bonsai-api Engine trait"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bonsai-server"
+path = "src/main.rs"
+
+[dependencies]
+bonsai-api = { path = "../bonsai-api" }
+bonsai-chat = { path = "../bonsai-chat" }
+axum = "0.8"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
