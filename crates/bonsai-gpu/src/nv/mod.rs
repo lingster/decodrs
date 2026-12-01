@@ -8,6 +8,7 @@
 //! Tuned for a single RTX 3080 (GA102, 68 SMs, sm_86, 10 GB). The op
 //! implementations live in the submodules next to the kernels they launch.
 
+pub mod cubin;
 pub mod ffi;
 mod attn;
 pub mod linear;
