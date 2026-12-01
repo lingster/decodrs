@@ -1,0 +1,8 @@
+[package]
+name = "bonsai-tok"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Byte-level BPE tokenizer (Qwen3.5 / qwen35 pre-tokenizer), bit-exact with llama.cpp"
+
+[dependencies]
