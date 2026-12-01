@@ -3,7 +3,7 @@
 //! primitive ops).
 mod common;
 use bonsai_gpu::host::Rng;
-use bonsai_gpu::{ptq, Backend};
+use bonsai_gpu::ptq;
 use common::*;
 
 fn signs(rng: &mut Rng, n: usize) -> Vec<f32> {
