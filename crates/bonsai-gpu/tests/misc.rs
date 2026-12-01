@@ -27,7 +27,8 @@ fn embed_matches_cpu_exactly() {
 fn linear_dense_matches_cpu() {
     let Some((mut cpu, mut nv)) = backends() else { return };
     let mut rng = Rng(32);
-    for (rows, cols, n_tok) in [(48usize, 5120usize, 1usize), (48, 5120, 5), (3, 100, 2), (1, 7, 1)] {
+    // n_tok > 1 runs the 8-tokens-per-CTA kernel: partial and several groups
+    for (rows, cols, n_tok) in [(48usize, 5120usize, 1usize), (48, 5120, 5), (3, 100, 2), (1, 7, 1), (48, 5120, 8), (5, 4100, 19), (7, 300, 33)] {
         let wf = rng.normals(rows * cols, 0.05);
         let x = rng.normals(n_tok * cols, 2.0);
         for dt in [DType::F32, DType::F16, DType::BF16] {

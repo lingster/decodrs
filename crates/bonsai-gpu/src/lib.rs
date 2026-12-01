@@ -340,6 +340,86 @@ pub trait Backend {
     /// ```
     fn gdn_delta(&mut self, a: &GdnArgs) -> Result<()>;
 
+    // ------------------------------------------------------ fused ops
+    //
+    // Each of these is *defined* as the sequence of primitive ops in its
+    // default body (which is what the CPU backend runs); a backend
+    // overrides one only to do the same thing in fewer launches. A decode
+    // step is ~1500 kernel launches with the primitives alone, and a tiny
+    // kernel costs 2-5 us whatever it computes.
+
+    /// [`Backend::linear_ptq1_0`] plus the residual update:
+    /// `y[t, r] = res[t, r] + sum_c W[r, c] * x[t, c]`. `y` may be `res`.
+    fn linear_ptq1_0_add(&mut self, w: &PtqMat, x: View, res: View, y: View, n_tok: usize) -> Result<()> {
+        let tmp = self.alloc((n_tok * w.rows * 4).max(4))?;
+        let r = self.linear_ptq1_0(w, x, tmp.into(), n_tok).and_then(|_| self.add(res, tmp.into(), y, n_tok * w.rows));
+        self.free(tmp)?;
+        r
+    }
+
+    /// RMS layer norm of every `[width]` row followed by the Hadamard fold
+    /// of the result:
+    /// `h = x / sqrt(mean(x^2) + eps) * weight`, `y = H (signs ∘ h) / sqrt(block)`.
+    /// `h` itself is also written to `y_norm` when given (a consumer that is
+    /// not folded). `x` must not overlap `y` or `y_norm`.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_hadamard(&mut self, x: View, y_norm: Option<View>, y: View, n_tok: usize, width: usize, weight: Option<View>, eps: f32, block: usize, signs: Option<View>) -> Result<()> {
+        let h = y_norm.unwrap_or(y);
+        self.norm(NormKind::Rms, x, width, h, n_tok, width, weight, eps)?;
+        self.hadamard(h, y, n_tok, width, block, signs, false)
+    }
+
+    /// What sits between a product and the folded linear that consumes it:
+    /// optional per-head RMS norm (`head_norm = (weight [hd], hd, eps)`),
+    /// optional SiLU gate, optional tiled -> grouped head regroup
+    /// (`regroup = (hd, nk, rep)`, see [`Backend::regroup_heads`]), then the
+    /// Hadamard fold:
+    ///
+    /// ```text
+    /// v = x                                   [n_tok, width]
+    /// v = rms_norm_hd(v; weight)              if head_norm
+    /// v = silu(gate) * v                      if gate
+    /// v = regroup_heads(v)                    if regroup
+    /// y = H (signs ∘ v) / sqrt(block)
+    /// ```
+    ///
+    /// `x` is scratch: its contents are unspecified afterwards. `y` may be
+    /// `x` when `regroup` is `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_fold(
+        &mut self,
+        x: View,
+        gate: Option<View>,
+        y: View,
+        n_tok: usize,
+        width: usize,
+        block: usize,
+        signs: Option<View>,
+        head_norm: Option<(View, usize, f32)>,
+        regroup: Option<(usize, usize, usize)>,
+    ) -> Result<()> {
+        if let Some((weight, hd, eps)) = head_norm {
+            if hd == 0 || width % hd != 0 {
+                return Err(Error::Shape("gated_fold: head dim must divide the width".into()));
+            }
+            self.norm(NormKind::Rms, x, hd, x, n_tok * (width / hd), hd, Some(weight), eps)?;
+        }
+        if let Some(g) = gate {
+            self.silu_mul(g, x, x, n_tok * width)?;
+        }
+        let src = match regroup {
+            Some((hd, nk, rep)) => {
+                if hd * nk * rep != width {
+                    return Err(Error::Shape("gated_fold: regroup geometry does not match the width".into()));
+                }
+                self.regroup_heads(x, y, n_tok, hd, nk, rep)?;
+                y
+            }
+            None => x,
+        };
+        self.hadamard(src, y, n_tok, width, block, signs, false)
+    }
+
     // -------------------------------------------------- provided helpers
 
     /// Upload f32 values.

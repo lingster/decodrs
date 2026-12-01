@@ -30,7 +30,21 @@ fn attention_matches_cpu() {
     // (n_tok, n_kv, n_head, n_head_kv, hd): decode with short/long past (splits),
     // prefill from empty and with past, odd sizes, the model's 24/4/256 geometry
     for (n_tok, n_kv, nh, nkv, hd) in
-        [(1usize, 1usize, 24usize, 4usize, 256usize), (1, 9, 24, 4, 256), (1, 700, 24, 4, 256), (1, 2049, 6, 2, 64), (33, 33, 24, 4, 256), (5, 100, 24, 4, 256), (3, 20, 4, 4, 32), (2, 17, 6, 3, 96)]
+        [
+            (1usize, 1usize, 24usize, 4usize, 256usize),
+            (1, 9, 24, 4, 256),
+            (1, 700, 24, 4, 256),
+            (1, 2049, 6, 2, 64),
+            (33, 33, 24, 4, 256),
+            (5, 100, 24, 4, 256),
+            (3, 20, 4, 4, 32),
+            (2, 17, 6, 3, 96),
+            // 8 and 12 query heads per KV head: wider than the K/V-sharing kernel, one CTA per head
+            (2, 300, 8, 1, 64),
+            (1, 77, 24, 2, 128),
+            // 5 heads per KV head (odd group below the unroll width), deep cache
+            (4, 3000, 10, 2, 256),
+        ]
     {
         // unit-ish q/k so scores are O(1) like after the Q/K norms; large q scale stresses the softmax
         let q = rng.normals(n_tok * nh * hd, 3.0);
@@ -43,6 +57,13 @@ fn attention_matches_cpu() {
         // on each softmax weight), ex2.approx, f32 accumulation over n_kv keys.
         // 2e-4 * rms(out) absolute + 2e-4 relative is ~10x the observed error.
         assert_close(&format!("attn n_tok={} n_kv={} {}/{}/{}", n_tok, n_kv, nh, nkv, hd), &g, &c, 2e-4, 2e-4 * rms(&c));
+        // the one-CTA-per-head kernel must stay correct where the K/V-sharing
+        // kernel is preferred; both do the same arithmetic per head, in the
+        // same order whenever they split the key range identically
+        nv.set_attention_ungrouped(true);
+        let g1 = run_attn(&mut nv, &q, &k, &v, n_tok, n_kv, nh, nkv, hd);
+        nv.set_attention_ungrouped(false);
+        assert_close(&format!("attn (per head) n_tok={} n_kv={} {}/{}/{}", n_tok, n_kv, nh, nkv, hd), &g1, &c, 2e-4, 2e-4 * rms(&c));
     }
 }
 

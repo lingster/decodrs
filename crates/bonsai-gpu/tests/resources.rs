@@ -27,6 +27,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ptq_mma", 64, 16 * 1024),
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
     ("attention", 42, 2048),
+    // K/V-sharing variant: 6 running (m, l, acc) triples live in registers;
+    // 4 CTAs x 256 threads per SM need <= 64 regs, shared 6.3 KiB each
+    ("attention_g", 64, 8 * 1024),
     // gdn: one 128-thread CTA per head (shared memory is dynamic, 66 KiB at
     // launch, so one CTA per SM); anything <= 64 regs keeps it trivially resident
     ("gdn_delta", 64, 0),
@@ -36,8 +39,12 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("attn_merge", 42, 0),
     ("group_norm", 42, 128),
     ("hadamard", 42, 4096),
+    // fused norm + fold / gate + fold: block + 32 partial sums in shared memory
+    ("norm_hadamard", 42, 4224),
+    ("gated_fold", 42, 4224),
     ("embed_ptq1_0", 42, 0),
     ("linear_dense", 42, 128),
+    ("linear_dense_b", 42, 1024),
     ("conv_silu", 42, 0),
     ("add_f32", 42, 0),
     ("silu_mul", 42, 0),

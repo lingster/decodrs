@@ -7,6 +7,9 @@
 
 .shared .align 4 .b8 gn_sm[128];
 .shared .align 16 .b8 had_sm[4096];
+// fused kernels: block [4096] | per-warp partial sums [32 f32]
+.shared .align 16 .b8 nh_sm[4224];
+.shared .align 16 .b8 gf_sm[4224];
 
 // ---------------------------------------------------------------------
 // group_norm(x, y, w, dim, x_stride, is_l2, eps): one CTA per group g.
@@ -214,5 +217,376 @@ L_stage:
     st.global.f32 [%y], %a;
     add.u64 %y, %y, %off;
     st.global.f32 [%y], %b;
+    ret;
+}
+
+// One butterfly pass of the in-shared-memory FWHT for thread %me (pair
+// (j, j+h), j = (me / h) * 2h + (me % h)); uses %t, %j, %a, %b, %c, %d.
+#macro BUTTERFLY base
+    add.u32 %t, %h, -1;
+    and.b32 %j, %me, %t;             // me % h
+    xor.b32 %t, %me, %j;             // (me / h) * h
+    shl.b32 %t, %t, 1;
+    add.u32 %j, %j, %t;
+    shl.b32 %j, %j, 2;
+    add.u32 %j, %j, $(base);
+    shl.b32 %t, %h, 2;
+    add.u32 %t, %t, %j;
+    ld.shared.f32 %c, [%j];
+    ld.shared.f32 %d, [%t];
+    add.f32 %a, %c, %d;
+    sub.f32 %b, %c, %d;
+    st.shared.f32 [%j], %a;
+    st.shared.f32 [%t], %b;
+#endmacro
+
+// ---------------------------------------------------------------------
+// norm_hadamard(x, yn, y, w, s, width, block, eps, norm): RMS layer norm of
+// a whole row fused with the Hadamard fold of the result,
+//   h = x / sqrt(mean(x^2) + eps) * w        (written to yn when yn != 0)
+//   y_blk = H (s o h_blk) * norm
+//   grid.x = block within the row, grid.y = token (row);
+//   ntid = T, a multiple of 32 with T >= block/2 and 8*T >= width.
+// Every CTA sums the squares of the whole row (thread i covers elements
+// i, i+T, .., at most 8, all loads issued before the first use so their
+// latencies overlap), then threads < block/2 normalise and transform the
+// CTA's own block as `hadamard` does. x must not alias yn or y.
+// ---------------------------------------------------------------------
+.visible .entry norm_hadamard(
+    .param .u64 p_x, .param .u64 p_yn, .param .u64 p_y, .param .u64 p_w, .param .u64 p_s,
+    .param .u32 p_width, .param .u32 p_block, .param .f32 p_eps, .param .f32 p_norm)
+{
+    .reg .pred %p, %hasw, %hass, %hasn, %act, %pv<8>;
+    .reg .b32 %me, %T, %width, %blk, %half, %h, %j, %t, %r, %i, %nw, %base, %e0, %e1;
+    .reg .b64 %x, %y, %yn, %w, %s, %off, %a8, %hoff;
+    .reg .f32 %ss, %f, %ft, %scale, %a, %b, %c, %d, %s0, %s1, %norm;
+    .reg .f32 %v<8>;
+
+    ld.param.u64 %x, [p_x];
+    ld.param.u32 %width, [p_width];
+    ld.param.u32 %blk, [p_block];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %base, nh_sm;
+    shr.u32 %half, %blk, 1;
+    setp.lt.u32 %act, %me, %half;
+    mov.u32 %t, %ctaid.y;
+    mul.lo.u32 %t, %t, %width;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;            // row
+
+    // ---- sum of squares of the row
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a8, %x, %off;
+    mul.wide.u32 %hoff, %T, 4;
+    mov.u32 %i, %me;
+#rep k 0 8
+    setp.lt.u32 %pv$(k), %i, %width;
+    mov.f32 %v$(k), 0f00000000;
+    @%pv$(k) ld.global.f32 %v$(k), [%a8];
+    add.u64 %a8, %a8, %hoff;
+    add.u32 %i, %i, %T;
+#endrep
+    mov.f32 %ss, 0f00000000;
+#rep k 0 8
+    fma.rn.f32 %ss, %v$(k), %v$(k), %ss;
+#endrep
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %base;
+    st.shared.f32 [%t + 4096], %ss;
+    bar.sync 0;
+    shr.u32 %nw, %T, 5;
+    mov.f32 %ss, 0f00000000;
+    add.u32 %r, %base, 4096;
+    mov.u32 %i, 0;
+L_ws:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_ws;
+    cvt.rn.f32.u32 %f, %width;
+    div.rn.f32 %ss, %ss, %f;
+    ld.param.f32 %f, [p_eps];
+    add.f32 %ss, %ss, %f;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %scale, %ss;
+
+    // ---- own block: h = x * scale * w, optional store, signs, into shared
+    shl.b32 %e0, %me, 2;
+    add.u32 %e0, %e0, %base;
+    shl.b32 %e1, %half, 2;
+    add.u32 %e1, %e1, %e0;
+    @!%act bra L_loaded;
+    ld.param.u64 %yn, [p_yn];
+    ld.param.u64 %y, [p_y];
+    ld.param.u64 %w, [p_w];
+    ld.param.u64 %s, [p_s];
+    setp.ne.u64 %hasn, %yn, 0;
+    setp.ne.u64 %hasw, %w, 0;
+    setp.ne.u64 %hass, %s, 0;
+    mov.u32 %t, %ctaid.x;
+    mad.lo.u32 %t, %t, %blk, %me;    // element within the row
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    add.u64 %w, %w, %off;
+    add.u64 %s, %s, %off;
+    mov.u32 %j, %ctaid.y;
+    mad.lo.u32 %t, %j, %width, %t;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %y, %y, %off;
+    add.u64 %yn, %yn, %off;
+    mul.wide.u32 %hoff, %half, 4;
+    ld.global.f32 %a, [%x];
+    add.u64 %x, %x, %hoff;
+    ld.global.f32 %b, [%x];
+    mov.f32 %s0, 0f3F800000;
+    mov.f32 %s1, 0f3F800000;
+    mov.f32 %c, 0f3F800000;
+    mov.f32 %d, 0f3F800000;
+    @%hasw ld.global.f32 %c, [%w];
+    add.u64 %w, %w, %hoff;
+    @%hasw ld.global.f32 %d, [%w];
+    @%hass ld.global.f32 %s0, [%s];
+    add.u64 %s, %s, %hoff;
+    @%hass ld.global.f32 %s1, [%s];
+    mul.f32 %a, %a, %scale;
+    mul.f32 %b, %b, %scale;
+    mul.f32 %a, %a, %c;
+    mul.f32 %b, %b, %d;
+    @%hasn st.global.f32 [%yn], %a;
+    add.u64 %yn, %yn, %hoff;
+    @%hasn st.global.f32 [%yn], %b;
+    mul.f32 %a, %a, %s0;
+    mul.f32 %b, %b, %s1;
+    st.shared.f32 [%e0], %a;
+    st.shared.f32 [%e1], %b;
+L_loaded:
+    bar.sync 0;
+
+    mov.u32 %h, 1;
+L_stage:
+    @!%act bra L_stage_bar;
+    #BUTTERFLY %base
+L_stage_bar:
+    bar.sync 0;
+    shl.b32 %h, %h, 1;
+    setp.lt.u32 %p, %h, %blk;
+    @%p bra L_stage;
+
+    @!%act bra L_done;
+    ld.param.f32 %norm, [p_norm];
+    ld.shared.f32 %a, [%e0];
+    ld.shared.f32 %b, [%e1];
+    mul.f32 %a, %a, %norm;
+    mul.f32 %b, %b, %norm;
+    st.global.f32 [%y], %a;
+    add.u64 %y, %y, %hoff;
+    st.global.f32 [%y], %b;
+L_done:
+    ret;
+}
+
+// element index within the row of the source of destination element
+// `dst` for the tiled -> grouped head regroup (identity when nk == 0):
+//   slot = dst / hd, i = dst % hd, k = slot / rep, r = slot % rep
+//   src = (r*nk + k)*hd + i
+#macro REGROUP_SRC src, dst
+    mov.u32 $(src), $(dst);
+    @!%perm bra L_rs_$(UID);
+    div.u32 %t, $(dst), %hd;
+    rem.u32 %j, $(dst), %hd;
+    div.u32 %r, %t, %rep;
+    rem.u32 %t, %t, %rep;
+    mad.lo.u32 %t, %t, %nk, %r;
+    mad.lo.u32 $(src), %t, %hd, %j;
+L_rs_$(UID):
+#endmacro
+
+// ---------------------------------------------------------------------
+// gated_fold(x, gate, y, s, nw, width, block, norm, hd, nk, rep, eps):
+// everything between a mixer / FFN product and the Hadamard-folded linear
+// that consumes it, in one launch. For destination element e of a row:
+//   src = nk ? regroup source of e : e
+//   v = x[src]
+//   nw   != 0:  v = v / sqrt(mean_head(x^2) + eps) * nw[src % hd]
+//               (RMS norm over the hd-wide head containing src)
+//   gate != 0:  v = gate[src] / (1 + exp(-gate[src])) * v
+//   v = v * s[e]                                   (s != 0)
+//   y_blk = H (v_blk) * norm
+//   grid.x = block within the row, grid.y = token; ntid = block/2.
+// The head norm needs hd % 32 == 0, block % hd == 0 and block >= 64 (a
+// warp's 32 elements then lie in one head, a block holds whole heads).
+// In place (y == x) is fine when nk == 0.
+// ---------------------------------------------------------------------
+.visible .entry gated_fold(
+    .param .u64 p_x, .param .u64 p_g, .param .u64 p_y, .param .u64 p_s, .param .u64 p_nw,
+    .param .u32 p_width, .param .u32 p_block, .param .f32 p_norm,
+    .param .u32 p_hd, .param .u32 p_nk, .param .u32 p_rep, .param .f32 p_eps)
+{
+    .reg .pred %p, %hasg, %hass, %hasn, %perm;
+    .reg .b32 %me, %half, %width, %blk, %hd, %nk, %rep, %h, %j, %t, %r, %base, %e0, %e1, %d0, %d1, %s0i, %s1i, %i;
+    .reg .b64 %x, %g, %y, %s, %nw, %off, %row;
+    .reg .f32 %a, %b, %c, %d, %f, %ft, %ga, %gb, %sa, %sb, %ssa, %ssb, %norm;
+
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %g, [p_g];
+    ld.param.u64 %y, [p_y];
+    ld.param.u64 %s, [p_s];
+    ld.param.u64 %nw, [p_nw];
+    ld.param.u32 %width, [p_width];
+    ld.param.u32 %blk, [p_block];
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %nk, [p_nk];
+    ld.param.u32 %rep, [p_rep];
+    setp.ne.u64 %hasg, %g, 0;
+    setp.ne.u64 %hass, %s, 0;
+    setp.ne.u64 %hasn, %nw, 0;
+    setp.ne.u32 %perm, %nk, 0;
+    mov.u32 %me, %tid.x;
+    mov.u32 %half, %ntid.x;
+    mov.u32 %base, gf_sm;
+
+    // destination elements d0 = ctaid.x*block + me, d1 = d0 + block/2
+    mov.u32 %t, %ctaid.x;
+    mad.lo.u32 %d0, %t, %blk, %me;
+    add.u32 %d1, %d0, %half;
+    #REGROUP_SRC %s0i, %d0
+    #REGROUP_SRC %s1i, %d1
+    mov.u32 %t, %ctaid.y;
+    mul.lo.u32 %t, %t, %width;
+    mul.wide.u32 %row, %t, 4;        // byte offset of the row
+    add.u64 %x, %x, %row;
+    add.u64 %g, %g, %row;
+    add.u64 %y, %y, %row;
+
+    mul.wide.u32 %off, %s0i, 4;
+    add.u64 %off, %off, %x;
+    ld.global.f32 %a, [%off];
+    mul.wide.u32 %off, %s1i, 4;
+    add.u64 %off, %off, %x;
+    ld.global.f32 %b, [%off];
+    mov.f32 %ga, 0f00000000;
+    mov.f32 %gb, 0f00000000;
+    mul.wide.u32 %off, %s0i, 4;
+    add.u64 %off, %off, %g;
+    @%hasg ld.global.f32 %ga, [%off];
+    mul.wide.u32 %off, %s1i, 4;
+    add.u64 %off, %off, %g;
+    @%hasg ld.global.f32 %gb, [%off];
+    mov.f32 %sa, 0f3F800000;
+    mov.f32 %sb, 0f3F800000;
+    mul.wide.u32 %off, %d0, 4;
+    add.u64 %off, %off, %s;
+    @%hass ld.global.f32 %sa, [%off];
+    mul.wide.u32 %off, %d1, 4;
+    add.u64 %off, %off, %s;
+    @%hass ld.global.f32 %sb, [%off];
+
+    @!%hasn bra L_normed;
+    // ---- per-head RMS norm: per-warp sums of squares of both halves
+    mul.f32 %ssa, %a, %a;
+    mul.f32 %ssb, %b, %b;
+    #WARPSUM %ssa, %r, %ft
+    #WARPSUM %ssb, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %base;
+    st.shared.f32 [%t + 4096], %ssa;
+    shr.u32 %r, %half, 3;            // (half / 32) * 4 bytes further
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t + 4096], %ssb;
+    // norm weights of the two elements (index within the head)
+    rem.u32 %t, %s0i, %hd;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %off, %off, %nw;
+    ld.global.f32 %c, [%off];
+    rem.u32 %t, %s1i, %hd;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %off, %off, %nw;
+    ld.global.f32 %d, [%off];
+    bar.sync 0;
+    // head sums: block-local element l lies in head l / hd, whose warps
+    // are entries (l / hd) * (hd / 32) .. + hd / 32 of the partial sums
+    shr.u32 %j, %hd, 5;              // warps per head
+    div.u32 %t, %me, %hd;
+    mul.lo.u32 %t, %t, %j;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %base;
+    add.u32 %r, %me, %half;
+    div.u32 %r, %r, %hd;
+    mul.lo.u32 %r, %r, %j;
+    shl.b32 %r, %r, 2;
+    add.u32 %r, %r, %base;
+    mov.f32 %ssa, 0f00000000;
+    mov.f32 %ssb, 0f00000000;
+    mov.u32 %i, 0;
+L_hs:
+    ld.shared.f32 %f, [%t + 4096];
+    add.f32 %ssa, %ssa, %f;
+    ld.shared.f32 %f, [%r + 4096];
+    add.f32 %ssb, %ssb, %f;
+    add.u32 %t, %t, 4;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %j;
+    @%p bra L_hs;
+    cvt.rn.f32.u32 %f, %hd;
+    ld.param.f32 %ft, [p_eps];
+    div.rn.f32 %ssa, %ssa, %f;
+    div.rn.f32 %ssb, %ssb, %f;
+    add.f32 %ssa, %ssa, %ft;
+    add.f32 %ssb, %ssb, %ft;
+    sqrt.rn.f32 %ssa, %ssa;
+    sqrt.rn.f32 %ssb, %ssb;
+    rcp.rn.f32 %ssa, %ssa;
+    rcp.rn.f32 %ssb, %ssb;
+    mul.f32 %a, %a, %ssa;
+    mul.f32 %b, %b, %ssb;
+    mul.f32 %a, %a, %c;
+    mul.f32 %b, %b, %d;
+L_normed:
+    @!%hasg bra L_gated;
+    #EXPNEG %f, %ga
+    add.f32 %f, %f, $(f32 1.0);
+    div.rn.f32 %ga, %ga, %f;
+    mul.f32 %a, %ga, %a;
+    #EXPNEG %f, %gb
+    add.f32 %f, %f, $(f32 1.0);
+    div.rn.f32 %gb, %gb, %f;
+    mul.f32 %b, %gb, %b;
+L_gated:
+    mul.f32 %a, %a, %sa;
+    mul.f32 %b, %b, %sb;
+    shl.b32 %e0, %me, 2;
+    add.u32 %e0, %e0, %base;
+    shl.b32 %e1, %half, 2;
+    add.u32 %e1, %e1, %e0;
+    st.shared.f32 [%e0], %a;
+    st.shared.f32 [%e1], %b;
+    bar.sync 0;
+
+    mov.u32 %h, 1;
+L_stage:
+    #BUTTERFLY %base
+    bar.sync 0;
+    shl.b32 %h, %h, 1;
+    setp.lt.u32 %p, %h, %blk;
+    @%p bra L_stage;
+
+    ld.param.f32 %norm, [p_norm];
+    ld.shared.f32 %a, [%e0];
+    ld.shared.f32 %b, [%e1];
+    mul.f32 %a, %a, %norm;
+    mul.f32 %b, %b, %norm;
+    mul.wide.u32 %off, %d0, 4;
+    add.u64 %off, %off, %y;
+    st.global.f32 [%off], %a;
+    mul.wide.u32 %off, %d1, 4;
+    add.u64 %off, %off, %y;
+    st.global.f32 [%off], %b;
     ret;
 }

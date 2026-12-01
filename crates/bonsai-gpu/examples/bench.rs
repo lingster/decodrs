@@ -7,13 +7,15 @@
 //!                                   # exit status 2 if any kernel is slower than baseline*(1+tol) + 1 us
 //! cargo run --release -p bonsai-gpu --example bench -- sweep [row]       # mat-vec geometry sweep
 //! cargo run --release -p bonsai-gpu --example bench -- ceiling           # raw DRAM read ceiling
+//! cargo run --release -p bonsai-gpu --example bench -- attn              # attention kernels vs cache depth
 //! ```
 //!
 //! The report has three parts: every PTQ1_0 matrix shape in both regimes
 //! (µs per mat-vec at n_tok = 1, ms per 256-token batch), every other kernel
 //! at its real sizes, and one full gated-delta-net layer and one full
-//! attention layer run as the actual op sequence (random weights, real
-//! shapes), from which a 64-layer token is extrapolated.
+//! attention layer run as the op sequence of `bonsai_model::GpuModel`
+//! (fused ops; random weights, real shapes), from which a 64-layer token is
+//! extrapolated.
 
 use std::time::Instant;
 
@@ -191,8 +193,10 @@ impl Layer {
         let mut rng = Rng(99);
         let n_kv = n_past + n_tok;
         let dense: Vec<u8> = (0..48 * N_EMBD).flat_map(|_| host::f32_to_bf16(rng.normal() * 0.02).to_le_bytes()).collect();
-        let alpha = nv.alloc(dense.len()).unwrap();
+        // alpha rows directly followed by beta rows (as the model loads them)
+        let alpha = nv.alloc(2 * dense.len()).unwrap();
         nv.upload(alpha.into(), &dense).unwrap();
+        nv.upload(alpha.at(dense.len()), &dense).unwrap();
         let beta = nv.alloc(dense.len()).unwrap();
         nv.upload(beta.into(), &dense).unwrap();
         let pos = host::text_positions(n_past as i32, n_tok);
@@ -229,7 +233,7 @@ impl Layer {
             xh: nv.alloc(n_tok * N_EMBD * 4).unwrap(),
             qkv: nv.alloc(n_tok * 10240 * 4).unwrap(),
             z: nv.alloc(n_tok * 6144 * 4).unwrap(),
-            al: nv.alloc(n_tok * 48 * 4).unwrap(),
+            al: nv.alloc(n_tok * 96 * 4).unwrap(),
             be: nv.alloc(n_tok * 48 * 4).unwrap(),
             cv: nv.alloc(n_tok * 10240 * 4).unwrap(),
             go: nv.alloc(n_tok * 6144 * 4).unwrap(),
@@ -268,36 +272,41 @@ impl Layer {
         }
     }
 
-    /// norm + Hadamard fold of the residual stream into `xh`
-    fn pre(&self, nv: &mut NvBackend) {
+    /// norm + Hadamard fold of the residual stream into `xh` (fused); the
+    /// plain normed activation also goes to `t1` when a consumer needs it
+    fn pre(&self, nv: &mut NvBackend, need_normed: bool) {
         let n = self.n_tok;
-        nv.norm(NormKind::Rms, self.h.into(), N_EMBD, self.t1.into(), n, N_EMBD, Some(self.norm_w.into()), 1e-6).unwrap();
-        nv.hadamard(self.t1.into(), self.xh.into(), n, N_EMBD, 1024, Some(self.s5.into()), false).unwrap();
+        nv.norm_hadamard(self.h.into(), need_normed.then_some(self.t1.into()), self.xh.into(), n, N_EMBD, Some(self.norm_w.into()), 1e-6, 1024, Some(self.s5.into())).unwrap();
     }
 
     /// post-attention norm + SwiGLU FFN + residual
     fn ffn(&self, nv: &mut NvBackend) {
         let n = self.n_tok;
-        self.pre(nv);
+        self.pre(nv, false);
         nv.linear_ptq1_0_split(&self.w_upgate, self.xh.into(), &[(N_FF, self.up.into()), (N_FF, self.gate.into())], n).unwrap();
-        nv.silu_mul(self.gate.into(), self.up.into(), self.up.into(), n * N_FF).unwrap();
-        nv.hadamard(self.up.into(), self.up.into(), n, N_FF, 1024, Some(self.s17.into()), false).unwrap();
-        nv.linear_ptq1_0(&self.w_down, self.up.into(), self.t1.into(), n).unwrap();
-        nv.add(self.h.into(), self.t1.into(), self.h.into(), n * N_EMBD).unwrap();
+        nv.gated_fold(self.up.into(), Some(self.gate.into()), self.up.into(), n, N_FF, 1024, Some(self.s17.into()), None, None).unwrap();
+        nv.linear_ptq1_0_add(&self.w_down, self.up.into(), self.h.into(), self.h.into(), n).unwrap();
     }
 
     /// One gated-delta-net layer (mixer + FFN).
     fn gdn_layer(&self, nv: &mut NvBackend) {
         let n = self.n_tok;
-        self.pre(nv);
+        self.pre(nv, true);
         nv.linear_ptq1_0_split(&self.w_qkvz, self.xh.into(), &[(10240, self.qkv.into()), (6144, self.z.into())], n).unwrap();
-        nv.linear_dense(self.alpha.into(), DType::BF16, 48, N_EMBD, self.t1.into(), self.al.into(), n).unwrap();
-        nv.linear_dense(self.beta.into(), DType::BF16, 48, N_EMBD, self.t1.into(), self.be.into(), n).unwrap();
+        // decode: alpha and beta rows are adjacent, one launch computes both
+        let be = if n == 1 {
+            nv.linear_dense(self.alpha.into(), DType::BF16, 96, N_EMBD, self.t1.into(), self.al.into(), 1).unwrap();
+            self.al.at_f32(48)
+        } else {
+            nv.linear_dense(self.alpha.into(), DType::BF16, 48, N_EMBD, self.t1.into(), self.al.into(), n).unwrap();
+            nv.linear_dense(self.beta.into(), DType::BF16, 48, N_EMBD, self.t1.into(), self.be.into(), n).unwrap();
+            self.be.into()
+        };
         nv.conv_silu(self.qkv.into(), self.conv_state.into(), self.conv_k.into(), self.cv.into(), n, 10240, 4).unwrap();
         nv.gdn_delta(&GdnArgs {
             qkv: self.cv.into(),
             alpha: self.al.into(),
-            beta: self.be.into(),
+            beta: be,
             dt_bias: self.dt.into(),
             a: self.a.into(),
             state: self.state.into(),
@@ -309,19 +318,16 @@ impl Layer {
             eps: 1e-6,
         })
         .unwrap();
-        nv.norm(NormKind::Rms, self.go.into(), 128, self.go.into(), n * 48, 128, Some(self.snorm_w.into()), 1e-6).unwrap();
-        nv.silu_mul(self.z.into(), self.go.into(), self.go.into(), n * 6144).unwrap();
-        nv.regroup_heads(self.go.into(), self.rg.into(), n, 128, 16, 3).unwrap();
-        nv.hadamard(self.rg.into(), self.rg.into(), n, 6144, 1024, Some(self.s6.into()), false).unwrap();
-        nv.linear_ptq1_0(&self.w_ssm_out, self.rg.into(), self.t1.into(), n).unwrap();
-        nv.add(self.h.into(), self.t1.into(), self.h.into(), n * N_EMBD).unwrap();
+        // gated head norm, regroup and fold in one launch
+        nv.gated_fold(self.go.into(), Some(self.z.into()), self.rg.into(), n, 6144, 1024, Some(self.s6.into()), Some((self.snorm_w.into(), 128, 1e-6)), Some((128, 16, 3))).unwrap();
+        nv.linear_ptq1_0_add(&self.w_ssm_out, self.rg.into(), self.h.into(), self.h.into(), n).unwrap();
         self.ffn(nv);
     }
 
     /// One full-attention layer (mixer + FFN) appending at `n_past`.
     fn attn_layer(&self, nv: &mut NvBackend) {
         let n = self.n_tok;
-        self.pre(nv);
+        self.pre(nv, false);
         nv.linear_ptq1_0_split(&self.w_attn_qkv, self.xh.into(), &[(12288, self.qf.into()), (1024, self.k.into()), (1024, self.v.into())], n).unwrap();
         nv.norm(NormKind::Rms, self.qf.into(), 512, self.qn.into(), n * 24, 256, Some(self.hnorm_w.into()), 1e-6).unwrap();
         nv.norm(NormKind::Rms, self.k.into(), 256, self.kn.into(), n * 4, 256, Some(self.hnorm_w.into()), 1e-6).unwrap();
@@ -344,16 +350,14 @@ impl Layer {
         .unwrap();
         nv.sigmoid_mul(self.qf.at_f32(256), 512, self.ao.into(), self.ao.into(), n * 24, 256).unwrap();
         nv.hadamard(self.ao.into(), self.ao.into(), n, 6144, 1024, Some(self.s6.into()), false).unwrap();
-        nv.linear_ptq1_0(&self.w_attn_out, self.ao.into(), self.t1.into(), n).unwrap();
-        nv.add(self.h.into(), self.t1.into(), self.h.into(), n * N_EMBD).unwrap();
+        nv.linear_ptq1_0_add(&self.w_attn_out, self.ao.into(), self.h.into(), self.h.into(), n).unwrap();
         self.ffn(nv);
     }
 
     /// Final norm + fold + LM head on the last token.
     fn head(&self, nv: &mut NvBackend) {
         let last = self.h.at_f32((self.n_tok - 1) * N_EMBD);
-        nv.norm(NormKind::Rms, last, N_EMBD, self.t1.into(), 1, N_EMBD, Some(self.norm_w.into()), 1e-6).unwrap();
-        nv.hadamard(self.t1.into(), self.xh.into(), 1, N_EMBD, 1024, Some(self.s5.into()), false).unwrap();
+        nv.norm_hadamard(last, None, self.xh.into(), 1, N_EMBD, Some(self.norm_w.into()), 1e-6, 1024, Some(self.s5.into())).unwrap();
         nv.linear_ptq1_0(self.w_head.as_ref().unwrap(), self.xh.into(), self.logits.into(), 1).unwrap();
     }
 
@@ -371,6 +375,11 @@ impl Layer {
         t(rep, nv, "group_norm/gdn heads 48x128", r, &mut |nv| nv.norm(NormKind::Rms, self.go.into(), 128, self.rg.into(), n * 48, 128, Some(self.snorm_w.into()), 1e-6).unwrap());
         t(rep, nv, "hadamard/5120", r, &mut |nv| nv.hadamard(self.t1.into(), self.xh.into(), n, N_EMBD, 1024, Some(self.s5.into()), false).unwrap());
         t(rep, nv, "hadamard/17408", r, &mut |nv| nv.hadamard(self.up.into(), self.gate.into(), n, N_FF, 1024, Some(self.s17.into()), false).unwrap());
+        t(rep, nv, "norm_hadamard/5120", r, &mut |nv| nv.norm_hadamard(self.h.into(), Some(self.t1.into()), self.xh.into(), n, N_EMBD, Some(self.norm_w.into()), 1e-6, 1024, Some(self.s5.into())).unwrap());
+        t(rep, nv, "gated_fold/ffn 17408", r, &mut |nv| nv.gated_fold(self.gate.into(), Some(self.gate.into()), self.up.into(), n, N_FF, 1024, Some(self.s17.into()), None, None).unwrap());
+        t(rep, nv, "gated_fold/gdn 6144 norm+regroup", r, &mut |nv| {
+            nv.gated_fold(self.go.into(), Some(self.z.into()), self.rg.into(), n, 6144, 1024, Some(self.s6.into()), Some((self.snorm_w.into(), 128, 1e-6)), Some((128, 16, 3))).unwrap()
+        });
         t(rep, nv, "silu_mul/17408", r, &mut |nv| nv.silu_mul(self.gate.into(), self.up.into(), self.up.into(), n * N_FF).unwrap());
         t(rep, nv, "sigmoid_mul/6144", r, &mut |nv| nv.sigmoid_mul(self.qf.at_f32(256), 512, self.ao.into(), self.ao.into(), n * 24, 256).unwrap());
         t(rep, nv, "add_f32/5120", r, &mut |nv| nv.add(self.h.into(), self.t1.into(), self.xh.into(), n * N_EMBD).unwrap());
@@ -562,6 +571,34 @@ fn ceiling() {
     }
 }
 
+/// Attention at several cache depths, decode and prefill, with the
+/// K/V-sharing kernel (`attention_g`) and the one-CTA-per-head kernel.
+fn attn_depths() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false };
+    let mut rng = Rng(77);
+    let max_kv = 16384usize;
+    let kv = rand_buf(&mut nv, &mut rng, max_kv * 1024, 1.0);
+    let kc = nv.alloc(max_kv * 2048).unwrap();
+    let vc = nv.alloc(max_kv * 2048).unwrap();
+    nv.store_f16(kv.into(), kc.into(), max_kv * 1024).unwrap();
+    nv.store_f16(kv.into(), vc.into(), max_kv * 1024).unwrap();
+    let q = rand_buf(&mut nv, &mut rng, 256 * 6144, 1.0);
+    let out = nv.alloc(256 * 6144 * 4).unwrap();
+    println!("{:>6} {:>7} {:>14} {:>14} {:>7}   (24 heads, 4 KV heads, head dim 256; us per call)", "n_tok", "n_kv", "attention_g", "attention", "ratio");
+    for (n_tok, n_kv) in [(1usize, 128usize), (1, 1024), (1, 2048), (1, 4096), (1, 8192), (1, 16384), (256, 256), (256, 1024), (256, 2048), (256, 4096), (256, 8192)] {
+        let args = AttnArgs { q: q.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok, n_kv, n_head: 24, n_head_kv: 4, hd: 256, scale: 1.0 / 16.0 };
+        let reps = if n_tok == 1 { 100 } else { 2 };
+        let mut t = [0f64; 2];
+        for (i, ungrouped) in [false, true].into_iter().enumerate() {
+            nv.set_attention_ungrouped(ungrouped);
+            t[i] = rep.time(&mut nv, reps, |nv| nv.attention(&args).unwrap());
+        }
+        nv.set_attention_ungrouped(false);
+        println!("{:>6} {:>7} {:>14.1} {:>14.1} {:>7.2}", n_tok, n_kv, t[0] * 1e6, t[1] * 1e6, t[1] / t[0]);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -572,6 +609,10 @@ fn main() {
     }
     if has("ceiling") {
         ceiling();
+        return;
+    }
+    if has("attn") {
+        attn_depths();
         return;
     }
     let mut nv = match NvBackend::new() {

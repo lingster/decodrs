@@ -13,12 +13,15 @@
 //! |----|-----------|-------|
 //! | `linear_ptq1_0[_split]`, `n_tok < mma_min_tokens` | `ptq_matvec` + `ptq_reduce` | exact f32; per k-block 26 x 256-entry tables of 5-activation sums in shared memory, 26 lookups per 128 weights |
 //! | `linear_ptq1_0[_split]`, batches | `xh_prepare` + `ptq_mma` | tensor cores (`mma.sync m16n8k16`), trits decoded straight into A fragments, f16 activations |
-//! | `linear_dense` | `linear_dense` | F32/F16/BF16, one CTA per output |
+//! | `linear_ptq1_0_add` | as `linear_ptq1_0`; the residual is added in `ptq_reduce` | no extra launch below `mma_min_tokens`; batches add with `add_f32` |
+//! | `linear_dense` | `linear_dense`, `linear_dense_b` | F32/F16/BF16; one CTA per output, or per (output row, 8 tokens) for batches |
 //! | `embed_ptq1_0` | `embed_ptq1_0` | row-major table |
 //! | `hadamard` | `hadamard` | shared-memory FWHT, one CTA per block |
 //! | `norm` | `group_norm` | RMS / L2, strided input |
+//! | `norm_hadamard` | `norm_hadamard` | layer norm + fold in one launch (rows up to 8192 wide; wider rows take two) |
+//! | `gated_fold` | `gated_fold` | per-head RMS norm, SiLU gate, head regroup and fold in one launch |
 //! | `add`, `silu_mul`, `sigmoid_mul`, `rope`, `store_f16`, `regroup_heads` | same names (`elem.ptx`) | one thread per element |
-//! | `attention` | `attention` + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs |
+//! | `attention` | `attention_g` (or `attention`) + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs; `attention_g` serves the (up to 6) query heads of one KV head from one CTA so K/V rows are read once per KV head |
 //! | `conv_silu` | `conv_silu` | one thread per channel |
 //! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
 //!
@@ -36,6 +39,11 @@
 //!   ~1.4e-4 relative noise per output.
 //! * **Stack projections that share an input** (`ffn_up ++ ffn_gate`, ...)
 //!   and use `linear_ptq1_0_split`: one launch instead of two or three.
+//! * **Prefer the fused ops in decode.** A one-token pass is launch-bound
+//!   outside the mat-vecs: a kernel costs 1.7 us merely to exist and the
+//!   small ones 2-5 us. `norm_hadamard`, `gated_fold` and
+//!   `linear_ptq1_0_add` bring a gated-delta-net layer from 24 launches to
+//!   15 (227 -> 207 us).
 //! * Ops are queued on the default stream and return immediately;
 //!   `download` / `sync` wait. Internal scratch buffers (mat-vec partial
 //!   sums, f16 activations, attention partials) grow on demand and are
@@ -142,6 +150,7 @@ pub struct NvBackend {
     pub(crate) launches: u64,
     pub(crate) mv_tune: linear::MatvecTune,
     pub(crate) gdn_smem_set: bool,
+    pub(crate) attn_ungrouped: bool,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -255,6 +264,7 @@ impl NvBackend {
                 launches: 0,
                 mv_tune: Default::default(),
                 gdn_smem_set: false,
+                attn_ungrouped: false,
             })
         }
     }

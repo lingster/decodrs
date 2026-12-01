@@ -53,6 +53,11 @@ fn check_traces<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str, tol_max: f64,
             let spread = cl.iter().cloned().fold(f32::MIN, f32::max) - cl.iter().cloned().fold(f32::MAX, f32::min);
             assert!(spread > 0.05, "degenerate logits (spread {spread})");
             assert!(max_abs_diff(&gl, &cl) < tol_logit, "{what} {kind}: logits differ by {}", max_abs_diff(&gl, &cl));
+            // a trace runs the primitive ops, a plain eval the fused ones: same result
+            let mut plain = GpuModel::load_with(&file.0, mk(), opts(32, 16)).unwrap();
+            let pl = plain.eval(&toks).unwrap();
+            assert!(max_abs_diff(&pl, &gl) < tol_logit, "{what} {kind} n_tok={n_tok}: fused and traced evaluation differ by {}", max_abs_diff(&pl, &gl));
+            assert!(max_abs_diff(&pl, &cl) < tol_logit, "{what} {kind} n_tok={n_tok}: fused logits differ by {}", max_abs_diff(&pl, &cl));
         }
     }
 }

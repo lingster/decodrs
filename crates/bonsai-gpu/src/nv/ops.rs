@@ -108,12 +108,17 @@ impl Backend for NvBackend {
 
     fn linear_ptq1_0(&mut self, w: &PtqMat, x: View, y: View, n_tok: usize) -> Result<()> {
         self.enter()?;
-        self.linear_ptq1_0_impl(w, x, &[(w.rows, y)], n_tok)
+        self.linear_ptq1_0_impl(w, x, &[(w.rows, y)], n_tok, None)
     }
 
     fn linear_ptq1_0_split(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize) -> Result<()> {
         self.enter()?;
-        self.linear_ptq1_0_impl(w, x, outs, n_tok)
+        self.linear_ptq1_0_impl(w, x, outs, n_tok, None)
+    }
+
+    fn linear_ptq1_0_add(&mut self, w: &PtqMat, x: View, res: View, y: View, n_tok: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_ptq1_0_impl(w, x, &[(w.rows, y)], n_tok, Some(res))
     }
 
     fn linear_dense(&mut self, w: View, dtype: DType, rows: usize, cols: usize, x: View, y: View, n_tok: usize) -> Result<()> {
@@ -133,6 +138,16 @@ impl Backend for NvBackend {
         // cannot issue iteration i+1 before the load of iteration i returned,
         // so wide CTAs (few iterations each) beat narrow ones on latency.
         let block = if cols < 4096 { 128 } else if n_tok == 1 { 1024 } else { 256 };
+        if n_tok > 1 {
+            // batches: one CTA per (row, 8 tokens), each weight read once for the 8
+            return self.launch(
+                "linear_dense_b",
+                (rows as u32, n_tok.div_ceil(8) as u32),
+                block,
+                0,
+                &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind), Arg::U32(n_tok as u32)],
+            );
+        }
         self.launch(
             "linear_dense",
             (rows as u32, n_tok as u32),
@@ -196,6 +211,127 @@ impl Backend for NvBackend {
                 Arg::U32(block as u32),
                 Arg::U32(sign_after as u32),
                 Arg::F32(1.0 / (block as f32).sqrt()),
+            ],
+        )
+    }
+
+    fn norm_hadamard(&mut self, x: View, y_norm: Option<View>, y: View, n_tok: usize, width: usize, weight: Option<View>, eps: f32, block: usize, signs: Option<View>) -> Result<()> {
+        self.enter()?;
+        if !block.is_power_of_two() || !(2..=1024).contains(&block) || width % block != 0 {
+            return Err(shape("norm_hadamard: block must be a power of two in 2..=1024 dividing width"));
+        }
+        // threads per CTA: block/2 for the transform, and enough that 8
+        // strided loads per thread cover the row for the sum of squares
+        let threads = (block / 2).max(width.div_ceil(8)).next_multiple_of(32);
+        if threads > 1024 {
+            // too wide for the fused kernel's unrolled sum: two launches
+            let h = y_norm.unwrap_or(y);
+            self.norm(NormKind::Rms, x, width, h, n_tok, width, weight, eps)?;
+            return self.hadamard(h, y, n_tok, width, block, signs, false);
+        }
+        let n = n_tok * width;
+        let px = self.ptr_f32(x, n)?;
+        let py = self.ptr_f32(y, n)?;
+        let pyn = match y_norm {
+            Some(v) => self.ptr_f32(v, n)?,
+            None => 0,
+        };
+        let pw = match weight {
+            Some(v) => self.ptr_f32(v, width)?,
+            None => 0,
+        };
+        let ps = match signs {
+            Some(v) => self.ptr_f32(v, width)?,
+            None => 0,
+        };
+        self.launch(
+            "norm_hadamard",
+            ((width / block) as u32, n_tok as u32),
+            threads as u32,
+            0,
+            &[
+                Arg::Ptr(px),
+                Arg::Ptr(pyn),
+                Arg::Ptr(py),
+                Arg::Ptr(pw),
+                Arg::Ptr(ps),
+                Arg::U32(width as u32),
+                Arg::U32(block as u32),
+                Arg::F32(eps),
+                Arg::F32(1.0 / (block as f32).sqrt()),
+            ],
+        )
+    }
+
+    fn gated_fold(
+        &mut self,
+        x: View,
+        gate: Option<View>,
+        y: View,
+        n_tok: usize,
+        width: usize,
+        block: usize,
+        signs: Option<View>,
+        head_norm: Option<(View, usize, f32)>,
+        regroup: Option<(usize, usize, usize)>,
+    ) -> Result<()> {
+        self.enter()?;
+        if !block.is_power_of_two() || !(2..=1024).contains(&block) || width % block != 0 {
+            return Err(shape("gated_fold: block must be a power of two in 2..=1024 dividing width"));
+        }
+        if let Some((hd, nk, rep)) = regroup {
+            if hd == 0 || hd * nk * rep != width {
+                return Err(shape("gated_fold: regroup geometry does not match the width"));
+            }
+        }
+        let mut hd = regroup.map(|r| r.0).unwrap_or(0);
+        if let Some((_, nhd, _)) = head_norm {
+            // the fused norm needs whole heads per block and whole warps per head
+            let fits = nhd != 0 && nhd % 32 == 0 && block % nhd == 0 && block >= 64 && width % nhd == 0;
+            if !fits || (hd != 0 && hd != nhd) {
+                let (weight, nhd, eps) = head_norm.unwrap();
+                if nhd == 0 || width % nhd != 0 {
+                    return Err(shape("gated_fold: head dim must divide the width"));
+                }
+                self.norm(NormKind::Rms, x, nhd, x, n_tok * (width / nhd), nhd, Some(weight), eps)?;
+                return self.gated_fold(x, gate, y, n_tok, width, block, signs, None, regroup);
+            }
+            hd = nhd;
+        }
+        let n = n_tok * width;
+        let px = self.ptr_f32(x, n)?;
+        let py = self.ptr_f32(y, n)?;
+        let pg = match gate {
+            Some(v) => self.ptr_f32(v, n)?,
+            None => 0,
+        };
+        let ps = match signs {
+            Some(v) => self.ptr_f32(v, width)?,
+            None => 0,
+        };
+        let (pnw, eps) = match head_norm {
+            Some((v, nhd, eps)) => (self.ptr_f32(v, nhd)?, eps),
+            None => (0, 0.0),
+        };
+        let (nk, rep) = regroup.map(|r| (r.1, r.2)).unwrap_or((0, 0));
+        self.launch(
+            "gated_fold",
+            ((width / block) as u32, n_tok as u32),
+            (block / 2) as u32,
+            0,
+            &[
+                Arg::Ptr(px),
+                Arg::Ptr(pg),
+                Arg::Ptr(py),
+                Arg::Ptr(ps),
+                Arg::Ptr(pnw),
+                Arg::U32(width as u32),
+                Arg::U32(block as u32),
+                Arg::F32(1.0 / (block as f32).sqrt()),
+                Arg::U32(hd as u32),
+                Arg::U32(nk as u32),
+                Arg::U32(rep as u32),
+                Arg::F32(eps),
             ],
         )
     }

@@ -42,6 +42,16 @@
 //! are adjacent in the file, so their stack is a zero-copy slice of the mmap;
 //! the other two are concatenated on the host first.
 //!
+//! # Fused ops and tracing
+//!
+//! A plain `eval` runs the glue between the linears as the backend's fused
+//! ops (`norm_hadamard`, `gated_fold`, `linear_ptq1_0_add`): on a GPU a
+//! one-token pass is bound by the number of kernel launches outside the
+//! mat-vecs. [`GpuModel::eval_traced`] needs the intermediate values those
+//! skip (`ffn_swiglu`, `final_output`, the mixer outputs before the
+//! residual add), so it runs the primitive sequences the fused ops are
+//! defined as. The two paths agree to float rounding (tested).
+//!
 //! # Snapshots and the KV cache
 //!
 //! A snapshot copies only the recurrent state (and remembers the position
@@ -244,6 +254,9 @@ struct GdnLayer {
     out: Stack,
     /// `ssm_out` reads heads in grouped order
     grouped: bool,
+    /// alpha's rows are directly followed by beta's in one buffer, same
+    /// dtype: a single dense launch of `2 * nv` rows computes both
+    alpha_beta_stacked: bool,
     conv_state: View,
     s_state: View,
 }
@@ -657,10 +670,14 @@ impl<B: Backend> GpuModel<B> {
                 ig += 1;
                 let out = ld.stack(&[n("ssm_out")], value_dim, &[e])?;
                 let grouped = out.fold.is_some() && hp.hadamard.as_ref().is_some_and(|h| h.gdn_v_grouped);
+                let alpha = dense_iter.next().expect("one per gdn layer");
+                let beta = dense_iter.next().expect("one per gdn layer");
+                let alpha_beta_stacked = alpha.dtype == beta.dtype && alpha.w.buf == beta.w.buf && beta.w.off == alpha.w.off + nv * e * alpha.dtype.size();
                 Mixer::Gdn(Box::new(GdnLayer {
                     qkvz: ld.stack(&[n("attn_qkv"), n("attn_gate")], e, &[conv_dim, value_dim])?,
-                    alpha: dense_iter.next().expect("one per gdn layer"),
-                    beta: dense_iter.next().expect("one per gdn layer"),
+                    alpha,
+                    beta,
+                    alpha_beta_stacked,
                     conv: pv(sm.mixer[0]),
                     dt_bias: pv(sm.mixer[1]),
                     a: pv(sm.mixer[2]),
@@ -866,22 +883,32 @@ impl<B: Backend> GpuModel<B> {
         }
         r.emit(None, "input_embed", s.x, e)?;
 
+        // Without a trace sink the glue between the linears runs as fused
+        // backend ops (same math, fewer launches). A trace needs the
+        // intermediate values those skip, so it runs the primitive sequence.
+        let fused = r.trace.is_none();
+
         for (il, layer) in layers.iter().enumerate() {
             let l = Some(il);
 
             // ---- token mixer
-            op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layer.attn_norm), eps));
-            r.emit(l, "attn_norm", s.h, e)?;
             match &layer.mixer {
                 Mixer::Gdn(g) => {
                     let (qkv, z, cv, go, rg) = (s.a0, s.a1, s.a2, s.a3, s.a4);
                     let (al, be_) = (s.a5, s.a5.add_f32(n * nv));
-                    let xin = r.fold(g.qkvz.fold, s.h, s.xh, e)?;
+                    // alpha / beta read the plain normed activation
+                    let xin = r.norm_fold(s.x, s.h, s.xh, true, e, layer.attn_norm, eps, g.qkvz.fold)?;
+                    r.emit(l, "attn_norm", s.h, e)?;
                     op!("linear gdn qkv+gate", linear_ptq1_0_split(&g.qkvz.w, xin, &[(conv_dim, qkv), (value_dim, z)], n));
                     r.emit(l, "linear_attn_qkv_mixed", qkv, conv_dim)?;
                     r.emit(l, "z", z, value_dim)?;
-                    op!("linear_dense", linear_dense(g.beta.w, g.beta.dtype, nv, e, s.h, be_, n));
-                    op!("linear_dense", linear_dense(g.alpha.w, g.alpha.dtype, nv, e, s.h, al, n));
+                    if n == 1 && g.alpha_beta_stacked {
+                        // one launch: rows [alpha | beta] -> [al | be_]
+                        op!("linear_dense", linear_dense(g.alpha.w, g.alpha.dtype, 2 * nv, e, s.h, al, 1));
+                    } else {
+                        op!("linear_dense", linear_dense(g.beta.w, g.beta.dtype, nv, e, s.h, be_, n));
+                        op!("linear_dense", linear_dense(g.alpha.w, g.alpha.dtype, nv, e, s.h, al, n));
+                    }
                     r.emit(l, "beta", be_, nv)?;
                     r.emit(l, "alpha", al, nv)?;
                     op!("conv_silu", conv_silu(qkv, g.conv_state, g.conv, cv, n, conv_dim, hp.ssm_d_conv));
@@ -903,21 +930,31 @@ impl<B: Backend> GpuModel<B> {
                         gdn_delta(&GdnArgs { qkv: cv, alpha: al, beta: be_, dt_bias: g.dt_bias, a: g.a, state: g.s_state, out: go, n_tok: n, hk: nk, hv: nv, s: d, eps })
                     );
                     r.emit(l, "gdn_output", go, value_dim)?;
-                    op!("norm heads", norm(NormKind::Rms, go, d, go, n * nv, d, Some(g.norm), eps));
-                    op!("silu_mul", silu_mul(z, go, go, n * value_dim));
-                    r.emit(l, "final_output", go, value_dim)?;
-                    let mut xin = go;
-                    if g.grouped {
-                        op!("regroup_heads", regroup_heads(go, rg, n, d, nk, nv / nk));
-                        xin = rg;
-                    }
-                    let xin = r.fold(g.out.fold, xin, rg, value_dim)?;
-                    op!("linear ssm_out", linear_ptq1_0(&g.out.w, xin, s.t, n));
-                    r.emit(l, "linear_attn_out", s.t, e)?;
+                    let regroup = g.grouped.then_some((d, nk, nv / nk));
+                    let xin = match g.out.fold {
+                        Some(f) if fused => {
+                            // gated RMS norm, regroup and fold in one launch
+                            op!("gated_fold", gated_fold(go, Some(z), rg, n, value_dim, f.block, f.signs, Some((g.norm, d, eps)), regroup));
+                            rg
+                        }
+                        fold => {
+                            op!("norm heads", norm(NormKind::Rms, go, d, go, n * nv, d, Some(g.norm), eps));
+                            op!("silu_mul", silu_mul(z, go, go, n * value_dim));
+                            r.emit(l, "final_output", go, value_dim)?;
+                            let mut xin = go;
+                            if let Some((hd, k, rep)) = regroup {
+                                op!("regroup_heads", regroup_heads(go, rg, n, hd, k, rep));
+                                xin = rg;
+                            }
+                            r.fold(fold, xin, rg, value_dim)?
+                        }
+                    };
+                    r.residual(&g.out.w, xin, s.x, s.t, fused, "linear ssm_out", l, "linear_attn_out", e)?;
                 }
                 Mixer::Attn(a) => {
                     let (qf, k, qn, ao, kn, v) = (s.a0, s.a1, s.a2, s.a3, s.a4, s.a5);
-                    let xin = r.fold(a.qkv.fold, s.h, s.xh, e)?;
+                    let xin = r.norm_fold(s.x, s.h, s.xh, false, e, layer.attn_norm, eps, a.qkv.fold)?;
+                    r.emit(l, "attn_norm", s.h, e)?;
                     op!("linear attn q+k+v", linear_ptq1_0_split(&a.qkv.w, xin, &[(2 * attn_w, qf), (kv_w, k), (kv_w, v)], n));
                     r.emit(l, "Qcur_full", qf, 2 * attn_w)?;
                     // attn_q emits, per head, [query(hd) | gate(hd)]
@@ -942,46 +979,45 @@ impl<B: Backend> GpuModel<B> {
                     op!("sigmoid_mul", sigmoid_mul(qf.add_f32(hd), 2 * hd, ao, ao, n * nh, hd));
                     r.emit(l, "attn_gated", ao, attn_w)?;
                     let xin = r.fold(a.out.fold, ao, ao, attn_w)?;
-                    op!("linear attn_out", linear_ptq1_0(&a.out.w, xin, s.t, n));
-                    r.emit(l, "attn_output", s.t, e)?;
+                    r.residual(&a.out.w, xin, s.x, s.t, fused, "linear attn_out", l, "attn_output", e)?;
                 }
             }
-            op!("add", add(s.x, s.t, s.x, n * e));
             r.emit(l, "attn_residual", s.x, e)?;
 
             // ---- feed-forward: down(silu(gate(h)) * up(h))
-            op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layer.post_norm), eps));
+            let xin = r.norm_fold(s.x, s.h, s.xh, false, e, layer.post_norm, eps, layer.gate_up.fold)?;
             r.emit(l, "attn_post_norm", s.h, e)?;
-            let xin = r.fold(layer.gate_up.fold, s.h, s.xh, e)?;
             op!("linear ffn gate+up", linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, s.gate), (n_ff, s.up)], n));
-            op!("silu_mul", silu_mul(s.gate, s.up, s.up, n * n_ff));
-            r.emit(l, "ffn_swiglu", s.up, n_ff)?;
-            let xin = r.fold(layer.down.fold, s.up, s.up, n_ff)?;
-            op!("linear ffn_down", linear_ptq1_0(&layer.down.w, xin, s.t, n));
-            r.emit(l, "ffn_out", s.t, e)?;
-            op!("add", add(s.x, s.t, s.x, n * e));
+            let xin = match layer.down.fold {
+                Some(f) if fused => {
+                    op!("gated_fold", gated_fold(s.up, Some(s.gate), s.up, n, n_ff, f.block, f.signs, None, None));
+                    s.up
+                }
+                fold => {
+                    op!("silu_mul", silu_mul(s.gate, s.up, s.up, n * n_ff));
+                    r.emit(l, "ffn_swiglu", s.up, n_ff)?;
+                    r.fold(fold, s.up, s.up, n_ff)?
+                }
+            };
+            r.residual(&layer.down.w, xin, s.x, s.t, fused, "linear ffn_down", l, "ffn_out", e)?;
             r.emit(l, "l_out", s.x, e)?;
         }
 
         // ---- head: only the last token's logits are needed
-        let last = if r.trace.is_some() {
+        if r.trace.is_some() {
             op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(*out_norm), eps));
             r.emit(None, "result_norm", s.h, e)?;
-            s.h.add_f32((n - 1) * e)
-        } else if want_logits {
-            op!("norm", norm(NormKind::Rms, s.x.add_f32((n - 1) * e), e, s.h, 1, e, Some(*out_norm), eps));
-            s.h
-        } else {
-            return Ok(());
-        };
+        }
         if want_logits {
-            let xin = match output.fold {
-                Some(f) => {
-                    op!("hadamard", hadamard(last, s.xh, 1, e, f.block, f.signs, false));
-                    s.xh
-                }
-                None => last,
+            let r_n = r.n;
+            r.n = 1;
+            let last = (n - 1) * e;
+            let xin = if r.trace.is_some() {
+                r.fold(output.fold, s.h.add_f32(last), s.xh, e)?
+            } else {
+                r.norm_fold(s.x.add_f32(last), s.h, s.xh, false, e, *out_norm, eps, output.fold)?
             };
+            r.n = r_n;
             op!("linear lm_head", linear_ptq1_0(&output.w, xin, s.logits, 1));
         }
         Ok(())
@@ -1029,6 +1065,42 @@ impl<B: Backend> Run<'_, '_, B> {
         if let Some(p) = self.prof.as_deref_mut() {
             p.last = Some(Instant::now());
         }
+    }
+
+    /// RMS layer norm of `x` (weight `w`) and the fold of the consumer:
+    /// returns the view the folded linears should read. The plain normed
+    /// activation is in `h` afterwards if `need_h`, the fold is absent, or
+    /// a trace is being taken.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_fold(&mut self, x: View, h: View, xh: View, need_h: bool, width: usize, w: View, eps: f32, fold: Option<Fold>) -> DevResult<View> {
+        match fold {
+            Some(f) => {
+                let yn = (need_h || self.trace.is_some()).then_some(h);
+                self.be.norm_hadamard(x, yn, xh, self.n, width, Some(w), eps, f.block, f.signs)?;
+                self.tick("norm+fold")?;
+                Ok(xh)
+            }
+            None => {
+                self.be.norm(NormKind::Rms, x, width, h, self.n, width, Some(w), eps)?;
+                self.tick("norm")?;
+                Ok(h)
+            }
+        }
+    }
+
+    /// `x += W xin`. Unfused (for a trace) the product goes through `t` and
+    /// is reported as `trace_name`.
+    #[allow(clippy::too_many_arguments)]
+    fn residual(&mut self, w: &PtqMat, xin: View, x: View, t: View, fused: bool, prof_name: &'static str, layer: Option<usize>, trace_name: &'static str, width: usize) -> DevResult<()> {
+        if fused {
+            self.be.linear_ptq1_0_add(w, xin, x, x, self.n)?;
+            return self.tick(prof_name);
+        }
+        self.be.linear_ptq1_0(w, xin, t, self.n)?;
+        self.tick(prof_name)?;
+        self.emit(layer, trace_name, t, width)?;
+        self.be.add(x, t, x, self.n * width)?;
+        self.tick("add")
     }
 
     /// Activation-side fold `H (s ⊙ src)` into `dst` (may equal `src`);

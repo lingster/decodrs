@@ -263,6 +263,24 @@ fn bench<B: Backend + Send>(args: &Args, m: &mut GpuModel<B>, tok: &Tokenizer, m
             println!("{:<24} {:>6.0} {:>10.1} {:>9.1} {:>6.1}%", name, *calls as f64 / steps, secs / *calls as f64 * 1e6, secs / steps * 1e6, secs / total * 100.0);
         }
         println!("{:<24} {:>6} {:>10} {:>9.1}  (wall {:.1} us/step incl. host argmax)", "total", "", "", total / steps * 1e6, pdt / steps * 1e6);
+
+        // one prefill pass, op by op
+        let doc = tok.encode(DOCUMENT, false);
+        let n = args.chunk.min(m.n_ctx() - m.n_past()).min(doc.len());
+        let depth = m.n_past();
+        m.set_profiling(true);
+        m.eval(&doc[..n]).expect("eval");
+        let prof = m.profile().cloned().unwrap();
+        m.set_profiling(false);
+        println!("\n== per-op profile of one prefill pass of {n} tokens at depth {depth} (every op followed by a sync)");
+        println!("{:<24} {:>6} {:>10} {:>9} {:>7}", "op", "calls", "us/call", "ms/pass", "share");
+        let total = prof.total();
+        let mut ops = prof.ops.clone();
+        ops.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (name, calls, secs) in &ops {
+            println!("{:<24} {:>6} {:>10.1} {:>9.2} {:>6.1}%", name, calls, secs / *calls as f64 * 1e6, secs * 1e3, secs / total * 100.0);
+        }
+        println!("{:<24} {:>6} {:>10} {:>9.2}  = {:.0} tok/s", "total", "", "", total * 1e3, n as f64 / total);
     }
 
     // ---- prefill ~2000 tokens, then a short generation
