@@ -29,6 +29,10 @@ slow CPU reference; `--mock` runs without a model.
 - Greedy output matches the original llama.cpp fork token for token on the prompts tested.
 - Measured through the server: decode 62–70 tok/s, prefill about 530–700 tok/s
   (original fork: 85–100 and about 1100).
-- One sequence only (`-np` > 1 is not supported); no MTP speculative drafting; no grammar-constrained output.
+- One sequence only (`-np` > 1 is not supported); no grammar-constrained output.
+- MTP speculative drafting (`--spec-type draft-mtp`, on by default when the model has an MTP block;
+  `--spec-type none` / `--no-draft` turns it off): one token drafted and verified per pass, same output.
+  Decode with it, 200 tokens after prompts of 83 / 2066 / 8210 tokens: 93 / 92 / 89 tok/s greedy
+  (original fork with `--spec-draft-n-max 1`: 91 / 89 / 86).
 
 See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.

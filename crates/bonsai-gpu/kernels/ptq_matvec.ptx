@@ -46,8 +46,15 @@
 
 .shared .align 16 .b8 mv_sm[$(SMEM_BYTES)];
 
-// one table lookup: sum += T[m][byte bi of word wreg]
-#macro LOOKUP wreg, bi, m
+// Lookups are issued LG at a time: LG index computations + shared loads
+// first, then the LG adds (in table order, so the sum is the same value as
+// a load-add-load-add chain). A warp issues in order and an add must wait
+// for its load, so "load, add, load, add" stalls the warp for the shared
+// load latency on every lookup; LG loads in a row are in flight together.
+#def LG 6
+
+// issue one table lookup: lq = T[m][byte bi of word wreg]
+#macro LOOKUP_LD wreg, bi, m, lq
 #if bi == 0
     shl.b32 %t, $(wreg), 2;
 #else
@@ -55,8 +62,7 @@
 #endif
     and.b32 %t, %t, 1020;
     add.u32 %t, %t, %base;
-    ld.shared.f32 %f, [%t + $(m * 1024)];
-    add.f32 %sum, %sum, %f;
+    ld.shared.f32 $(lq), [%t + $(m * 1024)];
 #endmacro
 
 // issue the 7 word loads of row slot j into %w(7*(j % R)) ..
@@ -80,13 +86,18 @@
     setp.le.u32 %p, %nj, $(j);
     @%p bra L_summed;
     mov.f32 %sum, 0f00000000;
-#rep i 0 6
-#rep bi 0 4
-    #LOOKUP %w$((j % R) * 7 + i), $(bi), $(4 * i + bi)
+#rep gi 0 $((25 + LG) / LG)
+#rep q 0 LG
+#if gi * LG + q < 26
+    #LOOKUP_LD %w$((j % R) * 7 + (gi * LG + q) / 4), $((gi * LG + q) % 4), $(gi * LG + q), %l$(q)
+#endif
+#endrep
+#rep q 0 LG
+#if gi * LG + q < 26
+    add.f32 %sum, %sum, %l$(q);
+#endif
 #endrep
 #endrep
-    #LOOKUP %w$((j % R) * 7 + 6), 0, 24
-    #LOOKUP %w$((j % R) * 7 + 6), 1, 25
     shr.u32 %t, %w$((j % R) * 7 + 6), 16;
     cvt.u16.u32 %h, %t;
     cvt.f32.f16 %fd, %h;
@@ -106,7 +117,7 @@
     .reg .b32 %pa, %pb, %pt, %base;
     .reg .b32 %w<$(7 * R)>;
     .reg .b64 %blk, %xblk, %a, %off;
-    .reg .f32 %acc<$(NJMAX)>, %sum, %f, %fd, %x0, %x1, %x2, %x3, %x4, %c0, %c1;
+    .reg .f32 %acc<$(NJMAX)>, %sum, %f, %fd, %x0, %x1, %x2, %x3, %x4, %c0, %c1, %l<$(LG)>;
     .reg .b16 %h;
 
     ld.param.u32 %rows, [p_rows];
@@ -365,6 +376,385 @@ L_end:
     // the addend is loaded up front so its latency hides behind the loop
     ld.param.u64 %ad, [p_add];
     setp.ne.u64 %ha, %ad, 0;
+    add.u64 %ad, %ad, %off;
+    @%ha ld.global.f32 %fa, [%ad];
+    mul.wide.u32 %step, %rows, 4;
+    mov.f32 %s, 0f00000000;
+    mov.u32 %c, 0;
+L_loop:
+    ld.global.f32 %f, [%part];
+    add.f32 %s, %s, %f;
+    add.u64 %part, %part, %step;
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop;
+    @%ha add.f32 %s, %fa, %s;
+    st.global.f32 [%y], %s;
+L_done:
+    ret;
+}
+
+// =====================================================================
+// ptq_matvec2: the same mat-vec for TWO activation columns in one pass
+// over the weights (draft-and-verify decode evaluates [token, draft]).
+//
+// The weights are read once; every table entry holds the pair
+// (T0[m][b], T1[m][b]) as 8 bytes, so a weight byte costs one index
+// computation, one 64-bit shared load and two adds for both columns
+// (6 instructions against 5 for one column). The tables of a k-block are
+// 53 KiB (+ 10 KiB staging), so one CTA per SM is resident; it is given
+// 512 threads instead of 256.
+//
+// Bit-exactness contract: per column the arithmetic and its order are
+// exactly ptq_matvec's (A/B entries, T = A + B, 26 lookups summed in order
+// m = 0..25, one FMA with the block scale, k-blocks accumulated in order
+// within a k-chunk). With the same `kc` a column of this kernel therefore
+// equals a ptq_matvec launch on that column bit for bit, whatever the
+// thread count or rows per thread (tests/linear.rs checks it).
+//
+//   x:    column c at p_x + c * p_xstride (bytes)
+//   part: column c at p_part + c * p_pstride (bytes), [kchunk][row] each
+// =====================================================================
+#def R2 2
+#def NJMAX2 16
+#def OFF2_A 53248
+#def OFF2_B 59904
+
+.extern .shared .align 16 .b8 mv2_sm[];
+
+// issue the 7 word loads of row slot j into %w(7*(j % R2)) ..
+#macro LOADROW2 j
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_ld$(j / R2)_$(kk);
+    mad.lo.u32 %e, %T, $(j), %row0;
+    add.u32 %u, %rows, -1;
+    min.u32 %e, %e, %u;
+    cvt.u64.u32 %off, %e;
+    ld.param.u64 %a, [p_row_stride];
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %a, %blk, %off;
+#rep i 0 7
+    ld.global.nc.u32 %w$((j % R2) * 7 + i), [%a + $(4 * i)];
+#endrep
+#endmacro
+
+// issue one lookup for both columns: (lq, nq) = T[m][byte bi of word wreg]
+#macro LOOKUP2_LD wreg, bi, m, lq, nq
+#if bi == 0
+    shl.b32 %t, $(wreg), 3;
+#else
+    shr.u32 %t, $(wreg), $(8 * bi - 3);
+#endif
+    and.b32 %t, %t, 2040;
+    add.u32 %t, %t, %base;
+    ld.shared.v2.f32 {$(lq), $(nq)}, [%t + $(m * 2048)];
+#endmacro
+
+#macro SUMROW2 j
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_summed;
+    mov.f32 %sum, 0f00000000;
+    mov.f32 %sum1, 0f00000000;
+#rep gi 0 $((25 + LG) / LG)
+#rep q 0 LG
+#if gi * LG + q < 26
+    #LOOKUP2_LD %w$((j % R2) * 7 + (gi * LG + q) / 4), $((gi * LG + q) % 4), $(gi * LG + q), %l$(q), %n$(q)
+#endif
+#endrep
+#rep q 0 LG
+#if gi * LG + q < 26
+    add.f32 %sum, %sum, %l$(q);
+    add.f32 %sum1, %sum1, %n$(q);
+#endif
+#endrep
+#endrep
+    shr.u32 %t, %w$((j % R2) * 7 + 6), 16;
+    cvt.u16.u32 %h, %t;
+    cvt.f32.f16 %fd, %h;
+    fma.rn.f32 %acc$(j), %fd, %sum, %acc$(j);
+    fma.rn.f32 %bcc$(j), %fd, %sum1, %bcc$(j);
+#endmacro
+
+.visible .entry ptq_matvec2(
+    .param .u64 p_w, .param .u64 p_x, .param .u64 p_part,
+    .param .u32 p_rows, .param .u32 p_bpr,
+    .param .u64 p_row_stride, .param .u64 p_blk_stride,
+    .param .u32 p_kc, .param .u32 p_nj,
+    .param .u64 p_xstride, .param .u64 p_pstride)
+{
+    .reg .pred %p, %q, %c1p;
+    .reg .b32 %me, %T, %rows, %nj, %k, %kend, %row0;
+    .reg .b32 %t, %u, %m, %b, %hi, %lo, %e, %s, %r, %mstep;
+    .reg .b32 %d<5>;
+    .reg .b32 %pa, %pb, %pt, %base;
+    .reg .b32 %w<$(7 * R2)>;
+    .reg .b64 %blk, %xblk, %a, %off;
+    .reg .f32 %acc<$(NJMAX2)>, %bcc<$(NJMAX2)>, %sum, %sum1, %f, %g, %fd, %x0, %x1, %x2, %x3, %x4, %c0, %c1, %l<$(LG)>, %n<$(LG)>;
+    .reg .b16 %h;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %nj, [p_nj];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %base, mv2_sm;
+
+    mov.u32 %t, %ctaid.y;
+    mul.lo.u32 %t, %t, %nj;
+    mad.lo.u32 %row0, %t, %T, %me;
+#rep j 0 NJMAX2
+    mov.f32 %acc$(j), 0f00000000;
+    mov.f32 %bcc$(j), 0f00000000;
+#endrep
+
+    mov.u32 %k, %ctaid.x;
+    ld.param.u32 %t, [p_kc];
+    mul.lo.u32 %k, %k, %t;
+    add.u32 %kend, %k, %t;
+    ld.param.u32 %t, [p_bpr];
+    min.u32 %kend, %kend, %t;
+
+L_kloop:
+    ld.param.u64 %xblk, [p_x];
+    mul.wide.u32 %off, %k, 512;
+    add.u64 %xblk, %xblk, %off;
+    cvt.u64.u32 %off, %k;
+    ld.param.u64 %a, [p_blk_stride];
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %blk, [p_w];
+    add.u64 %blk, %blk, %off;
+
+    // ---- first R rows: issue the weight loads now -------------------------
+#def kk 0
+#rep j 0 R2
+    #LOADROW2 $(j)
+#endrep
+L_ld0_0:
+
+    // ---- phase 1: A / B staging for both columns: 2 x 78 threads; thread
+    // (col = me / 78, c = (me % 78) / 26, m = me % 26)
+    setp.ge.u32 %p, %me, 156;
+    @%p bra L_b_done;
+    setp.ge.u32 %c1p, %me, 78;
+    mov.u32 %s, 0;
+    selp.b32 %s, 78, %s, %c1p;
+    sub.u32 %s, %me, %s;
+    rem.u32 %m, %s, 26;
+    div.u32 %r, %s, 26;
+    setp.lt.u32 %p, %m, 16;
+    setp.lt.u32 %q, %m, 24;
+    add.u32 %e, %m, 96;
+    mov.u32 %u, 2;
+    add.u32 %t, %m, 64;
+    selp.b32 %e, %t, %e, %q;
+    selp.b32 %u, 8, %u, %q;
+    selp.b32 %e, %m, %e, %p;
+    selp.b32 %u, 16, %u, %p;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %xblk, %off;
+    ld.param.u64 %off, [p_xstride];
+    @%c1p add.u64 %a, %a, %off;
+    mul.wide.u32 %off, %u, 4;
+    ld.global.f32 %x0, [%a];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x1, [%a];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x2, [%a];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x3, [%a];
+    add.u64 %a, %a, %off;
+    mov.f32 %x4, 0f00000000;
+    @%q ld.global.f32 %x4, [%a];
+    // pa -> A[m][9c] of this column, pb -> B[m][3c]
+    shl.b32 %pa, %m, 5;
+    mad.lo.u32 %pa, %r, 9, %pa;
+    shl.b32 %pa, %pa, 3;
+    add.u32 %pa, %pa, %base;
+    shl.b32 %pb, %m, 4;
+    mad.lo.u32 %pb, %r, 3, %pb;
+    shl.b32 %pb, %pb, 3;
+    add.u32 %pb, %pb, %base;
+    mov.u32 %s, 0;
+    selp.b32 %s, 4, %s, %c1p;
+    add.u32 %pa, %pa, %s;
+    add.u32 %pb, %pb, %s;
+    add.s32 %r, %r, -1;
+    cvt.rn.f32.s32 %c0, %r;
+    mul.f32 %x0, %x0, %c0;
+    mul.f32 %x3, %x3, %c0;
+#rep t1 0 3
+#if t1 == 0
+    sub.f32 %f, %x0, %x1;
+#endif
+#if t1 == 1
+    mov.f32 %f, %x0;
+#endif
+#if t1 == 2
+    add.f32 %f, %x0, %x1;
+#endif
+    sub.f32 %c0, %f, %x2;
+    add.f32 %c1, %f, %x2;
+    st.shared.f32 [%pa + $(OFF2_A + (t1 * 3 + 0) * 8)], %c0;
+    st.shared.f32 [%pa + $(OFF2_A + (t1 * 3 + 1) * 8)], %f;
+    st.shared.f32 [%pa + $(OFF2_A + (t1 * 3 + 2) * 8)], %c1;
+#endrep
+    sub.f32 %c0, %x3, %x4;
+    add.f32 %c1, %x3, %x4;
+    st.shared.f32 [%pb + $(OFF2_B + 0)], %c0;
+    st.shared.f32 [%pb + $(OFF2_B + 8)], %x3;
+    st.shared.f32 [%pb + $(OFF2_B + 16)], %c1;
+L_b_done:
+    bar.sync 0;
+
+    // ---- phase 2: T[m][b] = A[m][hi(b)] + B[m][lo(b)], both columns ------
+    and.b32 %b, %me, 255;
+    mov.u32 %r, %b;
+#rep n 0 5
+    mul.lo.u32 %r, %r, 3;
+    shr.u32 %d$(n), %r, 8;
+    and.b32 %r, %r, 255;
+#endrep
+    mul.lo.u32 %hi, %d0, 9;
+    mad.lo.u32 %hi, %d1, 3, %hi;
+    add.u32 %hi, %hi, %d2;
+    mad.lo.u32 %lo, %d3, 3, %d4;
+    shr.u32 %mstep, %T, 8;
+    shr.u32 %m, %me, 8;
+    shl.b32 %pa, %m, 5;
+    add.u32 %pa, %pa, %hi;
+    shl.b32 %pa, %pa, 3;
+    add.u32 %pa, %pa, %base;
+    shl.b32 %pb, %m, 4;
+    add.u32 %pb, %pb, %lo;
+    shl.b32 %pb, %pb, 3;
+    add.u32 %pb, %pb, %base;
+    shl.b32 %pt, %m, 8;
+    add.u32 %pt, %pt, %b;
+    shl.b32 %pt, %pt, 3;
+    add.u32 %pt, %pt, %base;
+    setp.ne.u32 %p, %mstep, 2;
+    @%p bra L_t_generic;
+    // T = 512: tables m0, m0+2, .. (13 entries), immediate offsets
+#rep i 0 13
+    ld.shared.v2.f32 {%x0, %x1}, [%pa + $(OFF2_A + i * 512)];
+    ld.shared.v2.f32 {%x2, %x3}, [%pb + $(OFF2_B + i * 256)];
+    add.f32 %x0, %x0, %x2;
+    add.f32 %x1, %x1, %x3;
+    st.shared.v2.f32 [%pt + $(i * 4096)], {%x0, %x1};
+#endrep
+    bra L_t_done;
+L_t_generic:
+    shl.b32 %hi, %mstep, 8;          // pointer strides in bytes
+    shl.b32 %lo, %mstep, 7;
+    shl.b32 %b, %mstep, 11;
+    setp.ge.u32 %p, %m, 26;
+    @%p bra L_t_done;
+L_t_loop:
+    ld.shared.v2.f32 {%x0, %x1}, [%pa + $(OFF2_A)];
+    ld.shared.v2.f32 {%x2, %x3}, [%pb + $(OFF2_B)];
+    add.u32 %m, %m, %mstep;
+    add.f32 %x0, %x0, %x2;
+    add.f32 %x1, %x1, %x3;
+    st.shared.v2.f32 [%pt], {%x0, %x1};
+    add.u32 %pa, %pa, %hi;
+    add.u32 %pb, %pb, %lo;
+    add.u32 %pt, %pt, %b;
+    setp.lt.u32 %p, %m, 26;
+    @%p bra L_t_loop;
+L_t_done:
+    bar.sync 0;
+
+    // ---- rows, R at a time ------------------------------------------------
+#rep g 0 (NJMAX2 / R2)
+#if g > 0
+#def kk $(g)
+#rep j $(g*R2) $(g*R2+R2)
+    #LOADROW2 $(j)
+#endrep
+L_ld$(g)_$(g):
+#endif
+#rep j $(g*R2) $(g*R2+R2)
+    #SUMROW2 $(j)
+#endrep
+#endrep
+L_summed:
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_kloop;
+
+    // ---- store the partial sums: part_c[ctaid.x*rows + row_j] -------------
+    mov.u32 %t, %ctaid.x;
+    mul.lo.u32 %t, %t, %rows;
+    ld.param.u64 %blk, [p_part];
+    ld.param.u64 %xblk, [p_pstride];
+#rep j 0 NJMAX2
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_end;
+    mad.lo.u32 %e, %T, $(j), %row0;
+    setp.ge.u32 %p, %e, %rows;
+    add.u32 %u, %t, %e;
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %blk, %off;
+    @!%p st.global.f32 [%a], %acc$(j);
+    add.u64 %a, %a, %xblk;
+    @!%p st.global.f32 [%a], %bcc$(j);
+#endrep
+L_end:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// ptq_reduce_n: ptq_reduce for several columns in one launch.
+//   grid.y = column t; column t reads part + t*p_pstride, writes segment i
+//   at y_i + t*seg_rows_i*4 and adds add + t*rows*4. Per column the
+//   arithmetic is ptq_reduce's.
+// ---------------------------------------------------------------------
+.visible .entry ptq_reduce_n(
+    .param .u64 p_part, .param .u64 p_y0, .param .u64 p_y1, .param .u64 p_y2,
+    .param .u32 p_rows, .param .u32 p_n, .param .u32 p_r0, .param .u32 p_r1,
+    .param .u64 p_add, .param .u64 p_pstride)
+{
+    .reg .pred %p, %q, %ha;
+    .reg .b32 %i, %t, %rows, %n, %c, %r0, %r1, %loc, %tok, %seg;
+    .reg .b64 %part, %y, %y1, %off, %step, %ad;
+    .reg .f32 %s, %f, %fa;
+    ld.param.u64 %part, [p_part];
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %r0, [p_r0];
+    ld.param.u32 %r1, [p_r1];
+    mov.u32 %tok, %ctaid.y;
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %rows;
+    @%p bra L_done;
+    // destination segment (base, local row, rows of the segment)
+    setp.lt.u32 %p, %i, %r0;
+    setp.lt.u32 %q, %i, %r1;
+    ld.param.u64 %y, [p_y2];
+    sub.u32 %loc, %i, %r1;
+    sub.u32 %seg, %rows, %r1;
+    ld.param.u64 %y1, [p_y1];
+    sub.u32 %t, %i, %r0;
+    selp.b64 %y, %y1, %y, %q;
+    selp.b32 %loc, %t, %loc, %q;
+    sub.u32 %t, %r1, %r0;
+    selp.b32 %seg, %t, %seg, %q;
+    ld.param.u64 %y1, [p_y0];
+    selp.b64 %y, %y1, %y, %p;
+    selp.b32 %loc, %i, %loc, %p;
+    selp.b32 %seg, %r0, %seg, %p;
+    mad.lo.u32 %loc, %tok, %seg, %loc;
+    mul.wide.u32 %off, %loc, 4;
+    add.u64 %y, %y, %off;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %part, %part, %off;
+    ld.param.u64 %step, [p_pstride];
+    cvt.u64.u32 %off, %tok;
+    mul.lo.u64 %step, %step, %off;
+    add.u64 %part, %part, %step;
+    ld.param.u64 %ad, [p_add];
+    setp.ne.u64 %ha, %ad, 0;
+    mad.lo.u32 %t, %tok, %rows, %i;
+    mul.wide.u32 %off, %t, 4;
     add.u64 %ad, %ad, %off;
     @%ha ld.global.f32 %fa, [%ad];
     mul.wide.u32 %step, %rows, 4;

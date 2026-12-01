@@ -1,12 +1,20 @@
 //! PTQ1_0 linear: launch planning for the two regimes.
 //!
 //! * `n_tok < mma_min_tokens`: `ptq_matvec` (exact f32 table-lookup mat-vec,
-//!   one launch per token) + `ptq_reduce`.
+//!   one launch per token) + `ptq_reduce`; columns are taken two at a time by
+//!   `ptq_matvec2` + `ptq_reduce_n`, which read the weights once for both and
+//!   give bit-identical results per column.
 //! * otherwise: `ptq_mma` (tensor-core tiles, activations rounded to f16).
 
 use super::{Arg, NvBackend, PtqLayout};
 use crate::ptq::{BLOCK_BYTES, QK};
 use crate::{Error, PtqMat, Result, View};
+
+/// Dynamic shared memory of `ptq_matvec2`: 26 tables of 256 column pairs,
+/// plus the A (26 x 32 pairs) and B (26 x 16 pairs) staging areas.
+const MV2_SMEM: u32 = 63232;
+/// Most rows per thread of `ptq_matvec2` (`NJMAX2` in the kernel).
+const MV2_NJMAX: usize = 16;
 
 /// Launch geometry of the table-lookup mat-vec for one matrix shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +34,11 @@ pub struct MatvecTune {
     pub threads: u32,
     pub nj: u32,
     pub kc: u32,
-    /// bench only: 1 = skip the mat-vec launch, 2 = skip the reduce launch
+    /// bench only: 1 = skip the mat-vec launch, 2 = skip the reduce launch,
+    /// 3 = zero weight strides (every row reads the same block: the
+    /// kernel's instruction cost without DRAM traffic or bank conflicts),
+    /// 4 = zero block stride (every k-block reads the first one's rows:
+    /// real bank conflicts, weights served from L2)
     pub skip: u32,
 }
 
@@ -90,6 +102,63 @@ impl NvBackend {
         MatvecPlan { threads, nj: nj as u32, kc: kc.min(bpr) as u32 }
     }
 
+    /// Launch geometry of the two-column mat-vec (`ptq_matvec2`) for a
+    /// `rows x (128*bpr)` matrix.
+    ///
+    /// `kc` is always the one-column plan's: the k-chunking fixes the order
+    /// in which a row's blocks are summed, and a column of the two-column
+    /// kernel must equal the one-column kernel bit for bit. Threads and rows
+    /// per thread are free (one 63 KiB CTA is resident per SM, so the CTAs
+    /// are wider than the one-column kernel's).
+    pub fn plan_matvec2(&self, rows: usize, bpr: usize) -> MatvecPlan {
+        let kc = self.plan_matvec(rows, bpr).kc;
+        let tune = self.mv2_tune;
+        // (rows, bpr) -> (threads, nj), RTX 3080, block-major layout
+        // (bench -- sweep2 full). One CTA is resident per SM, so the best
+        // plans are the ones whose CTAs number about 68 and waste no rows.
+        const TUNED: &[((usize, usize), (u32, u32))] = &[
+            ((34816, 40), (256, 15)), // ffn_up ++ ffn_gate
+            ((5120, 136), (512, 10)), // ffn_down
+            ((16384, 40), (256, 15)), // attn_qkv ++ attn_gate (gdn)
+            ((5120, 48), (256, 10)),  // ssm_out / attn_output
+            ((14336, 40), (512, 10)), // attn_q ++ attn_k ++ attn_v
+            ((248320, 40), (512, 8)), // output (LM head)
+        ];
+        if tune.threads == 0 && tune.nj == 0 && self.info.sm_count == 68 {
+            if let Some((_, (threads, nj))) = TUNED.iter().find(|t| t.0 == (rows, bpr)) {
+                return MatvecPlan { threads: *threads, nj: *nj, kc };
+            }
+        }
+        let threads = if tune.threads != 0 { tune.threads } else { 512 };
+        let t = threads as usize;
+        let nj = if tune.nj != 0 {
+            tune.nj as usize
+        } else {
+            let mut best = 1;
+            let mut best_waste = usize::MAX;
+            for nj in (1..=MV2_NJMAX).rev() {
+                let n_rc = rows.div_ceil(t * nj);
+                let waste = n_rc * t * nj - rows;
+                if waste * 5 <= rows {
+                    best = nj;
+                    break;
+                }
+                if waste < best_waste {
+                    best_waste = waste;
+                    best = nj;
+                }
+            }
+            best
+        };
+        MatvecPlan { threads, nj: nj as u32, kc }
+    }
+
+    /// Override the two-column mat-vec geometry (bench / tuning only; `kc`
+    /// is ignored, see [`plan_matvec2`](Self::plan_matvec2)).
+    pub fn set_matvec2_tune(&mut self, t: MatvecTune) {
+        self.mv2_tune = t;
+    }
+
     /// Bench only: raw sequential-read throughput probe (`bench_read`).
     pub fn bench_read(&mut self, buf: crate::Buf, n_rec: usize, out: crate::Buf, threads: u32, rec_per_thread: u32) -> Result<()> {
         let p = self.ptr(buf.into(), n_rec * 28)?;
@@ -146,6 +215,12 @@ impl NvBackend {
         let r1 = if outs.len() >= 2 { seg[0] + seg[1] } else { rows };
         let r0 = if outs.len() == 1 { rows } else { r0 };
         let (row_stride, blk_stride) = self.ptq_strides(w)?;
+        let (row_stride, blk_stride) = match self.mv_tune.skip {
+            3 if n_tok < self.opts.mma_min_tokens => (0, 0),
+            // 4: every k-block reads the first one's rows (random bytes, cache resident)
+            4 if n_tok < self.opts.mma_min_tokens && blk_stride > row_stride => (row_stride, 0),
+            _ => (row_stride, blk_stride),
+        };
         if n_tok >= self.opts.mma_min_tokens {
             if add.is_none() {
                 return self.linear_mma(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok);
@@ -160,11 +235,65 @@ impl NvBackend {
         let plan = self.plan_matvec(rows, bpr);
         let n_kc = bpr.div_ceil(plan.kc as usize);
         let n_rc = rows.div_ceil((plan.threads * plan.nj) as usize);
-        let part = self.scratch("ptq_part", n_kc * rows * 4)?;
-        let pp = self.ptr(part.into(), n_kc * rows * 4)?;
+        // partial sums: [column (<= 2)][k-chunk][row]
+        let pstride = n_kc * rows * 4;
+        let part = self.scratch("ptq_part", 2 * pstride)?;
+        let pp = self.ptr(part.into(), 2 * pstride)?;
         let skip = self.mv_tune.skip;
         let seg_rows = [r0, r1 - r0, rows - r1];
-        for t in 0..n_tok {
+        let mut t = 0;
+        // columns two at a time: the weights are read once for both
+        let plan2 = self.plan_matvec2(rows, bpr);
+        while self.opts.matvec2 && t + 2 <= n_tok {
+            if !self.mv2_smem_set {
+                // 63 KiB of tables: above the 48 KiB default, needs the opt-in
+                self.set_max_smem("ptq_matvec2", MV2_SMEM)?;
+                self.mv2_smem_set = true;
+            }
+            if skip != 1 {
+                self.launch(
+                    "ptq_matvec2",
+                    (n_kc as u32, rows.div_ceil((plan2.threads * plan2.nj) as usize) as u32),
+                    plan2.threads,
+                    MV2_SMEM,
+                    &[
+                        Arg::Ptr(pw),
+                        Arg::Ptr(px + (t * cols * 4) as u64),
+                        Arg::Ptr(pp),
+                        Arg::U32(rows as u32),
+                        Arg::U32(bpr as u32),
+                        Arg::Ptr(row_stride),
+                        Arg::Ptr(blk_stride),
+                        Arg::U32(plan2.kc),
+                        Arg::U32(plan2.nj),
+                        Arg::Ptr((cols * 4) as u64),
+                        Arg::Ptr(pstride as u64),
+                    ],
+                )?;
+            }
+            if skip != 2 {
+                self.launch(
+                    "ptq_reduce_n",
+                    (rows.div_ceil(256) as u32, 2),
+                    256,
+                    0,
+                    &[
+                        Arg::Ptr(pp),
+                        Arg::Ptr(py[0] + (t * seg_rows[0] * 4) as u64),
+                        Arg::Ptr(py[1] + (t * seg_rows[1] * 4) as u64),
+                        Arg::Ptr(py[2] + (t * seg_rows[2] * 4) as u64),
+                        Arg::U32(rows as u32),
+                        Arg::U32(n_kc as u32),
+                        Arg::U32(r0 as u32),
+                        Arg::U32(r1 as u32),
+                        Arg::Ptr(if pa == 0 { 0 } else { pa + (t * rows * 4) as u64 }),
+                        Arg::Ptr(pstride as u64),
+                    ],
+                )?;
+            }
+            t += 2;
+        }
+        for t in t..n_tok {
             if skip != 1 {
                 self.launch(
                     "ptq_matvec",

@@ -24,9 +24,10 @@
 //!
 //! | what | size (real model) | notes |
 //! |---|---|---|
-//! | weights | 5.94 GB | PTQ1_0 kept packed at the on-disk size; `blk.64` (MTP) skipped |
+//! | weights | 5.94 GB | PTQ1_0 kept packed at the on-disk size (5.66 GB with the draft head: the embedding table then stays on the host) |
+//! | draft head | 364 MB | `blk.64` (MTP), see [`draft`]: six matrices kept 6-bit, `attn_k`/`attn_v` f16; with [`GpuOptions::mtp`] |
 //! | recurrent state | 156.9 MB | per GDN layer: conv `[10240][3]` + delta memory `[48][128][128]`, f32 |
-//! | KV cache + RoPE table | 65 792 B per context token | 16 layers x (K + V) x 1024 f16, plus 256 B of cos/sin |
+//! | KV cache + RoPE table | 65 792 B per context token | 16 layers x (K + V) x 1024 f16, plus 256 B of cos/sin; + 4096 B for the draft head's own K + V |
 //! | activation arena | ~0.39 MB per chunk token | sized for [`GpuOptions::chunk`] tokens |
 //! | one snapshot | 156.9 MB | a device copy of the recurrent state |
 //!
@@ -37,7 +38,8 @@
 //! (the matrices are announced with `reserve_weights`, so they share one
 //! allocation instead of each being rounded up to a 2 MiB page): with
 //! 8557 MiB free and 300 MiB reserved the largest context is 36 730 tokens,
-//! or 27 191 with four snapshots.
+//! or 27 191 with four snapshots (without the draft head; with it, at
+//! 9012 MiB free: 40 018, or 31 037 with four snapshots).
 //!
 //! # Stacked projections
 //!
@@ -82,12 +84,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-use bonsai_api::{Forward, SnapshotId};
+use bonsai_api::{Forward, Logits, SnapshotId};
 use bonsai_gguf::{ggml_type, GgufFile, TensorInfo};
 use bonsai_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat, View};
 
 use crate::cpu::TraceItem;
 use crate::hparams::{Hparams, ModelError};
+
+mod draft;
 
 type DevResult<T> = bonsai_gpu::Result<T>;
 
@@ -111,11 +115,15 @@ pub struct GpuOptions {
     /// processes) when deciding whether the model fits and whether a
     /// snapshot may be taken.
     pub reserve: usize,
+    /// Load the MTP draft head when the model has one (see [`draft`]). With
+    /// it the trunk's embedding table stays on the host (rows are uploaded
+    /// per pass), which pays for most of the head's device memory.
+    pub mtp: bool,
 }
 
 impl GpuOptions {
     pub fn new(n_ctx: usize) -> Self {
-        GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB }
+        GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB, mtp: true }
     }
 }
 
@@ -133,6 +141,9 @@ pub struct MemPlan {
     /// Activation arena for one chunk, the logits buffer and an allowance
     /// for the backend's own scratch (f16 activations, partial sums).
     pub arena: usize,
+    /// The MTP draft head: its matrices and norms (0 without one). Its KV
+    /// cache is part of `per_ctx_token`.
+    pub mtp: usize,
 }
 
 impl MemPlan {
@@ -142,7 +153,7 @@ impl MemPlan {
     }
     /// Everything needed for a context of `n_ctx` tokens, without snapshots.
     pub fn total(&self, n_ctx: usize) -> usize {
-        self.weights + self.state + self.arena + n_ctx * self.per_ctx_token
+        self.weights + self.state + self.arena + self.mtp + n_ctx * self.per_ctx_token
     }
     /// Largest context that fits in `free` bytes of device memory while
     /// keeping `reserve` bytes free and room for `snapshots` snapshots.
@@ -207,25 +218,34 @@ impl SlotWidths {
     }
 }
 
-/// `blk.N.*` with `N >= n_layer`: the MTP draft head, never loaded.
+/// `blk.N.*` with `N >= n_layer`: the MTP draft head (loaded by [`draft`], not part of the trunk).
 fn is_extra_block(name: &str, n_layer: usize) -> bool {
     name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok()).is_some_and(|il| il >= n_layer)
 }
 
 /// Device memory plan for the model in `gguf`, for passes of at most `chunk`
-/// tokens. Nothing is loaded.
+/// tokens, with the draft head if the model has one. Nothing is loaded.
 pub fn mem_plan(gguf: &GgufFile, hp: &Hparams, chunk: usize) -> MemPlan {
-    let weights = gguf.tensors().iter().filter(|t| !is_extra_block(&t.name, hp.n_layer)).map(|t| t.nbytes as usize).sum();
+    mem_plan_with(gguf, hp, chunk, true)
+}
+
+/// [`mem_plan`], with (`mtp`, if the model has one) or without the draft head.
+pub fn mem_plan_with(gguf: &GgufFile, hp: &Hparams, chunk: usize, mtp: bool) -> MemPlan {
+    let head = if mtp { draft::mtp_bytes(gguf, hp) } else { None };
+    // with a draft head the embedding table is served from the host
+    let on_device = |t: &&TensorInfo| !is_extra_block(&t.name, hp.n_layer) && !(head.is_some() && t.name == "token_embd.weight");
+    let weights = gguf.tensors().iter().filter(on_device).map(|t| t.nbytes as usize).sum();
     let n_gdn = hp.recurrent.iter().filter(|r| **r).count();
     let n_attn = hp.n_layer - n_gdn;
-    let state = n_gdn * (hp.conv_state_len() + hp.gdn_state_len()) * 4;
-    let per_ctx_token = n_attn * 2 * hp.n_embd_kv() * 2 + hp.n_rot * 4;
+    // with a draft head the state carries the last hidden state as well
+    let state = n_gdn * (hp.conv_state_len() + hp.gdn_state_len()) * 4 + if head.is_some() { hp.n_embd * 4 } else { 0 };
+    let per_ctx_token = n_attn * 2 * hp.n_embd_kv() * 2 + hp.n_rot * 4 + head.map(|h| h.1).unwrap_or(0);
     // backend scratch: f16 copy of the widest linear input, attention
     // partials (one record of head_dim + 2 per query head), mat-vec partial sums
     // (and the device allocator rounding each of the few large buffers up to its page)
     let backend = chunk * (hp.n_ff * 2 + hp.n_head * (hp.n_embd_head_k + 2) * 4) + 32 * MIB;
-    let arena = chunk * SlotWidths::new(hp).per_token() * 4 + hp.n_vocab * 4 + backend;
-    MemPlan { weights, state, per_ctx_token, arena }
+    let arena = chunk * SlotWidths::new(hp).per_token() * 4 + hp.n_vocab * 4 + backend + draft::decode_bytes(hp);
+    MemPlan { weights, state, per_ctx_token, arena, mtp: head.map(|h| h.0).unwrap_or(0) }
 }
 
 // ------------------------------------------------------------------ weights
@@ -355,8 +375,13 @@ pub struct GpuModel<B: Backend> {
     opts: GpuOptions,
     plan: MemPlan,
     report: LoadReport,
+    /// the open GGUF: host-side embedding tables are read from its mmap
+    gguf: GgufFile,
     // weights
-    embd: Buf,
+    /// the trunk's embedding table on the device (without a draft head) ...
+    embd: Option<Buf>,
+    /// ... or served from the host
+    host_embd: Option<TensorInfo>,
     embd_fold: Option<Fold>,
     layers: Vec<Layer>,
     out_norm: View,
@@ -377,6 +402,10 @@ pub struct GpuModel<B: Backend> {
     prof: Option<Profile>,
     /// tokens per pass the arena was allocated for
     chunk_capacity: usize,
+    /// decode pass buffers and draft bookkeeping
+    dec: draft::Decode,
+    /// the MTP draft head
+    mtp: Option<draft::Mtp>,
 }
 
 fn tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, ModelError> {
@@ -507,7 +536,10 @@ impl<B: Backend> GpuModel<B> {
         if opts.n_ctx == 0 || opts.chunk == 0 {
             return unsupported("n_ctx and chunk must be at least 1".into());
         }
-        let plan = mem_plan(&g, &hp, opts.chunk);
+        // the draft head, if wanted and present (an unsupported one is an error:
+        // load with `mtp: false` to run without)
+        let mtp_il = if opts.mtp { crate::mtp::mtp_block(&g, &hp)? } else { None };
+        let plan = mem_plan_with(&g, &hp, opts.chunk, mtp_il.is_some());
         let chunk_capacity = opts.chunk;
         let (free_before, _) = be.mem_info().map_err(dev)?;
         let need = plan.total(opts.n_ctx);
@@ -623,9 +655,14 @@ impl<B: Backend> GpuModel<B> {
         if te.ggml_type != ggml_type::PTQ1_0 {
             return unsupported(format!("token_embd.weight: type {} (the device forward pass needs PTQ1_0)", bonsai_gguf::type_name(te.ggml_type)));
         }
-        let embd = ld.be.alloc(te.nbytes as usize).map_err(dev)?;
-        ld.be.upload(embd.into(), g.tensor_bytes(te)).map_err(dev)?;
-        ld.weights += te.nbytes as usize;
+        let (embd, host_embd) = if mtp_il.is_some() {
+            (None, Some(te.clone()))
+        } else {
+            let embd = ld.be.alloc(te.nbytes as usize).map_err(dev)?;
+            ld.be.upload(embd.into(), g.tensor_bytes(te)).map_err(dev)?;
+            ld.weights += te.nbytes as usize;
+            (Some(embd), None)
+        };
         let embd_fold = match &hp.hadamard {
             Some(h) if h.inverse_weight_names.contains("token_embd.weight") => ld.fold_of("token_embd.weight", e)?,
             _ => None,
@@ -676,6 +713,7 @@ impl<B: Backend> GpuModel<B> {
             .filter(|t| !is_extra_block(&t.name, hp.n_layer))
             .map(|t| t.nbytes as usize)
             .sum();
+        let matrices = matrices + if mtp_il.is_some() { draft::mtp_matrix_bytes(&g, &hp) + (64 << 10) } else { 0 };
         ld.be.reserve_weights(matrices).ok(); // only a hint: without it each matrix is its own allocation
         let mut layers = Vec::with_capacity(hp.n_layer);
         let (mut ig, mut ia) = (0usize, 0usize);
@@ -726,7 +764,16 @@ impl<B: Backend> GpuModel<B> {
         // llama.cpp ties the head to the embedding table when output.weight
         // is absent; that table is latent here, so refuse rather than guess.
         let output = ld.stack(&["output.weight".to_string()], e, &[hp.n_vocab])?;
-        let weights = ld.weights;
+        let mut weights = ld.weights;
+        let mtp = match mtp_il {
+            Some(il) => {
+                let (m, w) = draft::Mtp::load(&mut be, &g, &hp, il, opts.n_ctx)?;
+                weights += w;
+                Some(m)
+            }
+            None => None,
+        };
+        let dec = draft::Decode::new(&mut be, &hp).map_err(dev)?;
 
         be.sync().map_err(dev)?;
         let (free_after, _) = be.mem_info().map_err(dev)?;
@@ -737,7 +784,9 @@ impl<B: Backend> GpuModel<B> {
             opts,
             plan,
             report,
+            gguf: g,
             embd,
+            host_embd,
             embd_fold,
             layers,
             out_norm: pv(out_norm),
@@ -752,6 +801,8 @@ impl<B: Backend> GpuModel<B> {
             poisoned: false,
             prof: None,
             chunk_capacity,
+            dec,
+            mtp,
         })
     }
 
@@ -819,7 +870,16 @@ impl<B: Backend> GpuModel<B> {
         self.eval_impl(tokens, Some(trace))
     }
 
-    fn eval_impl(&mut self, tokens: &[u32], mut trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> Result<Vec<f32>, String> {
+    fn eval_impl(&mut self, tokens: &[u32], trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> Result<Vec<f32>, String> {
+        match self.eval_impl_k(tokens, trace, 0)? {
+            Logits::Dense(l) => Ok(l),
+            Logits::Sparse(_) => unreachable!("k = 0 asks for every logit"),
+        }
+    }
+
+    /// `k`: the caller needs the `k` best logits only (0 = all); honoured by
+    /// the decode pass, a general pass returns them all.
+    fn eval_impl_k(&mut self, tokens: &[u32], mut trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>, k: usize) -> Result<Logits, String> {
         if tokens.is_empty() {
             return Err("eval needs at least one token".into());
         }
@@ -832,19 +892,24 @@ impl<B: Backend> GpuModel<B> {
         if let Some(bad) = tokens.iter().find(|t| **t as usize >= self.hp.n_vocab) {
             return Err(format!("token id {bad} out of range (n_vocab {})", self.hp.n_vocab));
         }
+        // Decode: one or two tokens take the decode pass (same results; it is
+        // the pass draft-and-verify decoding is built on, see `draft`).
+        if self.dec.enabled && tokens.len() <= 2 && trace.is_none() {
+            return self.eval_decode(tokens, k);
+        }
+        // A general pass starts from a state at rest (no pending or unfolded draft).
+        if let Err(e) = self.flush() {
+            self.poisoned = true;
+            return Err(e.to_string());
+        }
         // Rows n_past.. of the KV cache are about to be rewritten: snapshots
         // above n_past survive only if they were taken with these very tokens.
-        let p0 = self.n_past;
-        for s in self.snapshots.values_mut().filter(|s| s.valid && s.tokens.len() > p0) {
-            let n = (s.tokens.len() - p0).min(tokens.len());
-            if s.tokens[p0..p0 + n] != tokens[..n] {
-                s.valid = false;
-            }
-        }
+        self.check_snapshots(tokens);
         let n_chunks = tokens.len().div_ceil(self.opts.chunk);
         for (i, chunk) in tokens.chunks(self.opts.chunk).enumerate() {
             let last = i + 1 == n_chunks;
-            if let Err(e) = self.forward(chunk, last, trace.as_deref_mut()) {
+            let r = self.forward(chunk, last, trace.as_deref_mut()).and_then(|_| self.mtp_after_chunk(chunk, self.n_past));
+            if let Err(e) = r {
                 self.poisoned = true;
                 return Err(e.to_string());
             }
@@ -862,14 +927,14 @@ impl<B: Backend> GpuModel<B> {
         if let Some(tr) = trace {
             tr(TraceItem { layer: None, name: "result_output", n_tokens: 1, data: &logits });
         }
-        Ok(logits)
+        Ok(Logits::Dense(logits))
     }
 
     /// One pass of `tokens.len() <= chunk` tokens at positions `n_past..`.
     /// Queues everything; with `want_logits` the last token's logits end up
     /// in `slots.logits`.
     fn forward(&mut self, tokens: &[u32], want_logits: bool, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
-        let GpuModel { be, hp, layers, slots: s, prof, embd, embd_fold, rope, out_norm, output, n_past, .. } = self;
+        let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, .. } = self;
         let n = tokens.len();
         let p0 = *n_past;
         let e = hp.n_embd;
@@ -891,7 +956,8 @@ impl<B: Backend> GpuModel<B> {
             }};
         }
 
-        op!("embed", embed_ptq1_0((*embd).into(), e, tokens, s.x));
+        Self::embed_tokens(r.be, *embd, host_embd.as_ref(), gguf, e, tokens, s.x)?;
+        r.tick("embed")?;
         if let Some(f) = embd_fold {
             // latent row z -> signs * (H z)
             op!("hadamard", hadamard(s.x, s.x, n, e, f.block, f.signs, true));
@@ -1129,6 +1195,14 @@ impl<B: Backend> Run<'_, '_, B> {
     }
 }
 
+/// The values of logits that were asked for in full.
+fn dense(l: Logits) -> Vec<f32> {
+    match l {
+        Logits::Dense(v) => v,
+        Logits::Sparse(_) => unreachable!("k = 0 asks for every logit"),
+    }
+}
+
 impl<B: Backend + Send> Forward for GpuModel<B> {
     fn n_ctx(&self) -> usize {
         self.opts.n_ctx
@@ -1145,6 +1219,12 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn reset(&mut self) {
+        self.reject_pending();
+        self.dec.clear();
+        if let Some(m) = self.mtp.as_mut() {
+            m.rows = 0;
+            m.ahead = None;
+        }
         self.n_past = 0;
         self.history.clear();
         self.poisoned = self.zero_state().is_err();
@@ -1153,6 +1233,11 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     fn snapshot(&mut self) -> Result<SnapshotId, String> {
         if self.poisoned {
             return Err("a device error interrupted an earlier eval; nothing to snapshot".into());
+        }
+        // a snapshot is a state at rest (an accepted draft folded in)
+        if let Err(e) = self.flush() {
+            self.poisoned = true;
+            return Err(format!("snapshot: {e}"));
         }
         let bytes = self.plan.state;
         let (free, _) = self.be.mem_info().map_err(|e| e.to_string())?;
@@ -1177,11 +1262,20 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn restore(&mut self, id: SnapshotId) -> Result<(), String> {
+        self.reject_pending();
         let s = self.snapshots.get(&id).ok_or_else(|| format!("unknown snapshot {id}"))?;
         if !s.valid {
             return Err(format!("snapshot {id} is stale: other tokens were evaluated below its position {} since it was taken", s.tokens.len()));
         }
+        if let Some(r) = self.dec.dirty_rows.iter().copied().find(|r| *r < s.tokens.len()) {
+            return Err(format!("snapshot {id} is stale: the KV row of position {r} holds a rejected draft until that position is evaluated again"));
+        }
         self.be.copy(s.buf.into(), self.state.into(), self.plan.state).map_err(|e| format!("restore: {e}"))?;
+        self.dec.clear();
+        if let Some(m) = self.mtp.as_mut() {
+            m.rows = s.tokens.len();
+            m.ahead = None;
+        }
         self.n_past = s.tokens.len();
         self.history.clear();
         self.history.extend_from_slice(&s.tokens);
@@ -1193,5 +1287,33 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
         if let Some(s) = self.snapshots.remove(&id) {
             self.be.free(s.buf).ok();
         }
+    }
+
+    fn draft(&mut self, token: u32) -> Result<Option<u32>, String> {
+        self.draft_impl(token)
+    }
+
+    fn eval_draft(&mut self, token: u32, draft: u32) -> Result<Vec<f32>, String> {
+        self.eval_draft_impl(token, draft, 0).map(dense)
+    }
+
+    fn accept_draft(&mut self) -> Result<Vec<f32>, String> {
+        self.accept_draft_impl(0).map(dense)
+    }
+
+    fn eval_k(&mut self, tokens: &[u32], k: usize) -> Result<Logits, String> {
+        self.eval_impl_k(tokens, None, k)
+    }
+
+    fn eval_draft_k(&mut self, token: u32, draft: u32, k: usize) -> Result<Logits, String> {
+        self.eval_draft_impl(token, draft, k)
+    }
+
+    fn accept_draft_k(&mut self, k: usize) -> Result<Logits, String> {
+        self.accept_draft_impl(k)
+    }
+
+    fn reject_draft(&mut self) {
+        self.reject_pending();
     }
 }

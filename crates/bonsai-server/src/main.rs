@@ -100,12 +100,40 @@ struct Args {
     /// Ignored (the chat template is always applied with Jinja).
     #[arg(long, hide = true)]
     jinja: bool,
-    /// Ignored (no speculative decoding yet).
-    #[arg(long, hide = true)]
+    /// Speculative decoding: `draft-mtp` drafts one token per step with the
+    /// model's MTP head and verifies it in the same pass (the default when
+    /// the model has such a head; the output is the same either way);
+    /// `none` turns drafting off and does not load the head.
+    #[arg(long)]
     spec_type: Option<String>,
-    /// Ignored.
-    #[arg(long, hide = true)]
+    /// Tokens drafted per step: 0 turns drafting off; one token is drafted
+    /// whatever larger value is given.
+    #[arg(long)]
     spec_draft_n_max: Option<String>,
+    /// Same as `--spec-type none`.
+    #[arg(long)]
+    no_draft: bool,
+}
+
+/// Whether to draft, from `--spec-type` / `--spec-draft-n-max` / `--no-draft`
+/// (with a note for requests this server does not implement).
+fn want_draft(args: &Args) -> (bool, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut on = !args.no_draft;
+    match args.spec_type.as_deref() {
+        None | Some("draft-mtp") => {}
+        Some("none") | Some("off") => on = false,
+        Some(other) => notes.push(format!("--spec-type {other} is not implemented (only draft-mtp); drafting with the model's MTP head if it has one")),
+    }
+    if let Some(v) = &args.spec_draft_n_max {
+        match v.parse::<usize>() {
+            Ok(0) => on = false,
+            Ok(1) => {}
+            Ok(n) => notes.push(format!("--spec-draft-n-max {n}: one token is drafted per step")),
+            Err(_) => notes.push(format!("--spec-draft-n-max {v}: not a number, ignored")),
+        }
+    }
+    (on, notes)
 }
 
 /// Map llama-server's multi-letter single-dash flags to long options clap
@@ -138,9 +166,27 @@ fn normalize_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
 // To target another GPU, construct `GpuModel` with a different `bonsai_gpu::Backend`.
 // Everything else (tokenizer, prompt cache, sampler) is backend-independent.
 // ============================================================================
-fn gpu_forward(path: &str, n_ctx: usize) -> Result<Box<dyn Forward>, String> {
-    let nv = bonsai_gpu::nv::NvBackend::new().map_err(|e| e.to_string())?;
-    let model = bonsai_model::GpuModel::load(path, nv, n_ctx).map_err(|e| e.to_string())?;
+fn gpu_forward(path: &str, n_ctx: usize, draft: bool) -> Result<Box<dyn Forward>, String> {
+    use bonsai_model::{GpuModel, GpuOptions, ModelError};
+    let load = |mtp: bool| {
+        let nv = bonsai_gpu::nv::NvBackend::new().map_err(|e| ModelError::Device(e.to_string()))?;
+        GpuModel::load_with(path, nv, GpuOptions { mtp, ..GpuOptions::new(n_ctx) })
+    };
+    let model = match load(draft) {
+        Ok(m) => m,
+        // a draft head this build cannot load is not a reason to refuse the model
+        Err(ModelError::Unsupported(why)) if draft => {
+            let m = load(false).map_err(|_| format!("unsupported model: {why}"))?;
+            eprintln!("srv    load_model: warning: the MTP draft head was not loaded ({why}); decoding without drafts");
+            m
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if model.has_draft_head() {
+        eprintln!("srv    load_model: MTP draft head loaded: speculative decoding 'draft-mtp', 1 drafted token per step");
+    } else if draft {
+        eprintln!("srv    load_model: the model has no MTP draft head; decoding without drafts");
+    }
     Ok(Box::new(model))
 }
 
@@ -150,7 +196,7 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     };
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
-        _ => gpu_forward(path, args.ctx)?,
+        _ => gpu_forward(path, args.ctx, want_draft(args).0)?,
     };
     let cache = CacheConfig {
         max_snapshots: args.snapshots,
@@ -176,6 +222,7 @@ fn default_params(args: &Args) -> GenParams {
     if let Some(m) = args.min_p {
         p.min_p = m;
     }
+    p.draft = want_draft(args).0;
     p
 }
 
@@ -195,9 +242,10 @@ async fn main() {
         &args.cache_type_k,
         &args.cache_type_v,
         args.jinja,
-        &args.spec_type,
-        &args.spec_draft_n_max,
     );
+    for note in want_draft(&args).1 {
+        eprintln!("srv  llama_server: warning: {note}");
+    }
 
     let engine: Arc<dyn Engine> = if args.mock {
         let mut m = MockEngine::chat_default();
@@ -321,5 +369,26 @@ mod tests {
         let a = parse("-m m.gguf -fa=off --ctx-size 1024");
         assert_eq!(a.flash_attn, Some(Some("off".into())));
         assert_eq!(a.ctx, 1024);
+    }
+
+    #[test]
+    fn speculative_decoding_flags() {
+        let draft = |line: &str| {
+            let a = parse(line);
+            let (on, notes) = want_draft(&a);
+            assert_eq!(default_params(&a).draft, on);
+            (on, notes.len())
+        };
+        // on by default, and with the runbook's flags
+        assert_eq!(draft("-m m.gguf"), (true, 0));
+        assert_eq!(draft("-m m.gguf --spec-type draft-mtp --spec-draft-n-max 1"), (true, 0));
+        // off three ways
+        assert_eq!(draft("-m m.gguf --spec-type none"), (false, 0));
+        assert_eq!(draft("-m m.gguf --spec-type draft-mtp --spec-draft-n-max 0"), (false, 0));
+        assert_eq!(draft("-m m.gguf --no-draft"), (false, 0));
+        // requests this server does not implement are answered with a note
+        assert_eq!(draft("-m m.gguf --spec-draft-n-max 4"), (true, 1));
+        assert_eq!(draft("-m m.gguf --spec-type ngram-cache"), (true, 1));
+        assert_eq!(draft("-m m.gguf --spec-draft-n-max many"), (true, 1));
     }
 }

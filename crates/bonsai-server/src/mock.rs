@@ -170,6 +170,7 @@ impl Engine for MockEngine {
             prompt_ms,
             completion_tokens: 0,
             completion_ms: 0.0,
+            ..GenStats::default()
         };
         let budget = params
             .max_tokens

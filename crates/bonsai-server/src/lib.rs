@@ -389,7 +389,7 @@ pub fn timing_lines(task: u64, s: &GenStats) -> String {
         }
     };
     let head = format!("slot print_timing: id  0 | task {task} | ");
-    format!(
+    let mut out = format!(
         "{head}prompt eval time = {:10.2} ms / {:5} tokens ({:8.2} ms per token, {:8.2} tokens per second)\n\
          {head}       eval time = {:10.2} ms / {:5} tokens ({:8.2} ms per token, {:8.2} tokens per second)\n\
          {head}      total time = {:10.2} ms / {:5} tokens",
@@ -403,7 +403,20 @@ pub fn timing_lines(task: u64, s: &GenStats) -> String {
         rate(s.completion_ms, s.completion_tokens),
         s.prompt_ms + s.completion_ms,
         s.prompt_eval_tokens + s.completion_tokens,
-    )
+    );
+    if s.draft_tokens > 0 {
+        // llama-server's line: one drafted token per verification step, so
+        // the mean accepted length is 1 + accepted / drafts
+        let ratio = s.draft_accepted as f64 / s.draft_tokens as f64;
+        out.push_str(&format!(
+            "\n{head}draft acceptance = {:0.5} ({:5} accepted / {:5} generated), mean len = {:5.2}",
+            ratio,
+            s.draft_accepted,
+            s.draft_tokens,
+            1.0 + ratio
+        ));
+    }
+    out
 }
 
 /// Blocking generation: tokens -> UTF-8 -> stop strings -> parser -> events.
@@ -510,7 +523,7 @@ fn timings_json(stats: &GenStats) -> Value {
             0.0
         }
     };
-    json!({
+    let mut t = json!({
         "cache_n": stats.prompt_tokens.saturating_sub(stats.prompt_eval_tokens),
         "prompt_n": stats.prompt_eval_tokens,
         "prompt_ms": stats.prompt_ms,
@@ -520,7 +533,12 @@ fn timings_json(stats: &GenStats) -> Value {
         "predicted_ms": stats.completion_ms,
         "predicted_per_token_ms": per(stats.completion_ms, stats.completion_tokens),
         "predicted_per_second": rate(stats.completion_ms, stats.completion_tokens),
-    })
+    });
+    if stats.draft_tokens > 0 {
+        t["draft_n"] = json!(stats.draft_tokens);
+        t["draft_n_accepted"] = json!(stats.draft_accepted);
+    }
+    t
 }
 
 fn message_json(m: &ParsedMessage) -> Value {

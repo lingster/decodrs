@@ -1,0 +1,404 @@
+// Dense 6-bit mat-vec for the MTP draft head (GGUF Q6_K weights), 1, 2 or 8
+// activation columns per pass over the weights.
+//
+// Device format (src/q6.rs packs it; same information as the on-disk Q6_K
+// block, 212 bytes per 256 weights instead of 210): the matrix is cut into
+// 256-column blocks b and 32-row chunks rc (one warp). A (b, rc) cell is 53
+// planes of 32 u32, plane j lane l belonging to row rc*32 + l:
+//
+//   planes 13*qt + 3*g + wi   (qt < 4 quarters of 64 columns, g < 4 groups
+//                              of 16 columns, wi < 3)
+//       bits 6*e .. 6*e+5, e < 5: weight 5*wi + e of the group, as a 6-bit
+//                                 two's complement number (q - 32)
+//       bits 30, 31: bits (4 - 2*wi), (5 - 2*wi) of weight 15 of the group
+//   plane  13*qt + 12: the quarter's 4 group scales, i8 each
+//   plane  52: the block scale d as f32
+//
+// weight = d * scale * (q - 32). Cells are stored block-major,
+// [b][rc][plane][lane], so a CTA (a run of row chunks, a run of blocks)
+// streams contiguous memory and every load of a warp is one 128-byte line.
+//
+// grid.x = k-chunk (kc consecutive blocks), grid.y = run of ntid/32 row
+// chunks. Per block the CTA copies the block's activations (256 per column)
+// into shared memory, where all lanes read the same address (a broadcast,
+// no bank conflict); two buffers alternate so one barrier per block is
+// enough. Per-chunk partial sums go to part[kchunk][row] per column and are
+// summed by ptq_reduce / ptq_reduce_n.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.extern .shared .align 16 .b8 q6_sm[];
+
+// fq = weight (cvt of a 6-bit field), then g_t += fq * x[col][t] for all columns
+#macro Q6_MAC NT, col
+#if NT == 1
+    ld.shared.f32 %x0, [%xb + $(col * 4)];
+    fma.rn.f32 %g0, %fq, %x0, %g0;
+#endif
+#if NT == 2
+    ld.shared.v2.f32 {%x0, %x1}, [%xb + $(col * 8)];
+    fma.rn.f32 %g0, %fq, %x0, %g0;
+    fma.rn.f32 %g1, %fq, %x1, %g1;
+#endif
+#if NT == 8
+    ld.shared.v4.f32 {%x0, %x1, %x2, %x3}, [%xb + $(col * 32)];
+    ld.shared.v4.f32 {%x4, %x5, %x6, %x7}, [%xb + $(col * 32 + 16)];
+#rep tt 0 8
+    fma.rn.f32 %g$(tt), %fq, %x$(tt), %g$(tt);
+#endrep
+#endif
+#endmacro
+
+// issue the 13 plane loads of quarter qt into register set `set`
+#macro Q6_LOADQ set, qt
+#rep j 0 13
+    ld.global.nc.u32 $(set)$(j), [%wp + $((13 * qt + j) * 128)];
+#endrep
+#endmacro
+
+// the 64 columns of quarter qt from register set `set`
+#macro Q6_QUARTER NT, set, qt
+#rep gg 0 4
+#rep tt 0 NT
+    mov.f32 %g$(tt), 0f00000000;
+#endrep
+#rep wi 0 3
+#rep ei 0 5
+    bfe.s32 %t, $(set)$(gg * 3 + wi), $(6 * ei), 6;
+    cvt.rn.f32.s32 %fq, %t;
+    #Q6_MAC $(NT), $(qt * 64 + gg * 16 + wi * 5 + ei)
+#endrep
+#endrep
+    // weight 15: two bits from the top of each of the three words
+    shr.s32 %t, $(set)$(gg * 3), 30;
+    shl.b32 %t, %t, 4;
+    shr.u32 %u, $(set)$(gg * 3 + 1), 30;
+    shl.b32 %u, %u, 2;
+    or.b32 %t, %t, %u;
+    shr.u32 %u, $(set)$(gg * 3 + 2), 30;
+    or.b32 %t, %t, %u;
+    cvt.rn.f32.s32 %fq, %t;
+    #Q6_MAC $(NT), $(qt * 64 + gg * 16 + 15)
+    // group scale
+    bfe.s32 %t, $(set)12, $(8 * gg), 8;
+    cvt.rn.f32.s32 %fs, %t;
+    mul.f32 %fs, %fs, %d;
+#rep tt 0 NT
+    fma.rn.f32 %acc$(tt), %fs, %g$(tt), %acc$(tt);
+#endrep
+#endrep
+#endmacro
+
+#macro Q6_ENTRY name, NT
+.visible .entry $(name)(
+    .param .u64 p_w, .param .u64 p_x, .param .u64 p_part,
+    .param .u32 p_rows, .param .u32 p_nb, .param .u32 p_nrc,
+    .param .u32 p_kc, .param .u64 p_xstride, .param .u64 p_pstride)
+{
+    .reg .pred %p, %valid;
+    .reg .b32 %me, %T, %lane, %rc, %rows, %nb, %nrc, %k, %kend, %t, %u, %e, %xb, %base, %sw;
+    .reg .b32 %wa<13>, %wb<13>;
+    .reg .b64 %a, %off, %wp, %xp, %xs, %wstep;
+    .reg .f32 %acc<$(NT)>, %g<$(NT)>, %x<$(NT)>, %fq, %fs, %d;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %nb, [p_nb];
+    ld.param.u32 %nrc, [p_nrc];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %rc, %me, 5;
+    shr.u32 %t, %T, 5;
+    mov.u32 %u, %ctaid.y;
+    mad.lo.u32 %rc, %u, %t, %rc;     // row chunk of this warp
+    // rows past the end: the warp still loads x and meets the barriers; it
+    // computes on the last chunk and stores nothing
+    shl.b32 %t, %rc, 5;
+    add.u32 %t, %t, %lane;
+    setp.lt.u32 %valid, %t, %rows;
+    add.u32 %u, %nrc, -1;
+    min.u32 %rc, %rc, %u;
+    mov.u32 %base, q6_sm;
+    mov.u32 %sw, 0;
+#rep tt 0 NT
+    mov.f32 %acc$(tt), 0f00000000;
+#endrep
+
+    // k range of this CTA
+    mov.u32 %k, %ctaid.x;
+    ld.param.u32 %t, [p_kc];
+    mul.lo.u32 %k, %k, %t;
+    add.u32 %kend, %k, %t;
+    min.u32 %kend, %kend, %nb;
+
+    // wp = &cell(k, rc)[plane 0][lane]; one block further is nrc cells on
+    mad.lo.u32 %t, %k, %nrc, %rc;
+    mul.wide.u32 %off, %t, $(53 * 128);
+    ld.param.u64 %wp, [p_w];
+    add.u64 %wp, %wp, %off;
+    mul.wide.u32 %off, %lane, 4;
+    add.u64 %wp, %wp, %off;
+    mul.wide.u32 %wstep, %nrc, $(53 * 128);
+
+L_kloop:
+    // first quarter's planes and the block scale: in flight during the x copy
+    #Q6_LOADQ %wa, 0
+    ld.global.nc.f32 %d, [%wp + $(52 * 128)];
+
+    // ---- activations of this block -> shared buffer (alternating) ---------
+    add.u32 %xb, %base, %sw;
+    mul.wide.u32 %off, %k, 1024;
+    ld.param.u64 %xp, [p_x];
+    add.u64 %xp, %xp, %off;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %xp, %xp, %off;
+    ld.param.u64 %xs, [p_xstride];
+    mov.u32 %e, %me;
+    setp.ge.u32 %p, %e, 256;
+    @%p bra L_xdone;
+L_xloop:
+    mov.u64 %a, %xp;
+    mul.lo.u32 %t, %e, $(NT * 4);
+    add.u32 %t, %t, %xb;
+#rep tt 0 NT
+    ld.global.f32 %x$(tt), [%a];
+    add.u64 %a, %a, %xs;
+#endrep
+#rep tt 0 NT
+    st.shared.f32 [%t + $(tt * 4)], %x$(tt);
+#endrep
+    mul.wide.u32 %off, %T, 4;
+    add.u64 %xp, %xp, %off;
+    add.u32 %e, %e, %T;
+    setp.lt.u32 %p, %e, 256;
+    @%p bra L_xloop;
+L_xdone:
+    bar.sync 0;
+
+    // ---- four quarters; the next quarter's planes are loaded ahead --------
+    #Q6_LOADQ %wb, 1
+    #Q6_QUARTER $(NT), %wa, 0
+    #Q6_LOADQ %wa, 2
+    #Q6_QUARTER $(NT), %wb, 1
+    #Q6_LOADQ %wb, 3
+    #Q6_QUARTER $(NT), %wa, 2
+    #Q6_QUARTER $(NT), %wb, 3
+
+    add.u64 %wp, %wp, %wstep;
+    xor.b32 %sw, %sw, $(256 * NT * 4);
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_kloop;
+
+    // ---- partial sums: part_t[ctaid.x*rows + row] --------------------------
+    @!%valid bra L_end;
+    shl.b32 %t, %rc, 5;
+    add.u32 %t, %t, %lane;
+    mov.u32 %u, %ctaid.x;
+    mad.lo.u32 %t, %u, %rows, %t;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    ld.param.u64 %xs, [p_pstride];
+#rep tt 0 NT
+    st.global.f32 [%a], %acc$(tt);
+    add.u64 %a, %a, %xs;
+#endrep
+L_end:
+    ret;
+}
+#endmacro
+
+#Q6_ENTRY q6_matvec1, 1
+#Q6_ENTRY q6_matvec2, 2
+#Q6_ENTRY q6_matvec8, 8
+
+// ---------------------------------------------------------------------
+// argmax_part(x, n, part): CTA c scans x[c*span .. (c+1)*span) (span =
+// 32 * ntid elements, 32 per thread, strided) and writes its best
+// (value, index) to part[c]; ties keep the lowest index.
+// argmax_final(part, n_part, out): one CTA reduces the records the same
+// way and writes { index u32, value f32 } to out.
+// ---------------------------------------------------------------------
+.shared .align 4 .b8 am_sm[512];
+
+// (bv, bi) = better of (bv, bi) and (v, i): larger value, then lower index
+#macro AM_PICK bv, bi, v, i
+    setp.gt.f32 %p, $(v), $(bv);
+    setp.eq.f32 %q, $(v), $(bv);
+    setp.lt.u32 %r, $(i), $(bi);
+    and.pred %q, %q, %r;
+    or.pred %p, %p, %q;
+    selp.f32 $(bv), $(v), $(bv), %p;
+    selp.b32 $(bi), $(i), $(bi), %p;
+#endmacro
+
+// warp-reduce (bv, bi) with shuffles, park it per warp, thread 0 finishes
+#macro AM_FINISH
+#rep s 0 5
+    mov.b32 %t, %bv;
+    shfl.sync.bfly.b32 %t, %t, $(16 >> s), 31, 0xffffffff;
+    mov.b32 %ov, %t;
+    shfl.sync.bfly.b32 %oi, %bi, $(16 >> s), 31, 0xffffffff;
+    #AM_PICK %bv, %bi, %ov, %oi
+#endrep
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 3;
+    mov.u32 %u, am_sm;
+    add.u32 %t, %t, %u;
+    st.shared.f32 [%t], %bv;
+    st.shared.u32 [%t + 4], %bi;
+    bar.sync 0;
+    setp.ne.u32 %p, %me, 0;
+    @%p bra L_done;
+    shr.u32 %nw, %T, 5;
+    mov.u32 %c, 1;
+    setp.ge.u32 %p, %c, %nw;
+    @%p bra L_red;
+L_ws:
+    add.u32 %u, %u, 8;
+    ld.shared.f32 %ov, [%u];
+    ld.shared.u32 %oi, [%u + 4];
+    #AM_PICK %bv, %bi, %ov, %oi
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %nw;
+    @%p bra L_ws;
+L_red:
+#endmacro
+
+.visible .entry argmax_part(.param .u64 p_x, .param .u32 p_n, .param .u64 p_part)
+{
+    .reg .pred %p, %q, %r;
+    .reg .b32 %me, %T, %i, %n, %t, %u, %c, %nw, %bi, %oi, %j;
+    .reg .b64 %a, %off, %step;
+    .reg .f32 %bv, %ov, %v;
+    ld.param.u32 %n, [p_n];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    // first element of this thread: ctaid.x * 32 * T + me, then stride T
+    mov.u32 %i, %ctaid.x;
+    mul.lo.u32 %i, %i, %T;
+    shl.b32 %i, %i, 5;
+    add.u32 %i, %i, %me;
+    mul.wide.u32 %off, %i, 4;
+    ld.param.u64 %a, [p_x];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %step, %T, 4;
+    mov.f32 %bv, 0fFF800000;         // -inf
+    mov.u32 %bi, 0xffffffff;
+    mov.u32 %j, 0;
+L_scan:
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_scanned;
+    ld.global.f32 %v, [%a];
+    #AM_PICK %bv, %bi, %v, %i
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, 32;
+    @%p bra L_scan;
+L_scanned:
+    #AM_FINISH
+    mov.u32 %t, %ctaid.x;
+    mul.wide.u32 %off, %t, 8;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %bv;
+    st.global.u32 [%a + 4], %bi;
+L_done:
+    ret;
+}
+
+.visible .entry argmax_final(.param .u64 p_part, .param .u32 p_n, .param .u64 p_out)
+{
+    .reg .pred %p, %q, %r;
+    .reg .b32 %me, %T, %i, %n, %t, %u, %c, %nw, %bi, %oi;
+    .reg .b64 %a, %off, %step;
+    .reg .f32 %bv, %ov, %v;
+    ld.param.u32 %n, [p_n];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %i, %me;
+    mul.wide.u32 %off, %i, 8;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %step, %T, 8;
+    mov.f32 %bv, 0fFF800000;
+    mov.u32 %bi, 0xffffffff;
+L_scan:
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_scanned;
+    ld.global.f32 %v, [%a];
+    ld.global.u32 %oi, [%a + 4];
+    #AM_PICK %bv, %bi, %v, %oi
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    bra L_scan;
+L_scanned:
+    #AM_FINISH
+    ld.param.u64 %a, [p_out];
+    st.global.u32 [%a], %bi;
+    st.global.f32 [%a + 4], %bv;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// select_ge(x, n, top, delta, out, cap): every element with
+//   x[i] >= top.value - delta        (top = the record argmax_final wrote)
+// is appended to out as { index u32, value f32 }, in no particular order,
+// at out + 8 + 8*slot for slot < cap; out[0] counts all of them (also the
+// ones past cap, so the caller can tell the list is incomplete).
+// The caller zeroes out[0]. 32 elements per thread, 256 threads per CTA.
+// ---------------------------------------------------------------------
+.visible .entry select_ge(
+    .param .u64 p_x, .param .u32 p_n, .param .u64 p_top, .param .f32 p_delta,
+    .param .u64 p_out, .param .u32 p_cap)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %me, %T, %i, %n, %j, %slot, %cap;
+    .reg .b64 %a, %off, %step, %out, %b;
+    .reg .f32 %v, %thr, %f;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %cap, [p_cap];
+    ld.param.u64 %out, [p_out];
+    ld.param.u64 %a, [p_top];
+    ld.global.f32 %thr, [%a + 4];
+    ld.param.f32 %f, [p_delta];
+    sub.f32 %thr, %thr, %f;
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %i, %ctaid.x;
+    mul.lo.u32 %i, %i, %T;
+    shl.b32 %i, %i, 5;
+    add.u32 %i, %i, %me;
+    mul.wide.u32 %off, %i, 4;
+    ld.param.u64 %a, [p_x];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %step, %T, 4;
+    mov.u32 %j, 0;
+L_scan:
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    ld.global.f32 %v, [%a];
+    setp.ge.f32 %p, %v, %thr;
+    @!%p bra L_next;
+    atom.global.add.u32 %slot, [%out], 1;
+    setp.ge.u32 %q, %slot, %cap;
+    @%q bra L_next;
+    mul.wide.u32 %off, %slot, 8;
+    add.u64 %b, %out, %off;
+    st.global.u32 [%b + 8], %i;
+    st.global.f32 [%b + 12], %v;
+L_next:
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, 32;
+    @%p bra L_scan;
+L_done:
+    ret;
+}

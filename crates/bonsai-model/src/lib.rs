@@ -35,7 +35,7 @@
 //! |---|---|---|
 //! | `n_vocab` | 248320 | |
 //! | `n_embd` | 5120 | residual width |
-//! | `n_layer` | 64 | trunk layers (`block_count` 65 minus 1 MTP block, ignored) |
+//! | `n_layer` | 64 | trunk layers (`block_count` 65 minus 1 MTP block, see [`mtp`]) |
 //! | `n_ff` | 17408 | FFN hidden width |
 //! | `n_head` / `n_head_kv` | 24 / 4 | attention heads; query head `h` uses kv head `h / 6` |
 //! | head dim (k and v) | 256 | so attention width is `24 * 256 = 6144`, *not* `n_embd` |
@@ -55,8 +55,8 @@
 //! Tensor types: all 2-D projection weights of the trunk plus `token_embd`
 //! and `output` are PTQ1_0 (402 tensors, see `bonsai_gguf::quant`);
 //! `ssm_alpha` / `ssm_beta` are BF16 (96 tensors); norms, `ssm_conv1d`,
-//! `ssm_a`, `ssm_dt.bias` are F32. `blk.64.*` (MTP draft head; Q4_K, Q6_K,
-//! Q8_0, F32) is not used by this crate.
+//! `ssm_a`, `ssm_dt.bias` are F32. `blk.64.*` (Q4_K, Q6_K, Q8_0, F32) is
+//! the MTP draft head: not part of the forward pass below, see [`mtp`].
 //!
 //! # Hadamard folding (`prism.hadamard.*`)
 //!
@@ -236,6 +236,15 @@
 //! against [`CpuModel`] checkpoint by checkpoint (`tests/gpu_synthetic.rs`
 //! in plain `cargo test`, `tests/gpu_reference.rs` on the real model).
 //!
+//! # Draft head
+//!
+//! `blk.64` guesses the token after the one about to be evaluated, from the
+//! trunk's last hidden state and that token ([`mtp`]: the math and the CPU
+//! reference [`CpuMtp`]). [`GpuModel`] runs it on the device and evaluates
+//! `[token, guess]` in one pass, bit-identically to two one-token passes
+//! (`gpu/draft.rs`, [`bonsai_api::Forward::draft`]): the same output at
+//! about 1.3 times the decode speed.
+//!
 //! # Performance
 //!
 //! Ternary weights are used packed straight from the mmap (resident memory
@@ -245,9 +254,9 @@
 //! over output rows with rayon. On a 16-core / 32-thread Ryzen 5950X: ~0.6 s
 //! for a single token, ~3 s for a 17-token batch, ~50 s for a 217-token batch
 //! (batches cost ~0.2 s per token). This is a reference, not an inference
-//! engine. `GpuModel` on an RTX 3080: ~70 tokens/s decoding, ~740 tokens/s
-//! for a 2000-token prompt (`cargo run --release -p bonsai-model --example
-//! gpu_eval -- MODEL.gguf`).
+//! engine. `GpuModel` on an RTX 3080: ~70 tokens/s decoding (~90 with the
+//! draft head), ~740 tokens/s for a 2000-token prompt (`cargo run --release
+//! -p bonsai-model --example gpu_eval -- MODEL.gguf`).
 
 // `chunks_exact(N)` + `zip` reads better here than `as_chunks::<N>().0.iter()`.
 #![allow(clippy::chunks_exact_to_as_chunks)]
@@ -255,8 +264,10 @@
 pub mod cpu;
 pub mod gpu;
 pub mod hparams;
+pub mod mtp;
 pub mod ops;
 
 pub use cpu::{CpuModel, CpuState, LayerState, Numerics, TraceItem};
-pub use gpu::{mem_plan, GpuModel, GpuOptions, LoadReport, MemPlan, Profile};
+pub use gpu::{mem_plan, mem_plan_with, GpuModel, GpuOptions, LoadReport, MemPlan, Profile};
 pub use hparams::{Hadamard, Hparams, ModelError};
+pub use mtp::{CpuMtp, MtpState};

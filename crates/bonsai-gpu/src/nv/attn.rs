@@ -13,6 +13,84 @@ impl NvBackend {
         self.attn_ungrouped = on;
     }
 
+    /// Kernel and key split of an attention launch: `(kernel, CTAs per
+    /// split, nsplit, klen)`. The split decides the order in which a query's
+    /// keys are summed, so two launches agree bit for bit only if it is the
+    /// same (the two-query kernel of the decode pass relies on this).
+    pub(crate) fn attn_geometry(&self, nt: usize, n_kv: usize, nh: usize, nkv: usize) -> (&'static str, usize, usize, usize) {
+        let group = nh / nkv;
+        let grouped = group <= ATTN_GMAX && !self.attn_ungrouped;
+        let (kernel, units, resident, min_keys) = if grouped { ("attention_g", nkv, 4, 32) } else { ("attention", nh, 6, 64) };
+        let want = (resident * self.info.sm_count as usize).div_ceil(units * nt);
+        let nsplit = want.clamp(1, (n_kv / min_keys).max(1));
+        let klen = n_kv.div_ceil(nsplit).div_ceil(8) * 8;
+        (kernel, units, nsplit, klen)
+    }
+
+    /// The decode pass's attention: one query, or two (`a.n_tok <= 2`), each
+    /// bit-identical to a one-query `attention` launch at its position. One
+    /// launch of `attention_g2` (same arithmetic as `attention_g` without
+    /// its shared-memory bank conflict; for two queries the K/V rows are read
+    /// once) when the one-query key split is the same for both positions,
+    /// which it is except where it changes (every 32 keys below 2176, every
+    /// 544 above); one-query launches of `attention` otherwise.
+    pub(crate) fn attention_pair_impl(&mut self, a: &AttnArgs) -> Result<()> {
+        let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
+        if !(1..=2).contains(&nt) || a.n_kv < nt {
+            return Err(Error::Shape("attention_pair: one or two query tokens".into()));
+        }
+        if nkv == 0 || nh % nkv != 0 || hd > 256 || hd == 0 {
+            return Err(Error::Shape("attention: need n_head % n_head_kv == 0, hd <= 256".into()));
+        }
+        let g0 = self.attn_geometry(1, a.n_kv + 1 - nt, nh, nkv);
+        let g1 = self.attn_geometry(1, a.n_kv, nh, nkv);
+        if g0 != g1 || g1.0 != "attention_g" || self.attn_pair_off {
+            for t in 0..nt {
+                let one = AttnArgs { q: a.q.add_f32(t * nh * hd), out: a.out.add_f32(t * nh * hd), n_tok: 1, n_kv: a.n_kv + 1 - nt + t, ..*a };
+                self.attention_impl(&one)?;
+            }
+            return Ok(());
+        }
+        let (_, units, nsplit, klen) = g1;
+        if a.k_cache.off % 2 != 0 || a.v_cache.off % 2 != 0 {
+            return Err(Error::Shape("attention: unaligned f16 cache view".into()));
+        }
+        let pq = self.ptr_f32(a.q, nt * nh * hd)?;
+        let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
+        let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
+        let po = self.ptr_f32(a.out, nt * nh * hd)?;
+        let rec = hd + 2;
+        let part = self.scratch("attn_part", nt * nh * nsplit * rec * 4)?;
+        let pp = self.ptr(part.into(), nt * nh * nsplit * rec * 4)?;
+        self.launch(
+            "attention_g2",
+            ((units * nsplit) as u32, 1),
+            256,
+            0,
+            &[
+                Arg::Ptr(pq),
+                Arg::Ptr(pk),
+                Arg::Ptr(pv),
+                Arg::Ptr(pp),
+                Arg::U32(nt as u32),
+                Arg::U32(a.n_kv as u32),
+                Arg::U32(nh as u32),
+                Arg::U32(nkv as u32),
+                Arg::U32(hd as u32),
+                Arg::F32(a.scale),
+                Arg::U32(nsplit as u32),
+                Arg::U32(klen as u32),
+            ],
+        )?;
+        self.launch("attn_merge", (nh as u32, nt as u32), 256, 0, &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)])
+    }
+
+    /// Bench / test only: always run the two queries of `attention_pair` as
+    /// two one-query launches.
+    pub fn set_attention_pair_off(&mut self, off: bool) {
+        self.attn_pair_off = off;
+    }
+
     pub(crate) fn attention_impl(&mut self, a: &AttnArgs) -> Result<()> {
         let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
         if nt == 0 {
@@ -33,12 +111,7 @@ impl NvBackend {
         // heads of a KV head applies. Split the key range so that a single
         // decode token still fills the card, but never below `min_keys`
         // keys per split (each split costs a merge record per head).
-        let group = nh / nkv;
-        let grouped = group <= ATTN_GMAX && !self.attn_ungrouped;
-        let (kernel, units, resident, min_keys) = if grouped { ("attention_g", nkv, 4, 32) } else { ("attention", nh, 6, 64) };
-        let want = (resident * self.info.sm_count as usize).div_ceil(units * nt);
-        let nsplit = want.clamp(1, (a.n_kv / min_keys).max(1));
-        let klen = a.n_kv.div_ceil(nsplit).div_ceil(8) * 8;
+        let (kernel, units, nsplit, klen) = self.attn_geometry(nt, a.n_kv, nh, nkv);
         let rec = hd + 2;
         let part = self.scratch("attn_part", nt * nh * nsplit * rec * 4)?;
         let pp = self.ptr(part.into(), nt * nh * nsplit * rec * 4)?;
