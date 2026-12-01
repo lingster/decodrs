@@ -352,3 +352,17 @@ fn trailing_text_after_tool_calls_is_content() {
     };
     check_all_splits(&tools_cfg(), text, &exp, true);
 }
+
+#[test]
+fn oracle_sample_content_then_tool_call() {
+    // Reconstructed from a second real llama-server stream: content "Checking.\n\n"
+    // (trailing whitespace kept), then get_weather with a string and an integer arg.
+    let text = "So first I should write \"Checking.\", and then call the tool.\n</think>\n\nChecking.\n\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+    let exp = ParsedMessage {
+        reasoning_content: "So first I should write \"Checking.\", and then call the tool.\n"
+            .into(),
+        content: "Checking.\n\n".into(),
+        tool_calls: vec![tc("call_1", "get_weather", r#"{"city":"Paris","days":3}"#)],
+    };
+    check_all_splits(&tools_cfg(), text, &exp, true);
+}
