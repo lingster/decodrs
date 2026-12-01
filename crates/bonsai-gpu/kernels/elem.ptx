@@ -1,0 +1,231 @@
+// Elementwise glue kernels: one thread per element, 1D grid.
+// Hand-written PTX; see common.inc for the macros.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// ---------------------------------------------------------------------
+// add_f32(a, b, y, n):  y[i] = a[i] + b[i]
+// ---------------------------------------------------------------------
+.visible .entry add_f32(
+    .param .u64 p_a, .param .u64 p_b, .param .u64 p_y, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %a, %b, %y, %off;
+    .reg .f32 %fa, %fb;
+    ld.param.u64 %a, [p_a];
+    ld.param.u64 %b, [p_b];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    add.u64 %b, %b, %off;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fa, [%a];
+    ld.global.f32 %fb, [%b];
+    add.f32 %fa, %fa, %fb;
+    st.global.f32 [%y], %fa;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// silu_mul(gate, x, y, n):  y[i] = gate[i] / (1 + exp(-gate[i])) * x[i]
+// ---------------------------------------------------------------------
+.visible .entry silu_mul(
+    .param .u64 p_g, .param .u64 p_x, .param .u64 p_y, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %g, %x, %y, %off;
+    .reg .f32 %fg, %fx, %fe;
+    ld.param.u64 %g, [p_g];
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %g, %g, %off;
+    add.u64 %x, %x, %off;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fg, [%g];
+    ld.global.f32 %fx, [%x];
+    #EXPNEG %fe, %fg
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %fg, %fg, %fe;
+    mul.f32 %fg, %fg, %fx;
+    st.global.f32 [%y], %fg;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// sigmoid_mul(gate, x, y, n_groups, dim, gate_stride):
+//   element e = g*dim + i:  y[e] = x[e] / (1 + exp(-gate[g*gate_stride + i]))
+// ---------------------------------------------------------------------
+.visible .entry sigmoid_mul(
+    .param .u64 p_g, .param .u64 p_x, .param .u64 p_y,
+    .param .u32 p_n, .param .u32 p_dim, .param .u32 p_gs)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %dim, %gs, %grp, %rem;
+    .reg .b64 %g, %x, %y, %off;
+    .reg .f32 %fg, %fx, %fe;
+    ld.param.u64 %g, [p_g];
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %dim, [p_dim];
+    ld.param.u32 %gs, [p_gs];
+    #GIDX %i, %t
+    mul.lo.u32 %n, %n, %dim;
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    div.u32 %grp, %i, %dim;
+    rem.u32 %rem, %i, %dim;
+    mad.lo.u32 %t, %grp, %gs, %rem;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %g, %g, %off;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %x, %x, %off;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fg, [%g];
+    ld.global.f32 %fx, [%x];
+    #EXPNEG %fe, %fg
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %fx, %fx, %fe;
+    st.global.f32 [%y], %fx;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// store_f16(x, dst, n):  dst[i] = (f16) x[i]   (round to nearest even)
+// ---------------------------------------------------------------------
+.visible .entry store_f16(
+    .param .u64 p_x, .param .u64 p_y, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %x, %y, %off;
+    .reg .f32 %fx;
+    .reg .b16 %h;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %off, %i, 2;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fx, [%x];
+    cvt.rn.f16.f32 %h, %fx;
+    st.global.b16 [%y], %h;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// regroup_heads(x, y, n_tok, hd, nk, rep):
+//   y[t, k*rep + r, :] = x[t, r*nk + k, :]      (one thread per element of y)
+// ---------------------------------------------------------------------
+.visible .entry regroup_heads(
+    .param .u64 p_x, .param .u64 p_y, .param .u32 p_ntok,
+    .param .u32 p_hd, .param .u32 p_nk, .param .u32 p_rep)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %hd, %nk, %rep, %w, %tok, %e, %slot, %k, %r, %src;
+    .reg .b64 %x, %y, %off;
+    .reg .f32 %fx;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_ntok];
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %nk, [p_nk];
+    ld.param.u32 %rep, [p_rep];
+    #GIDX %i, %t
+    mul.lo.u32 %w, %nk, %rep;
+    mul.lo.u32 %w, %w, %hd;          // row width
+    mul.lo.u32 %n, %n, %w;
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    div.u32 %tok, %i, %w;
+    rem.u32 %e, %i, %w;              // element within the row
+    div.u32 %slot, %e, %hd;          // destination head slot = k*rep + r
+    rem.u32 %e, %e, %hd;
+    div.u32 %k, %slot, %rep;
+    rem.u32 %r, %slot, %rep;
+    mad.lo.u32 %src, %r, %nk, %k;    // source head = r*nk + k
+    mad.lo.u32 %src, %src, %hd, %e;
+    mad.lo.u32 %src, %tok, %w, %src;
+    mul.wide.u32 %off, %src, 4;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fx, [%x];
+    st.global.f32 [%y], %fx;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// rope(x, cs, n_tok, n_head, hd, n_rot): in place, one thread per pair.
+//   pair index space: [n_tok][n_head][n_rot/2]
+//   (x0, x1) = (x[i], x[i + n_rot/2]); (c, s) = cs[t, i, 0..2]
+//   x[i] = x0*c - x1*s ; x[i + n_rot/2] = x0*s + x1*c
+// ---------------------------------------------------------------------
+.visible .entry rope(
+    .param .u64 p_x, .param .u64 p_cs, .param .u32 p_ntok,
+    .param .u32 p_nhead, .param .u32 p_hd, .param .u32 p_nrot)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %nh, %hd, %half, %tok, %head, %pi, %e;
+    .reg .b64 %x, %cs, %off, %x1;
+    .reg .f32 %f0, %f1, %fc, %fs, %o0, %o1;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %cs, [p_cs];
+    ld.param.u32 %n, [p_ntok];
+    ld.param.u32 %nh, [p_nhead];
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %half, [p_nrot];
+    shr.u32 %half, %half, 1;
+    #GIDX %i, %t
+    mul.lo.u32 %n, %n, %nh;
+    mul.lo.u32 %n, %n, %half;
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    rem.u32 %pi, %i, %half;          // pair index
+    div.u32 %e, %i, %half;           // tok*n_head + head
+    div.u32 %tok, %e, %nh;
+    mad.lo.u32 %t, %tok, %half, %pi; // cs pair index
+    mul.wide.u32 %off, %t, 8;
+    add.u64 %cs, %cs, %off;
+    mad.lo.u32 %t, %e, %hd, %pi;     // element index of x0
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %off, %half, 4;
+    add.u64 %x1, %x, %off;
+    ld.global.v2.f32 {%fc, %fs}, [%cs];
+    ld.global.f32 %f0, [%x];
+    ld.global.f32 %f1, [%x1];
+    mul.f32 %o0, %f0, %fc;
+    mul.f32 %o1, %f0, %fs;
+    mul.f32 %f0, %f1, %fs;
+    mul.f32 %f1, %f1, %fc;
+    sub.f32 %o0, %o0, %f0;
+    add.f32 %o1, %o1, %f1;
+    st.global.f32 [%x], %o0;
+    st.global.f32 [%x1], %o1;
+L_done:
+    ret;
+}

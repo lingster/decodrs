@@ -1,0 +1,380 @@
+//! NVIDIA backend: driver-level `libcuda.so.1` only, kernels hand-written in
+//! PTX (`kernels/*.ptx`), assembled by `build.rs` with `ptxas -arch=sm_86`.
+//!
+//! Nothing from the CUDA toolkit is linked or loaded at run time: no
+//! libcudart, no cuBLAS/cuDNN, no wrapper crates. See [`ffi`] for the exact
+//! symbols.
+//!
+//! Tuned for a single RTX 3080 (GA102, 68 SMs, sm_86, 10 GB). The op
+//! implementations live in the submodules next to the kernels they launch.
+
+pub mod ffi;
+mod attn;
+mod linear;
+mod ops;
+
+use std::collections::HashMap;
+use std::ffi::{c_void, CString};
+
+use crate::{Buf, Error, Result, View};
+use ffi::*;
+
+include!(concat!(env!("OUT_DIR"), "/kernels_gen.rs"));
+
+/// Order of the 28-byte PTQ1_0 blocks of a weight matrix on the device.
+///
+/// Both layouts hold the on-disk blocks byte for byte and have exactly the
+/// on-disk size; only the order of whole blocks differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtqLayout {
+    /// `[row][kblock]`, exactly the GGUF byte stream.
+    RowMajor,
+    /// `[kblock][row]`: all rows of one 128-column block are contiguous.
+    /// This is what the table-lookup mat-vec kernel streams best (a CTA owns
+    /// one k-block and reads `rows * 28` contiguous bytes).
+    BlockMajor,
+}
+
+/// Tunables of the NVIDIA backend.
+#[derive(Clone, Debug)]
+pub struct NvOptions {
+    /// Device ordinal (`BONSAI_GPU_DEVICE`, default 0).
+    pub device: i32,
+    /// Device layout for matrices loaded with `load_ptq1_0`.
+    pub ptq_layout: PtqLayout,
+    /// `n_tok` at and above which `linear_ptq1_0` switches from the exact
+    /// table-lookup mat-vec to the tensor-core (f16 activation) kernel.
+    pub mma_min_tokens: usize,
+    /// Spin instead of yielding while waiting in `sync`/`download`.
+    pub spin: bool,
+}
+
+impl Default for NvOptions {
+    fn default() -> Self {
+        let device = std::env::var("BONSAI_GPU_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ptq_layout = match std::env::var("BONSAI_PTQ_LAYOUT").as_deref() {
+            Ok("row") => PtqLayout::RowMajor,
+            _ => PtqLayout::BlockMajor,
+        };
+        let mma_min_tokens = std::env::var("BONSAI_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true }
+    }
+}
+
+/// Static facts about the device in use.
+#[derive(Clone, Debug)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub total_mem: usize,
+    pub sm_count: u32,
+    pub cc_major: u32,
+    pub cc_minor: u32,
+    pub max_smem_optin: u32,
+    pub driver_version: i32,
+    /// true when the embedded kernels are ptxas-built SASS, false when the
+    /// driver JIT-compiled embedded PTX text.
+    pub precompiled: bool,
+}
+
+/// One kernel argument (`cuLaunchKernel` takes an array of pointers to these).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Arg {
+    Ptr(u64),
+    U32(u32),
+    F32(f32),
+}
+
+pub(crate) struct DevBuf {
+    pub ptr: CUdeviceptr,
+    pub size: usize,
+}
+
+/// The NVIDIA implementation of [`crate::Backend`].
+pub struct NvBackend {
+    pub(crate) cu: Cuda,
+    ctx: CUcontext,
+    modules: Vec<CUmodule>,
+    funcs: HashMap<&'static str, CUfunction>,
+    pub(crate) bufs: Vec<Option<DevBuf>>,
+    pub(crate) ptq_layouts: HashMap<u32, PtqLayout>,
+    pub(crate) scratch: HashMap<&'static str, Buf>,
+    pub(crate) opts: NvOptions,
+    pub(crate) info: DeviceInfo,
+    owner: std::thread::ThreadId,
+    /// pinned staging area for small host->device uploads (ids, tables)
+    pub(crate) launches: u64,
+}
+
+// The context is made current on whichever thread calls in (see `enter`).
+unsafe impl Send for NvBackend {}
+
+macro_rules! cu {
+    ($self:expr, $call:expr) => {{
+        let r = unsafe { $call };
+        if r != $crate::nv::ffi::CUDA_SUCCESS {
+            return Err($crate::Error::Device(format!("{}: {}", stringify!($call).split('(').next().unwrap_or(""), $self.cu.describe(r))));
+        }
+    }};
+}
+pub(crate) use cu;
+
+impl NvBackend {
+    /// Open the default device with default options.
+    pub fn new() -> Result<NvBackend> {
+        Self::with_options(NvOptions::default())
+    }
+
+    /// `Ok(backend)` or `None` when no usable NVIDIA device/driver exists
+    /// (prints the reason to stderr). Tests use this to skip gracefully.
+    pub fn try_new() -> Option<NvBackend> {
+        match Self::new() {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("bonsai-gpu: NVIDIA backend not available, skipping: {}", e);
+                None
+            }
+        }
+    }
+
+    pub fn with_options(opts: NvOptions) -> Result<NvBackend> {
+        let cuda = Cuda::load().map_err(Error::Unavailable)?;
+        let una = |cuda: &Cuda, what: &str, r: CUresult| Error::Unavailable(format!("{}: {}", what, cuda.describe(r)));
+        unsafe {
+            let r = (cuda.init)(0);
+            if r != CUDA_SUCCESS {
+                return Err(una(&cuda, "cuInit", r));
+            }
+            let mut n = 0;
+            let r = (cuda.device_get_count)(&mut n);
+            if r != CUDA_SUCCESS || n <= opts.device {
+                return Err(Error::Unavailable(format!("no CUDA device {} ({} present)", opts.device, n)));
+            }
+            let mut dev = 0;
+            let r = (cuda.device_get)(&mut dev, opts.device);
+            if r != CUDA_SUCCESS {
+                return Err(una(&cuda, "cuDeviceGet", r));
+            }
+            let mut name = [0i8; 128];
+            (cuda.device_get_name)(name.as_mut_ptr() as *mut _, 127, dev);
+            let name = std::ffi::CStr::from_ptr(name.as_ptr() as *const _).to_string_lossy().into_owned();
+            let mut total = 0usize;
+            (cuda.device_total_mem)(&mut total, dev);
+            let attr = |a| {
+                let mut v = 0;
+                (cuda.device_get_attribute)(&mut v, a, dev);
+                v as u32
+            };
+            let mut drv = 0;
+            (cuda.driver_get_version)(&mut drv);
+            let mut info = DeviceInfo {
+                name,
+                total_mem: total,
+                sm_count: attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT),
+                cc_major: attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR),
+                cc_minor: attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),
+                max_smem_optin: attr(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN),
+                driver_version: drv,
+                precompiled: true,
+            };
+            if (info.cc_major, info.cc_minor) < (8, 0) {
+                return Err(Error::Unavailable(format!(
+                    "{} is sm_{}{}; the kernels need sm_80+ (built for sm_86)",
+                    info.name, info.cc_major, info.cc_minor
+                )));
+            }
+            let mut ctx = std::ptr::null_mut();
+            let flags = if opts.spin { CU_CTX_SCHED_SPIN } else { CU_CTX_SCHED_YIELD };
+            let r = (cuda.ctx_create)(&mut ctx, flags, dev);
+            if r != CUDA_SUCCESS {
+                return Err(una(&cuda, "cuCtxCreate_v2", r));
+            }
+            let mut modules = Vec::new();
+            for m in MODULES {
+                let mut h = std::ptr::null_mut();
+                if m.is_ptx {
+                    info.precompiled = false;
+                }
+                let r = (cuda.module_load_data)(&mut h, m.image.as_ptr() as *const c_void);
+                if r != CUDA_SUCCESS {
+                    let e = una(&cuda, &format!("cuModuleLoadData({})", m.name), r);
+                    (cuda.ctx_destroy)(ctx);
+                    return Err(e);
+                }
+                modules.push(h);
+            }
+            Ok(NvBackend {
+                cu: cuda,
+                ctx,
+                modules,
+                funcs: HashMap::new(),
+                bufs: Vec::new(),
+                ptq_layouts: HashMap::new(),
+                scratch: HashMap::new(),
+                opts,
+                info,
+                owner: std::thread::current().id(),
+                launches: 0,
+            })
+        }
+    }
+
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+    pub fn options(&self) -> &NvOptions {
+        &self.opts
+    }
+    pub fn options_mut(&mut self) -> &mut NvOptions {
+        &mut self.opts
+    }
+    /// Number of kernel launches issued so far (for launch-overhead studies).
+    pub fn launch_count(&self) -> u64 {
+        self.launches
+    }
+
+    /// Make the context current on the calling thread if it changed.
+    pub(crate) fn enter(&mut self) -> Result<()> {
+        let me = std::thread::current().id();
+        if me != self.owner {
+            cu!(self, (self.cu.ctx_set_current)(self.ctx));
+            self.owner = me;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn dev(&self, b: Buf) -> Result<&DevBuf> {
+        self.bufs.get(b.0 as usize).and_then(|o| o.as_ref()).ok_or_else(|| Error::Shape(format!("unknown buffer {:?}", b)))
+    }
+
+    /// Device pointer of a view after checking `bytes` fit.
+    pub(crate) fn ptr(&self, v: View, bytes: usize) -> Result<u64> {
+        let d = self.dev(v.buf)?;
+        if v.off + bytes > d.size {
+            return Err(Error::Shape(format!("{} bytes at offset {} exceed buffer of {} bytes", bytes, v.off, d.size)));
+        }
+        Ok(d.ptr + v.off as u64)
+    }
+
+    /// Pointer to `n` f32 (checks 4-byte alignment of the offset).
+    pub(crate) fn ptr_f32(&self, v: View, n: usize) -> Result<u64> {
+        if v.off % 4 != 0 {
+            return Err(Error::Shape(format!("f32 view at unaligned byte offset {}", v.off)));
+        }
+        self.ptr(v, n * 4)
+    }
+
+    pub(crate) fn alloc_raw(&mut self, bytes: usize, zero: bool) -> Result<Buf> {
+        self.enter()?;
+        let size = bytes.max(4);
+        // keep every buffer 16-byte padded so vector loads at the tail stay in bounds
+        let padded = (size + 15) & !15;
+        let mut p: CUdeviceptr = 0;
+        cu!(self, (self.cu.mem_alloc)(&mut p, padded));
+        if zero {
+            cu!(self, (self.cu.memset_d8_async)(p, 0, padded, std::ptr::null_mut()));
+        }
+        let slot = self.bufs.iter().position(|b| b.is_none());
+        let d = DevBuf { ptr: p, size };
+        let id = match slot {
+            Some(i) => {
+                self.bufs[i] = Some(d);
+                i
+            }
+            None => {
+                self.bufs.push(Some(d));
+                self.bufs.len() - 1
+            }
+        };
+        Ok(Buf(id as u32))
+    }
+
+    /// Internal scratch buffer `name`, grown to at least `bytes`.
+    pub(crate) fn scratch(&mut self, name: &'static str, bytes: usize) -> Result<Buf> {
+        if let Some(b) = self.scratch.get(name).copied() {
+            if self.dev(b)?.size >= bytes {
+                return Ok(b);
+            }
+            // queued kernels may still use the old one
+            cu!(self, (self.cu.ctx_synchronize)());
+            let d = self.bufs[b.0 as usize].take().unwrap();
+            cu!(self, (self.cu.mem_free)(d.ptr));
+        }
+        let b = self.alloc_raw(bytes, false)?;
+        self.scratch.insert(name, b);
+        Ok(b)
+    }
+
+    pub(crate) fn func(&mut self, name: &'static str) -> Result<CUfunction> {
+        if let Some(f) = self.funcs.get(name) {
+            return Ok(*f);
+        }
+        let c = CString::new(name).unwrap();
+        for m in &self.modules {
+            let mut f = std::ptr::null_mut();
+            let r = unsafe { (self.cu.module_get_function)(&mut f, *m, c.as_ptr()) };
+            if r == CUDA_SUCCESS {
+                self.funcs.insert(name, f);
+                return Ok(f);
+            }
+        }
+        Err(Error::Device(format!("kernel `{}` not found in any embedded module", name)))
+    }
+
+    /// Allow a kernel to request more than the default 48 KiB of dynamic
+    /// shared memory (needed once per function).
+    pub(crate) fn set_max_smem(&mut self, name: &'static str, bytes: u32) -> Result<()> {
+        let f = self.func(name)?;
+        cu!(self, (self.cu.func_set_attribute)(f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes as i32));
+        Ok(())
+    }
+
+    /// Queue one kernel launch on the default stream (asynchronous).
+    pub(crate) fn launch(&mut self, name: &'static str, grid: (u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
+        if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        let f = self.func(name)?;
+        // storage for the argument values; cuLaunchKernel wants void*[] to them
+        let mut store = [0u64; 24];
+        let mut ptrs = [std::ptr::null_mut::<c_void>(); 24];
+        assert!(args.len() <= 24);
+        for (i, a) in args.iter().enumerate() {
+            match a {
+                Arg::Ptr(p) => store[i] = *p,
+                Arg::U32(v) => store[i] = *v as u64,
+                Arg::F32(v) => store[i] = v.to_bits() as u64,
+            }
+        }
+        for i in 0..args.len() {
+            ptrs[i] = &mut store[i] as *mut u64 as *mut c_void;
+        }
+        self.launches += 1;
+        cu!(
+            self,
+            (self.cu.launch_kernel)(f, grid.0, grid.1, 1, block, 1, 1, smem, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut())
+        );
+        Ok(())
+    }
+
+    /// 1D launch covering `n` elements with `block` threads per CTA.
+    pub(crate) fn launch_1d(&mut self, name: &'static str, n: usize, block: u32, args: &[Arg]) -> Result<()> {
+        let grid = n.div_ceil(block as usize) as u32;
+        self.launch(name, (grid, 1), block, 0, args)
+    }
+}
+
+impl Drop for NvBackend {
+    fn drop(&mut self) {
+        unsafe {
+            (self.cu.ctx_set_current)(self.ctx);
+            (self.cu.ctx_synchronize)();
+            for b in self.bufs.iter().flatten() {
+                (self.cu.mem_free)(b.ptr);
+            }
+            for m in &self.modules {
+                (self.cu.module_unload)(*m);
+            }
+            (self.cu.ctx_destroy)(self.ctx);
+        }
+    }
+}
