@@ -12,8 +12,8 @@
 //! | op | kernel(s) | notes |
 //! |----|-----------|-------|
 //! | `linear_ptq1_0[_split]`, `n_tok < mma_min_tokens` | `ptq_matvec` + `ptq_reduce` | exact f32; per k-block 26 x 256-entry tables of 5-activation sums in shared memory, 26 lookups per 128 weights |
-//! | `linear_ptq1_0[_split]`, batches | `xh_prepare` + `ptq_mma` | tensor cores (`mma.sync m16n8k16`), trits decoded straight into A fragments, f16 activations |
-//! | `linear_ptq1_0_add` | as `linear_ptq1_0`; the residual is added in `ptq_reduce` | no extra launch below `mma_min_tokens`; batches add with `add_f32` |
+//! | `linear_ptq1_0[_split]`, batches | `act_s4_p4` + `ptq_s4_p4` | integer tensor cores (`mma.sync m16n8k64`, 4-bit): ternary weights x 4 nibble planes of 16-bit fixed-point activations, exact integer products; see `kernels/ptq_s4.ptx` |
+//! | `linear_ptq1_0_add` | as `linear_ptq1_0`; the residual is added in `ptq_reduce` / at the store of `ptq_s4` | no extra launch in either regime |
 //! | `linear_dense` | `linear_dense`, `linear_dense_b` | F32/F16/BF16; one CTA per output, or per (output row, 8 tokens) for batches |
 //! | `embed_ptq1_0` | `embed_ptq1_0` | row-major table |
 //! | `hadamard` | `hadamard` | shared-memory FWHT, one CTA per block |
@@ -39,8 +39,11 @@
 //!   tests. Embedding tables (`embed_ptq1_0`) are always row-major.
 //! * **Two accuracy regimes.** Below [`NvOptions::mma_min_tokens`] tokens a
 //!   linear is the exact f32 product (up to summation order); at and above
-//!   it activations are rounded to f16 (saturating at +-65504), giving
-//!   ~1.4e-4 relative noise per output.
+//!   it activations are clamped to +-65504 and rounded to 16-bit fixed point
+//!   per (token, 128-column block), step `max|x| / 32767`: ~2.5e-5 relative
+//!   noise per output for Gaussian-like blocks (the f16 kernel this
+//!   replaced: 1.4e-4). [`NvOptions::act_planes`] `= 3` trades that for
+//!   12 bits (~4e-4) and 4/3 of the tensor-core throughput.
 //! * **Stack projections that share an input** (`ffn_up ++ ffn_gate`, ...)
 //!   and use `linear_ptq1_0_split`: one launch instead of two or three.
 //! * **Prefer the fused ops in decode.** A one-token pass is launch-bound
@@ -59,6 +62,7 @@
 pub mod cubin;
 pub mod ffi;
 mod attn;
+mod batch;
 pub mod linear;
 mod ops;
 
@@ -96,6 +100,11 @@ pub struct NvOptions {
     pub mma_min_tokens: usize,
     /// Spin instead of yielding while waiting in `sync`/`download`.
     pub spin: bool,
+    /// Activation precision of the batched linear: 4 (16-bit fixed point per
+    /// token and 128-column block, the default) or 3 (12-bit, 4/3 faster)
+    /// nibble planes on the integer tensor cores; 0 selects the older f16
+    /// kernel `ptq_mma`. `BONSAI_ACT_PLANES`.
+    pub act_planes: u32,
 }
 
 impl Default for NvOptions {
@@ -106,7 +115,8 @@ impl Default for NvOptions {
             _ => PtqLayout::BlockMajor,
         };
         let mma_min_tokens = std::env::var("BONSAI_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true }
+        let act_planes = std::env::var("BONSAI_ACT_PLANES").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes }
     }
 }
 
@@ -169,6 +179,7 @@ pub struct NvBackend {
     pub(crate) mv_tune: linear::MatvecTune,
     pub(crate) gdn_smem_set: bool,
     pub(crate) attn_ungrouped: bool,
+    pub(crate) s4_tune_warps: usize,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -284,6 +295,7 @@ impl NvBackend {
                 mv_tune: Default::default(),
                 gdn_smem_set: false,
                 attn_ungrouped: false,
+                s4_tune_warps: 0,
             })
         }
     }

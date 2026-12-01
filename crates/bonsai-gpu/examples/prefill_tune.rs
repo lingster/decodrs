@@ -1,0 +1,144 @@
+//! Tuning probes for the batched (prompt prefill) kernels.
+//!
+//! ```text
+//! cargo run --release -p bonsai-gpu --example prefill_tune -- mma-ceiling
+//! ```
+
+use std::time::Instant;
+
+use bonsai_gpu::host::Rng;
+use bonsai_gpu::nv::NvBackend;
+use bonsai_gpu::{ptq, Backend};
+
+/// Best-of-5 seconds per call of `f` (queued `reps` times, one sync).
+fn time(nv: &mut NvBackend, reps: usize, mut f: impl FnMut(&mut NvBackend)) -> f64 {
+    // the card idles at 210 MHz: bring the clocks up first
+    let warm = Instant::now();
+    while warm.elapsed().as_secs_f64() < 0.25 {
+        for _ in 0..4 {
+            f(nv);
+        }
+        nv.sync().unwrap();
+    }
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let t = Instant::now();
+        for _ in 0..reps {
+            f(nv);
+        }
+        nv.sync().unwrap();
+        best = best.min(t.elapsed().as_secs_f64() / reps as f64);
+    }
+    best
+}
+
+/// The model's batched linears: TMAC/s per kernel variant and CTA size.
+/// `args`: optional n_tok (default 256).
+fn linears(args: &[String]) {
+    let n_tok: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(256);
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    // (name, rows, cols, calls per token)
+    let shapes = [
+        ("ffn gate+up 5120->34816", 34816usize, 5120usize, 64usize),
+        ("ffn_down 17408->5120", 5120, 17408, 64),
+        ("gdn qkv+gate 5120->16384", 16384, 5120, 48),
+        ("ssm_out/attn_out 6144->5120", 5120, 6144, 64),
+        ("attn q+k+v 5120->14336", 14336, 5120, 16),
+    ];
+    let variants: Vec<(u32, usize)> = vec![(0, 0), (4, 7), (4, 8), (4, 10), (3, 7), (3, 8), (3, 10)];
+    print!("{:<30}", format!("ms per call, n_tok {n_tok}"));
+    for (p, w) in &variants {
+        print!(" {:>9}", if *p == 0 { "f16".to_string() } else { format!("p{p}/w{w}") });
+    }
+    println!();
+    let mut total = vec![0f64; variants.len()];
+    for (name, rows, cols, calls) in shapes {
+        let mut rng = Rng(rows as u64 * 31 + cols as u64);
+        let data = ptq::random_matrix_fast(&mut rng, rows, cols);
+        let w = nv.load_ptq1_0(&data, rows, cols).unwrap();
+        let x = nv.alloc_f32(&rng.normals(n_tok * cols, 1.0)).unwrap();
+        let y = nv.alloc(n_tok * rows * 4).unwrap();
+        print!("{name:<30}");
+        let mut line2 = format!("{:<30}", "  TMAC/s");
+        for (i, (p, wp)) in variants.iter().enumerate() {
+            nv.options_mut().act_planes = *p;
+            nv.set_s4_warps(*wp);
+            let s = time(&mut nv, 3, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), n_tok).unwrap());
+            total[i] += s * calls as f64;
+            print!(" {:>9.3}", s * 1e3);
+            line2.push_str(&format!(" {:>9.1}", (rows * cols * n_tok) as f64 / s / 1e12));
+        }
+        println!("\n{line2}");
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+    print!("{:<30}", "all linears, ms per pass");
+    for t in &total {
+        print!(" {:>9.1}", t * 1e3);
+    }
+    println!();
+}
+
+/// Raw tensor-core throughput: register-only mma loops at several
+/// occupancies (CTAs of 256 threads per SM).
+fn mma_ceiling() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let sms = nv.info().sm_count;
+    let out = nv.alloc(68 * 16 * 1024).unwrap();
+    for (kind, name, mac) in [(0u32, "f16 m16n8k16", 2048f64), (1, "s8  m16n8k32", 4096.0), (2, "s4  m16n8k64", 8192.0)] {
+        for per_sm in [1u32, 2, 4] {
+            let ctas = sms * per_sm;
+            let iters = 4000u32;
+            let mut best = f64::MAX;
+            for _ in 0..4 {
+                let t = Instant::now();
+                nv.bench_mma(kind, ctas, iters, out).unwrap();
+                nv.sync().unwrap();
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            let n_mma = ctas as f64 * 8.0 * iters as f64 * 8.0;
+            println!("{name}: {per_sm} CTA x 8 warps per SM: {:.1} G mma/s = {:.1} TMAC/s", n_mma / best / 1e9, n_mma * mac / best / 1e12);
+        }
+    }
+}
+
+/// How much per-mma overhead (shared loads, integer work) the tensor cores
+/// tolerate before throughput drops.
+fn mma_overhead() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let sms = nv.info().sm_count;
+    let out = nv.alloc(68 * 16 * 1024).unwrap();
+    println!("G mma/s (ceiling 29.0), 8-warp CTAs; columns: integer instructions per mma");
+    for s4 in [false, true] {
+        for per_sm in [1u32, 2, 3, 4, 6] {
+            for lds in 0..3u32 {
+                let mut row = format!("{} {per_sm} CTA/SM, {lds} LDS/mma:", if s4 { "s4 " } else { "f16" });
+                for alu in [0u32, 4, 8, 12] {
+                    let ctas = sms * per_sm;
+                    let iters = 3000u32;
+                    let mut best = f64::MAX;
+                    for _ in 0..3 {
+                        let t = Instant::now();
+                        nv.bench_mma_overhead(s4, lds, alu, ctas, iters, out).unwrap();
+                        nv.sync().unwrap();
+                        best = best.min(t.elapsed().as_secs_f64());
+                    }
+                    let n_mma = ctas as f64 * 8.0 * iters as f64 * 8.0;
+                    row.push_str(&format!("  alu{alu:<2} {:>5.1}", n_mma / best / 1e9));
+                }
+                println!("{row}");
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(|s| s.as_str()) {
+        Some("mma-ceiling") => mma_ceiling(),
+        Some("mma-overhead") => mma_overhead(),
+        Some("linears") => linears(&args[1..]),
+        _ => eprintln!("usage: prefill_tune mma-ceiling | mma-overhead | linears [n_tok]"),
+    }
+}

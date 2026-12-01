@@ -25,6 +25,14 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // tensor-core batch kernel: 4 CTAs x 256 threads per SM need <= 64 regs
     // (65536/1024) and <= 24 KiB shared each
     ("ptq_mma", 64, 16 * 1024),
+    // integer tensor-core batch kernel: CTAs of 9 warps (8 compute + the
+    // copier). Two per SM need <= 113 regs (65536 / (2 * 288)) and <= 50 KiB
+    // of shared memory each; the P = 4 ring is sized to the byte so that
+    // three still fit in an SM's 100 KiB (3 * 34052 = 102156 <= 102400).
+    ("ptq_s4_p3", 113, 25860),
+    ("ptq_s4_p4", 113, 34052),
+    ("act_s4_p3", 42, 0),
+    ("act_s4_p4", 42, 0),
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
     ("attention", 42, 2048),
     // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;
@@ -54,6 +62,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("regroup_heads", 42, 0),
     ("rope", 42, 0),
     ("bench_read", 42, 0),
+    ("bench_mma_f16", 64, 0),
+    ("bench_mma_s8", 64, 0),
+    ("bench_mma_s4", 64, 0),
 ];
 
 fn embedded() -> Option<Vec<(String, Vec<KernelRes>)>> {
@@ -74,6 +85,9 @@ fn every_kernel_is_within_its_budget() {
     let mut seen = 0;
     for (module, kernels) in &all {
         for k in kernels {
+            if k.name.starts_with("bench_ov_") {
+                continue; // tensor-core overhead probes (bench only), 24 generated variants
+            }
             let b = BUDGETS.iter().find(|b| b.0 == k.name).unwrap_or_else(|| panic!("kernel `{}` ({}.ptx) has no declared resource budget", k.name, module));
             println!("{:<14} {:<14} regs {:>3}/{:<3} shared {:>6}/{:<6} stack {}", module, k.name, k.regs, b.1, k.shared, b.2, k.stack);
             assert!(k.regs > 0, "{}: register count missing", k.name);

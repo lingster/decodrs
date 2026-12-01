@@ -114,6 +114,46 @@ fn mma_batches_both_layouts() {
     }
 }
 
+/// The integer tensor-core kernel at both precisions, every CTA size, odd
+/// shapes; and the error level each precision promises. Activations are
+/// quantised per (token, 128-column block) to 4P bits with step
+/// `max|x| / (2^(4P-1) - 1)`, i.e. uniform rounding noise of sigma =
+/// step / sqrt(12) per term. For the Gaussian inputs here max|x| over a
+/// block is ~2.8 sigma_x, so the relative output error is
+/// 2.8 / (32767 sqrt 12) = 2.5e-5 for P = 4 and 2.8 / (2047 sqrt 12) = 3.9e-4
+/// for P = 3; the product itself is exact integer arithmetic.
+#[test]
+fn s4_planes_precision_and_geometry() {
+    let Some((_, mut nv)) = backends() else { return };
+    nv.options_mut().mma_min_tokens = 1;
+    for (planes, lo, hi) in [(4u32, 1.0e-5f32, 6.0e-5f32), (3, 2.0e-4, 8.0e-4)] {
+        nv.options_mut().act_planes = planes;
+        for warps in [0usize, 1, 3, 8, 13] {
+            nv.set_s4_warps(warps);
+            for (i, (rows, cols, n_tok)) in [(700usize, 1280usize, 64usize), (300, 640, 67), (129, 256, 200), (33, 128, 9)].iter().enumerate() {
+                let (c, g, s) = run_linear(&mut nv, *rows, *cols, *n_tok, 900 + i as u64);
+                let what = format!("P={planes} warps={warps} {rows}x{cols} n_tok={n_tok}");
+                let err: Vec<f32> = c.iter().zip(&g).map(|(a, b)| a - b).collect();
+                let e = rms(&err) / s;
+                assert!(e < hi, "{what}: rms error {e:.3e} x rms(y)");
+                assert!(e > lo, "{what}: rms error {e:.3e} x rms(y) is below what {planes} planes can give: wrong kernel?");
+                assert_close(&what, &g, &c, 10.0 * hi, 10.0 * hi * s);
+            }
+        }
+    }
+    nv.set_s4_warps(0);
+}
+
+/// The older f16 tensor-core kernel stays selectable (`act_planes = 0`).
+#[test]
+fn f16_kernel_still_works() {
+    let Some((_, mut nv)) = backends() else { return };
+    nv.options_mut().mma_min_tokens = 1;
+    nv.options_mut().act_planes = 0;
+    let (c, g, s) = run_linear(&mut nv, 300, 640, 67, 77);
+    check_f16("f16 kernel 300x640 n_tok=67", &c, &g, s);
+}
+
 #[test]
 fn mma_model_shape() {
     let Some((_, mut nv)) = backends() else { return };

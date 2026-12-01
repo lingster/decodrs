@@ -44,3 +44,134 @@ L_loop:
 L_done:
     ret;
 }
+
+// ---------------------------------------------------------------------
+// Tensor-core ceilings: every thread runs `iters` x 8 mma instructions on
+// register fragments (no memory traffic), then stores one word.
+//   bench_mma_f16: m16n8k16 f16 x f16 -> f32     (2048 MAC / instruction)
+//   bench_mma_s8:  m16n8k32 s8 x s8 -> s32       (4096 MAC / instruction)
+//   bench_mma_s4:  m16n8k64 s4 x s4 -> s32       (8192 MAC / instruction)
+// ---------------------------------------------------------------------
+#macro BENCH_MMA NAME, OP, CT, ZERO, ADD
+.visible .entry $(NAME)(
+    .param .u64 p_out, .param .u32 p_iters)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %n, %c;
+    .reg .b32 %a<4>, %b<16>;
+    .reg $(CT) %c<32>;
+    .reg .b64 %out, %off;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %n, [p_iters];
+    #GIDX %i, %t
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %out, %out, %off;
+#rep k 0 4
+    mul.lo.u32 %a$(k), %i, $(0x01010101 * (k + 1));
+    and.b32 %a$(k), %a$(k), 0x01010101;
+#endrep
+#rep k 0 16
+    add.u32 %b$(k), %i, $(k);
+    and.b32 %b$(k), %b$(k), 0x03030303;
+#endrep
+#rep k 0 32
+    mov.b32 %c$(k), $(ZERO);
+#endrep
+    mov.u32 %c, 0;
+L_loop$(UID):
+#rep f 0 8
+    $(OP) {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)}, {%a0, %a1, %a2, %a3}, {%b$(2*f), %b$(2*f+1)}, {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)};
+#endrep
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop$(UID);
+#rep f 1 32
+    $(ADD) %c0, %c0, %c$(f);
+#endrep
+    st.global.b32 [%out], %c0;
+    ret;
+}
+#endmacro
+
+#BENCH_MMA bench_mma_f16, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32
+#BENCH_MMA bench_mma_s8, mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32, .b32, 0, add.s32
+#BENCH_MMA bench_mma_s4, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32
+
+// ---------------------------------------------------------------------
+// The same loops with per-mma overhead, to find what the tensor cores
+// tolerate next to them: LDS = shared-memory loads of the B fragment per
+// mma (0, 1 = one 64-bit load, 2 = two 32-bit loads), ALU = integer
+// instructions per mma (a dependent chain on a private register, like a
+// trit decode).
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 bench_sm[8192];
+
+#macro BENCH_MMA_OV NAME, OP, CT, ZERO, ADD, LDS, ALU
+.visible .entry $(NAME)(
+    .param .u64 p_out, .param .u32 p_iters)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %n, %c, %pl, %x;
+    .reg .b32 %a<4>, %b<16>;
+    .reg $(CT) %c<32>;
+    .reg .b64 %out, %off;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %n, [p_iters];
+    #GIDX %i, %t
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %out, %out, %off;
+    mov.u32 %t, %tid.x;
+    and.b32 %t, %t, 31;
+    shl.b32 %t, %t, 3;
+    mov.u32 %pl, bench_sm;
+    add.u32 %pl, %pl, %t;
+    mov.u32 %x, %i;
+#rep k 0 4
+    mul.lo.u32 %a$(k), %i, $(0x01010101 * (k + 1));
+    and.b32 %a$(k), %a$(k), 0x01010101;
+#endrep
+#rep k 0 16
+    add.u32 %b$(k), %i, $(k);
+    and.b32 %b$(k), %b$(k), 0x03030303;
+#endrep
+#rep k 0 32
+    mov.b32 %c$(k), $(ZERO);
+#endrep
+    mov.u32 %c, 0;
+L_loop$(UID):
+#rep f 0 8
+#if LDS == 1
+    ld.shared.v2.u32 {%b$(2*f), %b$(2*f+1)}, [%pl + $(f * 256)];
+#endif
+#if LDS == 2
+    ld.shared.u32 %b$(2*f), [%pl + $(f * 256)];
+    ld.shared.u32 %b$(2*f+1), [%pl + $(f * 256 + 4)];
+#endif
+#rep q 0 ALU
+#if q % 2 == 0
+    mul.lo.u32 %x, %x, 3;
+#else
+    and.b32 %x, %x, 0x00FF00FF;
+#endif
+#endrep
+    $(OP) {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)}, {%a0, %a1, %a2, %a3}, {%b$(2*f), %b$(2*f+1)}, {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)};
+#endrep
+    xor.b32 %a0, %a0, %x;
+    and.b32 %a0, %a0, 0x01010101;
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop$(UID);
+#rep f 1 32
+    $(ADD) %c0, %c0, %c$(f);
+#endrep
+    st.global.b32 [%out], %c0;
+    ret;
+}
+#endmacro
+
+#rep L 0 3
+#rep U 0 4
+#BENCH_MMA_OV bench_ov_f16_$(L)_$(U * 4), mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, $(L), $(U * 4)
+#BENCH_MMA_OV bench_ov_s4_$(L)_$(U * 4), mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, $(L), $(U * 4)
+#endrep
+#endrep

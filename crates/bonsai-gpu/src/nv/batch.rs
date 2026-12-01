@@ -1,0 +1,138 @@
+//! Batched (prompt prefill) launch logic and the tensor-core ceiling probes.
+
+use super::{Arg, NvBackend};
+use crate::ptq::QK;
+use crate::{Backend, Buf, Error, Result};
+
+/// Column order of a PTQ1_0 block as the integer tensor-core kernel decodes
+/// it (`kernels/ptq_s4.ptx`): entry `(t*4 + r)*8 + i` is the block-local
+/// element held in nibble `i` of A/B register `r` of lane `t`.
+pub fn s4_perm() -> [u8; QK] {
+    let mut perm = [0u8; QK];
+    for t in 0..4 {
+        for u in 0..32 {
+            let el = if u < 30 {
+                let (m, n) = (6 * t + u / 5, u % 5);
+                if m < 16 {
+                    16 * n + m
+                } else {
+                    80 + 8 * n + (m - 16)
+                }
+            } else {
+                120 + 2 * t + (u - 30)
+            };
+            perm[t * 32 + u] = el as u8;
+        }
+    }
+    perm
+}
+
+impl NvBackend {
+    /// Integer tensor-core path (`act_s4_p{P}` + `ptq_s4_p{P}`): activations
+    /// quantised to `4 * planes` bits per (token, 128-column block).
+    /// `add != 0` (single segment): `y = add + W x`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_s4(&mut self, pw: u64, px: u64, py: [u64; 3], seg: (usize, usize), rows: usize, bpr: usize, row_stride: u64, blk_stride: u64, n_tok: usize, add: u64) -> Result<()> {
+        let planes = self.opts.act_planes as usize;
+        let (act, mma) = match planes {
+            3 => ("act_s4_p3", "ptq_s4_p3"),
+            4 => ("act_s4_p4", "ptq_s4_p4"),
+            _ => return Err(Error::Shape(format!("act_planes must be 3 or 4, not {planes}"))),
+        };
+        let perm = match self.scratch.get("s4_perm").copied() {
+            Some(b) => b,
+            None => {
+                let b = self.alloc_raw(QK, false)?;
+                self.upload(b.into(), &s4_perm())?;
+                self.scratch.insert("s4_perm", b);
+                b
+            }
+        };
+        let pperm = self.ptr(perm.into(), QK)?;
+        // 8 tokens per B fragment, up to 8 fragments (64 tokens) per warp
+        let nfrag = n_tok.div_ceil(8).min(8);
+        let tok_tiles = n_tok.div_ceil(8 * nfrag);
+        let n_slots = tok_tiles * 8 * nfrag;
+        let rec = nfrag * (2 * planes * 256 + 32);
+        let nb = tok_tiles * bpr * rec;
+        let records = self.scratch("s4_records", nb)?;
+        let pb = self.ptr(records.into(), nb)?;
+        self.launch_1d(act, n_slots * bpr * 32, 256, &[Arg::Ptr(px), Arg::Ptr(pb), Arg::Ptr(pperm), Arg::U32(n_tok as u32), Arg::U32(bpr as u32), Arg::U32(nfrag as u32), Arg::U32(n_slots as u32)])?;
+        let warps = self.s4_warps(rows, tok_tiles);
+        let row_tiles = rows.div_ceil(16 * warps);
+        self.launch(
+            mma,
+            (row_tiles as u32, tok_tiles as u32),
+            32 * (warps as u32 + 1),
+            0,
+            &[
+                Arg::Ptr(pw),
+                Arg::Ptr(pb),
+                Arg::Ptr(py[0]),
+                Arg::Ptr(py[1]),
+                Arg::Ptr(py[2]),
+                Arg::Ptr(add),
+                Arg::U32(rows as u32),
+                Arg::U32(bpr as u32),
+                Arg::Ptr(row_stride),
+                Arg::Ptr(blk_stride),
+                Arg::U32(n_tok as u32),
+                Arg::U32(nfrag as u32),
+                Arg::U32(seg.0 as u32),
+                Arg::U32(seg.1 as u32),
+            ],
+        )
+    }
+
+    /// Compute warps (16 rows each) per CTA of the integer tensor-core
+    /// kernel; the CTA has one more warp, the copier.
+    ///
+    /// A CTA runs for the whole K sweep, so a launch is a handful of waves
+    /// of CTAs and its time depends on how evenly the last wave fills the
+    /// SMs. The model's shapes use sizes measured with
+    /// `prefill_tune linears` on the RTX 3080.
+    pub(crate) fn s4_warps(&self, rows: usize, tok_tiles: usize) -> usize {
+        let _ = tok_tiles;
+        if self.s4_tune_warps != 0 {
+            return self.s4_tune_warps;
+        }
+        match rows {
+            5120 => 10, // ffn_down, ssm_out, attn_output
+            _ => 8,
+        }
+    }
+
+    /// Bench only: force the CTA size of the integer tensor-core kernel
+    /// (0 = automatic).
+    pub fn set_s4_warps(&mut self, warps: usize) {
+        self.s4_tune_warps = warps;
+    }
+
+    /// Bench only: `ctas` CTAs of 256 threads each run `iters` x 8 mma
+    /// instructions on register fragments. `kind`: 0 = f16 m16n8k16,
+    /// 1 = s8 m16n8k32, 2 = s4 m16n8k64. `out` needs `ctas * 1024` bytes.
+    pub fn bench_mma(&mut self, kind: u32, ctas: u32, iters: u32, out: Buf) -> Result<()> {
+        let po = self.ptr(out.into(), ctas as usize * 1024)?;
+        let name = ["bench_mma_f16", "bench_mma_s8", "bench_mma_s4"][kind as usize];
+        self.launch(name, (ctas, 1), 256, 0, &[Arg::Ptr(po), Arg::U32(iters)])
+    }
+
+    /// Bench only: the mma loop with per-mma overhead (`lds` 0..=2 shared
+    /// loads, `alu` in {0, 4, 8, 12} integer instructions), `s4` or f16.
+    pub fn bench_mma_overhead(&mut self, s4: bool, lds: u32, alu: u32, ctas: u32, iters: u32, out: Buf) -> Result<()> {
+        const NAMES: [[[&str; 4]; 3]; 2] = [
+            [
+                ["bench_ov_f16_0_0", "bench_ov_f16_0_4", "bench_ov_f16_0_8", "bench_ov_f16_0_12"],
+                ["bench_ov_f16_1_0", "bench_ov_f16_1_4", "bench_ov_f16_1_8", "bench_ov_f16_1_12"],
+                ["bench_ov_f16_2_0", "bench_ov_f16_2_4", "bench_ov_f16_2_8", "bench_ov_f16_2_12"],
+            ],
+            [
+                ["bench_ov_s4_0_0", "bench_ov_s4_0_4", "bench_ov_s4_0_8", "bench_ov_s4_0_12"],
+                ["bench_ov_s4_1_0", "bench_ov_s4_1_4", "bench_ov_s4_1_8", "bench_ov_s4_1_12"],
+                ["bench_ov_s4_2_0", "bench_ov_s4_2_4", "bench_ov_s4_2_8", "bench_ov_s4_2_12"],
+            ],
+        ];
+        let po = self.ptr(out.into(), ctas as usize * 1024)?;
+        self.launch(NAMES[s4 as usize][lds as usize][(alu / 4) as usize], (ctas, 1), 256, 0, &[Arg::Ptr(po), Arg::U32(iters)])
+    }
+}

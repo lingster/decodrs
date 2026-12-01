@@ -147,6 +147,9 @@ impl NvBackend {
         let r0 = if outs.len() == 1 { rows } else { r0 };
         let (row_stride, blk_stride) = self.ptq_strides(w)?;
         if n_tok >= self.opts.mma_min_tokens {
+            if self.opts.act_planes != 0 {
+                return self.linear_s4(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok, pa);
+            }
             if add.is_none() {
                 return self.linear_mma(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok);
             }
