@@ -165,8 +165,8 @@ impl Backend for NvBackend {
 
     fn hadamard(&mut self, x: View, y: View, n_tok: usize, width: usize, block: usize, signs: Option<View>, sign_after: bool) -> Result<()> {
         self.enter()?;
-        if !block.is_power_of_two() || !(32..=1024).contains(&block) || width % block != 0 {
-            return Err(shape("hadamard: block must be a power of two in 32..=1024 dividing width"));
+        if !block.is_power_of_two() || !(2..=1024).contains(&block) || width % block != 0 {
+            return Err(shape("hadamard: block must be a power of two in 2..=1024 dividing width"));
         }
         let px = self.ptr_f32(x, n_tok * width)?;
         let py = self.ptr_f32(y, n_tok * width)?;
@@ -178,8 +178,8 @@ impl Backend for NvBackend {
         self.launch(
             "hadamard",
             (nblk as u32, n_tok as u32),
-            (block / 4) as u32,
-            (block * 4) as u32,
+            (block / 2) as u32,
+            0,
             &[
                 Arg::Ptr(px),
                 Arg::Ptr(py),

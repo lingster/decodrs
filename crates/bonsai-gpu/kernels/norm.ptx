@@ -1,0 +1,218 @@
+// Group normalisation (RMS / L2) and blockwise Walsh-Hadamard transform.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.shared .align 4 .b8 gn_sm[128];
+.shared .align 16 .b8 had_sm[4096];
+
+// ---------------------------------------------------------------------
+// group_norm(x, y, w, dim, x_stride, is_l2, eps): one CTA per group g.
+//   ss = sum_i x[g*x_stride + i]^2
+//   scale = is_l2 ? 1 / max(sqrt(ss), eps) : 1 / sqrt(ss/dim + eps)
+//   y[g*dim + i] = x[g*x_stride + i] * scale * (w ? w[i] : 1)
+// Each thread sums a strided slice, warps reduce by butterfly shuffle, the
+// per-warp sums meet in shared memory. sqrt/rcp are the IEEE-rounded forms.
+// ---------------------------------------------------------------------
+.visible .entry group_norm(
+    .param .u64 p_x, .param .u64 p_y, .param .u64 p_w,
+    .param .u32 p_dim, .param .u32 p_xs, .param .u32 p_l2, .param .f32 p_eps)
+{
+    .reg .pred %p, %hasw;
+    .reg .b32 %me, %T, %dim, %g, %i, %r, %t, %nw;
+    .reg .b64 %x, %y, %w, %off, %a, %step;
+    .reg .f32 %ss, %f, %ft, %eps, %scale, %fw;
+
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u64 %w, [p_w];
+    ld.param.u32 %dim, [p_dim];
+    ld.param.f32 %eps, [p_eps];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %g, %ctaid.x;
+    ld.param.u32 %t, [p_xs];
+    mul.lo.u32 %t, %t, %g;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;            // group input
+    mul.lo.u32 %t, %g, %dim;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %y, %y, %off;            // group output
+    setp.ne.u64 %hasw, %w, 0;
+    mul.wide.u32 %step, %T, 4;
+
+    // sum of squares over my slice
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %me;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %x, %off;
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_ss_done;
+L_ss:
+    ld.global.f32 %f, [%a];
+    fma.rn.f32 %ss, %f, %f, %ss;
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    setp.lt.u32 %p, %i, %dim;
+    @%p bra L_ss;
+L_ss_done:
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, gn_sm;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    shr.u32 %nw, %T, 5;
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, 0;
+L_ws:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_ws;
+
+    // scale
+    ld.param.u32 %t, [p_l2];
+    setp.ne.u32 %p, %t, 0;
+    @%p bra L_l2;
+    cvt.rn.f32.u32 %f, %dim;
+    div.rn.f32 %ss, %ss, %f;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    bra L_have;
+L_l2:
+    sqrt.rn.f32 %ss, %ss;
+    max.f32 %ss, %ss, %eps;
+L_have:
+    rcp.rn.f32 %scale, %ss;
+
+    // y = x * scale * w
+    mov.u32 %i, %me;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %x, %off;
+    add.u64 %y, %y, %off;
+    add.u64 %w, %w, %off;
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_done;
+L_out:
+    ld.global.f32 %f, [%a];
+    mul.f32 %f, %f, %scale;
+    mov.f32 %fw, 0f3F800000;
+    @%hasw ld.global.f32 %fw, [%w];
+    mul.f32 %f, %f, %fw;
+    st.global.f32 [%y], %f;
+    add.u64 %a, %a, %step;
+    add.u64 %y, %y, %step;
+    add.u64 %w, %w, %step;
+    add.u32 %i, %i, %T;
+    setp.lt.u32 %p, %i, %dim;
+    @%p bra L_out;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// hadamard(x, y, signs, width, block, sign_after, norm)
+//   grid.x = block index within the row, grid.y = token; ntid = block/2.
+//   y_blk = H (s o x_blk) * norm     (sign_after == 0)
+//   y_blk = s o (H x_blk) * norm     (sign_after != 0)
+// The block sits in shared memory; log2(block) butterfly stages, thread i
+// owns pair (j, j+h), j = (i / h) * 2h + (i % h), one barrier per stage.
+// ---------------------------------------------------------------------
+.visible .entry hadamard(
+    .param .u64 p_x, .param .u64 p_y, .param .u64 p_s,
+    .param .u32 p_width, .param .u32 p_block, .param .u32 p_after, .param .f32 p_norm)
+{
+    .reg .pred %p, %hass, %after, %pre;
+    .reg .b32 %me, %T, %blk, %h, %j, %t, %base, %e0, %e1;
+    .reg .b64 %x, %y, %s, %off;
+    .reg .f32 %a, %b, %s0, %s1, %norm, %c, %d;
+
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u64 %s, [p_s];
+    ld.param.u32 %blk, [p_block];
+    ld.param.f32 %norm, [p_norm];
+    ld.param.u32 %t, [p_after];
+    setp.ne.u32 %after, %t, 0;
+    setp.ne.u64 %hass, %s, 0;
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %base, had_sm;
+
+    // offsets: row = ctaid.y * width, block start = ctaid.x * block
+    mov.u32 %t, %ctaid.x;
+    mul.lo.u32 %t, %t, %blk;         // element offset within the row
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %s, %s, %off;
+    ld.param.u32 %j, [p_width];
+    mov.u32 %h, %ctaid.y;
+    mad.lo.u32 %t, %h, %j, %t;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    add.u64 %y, %y, %off;
+
+    // thread loads elements me and me + T (T = block/2), signs alongside
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %x, %x, %off;
+    add.u64 %y, %y, %off;
+    add.u64 %s, %s, %off;
+    mul.wide.u32 %off, %T, 4;
+    ld.global.f32 %a, [%x];
+    add.u64 %x, %x, %off;
+    ld.global.f32 %b, [%x];
+    mov.f32 %s0, 0f3F800000;
+    mov.f32 %s1, 0f3F800000;
+    @%hass ld.global.f32 %s0, [%s];
+    add.u64 %s, %s, %off;
+    @%hass ld.global.f32 %s1, [%s];
+    not.pred %pre, %after;
+    @%pre mul.f32 %a, %a, %s0;
+    @%pre mul.f32 %b, %b, %s1;
+    shl.b32 %e0, %me, 2;
+    add.u32 %e0, %e0, %base;
+    shl.b32 %e1, %T, 2;
+    add.u32 %e1, %e1, %e0;
+    st.shared.f32 [%e0], %a;
+    st.shared.f32 [%e1], %b;
+    bar.sync 0;
+
+    mov.u32 %h, 1;
+L_stage:
+    // j = (me / h) * 2h + (me % h)   (h is a power of two)
+    add.u32 %t, %h, -1;
+    and.b32 %j, %me, %t;             // me % h
+    xor.b32 %t, %me, %j;             // (me / h) * h
+    shl.b32 %t, %t, 1;
+    add.u32 %j, %j, %t;
+    shl.b32 %j, %j, 2;
+    add.u32 %j, %j, %base;
+    shl.b32 %t, %h, 2;
+    add.u32 %t, %t, %j;
+    ld.shared.f32 %c, [%j];
+    ld.shared.f32 %d, [%t];
+    add.f32 %a, %c, %d;
+    sub.f32 %b, %c, %d;
+    st.shared.f32 [%j], %a;
+    st.shared.f32 [%t], %b;
+    bar.sync 0;
+    shl.b32 %h, %h, 1;
+    setp.lt.u32 %p, %h, %blk;
+    @%p bra L_stage;
+
+    ld.shared.f32 %a, [%e0];
+    ld.shared.f32 %b, [%e1];
+    mul.f32 %a, %a, %norm;
+    mul.f32 %b, %b, %norm;
+    @%after mul.f32 %a, %a, %s0;
+    @%after mul.f32 %b, %b, %s1;
+    st.global.f32 [%y], %a;
+    add.u64 %y, %y, %off;
+    st.global.f32 [%y], %b;
+    ret;
+}
