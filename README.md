@@ -36,3 +36,5 @@ slow CPU reference; `--mock` runs without a model.
   (original fork with `--spec-draft-n-max 1`: 91 / 89 / 86).
 
 See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
+For a learner's reference to every PTX kernel and the decode and prefill flows, open
+`docs/ptx-kernels/bonsai-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).

@@ -1,0 +1,166 @@
+<title>Bonsai PTX Kernels</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600&display=swap">
+<style>
+{{CSS}}
+</style>
+<div class="wrap">
+
+<div class="eyebrow">bonsai-rs · crates/bonsai-gpu/kernels · RTX 3080 (sm_86)</div>
+<h1>Bonsai PTX Kernels</h1>
+<div class="prose">
+<p class="lede">A learner's reference to the hand-written GPU code that runs the Ternary-Bonsai 27B model: the instructions it uses, the 49 kernels built from them, and what happens step by step when the model reads a prompt (prefill) and writes tokens (decode).</p>
+<p>It describes the <code>main</code> branch at commit c89e470 (1 December 2026). Since the first version of this page, two things changed: decode now drafts a second token and checks it in the same pass, and prefill moved to the integer tensor cores. Both are covered below.</p>
+</div>
+<nav class="toc"><a href="#basics">1 · Basics</a><a href="#instr">2 · Instructions used</a><a href="#kernels">3 · The kernels</a><a href="#decode">4 · Decode flow</a><a href="#prefill">5 · Prefill flow</a><a href="#bound">6 · What limits speed</a><a href="#apx">Appendix · Other PTX instructions</a></nav>
+
+<h2 id="basics">1 · The five ideas you need first</h2>
+<div class="prose"><p>PTX is NVIDIA's assembly-like language for GPUs. We write it by hand, NVIDIA's assembler <code>ptxas</code> turns it into the machine code the card runs (called SASS), and the driver loads that. A function the CPU can launch on the GPU is called a <b>kernel</b>.</p></div>
+<div class="basics">
+<div><h4>Thread, warp, block, grid</h4><p>A launch starts thousands of copies of the kernel, called threads. The hardware runs them 32 at a time (a warp). We group threads into blocks (up to 1,024 threads) that can cooperate, and a launch is a grid of blocks. Each thread finds its job from its own indices.</p></div>
+<div><h4>Registers</h4><p>Each thread's private variables, written <code>%name</code> in PTX. Fastest storage there is, but limited: a processor core of the 3080 has 65,536 to share, so a kernel using 42 or fewer per thread can keep the maximum 1,536 threads resident. Use 43 and fewer threads fit.</p></div>
+<div><h4>Shared memory</h4><p>A small on-chip scratchpad (up to 100 KB per core) visible to all threads of one block. A few cycles to read. We keep lookup tables and working tiles here.</p></div>
+<div><h4>Global memory (VRAM)</h4><p>The 10 GB of device memory holding weights, caches and results. A load that misses the cache takes hundreds of cycles. The card can move about 673 GB per second at best (measured), and that figure caps decode speed.</p></div>
+<div><h4>Bound</h4><p>What a kernel is waiting for most of the time. <b>Memory-bound:</b> waiting for VRAM. <b>Compute-bound:</b> arithmetic is the limit. <b>Launch-bound:</b> the work is so small that starting the kernel costs more than running it.</p></div>
+</div>
+
+<figure>
+<svg viewBox="0 0 860 190" role="img" aria-label="Where data lives, from fastest to slowest: registers, shared memory, L2 cache, VRAM, host memory">
+<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="currentColor"/></marker></defs>
+<g font-family="IBM Plex Mono, monospace" font-size="12" fill="currentColor">
+<rect x="10" y="40" width="140" height="70" fill="none" stroke="currentColor" stroke-width="1.5"/>
+<text x="80" y="68" text-anchor="middle" font-weight="600">Registers</text><text x="80" y="88" text-anchor="middle">per thread</text>
+<rect x="190" y="40" width="140" height="70" fill="none" stroke="currentColor" stroke-width="1.5"/>
+<text x="260" y="68" text-anchor="middle" font-weight="600">Shared memory</text><text x="260" y="88" text-anchor="middle">per block</text>
+<rect x="370" y="40" width="140" height="70" fill="none" stroke="currentColor" stroke-width="1.5"/>
+<text x="440" y="68" text-anchor="middle" font-weight="600">L2 cache</text><text x="440" y="88" text-anchor="middle">whole GPU</text>
+<rect x="550" y="40" width="140" height="70" fill="none" stroke="currentColor" stroke-width="1.5"/>
+<text x="620" y="68" text-anchor="middle" font-weight="600">VRAM</text><text x="620" y="88" text-anchor="middle">10 GB</text>
+<rect x="730" y="40" width="120" height="70" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="790" y="68" text-anchor="middle" font-weight="600">Host RAM</text><text x="790" y="88" text-anchor="middle">over PCIe</text>
+<line x1="150" y1="75" x2="188" y2="75" stroke="currentColor" marker-end="url(#ar)"/><line x1="330" y1="75" x2="368" y2="75" stroke="currentColor" marker-end="url(#ar)"/>
+<line x1="510" y1="75" x2="548" y2="75" stroke="currentColor" marker-end="url(#ar)"/><line x1="690" y1="75" x2="728" y2="75" stroke="currentColor" marker-end="url(#ar)"/>
+<text x="80" y="132" text-anchor="middle">mov, add, fma</text><text x="260" y="132" text-anchor="middle">ld.shared / st.shared</text>
+<text x="530" y="132" text-anchor="middle">ld.global / st.global</text><text x="790" y="132" text-anchor="middle">driver copy</text>
+<text x="80" y="24" text-anchor="middle">no wait</text><text x="260" y="24" text-anchor="middle">a few cycles</text><text x="530" y="24" text-anchor="middle">tens to hundreds of cycles</text><text x="790" y="24" text-anchor="middle">milliseconds</text>
+<line x1="10" y1="160" x2="850" y2="160" stroke="currentColor" marker-end="url(#ar)"/><text x="430" y="180" text-anchor="middle">slower, larger</text>
+</g></svg>
+<figcaption>Where data lives. Kernel tuning is mostly about keeping the hot data as far left as possible and making the unavoidable trips to VRAM overlap useful work.</figcaption>
+</figure>
+
+<div class="prose">
+<h3>Reading a kernel: the smallest one</h3>
+<p><code>add_f32</code> adds two arrays. Every kernel has the same skeleton: declare registers, read arguments, work out “which element am I”, bounds check, load, compute, store.</p>
+</div>
+<pre><span class="c">// y[i] = a[i] + b[i], one thread per element (simplified from elem.ptx)</span>
+.visible .entry add_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_y, .param .u32 p_n)
+{
+    .reg .pred %p;  .reg .b32 %i, %n, %t;  .reg .b64 %pa, %pb, %py, %off;  .reg .f32 %x, %y;
+
+    <span class="x">mov.u32  %i, %ctaid.x;            </span><span class="c">// which block am I in?</span>
+    <span class="x">mov.u32  %n, %ntid.x;             </span><span class="c">// threads per block</span>
+    <span class="x">mov.u32  %t, %tid.x;              </span><span class="c">// my index in the block</span>
+    <span class="x">mad.lo.u32 %i, %i, %n, %t;        </span><span class="c">// i = block * size + thread</span>
+    <span class="m">ld.param.u32 %n, [p_n];           </span><span class="c">// element count</span>
+    <span class="x">setp.ge.u32 %p, %i, %n;           </span><span class="c">// past the end?</span>
+    <span class="x">@%p bra L_end;                    </span><span class="c">// then nothing to do</span>
+    <span class="m">ld.param.u64 %pa, [p_a];</span>  <span class="m">ld.param.u64 %pb, [p_b];</span>  <span class="m">ld.param.u64 %py, [p_y];</span>
+    <span class="x">mul.wide.u32 %off, %i, 4;         </span><span class="c">// byte offset = i * 4</span>
+    <span class="x">add.u64 %pa, %pa, %off;</span>  <span class="x">add.u64 %pb, %pb, %off;</span>  <span class="x">add.u64 %py, %py, %off;</span>
+    <span class="m">ld.global.f32 %x, [%pa];          </span><span class="c">// two loads from VRAM</span>
+    <span class="m">ld.global.f32 %y, [%pb];</span>
+    <span class="x">add.f32 %x, %x, %y;               </span><span class="c">// the actual work</span>
+    <span class="m">st.global.f32 [%py], %x;          </span><span class="c">// one store to VRAM</span>
+L_end:
+    ret;
+}</pre>
+<div class="legend"><span><span class="sw" style="background:var(--cmp-bg);border-color:var(--cmp)"></span><b>Compute</b> instruction</span><span><span class="sw" style="background:var(--mem-bg);border-color:var(--mem)"></span><b>Memory</b> instruction</span><span><span class="sw" style="background:var(--sync-bg);border-color:var(--sync)"></span><b>Sync</b> between threads</span></div>
+<div class="prose"><p>Twelve instructions of bookkeeping, one of arithmetic, three memory accesses. Assembled, it needs 12 registers per thread. This kernel is entirely limited by memory and launch cost, which is why the hot paths avoid it by fusing the add into a neighbouring kernel.</p></div>
+
+<h2 id="instr">2 · Every PTX instruction the kernels use</h2>
+<div class="prose"><p>The tables below have {{NROWS}} rows, each one operation or a family of closely related forms. “Uses” counts lines in the source files before the build-time macros expand loops, so an instruction inside an unrolled loop runs far more often than its count suggests. Type suffixes: <code>u32</code>/<code>s32</code> unsigned/signed integer, <code>u64</code> 64-bit (addresses), <code>b32</code> raw bits, <code>f32</code>/<code>f16</code> floats, <code>pred</code> one-bit true/false.</p></div>
+{{INSTR}}
+
+<h2 id="kernels">3 · The kernels</h2>
+<div class="prose"><p>The build produces 49 kernels. They are described on {{NCARDS}} cards: variants that differ only in a constant share a card, and the benchmark probes share one. Each card gives the kernel's job, what it writes, its launch arguments, and its measured footprint read back from the assembled binary (registers out of the budget enforced by a test; “dynamic” shared memory is requested at launch). The coloured tag says what usually limits it.</p><p>Many jobs have two or three kernels: one for a single token, one for a token plus its draft, one for batches. The Rust code picks by token count.</p></div>
+<div class="legend lg">
+<div><span><span class="sw" style="background:var(--wait-bg);border-color:var(--wait)"></span><b>Waiting on memory</b></span><span><span class="sw" style="background:var(--cb-bg);border-color:var(--cb)"></span><b>Compute-bound</b></span><span><span class="sw" style="background:var(--launch-bg);border-color:var(--launch)"></span><b>Launch overhead</b> (tiny work)</span><span><span class="sw" style="background:var(--mixed-bg);border-color:var(--mixed)"></span><b>Depends on context depth</b></span><span><span class="sw" style="background:var(--serial-bg);border-color:var(--serial)"></span><b>Serial chain</b></span></div>
+</div>
+{{KERNELS}}
+
+<h2 id="decode">4 · Decode: writing tokens, two per pass when the guess is right</h2>
+<div class="prose"><p>A decode pass pushes a token through all 64 layers to get the scores for the next one. Every weight in the model is read once per pass, and the GPU spends most of its time waiting for those reads. The only way to go faster is to get more than one token out of each pass.</p><p>So each step first asks a small draft head to guess the following token, then sends the real token and the guess through the model together. The weights are still read once. If the model's own choice matches the guess, the pass has produced two tokens. If not, it has produced one and the guess is discarded. The output is the same either way: with a fixed seed, drafted and undrafted runs produce identical text.</p></div>
+<div class="facts">
+<div><b>≈ 5.6 GB</b><span>of packed weights read per pass, shared by both tokens (worked out from the matrix shapes)</span></div>
+<div><b>+ 0.64 GB</b><span>read by the draft head per guess: 343 MB of 6-bit matrices, 21 MB of f16, and the 278 MB output matrix</span></div>
+<div><b>73–83%</b><span>of guesses accepted (measured, short to 8K context), so about 1.76 tokens per pass at 2K</span></div>
+<div><b>90–94 tok/s</b><span>measured through the server, 8K to short context. Without drafting: 67–73 (reported by the tuning run, not re-measured)</span></div>
+</div>
+<div class="legend lg">
+<div><h4>Step colour: what the GPU is limited by</h4></div>
+<div><span><span class="sw" style="background:var(--wait-bg);border-color:var(--wait)"></span><b>Waiting on memory</b></span><span><span class="sw" style="background:var(--cb-bg);border-color:var(--cb)"></span><b>Compute-bound</b></span><span><span class="sw" style="background:var(--serial-bg);border-color:var(--serial)"></span><b>Serial chain</b> (cannot spread across threads)</span><span><span class="sw" style="background:var(--mixed-bg);border-color:var(--mixed)"></span><b>Depends on context depth</b></span><span><span class="sw" style="background:var(--surface);border-color:var(--line)"></span><b>Small step</b>: launch overhead or host I/O</span></div>
+<div><h4>Chips: where the step's data is</h4></div>
+<div><span><span class="chip c-vram">VRAM r / w</span> global memory read / write</span><span><span class="chip c-shared">SHARED</span> on-chip scratch</span><span><span class="chip c-reg">REG</span> held in registers</span><span><span class="chip c-host">HOST</span> CPU side</span></div>
+</div>
+<div class="flow">
+{{FLOW_DEC}}
+</div>
+<div class="prose">
+<h3>Inside the red steps: how <code>ptq_matvec</code> spends its registers</h3>
+<p>This is the one-token kernel; the two-token kernel has the same structure. It uses 40 registers per thread, inside the 42 that full occupancy allows. Here shared memory is the tighter limit: each block needs 31.6 KB for its lookup tables, so three blocks fit in a core's 100 KB. More resident blocks means more weight loads in flight at once, which is what a memory-bound kernel needs.</p><p><code>ptq_matvec2</code> doubles the accumulators (<code>%acc</code> and <code>%bcc</code>, one set per token) and reads each table entry as a pair, for 64 registers. Its pair tables take 53 KiB plus 10 KiB of staging, so only one block fits per core; the blocks are made wider (up to 512 threads) to compensate. Fewer loads are in flight than in the one-token kernel, which is why a two-token pass takes longer than a one-token pass, though far less than twice as long.</p>
+</div>
+<div class="scroll"><table class="ins"><thead><tr><th>PTX registers</th><th class="num">Count</th><th>Holds</th><th>Memory it talks to</th></tr></thead><tbody>
+<tr><td><code>%w0 … %w13</code></td><td class="num">14</td><td>The 28 packed bytes of two weight rows “in flight” (7 words each)</td><td><span class="chip c-vram">VRAM r</span> via <code>ld.global.nc.u32</code>, issued before they are needed</td></tr>
+<tr><td><code>%acc0 … %acc7</code></td><td class="num">8</td><td>Running dot products for the thread's 8 rows</td><td><span class="chip c-vram">VRAM w</span> once at the end</td></tr>
+<tr><td><code>%x0 … %x4, %c0, %c1, %f</code></td><td class="num">8</td><td>Activations and sums while building the lookup tables</td><td><span class="chip c-vram">VRAM r</span> activations, <span class="chip c-shared">SHARED w</span> tables</td></tr>
+<tr><td><code>%sum, %fd</code></td><td class="num">2</td><td>One row's 26 table lookups added up; the block's scale</td><td><span class="chip c-shared">SHARED r</span> via <code>ld.shared.f32</code></td></tr>
+<tr><td><code>%pa, %pb, %pt, %base</code></td><td class="num">4</td><td>Pointers into the shared-memory tables</td><td>—</td></tr>
+<tr><td><code>%blk, %xblk, %a, %off</code></td><td class="num">4 × 64-bit</td><td>VRAM addresses (each costs two hardware registers)</td><td>—</td></tr>
+<tr><td><code>%me, %T, %k, %kend, %row0 …</code></td><td class="num">~10</td><td>Loop counters and thread identity. The assembler reuses hardware registers once a value is dead, which is how ~50 names fit in 40.</td><td>—</td></tr>
+</tbody></table></div>
+
+<h2 id="prefill">5 · Prefill: reading the prompt</h2>
+<div class="prose"><p>Prefill pushes up to 256 tokens through each layer together. Now the same weights serve many tokens, so the weight kernel switches to the tensor cores and the limit moves from memory to arithmetic. The batch kernels share one design rule, taken from measurements on this card: a warp that issues a VRAM load is stuck for the whole wait (about 100 cycles even from cache), while a shared-memory load costs about one. So the hot loops never load from VRAM. Separate copier warps do that and hand the data over through shared memory.</p></div>
+<div class="facts">
+<div><b>4 passes</b><span>over each weight matrix per 256-token chunk (one per 64-token tile)</span></div>
+<div><b>≈ 16%</b><span>of memory bandwidth in use at 1,262 tok/s (about 105 GB/s of weights): memory is not the limit</span></div>
+<div><b>850 / 1,262 / 1,241 tok/s</b><span>measured at 83-token, 2K and 8K prompts. Before the tuning: 547 / 766 / 575</span></div>
+<div><b>1,107–1,177 tok/s</b><span>the original server on the 2K and 8K prompts</span></div>
+</div>
+<div class="flow">
+{{FLOW_PRE}}
+</div>
+<div class="prose">
+<h3>Inside the purple steps: how <code>ptq_s4_p4</code> spends its registers</h3>
+<p>78 of an 80 budget. One block per core, up to 24 warps: 22 that compute and 2 that copy. The kernel is compute-bound, so it spends registers on keeping results and operands out of memory.</p>
+</div>
+<div class="scroll"><table class="ins"><thead><tr><th>PTX registers</th><th class="num">Count</th><th>Holds</th><th>Memory it talks to</th></tr></thead><tbody>
+<tr><td><code>%c0 … %c31</code></td><td class="num">32</td><td>f32 results: 4 per tensor-core output tile × up to 8 token fragments, kept for the whole sweep across the matrix</td><td><span class="chip c-vram">VRAM w</span> once at the end, with the residual added</td></tr>
+<tr><td><code>%i0 … %i7</code></td><td class="num">8</td><td>Integer sums straight out of the tensor cores, for two fragments at a time. The four slices are chained through one accumulator, then converted to f32 once</td><td>—</td></tr>
+<tr><td><code>%ra0 … %ra3, %rb0 … %rb3</code></td><td class="num">8</td><td>The weight tile for the tensor core: two rows' trits as signed 4-bit −1 / 0 / +1, eight per register</td><td>built in registers from packed bytes</td></tr>
+<tr><td><code>%b0, %b1</code></td><td class="num">2</td><td>One 4-bit slice of the activation tile</td><td><span class="chip c-shared">SHARED r</span> one 64-bit load per multiply, from the ring</td></tr>
+<tr><td><code>%wa0–2, %xa, %wb0–2, %xb, %v0–2, %e0–3</code></td><td class="num">15</td><td>Packed weight bytes of two rows and the scratch that peels them a trit at a time (<code>× 3</code>, mask, shift)</td><td><span class="chip c-shared">SHARED r</span> from the ring (or <span class="chip c-vram">VRAM r</span> when the layout stops the copiers serving them)</td></tr>
+<tr><td><code>%d0, %d1, %s0, %s1, %m0 … %m3, %fv</code></td><td class="num">9</td><td>Weight block scales, activation steps, and their products</td><td><span class="chip c-shared">SHARED r</span> steps from the record</td></tr>
+<tr><td><code>%tl0 … %tl31</code></td><td class="num">32 names</td><td>Used only by the copier warps, to carry a block from VRAM to the ring. Compute warps never use them, so the assembler overlaps them with the registers above</td><td><span class="chip c-vram">VRAM r</span> then <span class="chip c-shared">SHARED w</span></td></tr>
+<tr><td>addresses, counters, flags</td><td class="num">~40 names</td><td>Row, block, ring position, thread identity. Short-lived, so they share hardware registers</td><td>—</td></tr>
+</tbody></table></div>
+
+<h2 id="bound">6 · What limits speed, and where the GPU waits</h2>
+<div class="scroll"><table class="ins"><thead><tr><th>Phase</th><th>Dominant step</th><th>Limit</th><th>Evidence</th><th>What helps</th></tr></thead><tbody>
+<tr><td>Decode</td><td>Ternary matrix × two vectors (<code>ptq_matvec2</code>), about 5.6 GB per pass; the feed-forward matrices are roughly 70% of that</td><td><span class="kind" style="background:var(--wait-bg);color:var(--wait)">Waiting on memory</span></td><td>At 2K context: 92.6 tok/s ÷ 1.76 tokens per pass = 52.6 passes/s. Each pass plus its draft reads 6.2 GB, so about 330 GB/s, half of the measured 673 GB/s ceiling. Without drafting: 71 tok/s × 5.6 GB ≈ 400 GB/s</td><td>The undrafted pass streams faster, but the drafted one yields 1.76 tokens, so bytes per token fall from 5.6 GB to about 3.5 GB. Next steps: a better guesser (higher acceptance), more than one drafted token per pass, or more loads in flight in the two-token kernel.</td></tr>
+<tr><td>Decode</td><td>The draft head, 0.64 GB per guess</td><td><span class="kind" style="background:var(--wait-bg);color:var(--wait)">Waiting on memory</span></td><td>About a tenth of the bytes of a pass; paid on every step whether or not the guess is accepted</td><td>Keeping its matrices at 6 bits (343 MB instead of 828 MB as f16); choosing the guess on the GPU.</td></tr>
+<tr><td>Decode, deep context</td><td>Attention over the cache (<code>attention_g2</code>)</td><td><span class="kind" style="background:var(--wait-bg);color:var(--wait)">Waiting on memory</span></td><td>At 8K context the 16 attention layers read about 0.54 GB of K and V per pass; measured decode drops 4% from short to 8K context (93.7 → 89.7 tok/s), acceptance was also higher on the deeper test prompts</td><td>Sharing each K/V load across 6 query heads and both tokens (done); half-precision cache (done).</td></tr>
+<tr><td>Decode</td><td>Around a thousand small launches per pass</td><td><span class="kind" style="background:var(--launch-bg);color:var(--launch)">Launch overhead</span></td><td>About 1,060 counted for the one-token pass before drafting; not recounted, not separately timed</td><td>Fusing neighbouring steps into one kernel; drafting also helps here, since two tokens share every launch.</td></tr>
+<tr><td>Decode</td><td>Copying scores to the CPU</td><td><span class="kind" style="background:var(--host-bg);color:var(--host)">Host I/O</span></td><td>1 MB per token before; about 1 KB now when the sampler only needs the top candidates</td><td>Shortlisting on the GPU (done).</td></tr>
+<tr><td>Prefill</td><td>Ternary matrix × batch (<code>ptq_s4_p4</code>)</td><td><span class="kind" style="background:var(--cb-bg);color:var(--cb)">Compute-bound</span></td><td>At 1,262 tok/s the kernel streams about 105 GB/s of weights, 16% of the memory ceiling</td><td>Done: 4-bit integer tensor cores (four times the work per instruction of the f16 form), copier warps, no block-wide barrier in the loop. Available: 12-bit activations (<code>BONSAI_ACT_PLANES=3</code>) for a third fewer multiplies at about 3× the rounding noise.</td></tr>
+<tr><td>Prefill</td><td>Recurrent memory update (<code>gdn_rows</code>)</td><td><span class="kind" style="background:var(--serial-bg);color:var(--serial)">Serial chain</span></td><td>Structural: token t needs the state left by token t−1</td><td>Done: every memory row is an independent chain, so all 6,144 run at once with their state in registers. The chain over tokens itself cannot be shortened.</td></tr>
+<tr><td>Prefill, deep context</td><td>Attention, tokens × context (<code>attn_mma</code>)</td><td><span class="kind" style="background:var(--cb-bg);color:var(--cb)">Compute-bound</span></td><td>Prefill was 766 → 575 tok/s between 2K and 8K prompts; now 1,262 → 1,241</td><td>Done: tensor cores for scores and value sums, 96 query rows per K/V load. Not measured beyond 8K by the author of this page.</td></tr>
+</tbody></table></div>
+<div class="prose"><p>The per-step classifications in the flow charts come from the data sizes, the kernels' design notes (which quote per-instruction costs measured on this card) and the end-to-end measurements above. Individual steps have not been timed with hardware counters, so treat the small steps' labels as reasoned, not measured. Speeds are greedy-decoding runs of 200 tokens through the server with a 28,672-token context.</p></div>
+
+<h2 id="apx">Appendix · PTX instructions the kernels do not use</h2>
+<div class="prose"><p>The rest of the PTX instruction set, grouped, with a verdict on whether each could help inference on this card. Availability on the 3080 is from the PTX manual's per-instruction target notes as best recalled; confirm against the manual for your toolkit version before building on one.</p></div>
+<div class="legend"><span><span class="verd v-try">Worth trying</span></span><span><span class="verd v-alt">Alternative design</span></span><span><span class="verd v-maybe">Minor or situational</span></span><span><span class="verd v-no">Not useful here</span></span><span><span class="verd v-na">Not on this card</span></span></div>
+{{APX}}
+
+</div>
