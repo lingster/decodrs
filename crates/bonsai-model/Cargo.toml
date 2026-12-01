@@ -1,0 +1,10 @@
+[package]
+name = "bonsai-model"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Hparams and a plain-Rust CPU reference forward pass for qwen35 (Ternary-Bonsai-2-27B)"
+
+[dependencies]
+bonsai-gguf = { path = "../bonsai-gguf" }
+rayon = "1"
