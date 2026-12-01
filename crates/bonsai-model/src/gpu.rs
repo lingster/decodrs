@@ -32,7 +32,12 @@
 //!
 //! [`mem_plan`] computes these from the GGUF before anything is loaded;
 //! [`GpuModel::load`] refuses with [`ModelError::Device`] when the plan does
-//! not fit in the backend's free memory minus [`GpuOptions::reserve`].
+//! not fit in the backend's free memory minus [`GpuOptions::reserve`]. On
+//! the RTX 3080 the plan matches what the driver reports to about 1 MiB
+//! (the matrices are announced with `reserve_weights`, so they share one
+//! allocation instead of each being rounded up to a 2 MiB page): with
+//! 8557 MiB free and 300 MiB reserved the largest context is 36 730 tokens,
+//! or 27 191 with four snapshots.
 //!
 //! # Stacked projections
 //!
