@@ -356,6 +356,8 @@ pub struct GpuModel<B: Backend> {
     poisoned: bool,
     prof: Option<Profile>,
     zeros: Vec<u8>,
+    /// tokens per pass the arena was allocated for
+    chunk_capacity: usize,
 }
 
 fn tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, ModelError> {
@@ -487,6 +489,7 @@ impl<B: Backend> GpuModel<B> {
             return unsupported("n_ctx and chunk must be at least 1".into());
         }
         let plan = mem_plan(&g, &hp, opts.chunk);
+        let chunk_capacity = opts.chunk;
         let (free_before, _) = be.mem_info().map_err(dev)?;
         let need = plan.total(opts.n_ctx);
         if free_before != usize::MAX && need.saturating_add(opts.reserve) > free_before {
@@ -716,6 +719,7 @@ impl<B: Backend> GpuModel<B> {
             poisoned: false,
             prof: None,
             zeros: Vec::new(),
+            chunk_capacity,
         })
     }
 
@@ -746,6 +750,15 @@ impl<B: Backend> GpuModel<B> {
     }
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.be
+    }
+    /// Change the number of tokens per pass (at most the `chunk` the model
+    /// was loaded with, which sized the activation arena).
+    pub fn set_chunk(&mut self, chunk: usize) -> Result<(), String> {
+        if chunk == 0 || chunk > self.chunk_capacity {
+            return Err(format!("chunk must be in 1..={}", self.chunk_capacity));
+        }
+        self.opts.chunk = chunk;
+        Ok(())
     }
     /// Number of live snapshots.
     pub fn n_snapshots(&self) -> usize {

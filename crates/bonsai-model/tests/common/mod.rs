@@ -3,6 +3,8 @@
 //! forward pass).
 #![allow(dead_code)]
 
+pub mod fixtures;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -625,5 +627,26 @@ impl std::fmt::Display for LogitDiff {
             self.max,
             self.max_logit
         )
+    }
+}
+
+/// `VocabData` for `bonsai_tok::Tokenizer` from GGUF `tokenizer.ggml.*` metadata.
+pub fn vocab_from_gguf(g: &bonsai_gguf::GgufFile) -> bonsai_tok::VocabData {
+    let strs = |k: &str| g.meta_str_array(k).map(|v| v.to_vec()).unwrap_or_default();
+    bonsai_tok::VocabData {
+        model: g.meta_str("tokenizer.ggml.model").unwrap_or_default().to_string(),
+        pre: g.meta_str("tokenizer.ggml.pre").unwrap_or_default().to_string(),
+        tokens: strs("tokenizer.ggml.tokens").into_iter().map(String::into_bytes).collect(),
+        token_types: g.meta_i64_array("tokenizer.ggml.token_type").unwrap_or_default().into_iter().map(|t| t as i32).collect(),
+        merges: strs("tokenizer.ggml.merges"),
+        bos_id: g.meta_u32("tokenizer.ggml.bos_token_id"),
+        eos_id: g.meta_u32("tokenizer.ggml.eos_token_id"),
+        eot_id: g.meta_u32("tokenizer.ggml.eot_token_id"),
+        eom_id: g.meta_u32("tokenizer.ggml.eom_token_id"),
+        pad_id: g.meta_u32("tokenizer.ggml.padding_token_id"),
+        fim_pad_id: g.meta_u32("tokenizer.ggml.fim_pad_token_id"),
+        fim_rep_id: g.meta_u32("tokenizer.ggml.fim_rep_token_id"),
+        fim_sep_id: g.meta_u32("tokenizer.ggml.fim_sep_token_id"),
+        add_bos: g.meta_bool("tokenizer.ggml.add_bos_token").unwrap_or(false),
     }
 }
