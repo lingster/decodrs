@@ -25,7 +25,7 @@ use bonsai_gguf::GgufFile;
 use bonsai_gpu::cpu::CpuBackend;
 use bonsai_gpu::nv::{NvBackend, NvOptions};
 use bonsai_gpu::Backend;
-use bonsai_model::{mem_plan, GpuModel, GpuOptions, Hparams};
+use bonsai_model::{GpuModel, GpuOptions, Hparams};
 use bonsai_tok::{Tokenizer, VocabData};
 
 const MIB: f64 = 1048576.0;
@@ -45,11 +45,13 @@ struct Args {
     top: usize,
     gen: Option<usize>,
     stepwise: bool,
+    no_mtp: bool,
+    run: Option<String>,
 }
 
 fn parse_args() -> Args {
     let mut it = std::env::args().skip(1);
-    let mut a = Args { path: String::new(), n_ctx: 8704, chunk: 256, backend: "nv".into(), exact: false, profile: false, tokens: Vec::new(), top: 20, gen: None, stepwise: false };
+    let mut a = Args { path: String::new(), n_ctx: 8704, chunk: 256, backend: "nv".into(), exact: false, profile: false, tokens: Vec::new(), top: 20, gen: None, stepwise: false, no_mtp: false, run: None };
     let num = |v: Option<String>, what: &str| -> usize { v.and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("{what} needs a number")) };
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -61,6 +63,8 @@ fn parse_args() -> Args {
             "--exact" => a.exact = true,
             "--profile" => a.profile = true,
             "--stepwise" => a.stepwise = true,
+            "--no-mtp" => a.no_mtp = true,
+            "--run" => a.run = Some(it.next().expect("--run RUN.json")),
             "--tokens" => {
                 let v = it.next().expect("--tokens IDS");
                 a.tokens = v.split(',').filter(|p| !p.is_empty()).map(|p| p.trim().parse().unwrap_or_else(|_| panic!("bad token id '{p}'"))).collect();
@@ -123,6 +127,66 @@ fn generate<M: Forward>(m: &mut M, tok: Option<&Tokenizer>, mut logits: Vec<f32>
     (out, t0.elapsed().as_secs_f64())
 }
 
+/// Greedy decode with the draft head: draft one token after each sampled
+/// token and evaluate both in one pass. Returns the ids (the same as
+/// [`generate`] gives), the seconds, and (drafts made, drafts accepted).
+fn generate_draft<M: Forward>(m: &mut M, tok: Option<&Tokenizer>, mut logits: Vec<f32>, n: usize) -> (Vec<u32>, f64, (usize, usize)) {
+    let mut out = Vec::new();
+    let (mut made, mut accepted) = (0usize, 0usize);
+    let t0 = Instant::now();
+    let mut id = argmax(&logits);
+    while out.len() < n {
+        if tok.is_some_and(|t| t.is_eog(id)) || m.n_past() >= m.n_ctx() {
+            break;
+        }
+        out.push(id);
+        match if out.len() < n { m.draft(id).expect("draft") } else { None } {
+            None => {
+                logits = m.eval(&[id]).expect("eval");
+                id = argmax(&logits);
+            }
+            Some(d) => {
+                made += 1;
+                logits = m.eval_draft(id, d).expect("eval_draft");
+                let next = argmax(&logits);
+                if next == d && !tok.is_some_and(|t| t.is_eog(d)) {
+                    accepted += 1;
+                    out.push(d);
+                    logits = m.accept_draft().expect("accept_draft");
+                    id = argmax(&logits);
+                } else {
+                    m.reject_draft();
+                    id = next;
+                }
+            }
+        }
+    }
+    out.truncate(n);
+    (out, t0.elapsed().as_secs_f64(), (made, accepted))
+}
+
+/// Re-evaluate `prompt` from scratch and decode with the draft head; check
+/// the tokens against the plain decode `want`.
+fn draft_run<B: Backend + Send>(m: &mut GpuModel<B>, tok: &Tokenizer, prompt: &[u32], want: &[u32], n: usize) {
+    if !m.has_draft_head() {
+        return;
+    }
+    m.reset();
+    let logits = m.eval(prompt).expect("eval");
+    let (ids, dt, (made, acc)) = generate_draft(m, Some(tok), logits, n);
+    println!(
+        "drafted decode: {} tokens in {:.3} s = {:.1} tok/s; draft acceptance = {:.5} ({:5} accepted / {:5} generated), mean len = {:5.2}; tokens {} the plain decode",
+        ids.len(),
+        dt,
+        ids.len() as f64 / dt,
+        acc as f64 / made.max(1) as f64,
+        acc,
+        made,
+        1.0 + acc as f64 / made.max(1) as f64,
+        if ids == want { "identical to" } else { "DIFFER from" }
+    );
+}
+
 fn print_top(logits: &[f32], top: usize, tok: Option<&Tokenizer>) -> Vec<String> {
     let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
     let lse = max + logits.iter().map(|&l| (l as f64 - max).exp()).sum::<f64>().ln();
@@ -140,17 +204,18 @@ fn run<B: Backend + Send>(args: &Args, be: B, mem_now: &dyn Fn(&B) -> Option<(us
     let g = GgufFile::open(std::path::Path::new(&args.path)).expect("open GGUF");
     let hp = Hparams::from_gguf(&g).expect("hparams");
     let tok = Tokenizer::new(vocab(&g)).ok();
-    let plan = mem_plan(&g, &hp, args.chunk);
+    let plan = bonsai_model::mem_plan_with(&g, &hp, args.chunk, !args.no_mtp);
     drop(g);
     println!(
-        "plan: weights {:.0} MiB, recurrent state {:.1} MiB (= one snapshot), scratch {:.0} MiB, {} bytes per context token",
+        "plan: weights {:.0} MiB, draft head {:.0} MiB, recurrent state {:.1} MiB (= one snapshot), scratch {:.0} MiB, {} bytes per context token",
         plan.weights as f64 / MIB,
+        plan.mtp as f64 / MIB,
         plan.state as f64 / MIB,
         plan.arena as f64 / MIB,
         plan.per_ctx_token
     );
     let before = mem_now(&be);
-    let opts = GpuOptions { chunk: args.chunk, ..GpuOptions::new(args.n_ctx) };
+    let opts = GpuOptions { chunk: args.chunk, mtp: !args.no_mtp, ..GpuOptions::new(args.n_ctx) };
     if let Some((free, total)) = before {
         println!(
             "device: {:.0} MiB free of {:.0} MiB; with {:.0} MiB kept free the largest n_ctx is {} (or {} with 4 snapshots)",
@@ -178,6 +243,10 @@ fn run<B: Backend + Send>(args: &Args, be: B, mem_now: &dyn Fn(&B) -> Option<(us
         rep.device_bytes() as f64 / MIB
     );
 
+    if let Some(run) = &args.run {
+        run_mode(&mut m, run);
+        return;
+    }
     if !args.tokens.is_empty() {
         tokens_mode(args, &mut m, tok.as_ref());
         return;
@@ -187,6 +256,45 @@ fn run<B: Backend + Send>(args: &Args, be: B, mem_now: &dyn Fn(&B) -> Option<(us
         std::process::exit(1);
     };
     bench(args, &mut m, &tok, mem_now, before);
+}
+
+/// `--run RUN.json` (`{"prompt": [ids], "gen": [ids]}`, see the `mtp_accept`
+/// example): teacher-force the recorded generation, draft at every generated
+/// position, and print what `mtp_accept` prints for the CPU reference.
+fn run_mode<B: Backend + Send>(m: &mut GpuModel<B>, run: &str) {
+    let text = std::fs::read_to_string(run).expect("read run file");
+    let ids = |key: &str| -> Vec<u32> {
+        let at = text.find(&format!("\"{key}\"")).unwrap_or_else(|| panic!("no key {key}"));
+        let open = text[at..].find('[').unwrap() + at;
+        let close = text[open..].find(']').unwrap() + open;
+        text[open + 1..close].split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().parse().expect("token id")).collect()
+    };
+    let (prompt, gen) = (ids("prompt"), ids("gen"));
+    let np = prompt.len();
+    let mut logits = m.eval(&prompt).expect("eval");
+    let mut draft = Vec::with_capacity(gen.len());
+    let mut same_argmax = 0usize;
+    for &tok in &gen {
+        same_argmax += (argmax(&logits) == tok) as usize;
+        draft.push(m.draft(tok).expect("draft").expect("model has no draft head"));
+        logits = m.eval(&[tok]).expect("eval");
+    }
+    let hits_all = (0..gen.len() - 1).filter(|&i| draft[i] == gen[i + 1]).count();
+    let (mut i, mut made, mut accepted) = (0usize, 0usize, 0usize);
+    while i + 1 < gen.len() {
+        made += 1;
+        if draft[i] == gen[i + 1] {
+            accepted += 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    println!("trunk: {same_argmax} of {} recorded tokens are this model's arg-max", gen.len());
+    println!("draft acceptance = {:.5} ({:5} accepted / {:5} generated), mean len = {:5.2}", accepted as f64 / made.max(1) as f64, accepted, made, 1.0 + accepted as f64 / made.max(1) as f64);
+    println!("all positions: {hits_all} of {} drafts equal the next token ({:.4})", gen.len() - 1, hits_all as f64 / (gen.len() - 1) as f64);
+    let d: Vec<String> = draft.iter().enumerate().map(|(i, d)| format!("[{}, {d}]", np + i)).collect();
+    println!("{{\"n_prompt\": {np}, \"made\": {made}, \"accepted\": {accepted}, \"drafts\": [{}]}}", d.join(", "));
 }
 
 fn tokens_mode<B: Backend + Send>(args: &Args, m: &mut GpuModel<B>, tok: Option<&Tokenizer>) {
@@ -249,6 +357,7 @@ fn bench<B: Backend + Send>(args: &Args, m: &mut GpuModel<B>, tok: &Tokenizer, m
     let (ids, gdt) = generate(m, Some(tok), logits, n_gen);
     println!("decode at depth {}..{}: {} tokens in {:.3} s = {:.1} tok/s", prompt.len(), m.n_past(), ids.len(), gdt, ids.len() as f64 / gdt);
     println!("text: {}", show(&ids));
+    draft_run(m, tok, &prompt, &ids, n_gen);
 
     if args.profile {
         // one decode step, op by op (each op synchronised: the sum exceeds the free-running time)
@@ -268,6 +377,25 @@ fn bench<B: Backend + Send>(args: &Args, m: &mut GpuModel<B>, tok: &Tokenizer, m
             println!("{:<24} {:>6.0} {:>10.1} {:>9.1} {:>6.1}%", name, *calls as f64 / steps, secs / *calls as f64 * 1e6, secs / steps * 1e6, secs / total * 100.0);
         }
         println!("{:<24} {:>6} {:>10} {:>9.1}  (wall {:.1} us/step incl. host argmax)", "total", "", "", total / steps * 1e6, pdt / steps * 1e6);
+
+        if m.has_draft_head() {
+            // draft cycles (draft step + two-token pass), op by op
+            let logits = m.eval(&[198]).expect("eval");
+            m.set_profiling(true);
+            let (ids, pdt, (made, acc)) = generate_draft(m, None, logits, 40);
+            let prof = m.profile().cloned().unwrap();
+            m.set_profiling(false);
+            let cycles = made.max(1) as f64;
+            println!("\n== per-op profile of one draft cycle (mean of {made} cycles, {acc} accepted, {} tokens; every op followed by a sync)", ids.len());
+            println!("{:<24} {:>6} {:>10} {:>9} {:>7}", "op", "calls", "us/call", "us/cycle", "share");
+            let total = prof.total();
+            let mut ops = prof.ops.clone();
+            ops.sort_by(|a, b| b.2.total_cmp(&a.2));
+            for (name, calls, secs) in &ops {
+                println!("{:<24} {:>6.1} {:>10.1} {:>9.1} {:>6.1}%", name, *calls as f64 / cycles, secs / *calls as f64 * 1e6, secs / cycles * 1e6, secs / total * 100.0);
+            }
+            println!("{:<24} {:>6} {:>10} {:>9.1}  (wall {:.1} us/cycle incl. host argmax)", "total", "", "", total / cycles * 1e6, pdt / cycles * 1e6);
+        }
 
         // one prefill pass, op by op
         let doc = tok.encode(DOCUMENT, false);
@@ -308,6 +436,7 @@ fn bench<B: Backend + Send>(args: &Args, m: &mut GpuModel<B>, tok: &Tokenizer, m
         let (ids, gdt) = generate(m, Some(tok), logits, gen);
         println!("decode at depth {}..{}: {} tokens in {:.3} s = {:.1} tok/s", prompt.len(), m.n_past(), ids.len(), gdt, ids.len() as f64 / gdt);
         println!("text: {}", show(&ids));
+        draft_run(m, tok, &prompt, &ids, gen);
     }
 
     // ---- snapshot cost

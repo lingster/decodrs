@@ -259,6 +259,6 @@ pub mod mtp;
 pub mod ops;
 
 pub use cpu::{CpuModel, CpuState, LayerState, Numerics, TraceItem};
-pub use gpu::{mem_plan, GpuModel, GpuOptions, LoadReport, MemPlan, Profile};
+pub use gpu::{mem_plan, mem_plan_with, GpuModel, GpuOptions, LoadReport, MemPlan, Profile};
 pub use hparams::{Hadamard, Hparams, ModelError};
 pub use mtp::{CpuMtp, MtpState};
