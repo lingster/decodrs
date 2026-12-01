@@ -104,6 +104,7 @@ pub struct NvBackend {
     /// pinned staging area for small host->device uploads (ids, tables)
     pub(crate) launches: u64,
     pub(crate) mv_tune: linear::MatvecTune,
+    pub(crate) gdn_smem_set: bool,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -216,6 +217,7 @@ impl NvBackend {
                 owner: std::thread::current().id(),
                 launches: 0,
                 mv_tune: Default::default(),
+                gdn_smem_set: false,
             })
         }
     }
