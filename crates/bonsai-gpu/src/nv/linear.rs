@@ -93,18 +93,32 @@ impl NvBackend {
         }
     }
 
-    pub(crate) fn linear_ptq1_0_impl(&mut self, w: &PtqMat, x: View, y: View, n_tok: usize) -> Result<()> {
+    /// `outs`: up to 3 `(rows_i, y_i)` segments covering the matrix rows.
+    pub(crate) fn linear_ptq1_0_impl(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize) -> Result<()> {
         if n_tok == 0 {
             return Ok(());
         }
         let (rows, cols) = (w.rows, w.cols);
+        if outs.is_empty() || outs.len() > 3 || outs.iter().map(|o| o.0).sum::<usize>() != rows || outs.iter().any(|o| o.0 == 0) {
+            return Err(Error::Shape("linear_ptq1_0: 1..=3 non-empty output segments must cover the matrix rows".into()));
+        }
         let bpr = cols / QK;
         let pw = self.ptr(w.buf.into(), rows * bpr * BLOCK_BYTES)?;
         let px = self.ptr_f32(x, n_tok * cols)?;
-        let py = self.ptr_f32(y, n_tok * rows)?;
+        // segment ends r0 <= r1 <= rows and base pointers (unused ones repeat the last)
+        let mut py = [0u64; 3];
+        let mut seg = [0usize; 3];
+        for i in 0..3 {
+            let (r, v) = outs[i.min(outs.len() - 1)];
+            py[i] = self.ptr_f32(v, n_tok * r)?;
+            seg[i] = if i < outs.len() { r } else { 0 };
+        }
+        let r0 = seg[0];
+        let r1 = if outs.len() >= 2 { seg[0] + seg[1] } else { rows };
+        let r0 = if outs.len() == 1 { rows } else { r0 };
         let (row_stride, blk_stride) = self.ptq_strides(w)?;
         if n_tok >= self.opts.mma_min_tokens {
-            return self.linear_mma(pw, px, py, rows, bpr, row_stride, blk_stride, n_tok);
+            return self.linear_mma(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok);
         }
         let plan = self.plan_matvec(rows, bpr);
         let n_kc = bpr.div_ceil(plan.kc as usize);
@@ -112,33 +126,43 @@ impl NvBackend {
         let part = self.scratch("ptq_part", n_kc * rows * 4)?;
         let pp = self.ptr(part.into(), n_kc * rows * 4)?;
         let skip = self.mv_tune.skip;
+        let seg_rows = [r0, r1 - r0, rows - r1];
         for t in 0..n_tok {
             if skip != 1 {
-            self.launch(
-                "ptq_matvec",
-                (n_kc as u32, n_rc as u32),
-                plan.threads,
-                0,
-                &[
-                    Arg::Ptr(pw),
-                    Arg::Ptr(px + (t * cols * 4) as u64),
-                    Arg::Ptr(pp),
-                    Arg::U32(rows as u32),
-                    Arg::U32(bpr as u32),
-                    Arg::Ptr(row_stride),
-                    Arg::Ptr(blk_stride),
-                    Arg::U32(plan.kc),
-                    Arg::U32(plan.nj),
-                ],
-            )?;
+                self.launch(
+                    "ptq_matvec",
+                    (n_kc as u32, n_rc as u32),
+                    plan.threads,
+                    0,
+                    &[
+                        Arg::Ptr(pw),
+                        Arg::Ptr(px + (t * cols * 4) as u64),
+                        Arg::Ptr(pp),
+                        Arg::U32(rows as u32),
+                        Arg::U32(bpr as u32),
+                        Arg::Ptr(row_stride),
+                        Arg::Ptr(blk_stride),
+                        Arg::U32(plan.kc),
+                        Arg::U32(plan.nj),
+                    ],
+                )?;
             }
             if skip != 2 {
-            self.launch_1d(
-                "ptq_reduce",
-                rows,
-                256,
-                &[Arg::Ptr(pp), Arg::Ptr(py + (t * rows * 4) as u64), Arg::U32(rows as u32), Arg::U32(n_kc as u32)],
-            )?;
+                self.launch_1d(
+                    "ptq_reduce",
+                    rows,
+                    256,
+                    &[
+                        Arg::Ptr(pp),
+                        Arg::Ptr(py[0] + (t * seg_rows[0] * 4) as u64),
+                        Arg::Ptr(py[1] + (t * seg_rows[1] * 4) as u64),
+                        Arg::Ptr(py[2] + (t * seg_rows[2] * 4) as u64),
+                        Arg::U32(rows as u32),
+                        Arg::U32(n_kc as u32),
+                        Arg::U32(r0 as u32),
+                        Arg::U32(r1 as u32),
+                    ],
+                )?;
             }
         }
         Ok(())
@@ -147,7 +171,7 @@ impl NvBackend {
     /// Tensor-core path: activations to saturated f16, then `ptq_mma` over a
     /// (row tile) x (token tile) grid.
     #[allow(clippy::too_many_arguments)]
-    fn linear_mma(&mut self, pw: u64, px: u64, py: u64, rows: usize, bpr: usize, row_stride: u64, blk_stride: u64, n_tok: usize) -> Result<()> {
+    fn linear_mma(&mut self, pw: u64, px: u64, py: [u64; 3], seg: (usize, usize), rows: usize, bpr: usize, row_stride: u64, blk_stride: u64, n_tok: usize) -> Result<()> {
         let k = bpr * QK;
         let xh = self.scratch("ptq_xh", n_tok * k * 2)?;
         let pxh = self.ptr(xh.into(), n_tok * k * 2)?;
@@ -165,13 +189,17 @@ impl NvBackend {
             &[
                 Arg::Ptr(pw),
                 Arg::Ptr(pxh),
-                Arg::Ptr(py),
+                Arg::Ptr(py[0]),
                 Arg::U32(rows as u32),
                 Arg::U32(bpr as u32),
                 Arg::Ptr(row_stride),
                 Arg::Ptr(blk_stride),
                 Arg::U32(n_tok as u32),
                 Arg::U32(nfrag as u32),
+                Arg::Ptr(py[1]),
+                Arg::Ptr(py[2]),
+                Arg::U32(seg.0 as u32),
+                Arg::U32(seg.1 as u32),
             ],
         )
     }

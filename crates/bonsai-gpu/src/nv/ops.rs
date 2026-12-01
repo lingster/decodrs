@@ -108,7 +108,12 @@ impl Backend for NvBackend {
 
     fn linear_ptq1_0(&mut self, w: &PtqMat, x: View, y: View, n_tok: usize) -> Result<()> {
         self.enter()?;
-        self.linear_ptq1_0_impl(w, x, y, n_tok)
+        self.linear_ptq1_0_impl(w, x, &[(w.rows, y)], n_tok)
+    }
+
+    fn linear_ptq1_0_split(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_ptq1_0_impl(w, x, outs, n_tok)
     }
 
     fn linear_dense(&mut self, w: View, dtype: DType, rows: usize, cols: usize, x: View, y: View, n_tok: usize) -> Result<()> {

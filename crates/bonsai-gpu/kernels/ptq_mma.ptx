@@ -71,12 +71,15 @@ L_step$(s)_done:
 #endmacro
 
 .visible .entry ptq_mma(
-    .param .u64 p_w, .param .u64 p_xh, .param .u64 p_y,
+    .param .u64 p_w, .param .u64 p_xh, .param .u64 p_y0,
     .param .u32 p_rows, .param .u32 p_bpr,
     .param .u64 p_row_stride, .param .u64 p_blk_stride,
-    .param .u32 p_ntok, .param .u32 p_nfrag)
+    .param .u32 p_ntok, .param .u32 p_nfrag,
+    .param .u64 p_y1, .param .u64 p_y2, .param .u32 p_r0, .param .u32 p_r1)
 {
-    .reg .pred %p, %q;
+    .reg .pred %p, %q, %ok<2>;
+    .reg .b32 %lr<2>, %sr<2>;
+    .reg .b64 %yb<2>;
     .reg .b32 %me, %T, %lane, %g, %t, %rows, %ntok, %nfrag, %k, %kend, %tok0;
     .reg .b32 %rowa, %rowb, %x, %z, %s, %u, %e, %pl, %n;
     .reg .b32 %va<2>, %vb<2>, %vc<2>, %aq<2>, %dd<2>, %vq;
@@ -225,7 +228,34 @@ L_copied:
     @%p bra L_kloop;
 
     // ---- store: c0 (rowa, tok 2t), c1 (rowa, 2t+1), c2 (rowb, 2t), c3 (rowb, 2t+1)
-    ld.param.u64 %blk, [p_y];
+    // Rows [0, r0) go to y0, [r0, r1) to y1, [r1, rows) to y2 (stacked
+    // matrices); each output is [n_tok, segment rows]. Per row: destination
+    // base, local row and segment height.
+    ld.param.u32 %x, [p_r0];
+    ld.param.u32 %z, [p_r1];
+#rep i 0 2
+#if i == 0
+    mov.u32 %u, %rowa;
+#else
+    mov.u32 %u, %rowb;
+#endif
+    setp.lt.u32 %p, %u, %x;
+    setp.lt.u32 %q, %u, %z;
+    ld.param.u64 %yb$(i), [p_y2];
+    sub.u32 %lr$(i), %u, %z;
+    sub.u32 %sr$(i), %rows, %z;
+    ld.param.u64 %a, [p_y1];
+    sub.u32 %e, %u, %x;
+    sub.u32 %s, %z, %x;
+    selp.b64 %yb$(i), %a, %yb$(i), %q;
+    selp.b32 %lr$(i), %e, %lr$(i), %q;
+    selp.b32 %sr$(i), %s, %sr$(i), %q;
+    ld.param.u64 %a, [p_y0];
+    selp.b64 %yb$(i), %a, %yb$(i), %p;
+    selp.b32 %lr$(i), %u, %lr$(i), %p;
+    selp.b32 %sr$(i), %x, %sr$(i), %p;
+    setp.lt.u32 %ok$(i), %u, %rows;
+#endrep
     shl.b32 %t, %t, 1;
     add.u32 %t, %t, %tok0;
 #rep f 0 8
@@ -233,17 +263,11 @@ L_copied:
     @%p bra L_end;
 #rep i 0 4
     add.u32 %e, %t, $(8 * f + (i & 1));
-#if i < 2
-    mov.u32 %u, %rowa;
-#else
-    mov.u32 %u, %rowb;
-#endif
     setp.lt.u32 %p, %e, %ntok;
-    setp.lt.u32 %q, %u, %rows;
-    and.pred %p, %p, %q;
-    mad.lo.u32 %e, %e, %rows, %u;
+    and.pred %p, %p, %ok$(i / 2);
+    mad.lo.u32 %e, %e, %sr$(i / 2), %lr$(i / 2);
     mul.wide.u32 %off, %e, 4;
-    add.u64 %a, %blk, %off;
+    add.u64 %a, %yb$(i / 2), %off;
     @%p st.global.f32 [%a], %c$(4 * f + i);
 #endrep
 #endrep

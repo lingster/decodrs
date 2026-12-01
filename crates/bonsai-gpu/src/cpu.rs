@@ -129,6 +129,27 @@ impl Backend for CpuBackend {
         self.wr(y, &out)
     }
 
+    fn linear_ptq1_0_split(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize) -> Result<()> {
+        if outs.is_empty() || outs.len() > 3 || outs.iter().map(|o| o.0).sum::<usize>() != w.rows {
+            return Err(Error::Shape("linear_ptq1_0_split: segments must cover the matrix rows".into()));
+        }
+        // full product into a temporary, then scatter the row segments
+        let tmp = self.alloc(n_tok * w.rows * 4)?;
+        self.linear_ptq1_0(w, x, tmp.into(), n_tok)?;
+        let full = self.rd(tmp.into(), n_tok * w.rows)?;
+        self.free(tmp)?;
+        let mut r0 = 0;
+        for (rows, y) in outs {
+            let mut seg = Vec::with_capacity(n_tok * rows);
+            for t in 0..n_tok {
+                seg.extend_from_slice(&full[t * w.rows + r0..t * w.rows + r0 + rows]);
+            }
+            self.wr(*y, &seg)?;
+            r0 += rows;
+        }
+        Ok(())
+    }
+
     fn linear_dense(&mut self, w: View, dtype: DType, rows: usize, cols: usize, x: View, y: View, n_tok: usize) -> Result<()> {
         let wf: Vec<f32> = match dtype {
             DType::F32 => self.rd(w, rows * cols)?,

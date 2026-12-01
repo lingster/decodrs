@@ -228,6 +228,17 @@ pub trait Backend {
     /// the NVIDIA backend rounds activations to f16 first (see `nv`).
     fn linear_ptq1_0(&mut self, w: &PtqMat, x: View, y: View, n_tok: usize) -> Result<()>;
 
+    /// [`Backend::linear_ptq1_0`] for a *stacked* matrix: several projections
+    /// of the same input whose on-disk bytes were concatenated row-wise and
+    /// loaded as one matrix (e.g. `ffn_up ++ ffn_gate`, `attn_qkv ++
+    /// attn_gate`, `attn_q ++ attn_k ++ attn_v`). `outs` lists 1..=3
+    /// `(rows_i, y_i)` segments in row order, `sum rows_i == w.rows`; segment
+    /// `i` is written as its own `[n_tok, rows_i]` array at `y_i`.
+    ///
+    /// One call replaces up to three and shares the per-input work between
+    /// them; prefer it wherever projections share an input.
+    fn linear_ptq1_0_split(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize) -> Result<()>;
+
     /// Dense `y[t, r] = sum_c W[r, c] * x[t, c]` for small F32/F16/BF16
     /// matrices stored row-major `[rows, cols]` at `w` (e.g. `ssm_alpha`,
     /// `ssm_beta`: 48 x 5120 BF16).

@@ -143,3 +143,59 @@ fn mma_saturates_instead_of_nan() {
     let yc = cpu.download_f32(cy.into(), n_tok * rows).unwrap();
     check_f16("rows of other tokens", &yc[rows..], &y[rows..], rms(&yc));
 }
+
+#[test]
+fn stacked_matrix_split_outputs() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    let mut rng = Rng(55);
+    // three projections of the same input, concatenated row-wise on disk order
+    let (ra, rb, rc, cols) = (700usize, 130usize, 65usize, 640usize);
+    let wa = ptq::random_matrix(&mut rng, ra, cols, 0.3);
+    let wb = ptq::random_matrix(&mut rng, rb, cols, 0.3);
+    let wc = ptq::random_matrix(&mut rng, rc, cols, 0.3);
+    let stacked: Vec<u8> = [wa.clone(), wb.clone(), wc.clone()].concat();
+    for n_tok in [1usize, 3, 4, 40] {
+        // 1 and 3 use the exact mat-vec, 4 and 40 the tensor-core kernel
+        let x = rng.normals(n_tok * cols, 2.0);
+        for nseg in [3usize, 2] {
+            let (c, g) = both(&mut cpu, &mut nv, |be| {
+                let w = be.load_ptq1_0(&stacked, ra + rb + rc, cols).unwrap();
+                let bx = be.alloc_f32(&x).unwrap();
+                let ya = be.alloc(n_tok * ra * 4 + 8).unwrap();
+                let yb = be.alloc(n_tok * (rb + rc) * 4 + 8).unwrap();
+                let yc = be.alloc(n_tok * rc * 4 + 8).unwrap();
+                if nseg == 3 {
+                    be.linear_ptq1_0_split(&w, bx.into(), &[(ra, ya.into()), (rb, yb.into()), (rc, yc.into())], n_tok).unwrap();
+                } else {
+                    be.linear_ptq1_0_split(&w, bx.into(), &[(ra, ya.into()), (rb + rc, yb.into())], n_tok).unwrap();
+                }
+                // the separate matrices must give the same segments
+                let sa = be.load_ptq1_0(&wa, ra, cols).unwrap();
+                let ref_a = be.alloc(n_tok * ra * 4).unwrap();
+                be.linear_ptq1_0(&sa, bx.into(), ref_a.into(), n_tok).unwrap();
+                (
+                    be.download_f32(ya.into(), n_tok * ra + 2).unwrap(),
+                    be.download_f32(yb.into(), n_tok * (rb + rc) + 2).unwrap(),
+                    be.download_f32(yc.into(), n_tok * rc + 2).unwrap(),
+                    be.download_f32(ref_a.into(), n_tok * ra).unwrap(),
+                )
+            });
+            let s = rms(&c.0);
+            let what = format!("split n_tok={} nseg={}", n_tok, nseg);
+            if n_tok < 4 {
+                check_exact(&what, &c.0, &g.0, s);
+                check_exact(&what, &c.1, &g.1, s);
+                check_exact(&what, &c.2, &g.2, s);
+            } else {
+                check_f16(&what, &c.0, &g.0, s);
+                check_f16(&what, &c.1, &g.1, s);
+                check_f16(&what, &c.2, &g.2, s);
+            }
+            // nothing written past any segment
+            assert_eq!(&g.0[n_tok * ra..], &[0.0, 0.0]);
+            assert_eq!(&g.1[n_tok * if nseg == 3 { rb } else { rb + rc }..n_tok * (rb + rc) + 2].iter().filter(|v| **v != 0.0).count(), &0);
+            // CPU: stacked == separate, exactly
+            assert_eq!(&c.0[..n_tok * ra], &c.3[..]);
+        }
+    }
+}
