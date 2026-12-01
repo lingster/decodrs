@@ -43,6 +43,7 @@
 
 use std::time::Instant;
 
+use bonsai_api::Logits;
 use bonsai_gguf::{ggml_type, GgufFile, TensorInfo};
 use bonsai_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, GdnSpecArgs, NormKind, Q6Mat, View};
 
@@ -514,11 +515,7 @@ impl<B: Backend> GpuModel<B> {
                     // position sees (same key split, same bits); the pair shares
                     // one read of the cache
                     let at = AttnArgs { q: d.qn, k_cache: a.k_cache, v_cache: a.v_cache, out: d.ao, n_tok: n, n_kv: p0 + n, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
-                    if n == 2 {
-                        op!("attention", attention_pair(&at));
-                    } else {
-                        op!("attention", attention(&at));
-                    }
+                    op!("attention", attention_pair(&at));
                     op!("sigmoid_mul", sigmoid_mul(d.qf.add_f32(hd), 2 * hd, d.ao, d.ao, n * nh, hd));
                     let xin = r.fold(a.out.fold, d.ao, d.ao, attn_w)?;
                     op!("linear attn_out", linear_ptq1_0_add(&a.out.w, xin, d.x, d.x, n));
@@ -822,22 +819,29 @@ impl<B: Backend> GpuModel<B> {
         Ok(())
     }
 
-    fn download_logits(&mut self, row: usize) -> Result<Vec<f32>, String> {
-        let mut logits = vec![0f32; self.hp.n_vocab];
-        let v = self.dec.logits.add_f32(row * self.hp.n_vocab);
-        if let Err(e) = self.be.download(v, bonsai_gpu::host::f32_bytes_mut(&mut logits)) {
-            self.poisoned = true;
-            return Err(e.to_string());
-        }
+    /// Row `row` of the decode pass's logits: all of them (`k == 0`), or a
+    /// superset of the `k` best picked on the device.
+    fn download_logits(&mut self, row: usize, k: usize) -> Result<Logits, String> {
+        let n = self.hp.n_vocab;
+        let v = self.dec.logits.add_f32(row * n);
+        let r = if k == 0 || k >= n {
+            let mut logits = vec![0f32; n];
+            self.be.download(v, bonsai_gpu::host::f32_bytes_mut(&mut logits)).map(|_| Logits::Dense(logits))
+        } else {
+            self.be.top_candidates(v, n, k).map(Logits::Sparse)
+        };
         if let Some(p) = self.prof.as_mut() {
             p.add("download logits");
         }
-        Ok(logits)
+        r.map_err(|e| {
+            self.poisoned = true;
+            e.to_string()
+        })
     }
 
     /// One or two tokens through the decode pass (no speculation): what
     /// `eval` does for short inputs. Returns the last token's logits.
-    pub(super) fn eval_decode(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+    pub(super) fn eval_decode(&mut self, tokens: &[u32], k: usize) -> Result<Logits, String> {
         self.reject_pending();
         self.check_snapshots(tokens);
         let run = |m: &mut Self| -> DevResult<()> {
@@ -873,7 +877,7 @@ impl<B: Backend> GpuModel<B> {
         self.dec.h_src = HSrc::Fin(tokens.len() - 1);
         self.n_past += tokens.len();
         self.history.extend_from_slice(tokens);
-        self.download_logits(tokens.len() - 1)
+        self.download_logits(tokens.len() - 1, k)
     }
 
     pub(super) fn draft_impl(&mut self, token: u32) -> Result<Option<u32>, String> {
@@ -909,9 +913,9 @@ impl<B: Backend> GpuModel<B> {
         }
     }
 
-    pub(super) fn eval_draft_impl(&mut self, token: u32, draft: u32) -> Result<Vec<f32>, String> {
+    pub(super) fn eval_draft_impl(&mut self, token: u32, draft: u32, k: usize) -> Result<Logits, String> {
         if !self.dec.enabled {
-            return self.eval_impl(&[token], None);
+            return self.eval_impl(&[token], None).map(Logits::Dense);
         }
         if self.poisoned {
             return Err("a device error interrupted an earlier eval; reset() or restore() first".into());
@@ -947,10 +951,10 @@ impl<B: Backend> GpuModel<B> {
         self.n_past += 1;
         self.history.push(token);
         self.dec.pending = Some(draft);
-        self.download_logits(0)
+        self.download_logits(0, k)
     }
 
-    pub(super) fn accept_draft_impl(&mut self) -> Result<Vec<f32>, String> {
+    pub(super) fn accept_draft_impl(&mut self, k: usize) -> Result<Logits, String> {
         let Some(draft) = self.dec.pending.take() else {
             return Err("no speculative token is pending".into());
         };
@@ -963,7 +967,7 @@ impl<B: Backend> GpuModel<B> {
         self.dec.h_src = HSrc::Fin(1);
         self.n_past += 1;
         self.history.push(draft);
-        self.download_logits(1)
+        self.download_logits(1, k)
     }
 }
 

@@ -53,7 +53,7 @@
 
 use std::time::Instant;
 
-use bonsai_api::{Forward, GenParams, GenStats, SnapshotId, StopReason};
+use bonsai_api::{Forward, GenParams, GenStats, Logits, SnapshotId, StopReason};
 
 use crate::sampler::{Rng, Sampler, SamplingParams};
 
@@ -520,7 +520,7 @@ impl Session {
         let t0 = Instant::now();
         let start = self.prepare(prompt, params.cache_prompt);
         debug_assert_eq!(self.seq.len(), self.fwd.n_past());
-        let mut logits = self.prefill(prompt, start, params.cache_prompt)?;
+        let mut logits = Logits::Dense(self.prefill(prompt, start, params.cache_prompt)?);
         self.live_prompt_len = prompt.len();
         self.live_req = self.req;
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -537,6 +537,9 @@ impl Session {
 
         let t1 = Instant::now();
         let sp = SamplingParams::from(params);
+        // how many of the best logits the sampler looks at (0 = all of them):
+        // a forward pass may then skip copying the rest to the host
+        let top = Sampler::needs_top(&sp, n_vocab);
         let mut rng = Rng::new(params.seed.unwrap_or_else(Rng::entropy_seed));
         let mut n_gen = 0usize;
         // Draft-and-verify: after each sampled token ask the forward pass for
@@ -554,7 +557,7 @@ impl Session {
             }
             let tok = match sampled.take() {
                 Some(t) => t,
-                None => self.sampler.sample(&logits, &sp, &mut rng),
+                None => self.sampler.sample_logits(&logits, &sp, &mut rng),
             };
             if is_eog(tok) {
                 break StopReason::Eos;
@@ -579,7 +582,7 @@ impl Session {
                 None
             };
             let Some(guess) = draft else {
-                match self.fwd.eval(&[tok]) {
+                match self.fwd.eval_k(&[tok], top) {
                     Ok(l) => logits = l,
                     Err(e) => {
                         self.invalidate();
@@ -590,7 +593,7 @@ impl Session {
                 continue;
             };
             n_draft += 1;
-            match self.fwd.eval_draft(tok, guess) {
+            match self.fwd.eval_draft_k(tok, guess, top) {
                 Ok(l) => logits = l,
                 Err(e) => {
                     self.invalidate();
@@ -598,7 +601,7 @@ impl Session {
                 }
             }
             self.seq.push(tok);
-            let next = self.sampler.sample(&logits, &sp, &mut rng);
+            let next = self.sampler.sample_logits(&logits, &sp, &mut rng);
             if next != guess {
                 self.fwd.reject_draft();
                 sampled = Some(next);
@@ -623,7 +626,7 @@ impl Session {
                 self.fwd.reject_draft();
                 break reason;
             }
-            match self.fwd.accept_draft() {
+            match self.fwd.accept_draft_k(top) {
                 Ok(l) => logits = l,
                 Err(e) => {
                     self.invalidate();

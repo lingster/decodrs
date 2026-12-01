@@ -27,24 +27,26 @@ impl NvBackend {
         (kernel, units, nsplit, klen)
     }
 
-    /// Two new queries (`a.n_tok == 2`), each bit-identical to a one-query
-    /// launch at its position. One launch of `attention_g2` (K/V rows read
-    /// once for both) when the one-query key split is the same for both
-    /// positions, which it is except where it changes (every 32 keys below
-    /// 2176, every 544 above); two one-query launches otherwise.
+    /// The decode pass's attention: one query, or two (`a.n_tok <= 2`), each
+    /// bit-identical to a one-query `attention` launch at its position. One
+    /// launch of `attention_g2` (same arithmetic as `attention_g` without
+    /// its shared-memory bank conflict; for two queries the K/V rows are read
+    /// once) when the one-query key split is the same for both positions,
+    /// which it is except where it changes (every 32 keys below 2176, every
+    /// 544 above); one-query launches of `attention` otherwise.
     pub(crate) fn attention_pair_impl(&mut self, a: &AttnArgs) -> Result<()> {
-        let (nh, nkv, hd) = (a.n_head, a.n_head_kv, a.hd);
-        if a.n_tok != 2 || a.n_kv < 2 {
-            return Err(Error::Shape("attention_pair: exactly two query tokens".into()));
+        let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
+        if !(1..=2).contains(&nt) || a.n_kv < nt {
+            return Err(Error::Shape("attention_pair: one or two query tokens".into()));
         }
         if nkv == 0 || nh % nkv != 0 || hd > 256 || hd == 0 {
             return Err(Error::Shape("attention: need n_head % n_head_kv == 0, hd <= 256".into()));
         }
-        let g0 = self.attn_geometry(1, a.n_kv - 1, nh, nkv);
+        let g0 = self.attn_geometry(1, a.n_kv + 1 - nt, nh, nkv);
         let g1 = self.attn_geometry(1, a.n_kv, nh, nkv);
         if g0 != g1 || g1.0 != "attention_g" || self.attn_pair_off {
-            for t in 0..2 {
-                let one = AttnArgs { q: a.q.add_f32(t * nh * hd), out: a.out.add_f32(t * nh * hd), n_tok: 1, n_kv: a.n_kv - 1 + t, ..*a };
+            for t in 0..nt {
+                let one = AttnArgs { q: a.q.add_f32(t * nh * hd), out: a.out.add_f32(t * nh * hd), n_tok: 1, n_kv: a.n_kv + 1 - nt + t, ..*a };
                 self.attention_impl(&one)?;
             }
             return Ok(());
@@ -53,13 +55,13 @@ impl NvBackend {
         if a.k_cache.off % 2 != 0 || a.v_cache.off % 2 != 0 {
             return Err(Error::Shape("attention: unaligned f16 cache view".into()));
         }
-        let pq = self.ptr_f32(a.q, 2 * nh * hd)?;
+        let pq = self.ptr_f32(a.q, nt * nh * hd)?;
         let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
         let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
-        let po = self.ptr_f32(a.out, 2 * nh * hd)?;
+        let po = self.ptr_f32(a.out, nt * nh * hd)?;
         let rec = hd + 2;
-        let part = self.scratch("attn_part", 2 * nh * nsplit * rec * 4)?;
-        let pp = self.ptr(part.into(), 2 * nh * nsplit * rec * 4)?;
+        let part = self.scratch("attn_part", nt * nh * nsplit * rec * 4)?;
+        let pp = self.ptr(part.into(), nt * nh * nsplit * rec * 4)?;
         self.launch(
             "attention_g2",
             ((units * nsplit) as u32, 1),
@@ -70,7 +72,7 @@ impl NvBackend {
                 Arg::Ptr(pk),
                 Arg::Ptr(pv),
                 Arg::Ptr(pp),
-                Arg::U32(2),
+                Arg::U32(nt as u32),
                 Arg::U32(a.n_kv as u32),
                 Arg::U32(nh as u32),
                 Arg::U32(nkv as u32),
@@ -80,7 +82,7 @@ impl NvBackend {
                 Arg::U32(klen as u32),
             ],
         )?;
-        self.launch("attn_merge", (nh as u32, 2), 256, 0, &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)])
+        self.launch("attn_merge", (nh as u32, nt as u32), 256, 0, &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)])
     }
 
     /// Bench / test only: always run the two queries of `attention_pair` as

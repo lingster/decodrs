@@ -1,9 +1,19 @@
-// attention_g2: attention_g (kernels/attn.ptx) for the TWO queries of a
-// draft-and-verify decode pass, with every K and V row loaded once for both.
+// attention_g2: attention_g (kernels/attn.ptx) for the decode pass: ONE
+// query, or the TWO queries of a draft-and-verify pass with every K and V
+// row loaded once for both.
 //
 // One CTA serves the G = n_head / n_head_kv query heads of one KV head for
-// both tokens: 2G "slots", slot = t*G + g. Token 0 is at absolute position
-// n_kv - 2 and sees keys 0..=n_kv-2, token 1 sees 0..=n_kv-1.
+// every token: n_tok*G "slots", slot = t*G + g. Token t is at absolute
+// position n_kv - n_tok + t and sees the keys up to its own.
+//
+// Two things differ from attention_g, neither in the arithmetic:
+//   * the per-lane partial scores are stored with rows padded to 33 words.
+//     The threads that finish a score read partial[slot][key][i] for
+//     i = 0..31, all lanes of a warp at the same i: with 32-word rows that
+//     is one bank for 32 different addresses (a 32-way conflict on each of
+//     the 32 loads, most of the kernel's time at depth); with 33-word rows
+//     the lanes hit 32 different banks. The writes stay conflict free.
+//   * the 8 softmax weights of a slot are read with two 4-word loads.
 //
 // Bit-exactness contract: per (token, head, split) the record is exactly
 // what attention_g writes for that token alone (n_tok = 1, n_kv = its own
@@ -23,26 +33,58 @@
 
 #def GMAX 6
 #def SMAX 12
-// shared memory: q[SMAX][256] | partial[16 slots][8 keys][32 lanes] | p[16][8] | f[16]
+// shared memory: q[SMAX][256] | partial[16 slots][8 keys][33] | p[16][8] | f[16]
 #def SP_OFF 12288
-#def P_OFF 28672
-#def F_OFF 29184
+#def P_OFF 29184
+#def F_OFF 29696
 
-.shared .align 16 .b8 ag2_sm[29248];
+.shared .align 16 .b8 ag2_sm[29760];
+
+// Request key row min(first + warp, jend - 1) (this lane's 8 elements, raw
+// f16) into %hn: issued one chunk before it is used, so its DRAM latency
+// hides behind the chunk in between instead of stalling every chunk.
+#macro KLOAD first
+    add.u32 %jj, $(first), %warp;
+    add.u32 %c, %jend, -1;
+    min.u32 %jj, %jj, %c;
+    cvt.u64.u32 %off, %jj;
+    mul.lo.u64 %off, %off, %kstride;
+    add.u64 %a, %kb, %off;
+    mul.wide.u32 %off, %lane, 2;
+    add.u64 %a, %a, %off;
+#rep i 0 8
+    @%dv$(i) ld.global.u16 %hn$(i), [%a + $(64 * i)];
+#endrep
+#endmacro
+
+// Request this thread's dim of value rows min(first + w, jend - 1), w < 8
+// (raw f16) into %vn, one chunk ahead like the keys.
+#macro VLOAD first
+    add.u32 %c, %jend, -1;
+#rep wi 0 8
+    add.u32 %jj, $(first), $(wi);
+    min.u32 %jj, %jj, %c;
+    cvt.u64.u32 %off, %jj;
+    mul.lo.u64 %off, %off, %kstride;
+    add.u64 %off, %off, %vb;
+    ld.global.u16 %vn$(wi), [%off];
+#endrep
+#endmacro
 
 .visible .entry attention_g2(
     .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_part,
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
     .param .u32 p_hd, .param .f32 p_scale, .param .u32 p_nsplit, .param .u32 p_klen)
 {
-    .reg .pred %p, %valid, %own, %a2, %lead, %live, %act, %tok1, %dv<8>;
+    .reg .pred %p, %valid, %own, %a2, %lead, %live, %act, %tok1, %two, %dv<8>;
     .reg .f32 %kf<8>;
+    .reg .f32 %qv<8>;
     .reg .f32 %v<8>;
     .reg .f32 %acc<$(SMAX)>;
-    .reg .b32 %me, %lane, %warp, %hd, %kvh, %sp, %nh, %G, %G2, %j, %jend, %jend0, %jmy, %jj, %c, %t, %u, %r, %base, %g, %w, %gh;
+    .reg .b32 %me, %lane, %warp, %hd, %kvh, %sp, %nh, %G, %G2, %j, %jend, %jend0, %jmy, %jj, %c, %t, %u, %r, %base, %g, %w, %gh, %ntok;
     .reg .b64 %kb, %vb, %a, %off, %kstride, %tstride;
-    .reg .f32 %f, %ft, %s, %m, %l, %mnew, %pj, %scale, %lnew;
-    .reg .b16 %hh;
+    .reg .f32 %f, %ft, %s, %m, %l, %mnew, %pj, %scale, %lnew, %pw<8>;
+    .reg .b16 %hh, %hn<8>, %vn<8>;
 
     ld.param.u32 %hd, [p_hd];
     ld.param.u32 %nh, [p_nhead];
@@ -61,7 +103,9 @@
     rem.u32 %sp, %u, %t;
     ld.param.u32 %t, [p_nheadkv];
     div.u32 %G, %nh, %t;             // query heads per KV head
-    shl.b32 %G2, %G, 1;              // slots
+    ld.param.u32 %ntok, [p_ntok];
+    setp.eq.u32 %two, %ntok, 2;
+    mul.lo.u32 %G2, %G, %ntok;       // slots
     setp.lt.u32 %live, %g, %G2;
     and.pred %live, %live, %a2;
     setp.eq.u32 %lead, %w, 0;
@@ -75,9 +119,10 @@
     mul.lo.u32 %j, %sp, %t;
     add.u32 %jend, %j, %t;
     ld.param.u32 %t, [p_nkv];
-    min.u32 %jend, %jend, %t;        // token 1: keys < n_kv
-    add.u32 %t, %t, -1;
-    min.u32 %jend0, %jend, %t;       // token 0: keys < n_kv - 1
+    min.u32 %jend, %jend, %t;        // the last token: keys < n_kv
+    sub.u32 %t, %t, %ntok;
+    add.u32 %t, %t, 1;
+    min.u32 %jend0, %jend, %t;       // token 0: keys < n_kv - n_tok + 1
     selp.b32 %jmy, %jend, %jend0, %tok1;
 
     // the 2G queries -> shared: q[slot][i] at slot*1024 + 4*i
@@ -97,12 +142,14 @@
     setp.le.u32 %p, %G, $(gi);
     @%p bra L_q_done;
     @%own ld.global.f32 %f, [%kb];
+    @%own st.shared.f32 [%r + $(gi * 1024)], %f;
+    @!%two bra L_q1_$(gi);
+    // token 1's slot gi sits G slots further
     add.u64 %vb, %kb, %tstride;
     @%own ld.global.f32 %ft, [%vb];
-    @%own st.shared.f32 [%r + $(gi * 1024)], %f;
-    // token 1's slot gi sits G slots further
     mad.lo.u32 %t, %G, 1024, %r;
     @%own st.shared.f32 [%t + $(gi * 1024)], %ft;
+L_q1_$(gi):
     add.u64 %kb, %kb, %off;
 #endrep
 L_q_done:
@@ -121,6 +168,16 @@ L_q_done:
     mul.wide.u32 %off, %me, 2;
     add.u64 %vb, %vb, %off;          // this thread's dim of row 0
 
+    // lane L covers dims L, L+32, .. (up to 8 for hd = 256)
+#rep i 0 8
+    add.u32 %c, %lane, $(32 * i);
+    setp.lt.u32 %dv$(i), %c, %hd;
+#endrep
+    #KLOAD %j
+    @!%own bra L_v0_done;
+    #VLOAD %j
+L_v0_done:
+
     mov.f32 %m, 0fFF800000;          // -inf   (A2 threads only)
     mov.f32 %l, 0f00000000;
 #rep gi 0 SMAX
@@ -129,57 +186,51 @@ L_q_done:
     setp.ge.u32 %p, %j, %jend;
     @%p bra L_store;
 L_chunk:
-    // ---- A: partial dot products of key j + warp with the 2G queries ------
-    add.u32 %jj, %j, %warp;
-    add.u32 %t, %jend, -1;
-    min.u32 %jj, %jj, %t;
-    cvt.u64.u32 %off, %jj;
-    mul.lo.u64 %off, %off, %kstride;
-    add.u64 %a, %kb, %off;
-    mul.wide.u32 %off, %lane, 2;
-    add.u64 %a, %a, %off;
+    // ---- A: partial dot products of key j + warp with the slots' queries ---
+    // this chunk's key row was requested a chunk ago (see KLOAD)
+#rep i 0 8
+    mov.f32 %kf$(i), 0f00000000;
+    @%dv$(i) cvt.f32.f16 %kf$(i), %hn$(i);
+#endrep
+    add.u32 %t, %j, 8;
+    #KLOAD %t
     shl.b32 %r, %lane, 2;
     add.u32 %r, %r, %base;
-#rep i 0 8
-    add.u32 %c, %lane, $(32 * i);
-    setp.lt.u32 %dv$(i), %c, %hd;
-    mov.f32 %kf$(i), 0f00000000;
-    @%dv$(i) ld.global.u16 %hh, [%a + $(64 * i)];
-    @%dv$(i) cvt.f32.f16 %kf$(i), %hh;
-#endrep
-    shl.b32 %u, %me, 2;
-    add.u32 %u, %u, %base;           // partial[slot][warp][lane] at SP_OFF + slot*1024 + 4*me
+    mul.lo.u32 %u, %warp, 132;
+    shl.b32 %t, %lane, 2;
+    add.u32 %u, %u, %t;
+    add.u32 %u, %u, %base;           // partial[slot][warp][lane] at SP_OFF + slot*1056 + warp*132 + 4*lane
 #rep gi 0 SMAX
     setp.le.u32 %p, %G2, $(gi);
     @%p bra L_a_done;
+    // the slot's 8 query elements first, then the FMA chain: a load is not
+    // consumed by the very next instruction. (Dims past hd read a neighbour's
+    // query or scratch; their key element is 0, so the term is +0.)
+#rep i 0 8
+    ld.shared.f32 %qv$(i), [%r + $(gi * 1024 + 128 * i)];
+#endrep
     mov.f32 %s, 0f00000000;
 #rep i 0 8
-    mov.f32 %ft, 0f00000000;
-    @%dv$(i) ld.shared.f32 %ft, [%r + $(gi * 1024 + 128 * i)];
-    fma.rn.f32 %s, %kf$(i), %ft, %s;
+    fma.rn.f32 %s, %kf$(i), %qv$(i), %s;
 #endrep
-    st.shared.f32 [%u + $(SP_OFF + gi * 1024)], %s;
+    st.shared.f32 [%u + $(SP_OFF + gi * 1056)], %s;
 #endrep
 L_a_done:
-    // value loads for B, issued now: thread i owns dim i of V[j .. j+8]
+    // values for B: thread i owns dim i of V[j .. j+8]. They were requested
+    // a chunk ago as well; request the next chunk's now.
     @!%own bra L_v_done;
-    add.u32 %u, %jend, -1;
 #rep wi 0 8
-    add.u32 %jj, %j, $(wi);
-    min.u32 %jj, %jj, %u;
-    cvt.u64.u32 %off, %jj;
-    mul.lo.u64 %off, %off, %kstride;
-    add.u64 %off, %off, %vb;
-    ld.global.u16 %hh, [%off];
-    cvt.f32.f16 %v$(wi), %hh;
+    cvt.f32.f16 %v$(wi), %vn$(wi);
 #endrep
+    add.u32 %t, %j, 8;
+    #VLOAD %t
 L_v_done:
     bar.sync 0;
 
     // ---- A2: thread 8*slot + w finishes score (slot, key j+w) --------------
     @!%a2 bra L_a2_done;
-    shl.b32 %t, %g, 10;
-    shl.b32 %u, %w, 7;
+    mul.lo.u32 %t, %g, 1056;
+    mul.lo.u32 %u, %w, 132;
     add.u32 %t, %t, %u;
     add.u32 %t, %t, %base;           // partial[slot][w][0]
     mov.f32 %s, 0f00000000;
@@ -233,10 +284,11 @@ L_a2_done:
     setp.le.u32 %p, %G2, $(gi);
     @%p bra L_b_done;
     ld.shared.f32 %f, [%base + $(F_OFF + 4 * gi)];
+    ld.shared.v4.f32 {%pw0, %pw1, %pw2, %pw3}, [%base + $(P_OFF + 32 * gi)];
+    ld.shared.v4.f32 {%pw4, %pw5, %pw6, %pw7}, [%base + $(P_OFF + 32 * gi + 16)];
     mul.f32 %acc$(gi), %acc$(gi), %f;
 #rep wi 0 8
-    ld.shared.f32 %pj, [%base + $(P_OFF + 32 * gi + 4 * wi)];
-    fma.rn.f32 %acc$(gi), %pj, %v$(wi), %acc$(gi);
+    fma.rn.f32 %acc$(gi), %pw$(wi), %v$(wi), %acc$(gi);
 #endrep
 #endrep
 L_b_done:
@@ -276,6 +328,7 @@ L_store:
 #endrep
     // token 1: slots G .. 2G-1 (a jump table by G keeps the registers named)
 L_ret:
+    @!%two bra L_end;
 #rep gv 1 $(GMAX + 1)
     setp.ne.u32 %p, %G, $(gv);
     @%p bra L_t1_$(gv);

@@ -271,6 +271,31 @@ fn run_mode<B: Backend + Send>(m: &mut GpuModel<B>, run: &str) {
     };
     let (prompt, gen) = (ids("prompt"), ids("gen"));
     let np = prompt.len();
+    if std::env::var("RUN_BENCH").is_ok() {
+        // decode speed on the recorded prompt: plain, drafted, and a drafted profile
+        let logits = m.eval(&prompt).expect("eval");
+        let (ids0, dt) = generate(m, None, logits, 200);
+        println!("plain decode at depth {np}: {} tokens in {dt:.3} s = {:.1} tok/s", ids0.len(), ids0.len() as f64 / dt);
+        m.reset();
+        let logits = m.eval(&prompt).expect("eval");
+        let (ids1, dt, (made, acc)) = generate_draft(m, None, logits, 200);
+        println!("drafted decode: {} tokens in {dt:.3} s = {:.1} tok/s, {acc}/{made} accepted, {:.2} ms per cycle, tokens {}", ids1.len(), ids1.len() as f64 / dt, dt * 1e3 / made as f64, if ids0 == ids1 { "identical" } else { "DIFFER" });
+        m.reset();
+        let logits = m.eval(&prompt).expect("eval");
+        m.set_profiling(true);
+        let (_, pdt, (made, _)) = generate_draft(m, None, logits, 60);
+        let prof = m.profile().cloned().unwrap();
+        m.set_profiling(false);
+        let cycles = made.max(1) as f64;
+        let total = prof.total();
+        let mut ops = prof.ops.clone();
+        ops.sort_by(|a, b| b.2.total_cmp(&a.2));
+        for (name, calls, secs) in &ops {
+            println!("{:<24} {:>6.1} {:>10.1} {:>9.1} {:>6.1}%", name, *calls as f64 / cycles, secs / *calls as f64 * 1e6, secs / cycles * 1e6, secs / total * 100.0);
+        }
+        println!("{:<24} {:>6} {:>10} {:>9.1}  (wall {:.1} us/cycle)", "total", "", "", total / cycles * 1e6, pdt / cycles * 1e6);
+        return;
+    }
     let mut logits = m.eval(&prompt).expect("eval");
     let mut draft = Vec::with_capacity(gen.len());
     let mut same_argmax = 0usize;
@@ -437,6 +462,22 @@ fn bench<B: Backend + Send>(args: &Args, m: &mut GpuModel<B>, tok: &Tokenizer, m
         println!("decode at depth {}..{}: {} tokens in {:.3} s = {:.1} tok/s", prompt.len(), m.n_past(), ids.len(), gdt, ids.len() as f64 / gdt);
         println!("text: {}", show(&ids));
         draft_run(m, tok, &prompt, &ids, gen);
+        if args.profile && m.has_draft_head() && doc_tokens >= 8000 {
+            let logits = m.eval(&[198]).expect("eval");
+            m.set_profiling(true);
+            let (ids, pdt, (made, acc)) = generate_draft(m, None, logits, 40);
+            let prof = m.profile().cloned().unwrap();
+            m.set_profiling(false);
+            let cycles = made.max(1) as f64;
+            println!("\n== per-op profile of one draft cycle at depth {} (mean of {made} cycles, {acc} accepted, {} tokens)", m.n_past(), ids.len());
+            let total = prof.total();
+            let mut ops = prof.ops.clone();
+            ops.sort_by(|a, b| b.2.total_cmp(&a.2));
+            for (name, calls, secs) in &ops {
+                println!("{:<24} {:>6.1} {:>10.1} {:>9.1} {:>6.1}%", name, *calls as f64 / cycles, secs / *calls as f64 * 1e6, secs / cycles * 1e6, secs / total * 100.0);
+            }
+            println!("{:<24} {:>6} {:>10} {:>9.1}  (wall {:.1} us/cycle incl. host argmax)", "total", "", "", total / cycles * 1e6, pdt / cycles * 1e6);
+        }
     }
 
     // ---- snapshot cost

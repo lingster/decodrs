@@ -76,6 +76,19 @@ pub trait Engine: Send + Sync {
     ) -> Result<(GenStats, StopReason), String>;
 }
 
+/// The logits of one position, as a [`Forward`] hands them to a sampler.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Logits {
+    /// One value per token id (`n_vocab`).
+    Dense(Vec<f32>),
+    /// `(token id, logit)` of some of the tokens, in no particular order:
+    /// what a forward pass may return when the caller said it only needs the
+    /// `k` best (see [`Forward::eval_k`]). It holds at least those `k`
+    /// (every token when the vocabulary is smaller), each id once, and the
+    /// logits are exactly the dense ones.
+    Sparse(Vec<(u32, f32)>),
+}
+
 /// Identifier of a saved model state (see [`Forward::snapshot`]).
 pub type SnapshotId = u64;
 
@@ -156,4 +169,31 @@ pub trait Forward: Send {
 
     /// Discard the pending speculative token, if any. Cheap.
     fn reject_draft(&mut self) {}
+
+    // ---- logits for a top-k sampler (optional) ----
+    //
+    // A sampler with top-k = k (or a greedy one, k = 1) looks at the k best
+    // logits only, where "better" is a larger logit and, on equal logits,
+    // the lower token id (NaN counts as -inf). The `_k` variants let a
+    // forward pass return just a superset of those instead of copying
+    // `n_vocab` values to the host; `k == 0` asks for all of them. The
+    // defaults return everything.
+
+    /// [`eval`](Self::eval), for a caller that needs the `k` best logits.
+    fn eval_k(&mut self, tokens: &[u32], k: usize) -> Result<Logits, String> {
+        let _ = k;
+        self.eval(tokens).map(Logits::Dense)
+    }
+
+    /// [`eval_draft`](Self::eval_draft), for a caller that needs the `k` best logits.
+    fn eval_draft_k(&mut self, token: u32, draft: u32, k: usize) -> Result<Logits, String> {
+        let _ = k;
+        self.eval_draft(token, draft).map(Logits::Dense)
+    }
+
+    /// [`accept_draft`](Self::accept_draft), for a caller that needs the `k` best logits.
+    fn accept_draft_k(&mut self, k: usize) -> Result<Logits, String> {
+        let _ = k;
+        self.accept_draft().map(Logits::Dense)
+    }
 }

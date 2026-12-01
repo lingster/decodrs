@@ -670,6 +670,33 @@ fn attn_depths() {
     }
 }
 
+/// The two queries of a draft pass: one launch of the pair kernel vs two
+/// one-query launches, by cache depth.
+fn attn_pair() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false };
+    let mut rng = Rng(77);
+    let max_kv = 32768usize;
+    let kv = rand_buf(&mut nv, &mut rng, max_kv * 1024, 1.0);
+    let kc = nv.alloc(max_kv * 2048).unwrap();
+    let vc = nv.alloc(max_kv * 2048).unwrap();
+    nv.store_f16(kv.into(), kc.into(), max_kv * 1024).unwrap();
+    nv.store_f16(kv.into(), vc.into(), max_kv * 1024).unwrap();
+    let q = rand_buf(&mut nv, &mut rng, 2 * 6144, 1.0);
+    let out = nv.alloc(2 * 6144 * 4).unwrap();
+    println!("{:>7} {:>12} {:>12} {:>12} {:>7}   (us; 24 heads, 4 KV heads, head dim 256)", "n_kv", "one query", "two launches", "pair kernel", "ratio");
+    for n_kv in [100usize, 500, 1000, 1500, 2000, 2500, 3000, 4000, 6000, 8200, 12000, 16000, 24000, 32000] {
+        let args = AttnArgs { q: q.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok: 2, n_kv, n_head: 24, n_head_kv: 4, hd: 256, scale: 1.0 / 16.0 };
+        let one = rep.time(&mut nv, 100, |nv| nv.attention(&AttnArgs { n_tok: 1, ..args }).unwrap());
+        nv.set_attention_pair_off(true);
+        let two = rep.time(&mut nv, 100, |nv| nv.attention_pair(&args).unwrap());
+        nv.set_attention_pair_off(false);
+        let pair = rep.time(&mut nv, 100, |nv| nv.attention_pair(&args).unwrap());
+        let one2 = rep.time(&mut nv, 100, |nv| nv.attention_pair(&AttnArgs { n_tok: 1, ..args }).unwrap());
+        println!("{:>7} {:>12.1} {:>12.1} {:>12.1} {:>7.2}   decode kernel, one query: {:>7.1}", n_kv, one * 1e6, two * 1e6, pair * 1e6, pair / two, one2 * 1e6);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
@@ -684,6 +711,10 @@ fn main() {
     }
     if has("ceiling") {
         ceiling();
+        return;
+    }
+    if has("attnpair") {
+        attn_pair();
         return;
     }
     if has("attn") {

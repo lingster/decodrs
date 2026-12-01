@@ -221,7 +221,7 @@ L_end:
 // 32 * ntid elements, 32 per thread, strided) and writes its best
 // (value, index) to part[c]; ties keep the lowest index.
 // argmax_final(part, n_part, out): one CTA reduces the records the same
-// way and writes the index as u32.
+// way and writes { index u32, value f32 } to out.
 // ---------------------------------------------------------------------
 .shared .align 4 .b8 am_sm[512];
 
@@ -341,6 +341,64 @@ L_scanned:
     #AM_FINISH
     ld.param.u64 %a, [p_out];
     st.global.u32 [%a], %bi;
+    st.global.f32 [%a + 4], %bv;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// select_ge(x, n, top, delta, out, cap): every element with
+//   x[i] >= top.value - delta        (top = the record argmax_final wrote)
+// is appended to out as { index u32, value f32 }, in no particular order,
+// at out + 8 + 8*slot for slot < cap; out[0] counts all of them (also the
+// ones past cap, so the caller can tell the list is incomplete).
+// The caller zeroes out[0]. 32 elements per thread, 256 threads per CTA.
+// ---------------------------------------------------------------------
+.visible .entry select_ge(
+    .param .u64 p_x, .param .u32 p_n, .param .u64 p_top, .param .f32 p_delta,
+    .param .u64 p_out, .param .u32 p_cap)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %me, %T, %i, %n, %j, %slot, %cap;
+    .reg .b64 %a, %off, %step, %out, %b;
+    .reg .f32 %v, %thr, %f;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %cap, [p_cap];
+    ld.param.u64 %out, [p_out];
+    ld.param.u64 %a, [p_top];
+    ld.global.f32 %thr, [%a + 4];
+    ld.param.f32 %f, [p_delta];
+    sub.f32 %thr, %thr, %f;
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %i, %ctaid.x;
+    mul.lo.u32 %i, %i, %T;
+    shl.b32 %i, %i, 5;
+    add.u32 %i, %i, %me;
+    mul.wide.u32 %off, %i, 4;
+    ld.param.u64 %a, [p_x];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %step, %T, 4;
+    mov.u32 %j, 0;
+L_scan:
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    ld.global.f32 %v, [%a];
+    setp.ge.f32 %p, %v, %thr;
+    @!%p bra L_next;
+    atom.global.add.u32 %slot, [%out], 1;
+    setp.ge.u32 %q, %slot, %cap;
+    @%q bra L_next;
+    mul.wide.u32 %off, %slot, 8;
+    add.u64 %b, %out, %off;
+    st.global.u32 [%b + 8], %i;
+    st.global.f32 [%b + 12], %v;
+L_next:
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, 32;
+    @%p bra L_scan;
 L_done:
     ret;
 }

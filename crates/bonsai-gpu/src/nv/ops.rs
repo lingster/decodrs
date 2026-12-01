@@ -530,4 +530,12 @@ impl Backend for NvBackend {
         self.enter()?;
         self.attention_pair_impl(a)
     }
+
+    fn top_candidates(&mut self, x: View, n: usize, k: usize) -> Result<Vec<(u32, f32)>> {
+        self.enter()?;
+        match self.top_candidates_impl(x, n, k)? {
+            Some(v) => Ok(v),
+            None => crate::host::top_candidates(&self.download_f32(x, n)?, k),
+        }
+    }
 }

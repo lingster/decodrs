@@ -82,7 +82,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
-use bonsai_api::{Forward, SnapshotId};
+use bonsai_api::{Forward, Logits, SnapshotId};
 use bonsai_gguf::{ggml_type, GgufFile, TensorInfo};
 use bonsai_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat, View};
 
@@ -868,7 +868,16 @@ impl<B: Backend> GpuModel<B> {
         self.eval_impl(tokens, Some(trace))
     }
 
-    fn eval_impl(&mut self, tokens: &[u32], mut trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> Result<Vec<f32>, String> {
+    fn eval_impl(&mut self, tokens: &[u32], trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> Result<Vec<f32>, String> {
+        match self.eval_impl_k(tokens, trace, 0)? {
+            Logits::Dense(l) => Ok(l),
+            Logits::Sparse(_) => unreachable!("k = 0 asks for every logit"),
+        }
+    }
+
+    /// `k`: the caller needs the `k` best logits only (0 = all); honoured by
+    /// the decode pass, a general pass returns them all.
+    fn eval_impl_k(&mut self, tokens: &[u32], mut trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>, k: usize) -> Result<Logits, String> {
         if tokens.is_empty() {
             return Err("eval needs at least one token".into());
         }
@@ -884,7 +893,7 @@ impl<B: Backend> GpuModel<B> {
         // Decode: one or two tokens take the decode pass (same results; it is
         // the pass draft-and-verify decoding is built on, see `draft`).
         if self.dec.enabled && tokens.len() <= 2 && trace.is_none() {
-            return self.eval_decode(tokens);
+            return self.eval_decode(tokens, k);
         }
         // A general pass starts from a state at rest (no pending or unfolded draft).
         if let Err(e) = self.flush() {
@@ -916,7 +925,7 @@ impl<B: Backend> GpuModel<B> {
         if let Some(tr) = trace {
             tr(TraceItem { layer: None, name: "result_output", n_tokens: 1, data: &logits });
         }
-        Ok(logits)
+        Ok(Logits::Dense(logits))
     }
 
     /// One pass of `tokens.len() <= chunk` tokens at positions `n_past..`.
@@ -1184,6 +1193,14 @@ impl<B: Backend> Run<'_, '_, B> {
     }
 }
 
+/// The values of logits that were asked for in full.
+fn dense(l: Logits) -> Vec<f32> {
+    match l {
+        Logits::Dense(v) => v,
+        Logits::Sparse(_) => unreachable!("k = 0 asks for every logit"),
+    }
+}
+
 impl<B: Backend + Send> Forward for GpuModel<B> {
     fn n_ctx(&self) -> usize {
         self.opts.n_ctx
@@ -1275,11 +1292,23 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn eval_draft(&mut self, token: u32, draft: u32) -> Result<Vec<f32>, String> {
-        self.eval_draft_impl(token, draft)
+        self.eval_draft_impl(token, draft, 0).map(dense)
     }
 
     fn accept_draft(&mut self) -> Result<Vec<f32>, String> {
-        self.accept_draft_impl()
+        self.accept_draft_impl(0).map(dense)
+    }
+
+    fn eval_k(&mut self, tokens: &[u32], k: usize) -> Result<Logits, String> {
+        self.eval_impl_k(tokens, None, k)
+    }
+
+    fn eval_draft_k(&mut self, token: u32, draft: u32, k: usize) -> Result<Logits, String> {
+        self.eval_draft_impl(token, draft, k)
+    }
+
+    fn accept_draft_k(&mut self, k: usize) -> Result<Logits, String> {
+        self.accept_draft_impl(k)
     }
 
     fn reject_draft(&mut self) {

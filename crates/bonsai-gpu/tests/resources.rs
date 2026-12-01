@@ -41,6 +41,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q6_matvec8", 85, 0),
     ("argmax_part", 42, 512),
     ("argmax_final", 42, 512),
+    ("select_ge", 42, 0),
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
     ("attention", 42, 2048),
     // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;

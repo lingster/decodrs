@@ -220,3 +220,17 @@ mod tests {
         }
     }
 }
+
+/// The `k` best of `v` as `(index, value)`, where "better" is: larger value,
+/// then lower index; NaN counts as -inf. `k >= v.len()` returns everything.
+/// (The reference behaviour of `Backend::top_candidates`.)
+pub fn top_candidates(v: &[f32], k: usize) -> crate::Result<Vec<(u32, f32)>> {
+    let clean = |x: f32| if x.is_nan() { f32::NEG_INFINITY } else { x };
+    let mut c: Vec<(u32, f32)> = v.iter().enumerate().map(|(i, x)| (i as u32, clean(*x))).collect();
+    if k < c.len() {
+        let better = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        c.select_nth_unstable_by(k, better);
+        c.truncate(k);
+    }
+    Ok(c)
+}

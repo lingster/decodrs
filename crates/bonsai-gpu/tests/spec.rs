@@ -327,7 +327,9 @@ fn attention_pair_equals_two_single_queries_bitwise() {
     let kd = rng.normals(max_kv * nkv * hd, 1.0);
     let vd = rng.normals(max_kv * nkv * hd, 2.0);
     let q = rng.normals(2 * nh * hd, 3.0);
-    let run = |be: &mut dyn Backend, n_kvs: &[usize], pair: bool| -> Vec<Vec<f32>> {
+    // n_tok queries ending at cache depth n_kv: one `attention_pair` call
+    // (`pair`), or one `attention` call per query
+    let run = |be: &mut dyn Backend, n_kvs: &[usize], n_tok: usize, pair: bool| -> Vec<Vec<f32>> {
         let (bk, bv, bq) = (be.alloc_f32(&kd).unwrap(), be.alloc_f32(&vd).unwrap(), be.alloc_f32(&q).unwrap());
         let (kc, vc) = (be.alloc(max_kv * nkv * hd * 2).unwrap(), be.alloc(max_kv * nkv * hd * 2).unwrap());
         be.store_f16(bk.into(), kc.into(), max_kv * nkv * hd).unwrap();
@@ -335,15 +337,15 @@ fn attention_pair_equals_two_single_queries_bitwise() {
         let out = be.alloc(2 * nh * hd * 4).unwrap();
         let mut res = Vec::new();
         for &n_kv in n_kvs {
-            let a = AttnArgs { q: bq.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok: 2, n_kv, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / 16.0 };
+            let a = AttnArgs { q: bq.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok, n_kv, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / 16.0 };
             if pair {
                 be.attention_pair(&a).unwrap();
             } else {
-                for t in 0..2 {
-                    be.attention(&AttnArgs { q: bq.at_f32(t * nh * hd), out: out.at_f32(t * nh * hd), n_tok: 1, n_kv: n_kv - 1 + t, ..a }).unwrap();
+                for t in 0..n_tok {
+                    be.attention(&AttnArgs { q: bq.at_f32(t * nh * hd), out: out.at_f32(t * nh * hd), n_tok: 1, n_kv: n_kv + 1 - n_tok + t, ..a }).unwrap();
                 }
             }
-            res.push(be.download_f32(out.into(), 2 * nh * hd).unwrap());
+            res.push(be.download_f32(out.into(), n_tok * nh * hd).unwrap());
         }
         for b in [bk, bv, bq, kc, vc, out] {
             be.free(b).unwrap();
@@ -353,18 +355,64 @@ fn attention_pair_equals_two_single_queries_bitwise() {
     // around chunk (8) and split (32 / 544) boundaries, shallow and deep
     let mut n_kvs: Vec<usize> = vec![2, 3, 8, 9, 10, 31, 32, 33, 34, 63, 64, 65, 66, 100, 257, 1000, 1024, 1025, 2175, 2176, 2177, 2178, 4352, 4353, 5000, 8160, 8161, 8162, 8576, 8577, 8578, 8840, 8841, 9000];
     n_kvs.extend((2700..2760).step_by(7));
-    let single = run(&mut nv, &n_kvs, false);
-    let pair = run(&mut nv, &n_kvs, true);
-    for ((n_kv, s), p) in n_kvs.iter().zip(&single).zip(&pair) {
-        let (a, b) = (bits(s), bits(p));
-        let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-        assert_eq!(diff, 0, "n_kv {n_kv}: {diff} of {} outputs differ between the pair launch and two single launches", a.len());
+    for n_tok in [2usize, 1] {
+        let single = run(&mut nv, &n_kvs, n_tok, false);
+        let pair = run(&mut nv, &n_kvs, n_tok, true);
+        for ((n_kv, s), p) in n_kvs.iter().zip(&single).zip(&pair) {
+            let (a, b) = (bits(s), bits(p));
+            let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            assert_eq!(diff, 0, "n_tok {n_tok} n_kv {n_kv}: {diff} of {} outputs differ between the decode kernel and one-query launches", a.len());
+        }
     }
-    // the generic implementation (two calls) against the oracle, a few depths
+    // the generic implementation (one call per query) against the oracle, a few depths
     let few = [2usize, 33, 700];
-    let c = run(&mut cpu, &few, true);
-    let g = run(&mut nv, &few, true);
+    let c = run(&mut cpu, &few, 2, true);
+    let g = run(&mut nv, &few, 2, true);
     for ((n_kv, c), g) in few.iter().zip(&c).zip(&g) {
         assert_close(&format!("pair vs cpu n_kv {n_kv}"), g, c, 2e-4, 2e-4 * rms(c));
+    }
+}
+
+/// top_candidates: a superset of the k best under (value desc, index asc),
+/// with the values exact.
+#[test]
+fn top_candidates_cover_the_k_best() {
+    let Some((_, mut nv)) = backends() else { return };
+    let mut rng = Rng(17);
+    for n in [5usize, 300, 8192, 248320] {
+        for round in 0..6 {
+            // logit-like: a bulk and a few high values; later rounds add ties
+            // and a flat row (everything equal: every index is a candidate)
+            let mut v = rng.normals(n, 2.5);
+            for j in 0..(n / 50).max(1) {
+                v[(j * 7919) % n] += 4.0 + (j % 23) as f32;
+            }
+            if round >= 3 {
+                let m = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                for j in 0..30.min(n) {
+                    v[(j * 104729 + 3) % n] = m - (j / 10) as f32;
+                }
+            }
+            if round == 5 {
+                v.iter_mut().for_each(|x| *x = 1.25);
+            }
+            let b = nv.alloc_f32(&v).unwrap();
+            for k in [1usize, 20, 40, 100] {
+                let got = nv.top_candidates(b.into(), n, k).unwrap();
+                let want = bonsai_gpu::host::top_candidates(&v, k).unwrap();
+                let mut ids: Vec<u32> = got.iter().map(|c| c.0).collect();
+                ids.sort_unstable();
+                let n_ids = ids.len();
+                ids.dedup();
+                assert_eq!(ids.len(), n_ids, "n {n} k {k}: duplicate candidates");
+                for (i, x) in &got {
+                    assert_eq!(x.to_bits(), v[*i as usize].to_bits(), "n {n} k {k}: value of {i}");
+                }
+                for (i, _) in &want {
+                    assert!(ids.binary_search(i).is_ok(), "n {n} k {k} round {round}: best-{k} member {i} missing from {} candidates", got.len());
+                }
+            }
+            nv.free(b).unwrap();
+        }
     }
 }

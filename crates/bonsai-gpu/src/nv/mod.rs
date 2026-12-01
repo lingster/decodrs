@@ -180,6 +180,8 @@ pub struct NvBackend {
     pub(crate) gdn_spec_smem_set: bool,
     pub(crate) q6_kc: u32,
     pub(crate) attn_pair_off: bool,
+    /// current threshold distance below the maximum of `top_candidates`
+    pub(crate) top_delta: f32,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -299,7 +301,8 @@ impl NvBackend {
                 mv2_smem_set: false,
                 gdn_spec_smem_set: false,
                 q6_kc: 0,
-                attn_pair_off: false,
+                attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
+                top_delta: 8.0,
             })
         }
     }

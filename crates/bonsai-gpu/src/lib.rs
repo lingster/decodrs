@@ -597,19 +597,29 @@ pub trait Backend {
         Err(Error::Unavailable(format!("{}: Q6_K matrices are not implemented", self.name())))
     }
 
-    /// [`Backend::attention`] for exactly two new queries (`a.n_tok == 2`:
-    /// the tokens of a draft-and-verify pass), with the guarantee that each
-    /// query's output is **bit-identical** to a one-query `attention` call at
-    /// its position (`n_tok = 1`, `n_kv = a.n_kv - 1` resp. `a.n_kv`).
+    /// [`Backend::attention`] for the one or two new queries of a decode
+    /// pass (`a.n_tok <= 2`), with the guarantee that each query's output
+    /// is **bit-identical** to a one-query `attention` call at its position
+    /// (`n_tok = 1`, `n_kv` = its position + 1), so that a draft-and-verify
+    /// pass equals two one-token passes.
     fn attention_pair(&mut self, a: &AttnArgs) -> Result<()> {
-        if a.n_tok != 2 || a.n_kv < 2 {
-            return Err(Error::Shape("attention_pair: exactly two query tokens".into()));
+        if !(1..=2).contains(&a.n_tok) || a.n_kv < a.n_tok {
+            return Err(Error::Shape("attention_pair: one or two query tokens".into()));
         }
         let w = a.n_head * a.hd;
-        for t in 0..2 {
-            self.attention(&AttnArgs { q: a.q.add_f32(t * w), out: a.out.add_f32(t * w), n_tok: 1, n_kv: a.n_kv - 1 + t, ..*a })?;
+        for t in 0..a.n_tok {
+            self.attention(&AttnArgs { q: a.q.add_f32(t * w), out: a.out.add_f32(t * w), n_tok: 1, n_kv: a.n_kv + 1 - a.n_tok + t, ..*a })?;
         }
         Ok(())
+    }
+
+    /// A superset of the `k` best of the `n` f32 at `x`, as unordered
+    /// `(index, value)` pairs, where "better" means a larger value and, on
+    /// equal values, the lower index (NaN counts as -inf). Everything a
+    /// top-k sampler needs of a row of logits without reading the whole row
+    /// back. A synchronisation point.
+    fn top_candidates(&mut self, x: View, n: usize, k: usize) -> Result<Vec<(u32, f32)>> {
+        host::top_candidates(&self.download_f32(x, n)?, k)
     }
 
     /// Index of the largest of `n` f32 at `x` (the lowest index on ties).

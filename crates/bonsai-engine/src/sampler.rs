@@ -172,6 +172,57 @@ impl Sampler {
         self.draw(p.temperature, rng)
     }
 
+    /// How many of the best logits [`sample`](Self::sample) looks at with
+    /// these parameters: 1 for greedy, `top_k` when top-k is on, 0 when it
+    /// needs every logit. This is the `k` to pass to
+    /// [`bonsai_api::Forward::eval_k`].
+    pub fn needs_top(p: &SamplingParams, n_vocab: usize) -> usize {
+        if p.temperature <= 0.0 {
+            1
+        } else if p.top_k == 0 || p.top_k >= n_vocab {
+            0
+        } else {
+            p.top_k
+        }
+    }
+
+    /// [`sample`](Self::sample) from what a forward pass returned for
+    /// [`needs_top`](Self::needs_top) best logits: the same token, from the
+    /// same single draw of `rng`, as sampling the dense logits.
+    pub fn sample_logits(&mut self, logits: &bonsai_api::Logits, p: &SamplingParams, rng: &mut Rng) -> u32 {
+        let cands = match logits {
+            bonsai_api::Logits::Dense(l) => return self.sample(l, p, rng),
+            bonsai_api::Logits::Sparse(c) => c,
+        };
+        assert!(!cands.is_empty(), "empty logits");
+        self.cands.clear();
+        self.cands.extend(cands.iter().map(|&(id, l)| Cand { logit: clean(l), id }));
+        if p.temperature <= 0.0 {
+            let _ = rng.next_f64();
+            let mut best = self.cands[0];
+            for c in &self.cands[1..] {
+                if better(*c, best) {
+                    best = *c;
+                }
+            }
+            return best.id;
+        }
+        // the candidates hold the top_k best: keep exactly those, best first
+        // (what select_top_k leaves), then the rest of the chain
+        self.cands.sort_unstable_by(|a, b| {
+            if better(*a, *b) {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        });
+        if p.top_k > 0 {
+            self.cands.truncate(p.top_k);
+        }
+        self.apply_top_p_min_p(p, None);
+        self.draw(p.temperature, rng)
+    }
+
     /// Fill `self.cands` with the k best candidates, sorted best first.
     fn select_top_k(&mut self, logits: &[f32], k: usize) {
         let h = &mut self.cands;

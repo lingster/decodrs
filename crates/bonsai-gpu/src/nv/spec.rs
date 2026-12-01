@@ -1,6 +1,6 @@
 //! Launch logic of the draft-and-verify decode ops and the MTP draft head's
 //! dense 6-bit linear (`kernels/spec.ptx`, `kernels/q6.ptx`).
-use super::{Arg, NvBackend};
+use super::{cu, Arg, NvBackend};
 use crate::q6;
 use crate::{Error, GdnSpecArgs, Q6Mat, Result, View};
 
@@ -187,7 +187,9 @@ impl NvBackend {
         Ok(())
     }
 
-    pub(crate) fn argmax_impl(&mut self, x: View, n: usize) -> Result<u32> {
+    /// Queue the two argmax launches; the record `{ index u32, value f32 }`
+    /// ends up at the returned view.
+    fn argmax_launch(&mut self, x: View, n: usize) -> Result<View> {
         if n == 0 {
             return Err(Error::Shape("argmax of nothing".into()));
         }
@@ -199,11 +201,76 @@ impl NvBackend {
         self.launch("argmax_part", (n_part as u32, 1), 256, 0, &[Arg::Ptr(px), Arg::U32(n as u32), Arg::Ptr(pp)])?;
         let out = pp + (n_part * 8) as u64;
         self.launch("argmax_final", (1, 1), 256, 0, &[Arg::Ptr(pp), Arg::U32(n_part as u32), Arg::Ptr(out)])?;
+        Ok(View { buf: part, off: n_part * 8 })
+    }
+
+    pub(crate) fn argmax_impl(&mut self, x: View, n: usize) -> Result<u32> {
+        let rec = self.argmax_launch(x, n)?;
         let mut idx = [0u8; 4];
-        self.download_impl(View { buf: part, off: n_part * 8 }, &mut idx)?;
+        self.download_impl(rec, &mut idx)?;
         Ok(u32::from_le_bytes(idx))
     }
+
+    /// A superset of the `k` best of `n` f32 at `x` (see
+    /// `Backend::top_candidates`): everything within `delta` of the maximum,
+    /// `delta` adapted from call to call so that the list holds a few times
+    /// `k` entries (and bisected within the call when it holds fewer than
+    /// `k` or more than [`TOP_CAP`]). `None`: no list of `k..=TOP_CAP`
+    /// entries exists or was found (the caller reads all the values instead).
+    pub(crate) fn top_candidates_impl(&mut self, x: View, n: usize, k: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        if k == 0 || k > TOP_CAP / 2 || n == 0 {
+            return Ok(None);
+        }
+        let px = self.ptr_f32(x, n)?;
+        let top = self.argmax_launch(x, n)?;
+        let ptop = self.ptr(top, 8)?;
+        let out = self.scratch("top_out", 8 + TOP_CAP * 8)?;
+        let pout = self.ptr(out.into(), 8 + TOP_CAP * 8)?;
+        let mut bytes = vec![0u8; 8 + TOP_CAP * 8];
+        // bracket the threshold distance: `lo` gave fewer than k, `hi` more
+        // than TOP_CAP; bisect once both are known
+        let (mut lo, mut hi) = (0.0f32, f32::INFINITY);
+        let mut delta = self.top_delta;
+        for _try in 0..8 {
+            cu!(self, (self.cu.memset_d8_async)(pout, 0, 8, std::ptr::null_mut()));
+            self.launch_1d("select_ge", n.div_ceil(32), 256, &[Arg::Ptr(px), Arg::U32(n as u32), Arg::Ptr(ptop), Arg::F32(delta), Arg::Ptr(pout), Arg::U32(TOP_CAP as u32)])?;
+            // most calls find a few dozen: read the head of the list first
+            let head = (8 + (8 * k).clamp(64, TOP_CAP) * 8).min(bytes.len());
+            self.download_impl(out.into(), &mut bytes[..head])?;
+            let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            if count < k.min(n) {
+                lo = delta;
+                delta = if hi.is_finite() { 0.5 * (lo + hi) } else { (delta * 2.0).min(1e30) };
+                continue;
+            }
+            if count > TOP_CAP {
+                hi = delta;
+                delta = 0.5 * (lo + hi);
+                continue;
+            }
+            if 8 + count * 8 > head {
+                self.download_impl(View { buf: out, off: head }, &mut bytes[head..8 + count * 8])?;
+            }
+            // steer towards a few times k entries for the next call
+            self.top_delta = if count > 8 * k {
+                delta * 0.9
+            } else if count < 3 * k {
+                delta * 1.1
+            } else {
+                delta
+            };
+            let v = bytes[8..8 + count * 8]
+                .chunks_exact(8)
+                .map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]), f32::from_le_bytes([c[4], c[5], c[6], c[7]])))
+                .collect();
+            return Ok(Some(v));
+        }
+        Ok(None)
+    }
 }
+
+/// Most candidates `top_candidates` returns.
+const TOP_CAP: usize = 4096;
 
 /// Warps (32-row chunks) per CTA of the 6-bit mat-vec.
 const Q6_WARPS: usize = 8;
