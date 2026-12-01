@@ -238,3 +238,29 @@ mod tests {
         }
     }
 }
+
+/// Fast random matrix for benchmarks: uniformly random canonical trit bytes
+/// and random f16 scales written directly (no f32 detour). On-disk order.
+pub fn random_matrix_fast(rng: &mut crate::host::Rng, rows: usize, cols: usize) -> Vec<u8> {
+    let n = mat_bytes(rows, cols);
+    let mut out = vec![0u8; n];
+    let canon: Vec<u8> = (0u32..243).map(|v| ((v * 256 + 242) / 243) as u8).collect();
+    let canon_h: Vec<u8> = (0u32..81).map(|v| ((v * 3 * 256 + 242) / 243) as u8).collect();
+    for blk in out.chunks_exact_mut(BLOCK_BYTES) {
+        let mut r = rng.next_u64();
+        for (i, b) in blk.iter_mut().enumerate().take(24) {
+            if i % 8 == 0 {
+                r = rng.next_u64();
+            }
+            *b = canon[((r & 0xff) as usize * 243) >> 8];
+            r >>= 8;
+        }
+        let r = rng.next_u64();
+        blk[24] = canon_h[((r & 0xff) as usize * 81) >> 8];
+        blk[25] = canon_h[(((r >> 8) & 0xff) as usize * 81) >> 8];
+        let d = crate::host::f32_to_f16(0.01 + 0.05 * ((r >> 40) as f32 / (1u64 << 24) as f32));
+        blk[26] = d as u8;
+        blk[27] = (d >> 8) as u8;
+    }
+    out
+}

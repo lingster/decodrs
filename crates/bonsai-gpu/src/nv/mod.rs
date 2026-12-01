@@ -10,7 +10,7 @@
 
 pub mod ffi;
 mod attn;
-mod linear;
+pub mod linear;
 mod ops;
 
 use std::collections::HashMap;
@@ -103,6 +103,7 @@ pub struct NvBackend {
     owner: std::thread::ThreadId,
     /// pinned staging area for small host->device uploads (ids, tables)
     pub(crate) launches: u64,
+    pub(crate) mv_tune: linear::MatvecTune,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -214,6 +215,7 @@ impl NvBackend {
                 info,
                 owner: std::thread::current().id(),
                 launches: 0,
+                mv_tune: Default::default(),
             })
         }
     }
