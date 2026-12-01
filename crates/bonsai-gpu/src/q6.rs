@@ -199,7 +199,7 @@ mod tests {
                 blk[qhi] = (blk[qhi] & !(3 << (2 * j))) | (((c >> 4) as u8) << (2 * j));
             }
             for (g, s) in blk[192..208].iter_mut().enumerate() {
-                *s = (g as i8 * 17 - 100) as u8;
+                *s = (g as i32 * 17 - 100) as i8 as u8;
             }
             blk[208..210].copy_from_slice(&crate::host::f32_to_f16(0.0123).to_le_bytes());
             let mut q = [0i8; QK];

@@ -525,4 +525,9 @@ impl Backend for NvBackend {
         self.enter()?;
         self.argmax_impl(x, n)
     }
+
+    fn attention_pair(&mut self, a: &AttnArgs) -> Result<()> {
+        self.enter()?;
+        self.attention_pair_impl(a)
+    }
 }

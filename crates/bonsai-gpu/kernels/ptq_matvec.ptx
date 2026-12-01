@@ -415,10 +415,28 @@ L_done:
 //   x:    column c at p_x + c * p_xstride (bytes)
 //   part: column c at p_part + c * p_pstride (bytes), [kchunk][row] each
 // =====================================================================
+#def R2 2
+#def NJMAX2 16
 #def OFF2_A 53248
 #def OFF2_B 59904
 
 .extern .shared .align 16 .b8 mv2_sm[];
+
+// issue the 7 word loads of row slot j into %w(7*(j % R2)) ..
+#macro LOADROW2 j
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_ld$(j / R2)_$(kk);
+    mad.lo.u32 %e, %T, $(j), %row0;
+    add.u32 %u, %rows, -1;
+    min.u32 %e, %e, %u;
+    cvt.u64.u32 %off, %e;
+    ld.param.u64 %a, [p_row_stride];
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %a, %blk, %off;
+#rep i 0 7
+    ld.global.nc.u32 %w$((j % R2) * 7 + i), [%a + $(4 * i)];
+#endrep
+#endmacro
 
 // issue one lookup for both columns: (lq, nq) = T[m][byte bi of word wreg]
 #macro LOOKUP2_LD wreg, bi, m, lq, nq
@@ -440,7 +458,7 @@ L_done:
 #rep gi 0 $((25 + LG) / LG)
 #rep q 0 LG
 #if gi * LG + q < 26
-    #LOOKUP2_LD %w$((j % R) * 7 + (gi * LG + q) / 4), $((gi * LG + q) % 4), $(gi * LG + q), %l$(q), %n$(q)
+    #LOOKUP2_LD %w$((j % R2) * 7 + (gi * LG + q) / 4), $((gi * LG + q) % 4), $(gi * LG + q), %l$(q), %n$(q)
 #endif
 #endrep
 #rep q 0 LG
@@ -450,7 +468,7 @@ L_done:
 #endif
 #endrep
 #endrep
-    shr.u32 %t, %w$((j % R) * 7 + 6), 16;
+    shr.u32 %t, %w$((j % R2) * 7 + 6), 16;
     cvt.u16.u32 %h, %t;
     cvt.f32.f16 %fd, %h;
     fma.rn.f32 %acc$(j), %fd, %sum, %acc$(j);
@@ -469,9 +487,9 @@ L_done:
     .reg .b32 %t, %u, %m, %b, %hi, %lo, %e, %s, %r, %mstep;
     .reg .b32 %d<5>;
     .reg .b32 %pa, %pb, %pt, %base;
-    .reg .b32 %w<$(7 * R)>;
+    .reg .b32 %w<$(7 * R2)>;
     .reg .b64 %blk, %xblk, %a, %off;
-    .reg .f32 %acc<$(NJMAX)>, %bcc<$(NJMAX)>, %sum, %sum1, %f, %g, %fd, %x0, %x1, %x2, %x3, %x4, %c0, %c1, %l<$(LG)>, %n<$(LG)>;
+    .reg .f32 %acc<$(NJMAX2)>, %bcc<$(NJMAX2)>, %sum, %sum1, %f, %g, %fd, %x0, %x1, %x2, %x3, %x4, %c0, %c1, %l<$(LG)>, %n<$(LG)>;
     .reg .b16 %h;
 
     ld.param.u32 %rows, [p_rows];
@@ -483,7 +501,7 @@ L_done:
     mov.u32 %t, %ctaid.y;
     mul.lo.u32 %t, %t, %nj;
     mad.lo.u32 %row0, %t, %T, %me;
-#rep j 0 NJMAX
+#rep j 0 NJMAX2
     mov.f32 %acc$(j), 0f00000000;
     mov.f32 %bcc$(j), 0f00000000;
 #endrep
@@ -507,8 +525,8 @@ L_kloop:
 
     // ---- first R rows: issue the weight loads now -------------------------
 #def kk 0
-#rep j 0 R
-    #LOADROW $(j)
+#rep j 0 R2
+    #LOADROW2 $(j)
 #endrep
 L_ld0_0:
 
@@ -646,15 +664,15 @@ L_t_done:
     bar.sync 0;
 
     // ---- rows, R at a time ------------------------------------------------
-#rep g 0 (NJMAX / R)
+#rep g 0 (NJMAX2 / R2)
 #if g > 0
 #def kk $(g)
-#rep j $(g*R) $(g*R+R)
-    #LOADROW $(j)
+#rep j $(g*R2) $(g*R2+R2)
+    #LOADROW2 $(j)
 #endrep
 L_ld$(g)_$(g):
 #endif
-#rep j $(g*R) $(g*R+R)
+#rep j $(g*R2) $(g*R2+R2)
     #SUMROW2 $(j)
 #endrep
 #endrep
@@ -668,7 +686,7 @@ L_summed:
     mul.lo.u32 %t, %t, %rows;
     ld.param.u64 %blk, [p_part];
     ld.param.u64 %xblk, [p_pstride];
-#rep j 0 NJMAX
+#rep j 0 NJMAX2
     setp.le.u32 %p, %nj, $(j);
     @%p bra L_end;
     mad.lo.u32 %e, %T, $(j), %row0;

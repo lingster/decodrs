@@ -13,6 +13,8 @@ use crate::{Error, PtqMat, Result, View};
 /// Dynamic shared memory of `ptq_matvec2`: 26 tables of 256 column pairs,
 /// plus the A (26 x 32 pairs) and B (26 x 16 pairs) staging areas.
 const MV2_SMEM: u32 = 63232;
+/// Most rows per thread of `ptq_matvec2` (`NJMAX2` in the kernel).
+const MV2_NJMAX: usize = 16;
 
 /// Launch geometry of the table-lookup mat-vec for one matrix shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,13 +114,15 @@ impl NvBackend {
         let kc = self.plan_matvec(rows, bpr).kc;
         let tune = self.mv2_tune;
         // (rows, bpr) -> (threads, nj), RTX 3080, block-major layout
-        // (bench -- sweep2 full)
+        // (bench -- sweep2 full). One CTA is resident per SM, so the best
+        // plans are the ones whose CTAs number about 68 and waste no rows.
         const TUNED: &[((usize, usize), (u32, u32))] = &[
-            ((34816, 40), (768, 5)),  // ffn_up ++ ffn_gate
-            ((5120, 136), (768, 7)),  // ffn_down
-            ((16384, 40), (512, 7)),  // attn_qkv ++ attn_gate (gdn)
-            ((5120, 48), (512, 5)),   // ssm_out / attn_output
-            ((14336, 40), (768, 7)),  // attn_q ++ attn_k ++ attn_v
+            ((34816, 40), (256, 15)), // ffn_up ++ ffn_gate
+            ((5120, 136), (512, 10)), // ffn_down
+            ((16384, 40), (256, 15)), // attn_qkv ++ attn_gate (gdn)
+            ((5120, 48), (256, 10)),  // ssm_out / attn_output
+            ((14336, 40), (512, 10)), // attn_q ++ attn_k ++ attn_v
+            ((248320, 40), (512, 8)), // output (LM head)
         ];
         if tune.threads == 0 && tune.nj == 0 && self.info.sm_count == 68 {
             if let Some((_, (threads, nj))) = TUNED.iter().find(|t| t.0 == (rows, bpr)) {
@@ -132,7 +136,7 @@ impl NvBackend {
         } else {
             let mut best = 1;
             let mut best_waste = usize::MAX;
-            for nj in (1..=8).rev() {
+            for nj in (1..=MV2_NJMAX).rev() {
                 let n_rc = rows.div_ceil(t * nj);
                 let waste = n_rc * t * nj - rows;
                 if waste * 5 <= rows {

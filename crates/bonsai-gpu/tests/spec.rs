@@ -8,7 +8,7 @@ mod common;
 use bonsai_gpu::cpu::CpuBackend;
 use bonsai_gpu::host::Rng;
 use bonsai_gpu::nv::NvBackend;
-use bonsai_gpu::{q6, Backend, DType, GdnArgs, GdnSpecArgs};
+use bonsai_gpu::{q6, AttnArgs, Backend, DType, GdnArgs, GdnSpecArgs};
 use common::*;
 
 fn bits(v: &[f32]) -> Vec<u32> {
@@ -311,5 +311,60 @@ fn argmax_picks_the_first_maximum() {
             let (a, b) = (run(&mut cpu), run(&mut nv as &mut NvBackend));
             assert_eq!(a, b, "n {n} round {round}");
         }
+    }
+}
+
+/// The two queries of a decode pass in one launch: each bit-identical to a
+/// one-query launch at its position, at every cache depth (including the
+/// depths where the key split changes and where a split is empty for the
+/// first query only).
+#[test]
+fn attention_pair_equals_two_single_queries_bitwise() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    let mut rng = Rng(16);
+    let (nh, nkv, hd) = (24usize, 4usize, 256usize);
+    let max_kv = 9000usize;
+    let kd = rng.normals(max_kv * nkv * hd, 1.0);
+    let vd = rng.normals(max_kv * nkv * hd, 2.0);
+    let q = rng.normals(2 * nh * hd, 3.0);
+    let run = |be: &mut dyn Backend, n_kvs: &[usize], pair: bool| -> Vec<Vec<f32>> {
+        let (bk, bv, bq) = (be.alloc_f32(&kd).unwrap(), be.alloc_f32(&vd).unwrap(), be.alloc_f32(&q).unwrap());
+        let (kc, vc) = (be.alloc(max_kv * nkv * hd * 2).unwrap(), be.alloc(max_kv * nkv * hd * 2).unwrap());
+        be.store_f16(bk.into(), kc.into(), max_kv * nkv * hd).unwrap();
+        be.store_f16(bv.into(), vc.into(), max_kv * nkv * hd).unwrap();
+        let out = be.alloc(2 * nh * hd * 4).unwrap();
+        let mut res = Vec::new();
+        for &n_kv in n_kvs {
+            let a = AttnArgs { q: bq.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok: 2, n_kv, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / 16.0 };
+            if pair {
+                be.attention_pair(&a).unwrap();
+            } else {
+                for t in 0..2 {
+                    be.attention(&AttnArgs { q: bq.at_f32(t * nh * hd), out: out.at_f32(t * nh * hd), n_tok: 1, n_kv: n_kv - 1 + t, ..a }).unwrap();
+                }
+            }
+            res.push(be.download_f32(out.into(), 2 * nh * hd).unwrap());
+        }
+        for b in [bk, bv, bq, kc, vc, out] {
+            be.free(b).unwrap();
+        }
+        res
+    };
+    // around chunk (8) and split (32 / 544) boundaries, shallow and deep
+    let mut n_kvs: Vec<usize> = vec![2, 3, 8, 9, 10, 31, 32, 33, 34, 63, 64, 65, 66, 100, 257, 1000, 1024, 1025, 2175, 2176, 2177, 2178, 4352, 4353, 5000, 8160, 8161, 8162, 8576, 8577, 8578, 8840, 8841, 9000];
+    n_kvs.extend((2700..2760).step_by(7));
+    let single = run(&mut nv, &n_kvs, false);
+    let pair = run(&mut nv, &n_kvs, true);
+    for ((n_kv, s), p) in n_kvs.iter().zip(&single).zip(&pair) {
+        let (a, b) = (bits(s), bits(p));
+        let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        assert_eq!(diff, 0, "n_kv {n_kv}: {diff} of {} outputs differ between the pair launch and two single launches", a.len());
+    }
+    // the generic implementation (two calls) against the oracle, a few depths
+    let few = [2usize, 33, 700];
+    let c = run(&mut cpu, &few, true);
+    let g = run(&mut nv, &few, true);
+    for ((n_kv, c), g) in few.iter().zip(&c).zip(&g) {
+        assert_close(&format!("pair vs cpu n_kv {n_kv}"), g, c, 2e-4, 2e-4 * rms(c));
     }
 }

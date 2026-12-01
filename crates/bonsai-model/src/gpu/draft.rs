@@ -17,8 +17,9 @@
 //!   run 3 tokens for 2, on inputs kept from the previous pass in per-layer
 //!   flip-flop buffers. [`GpuModel::flush`] does the same fold on its own
 //!   when something other than a decode pass comes next (snapshot, prefill);
-//! * attention runs one launch per query, each over exactly the keys a
-//!   one-token pass would see.
+//! * attention of the two queries is `Backend::attention_pair`: one read of
+//!   the KV cache for both, each over exactly the keys (and with exactly
+//!   the key split) of a one-token pass at its position.
 //!
 //! Every op in the pass gives, per token, bit-identical results to
 //! evaluating the tokens one pass at a time (the backend contract of the
@@ -509,24 +510,14 @@ impl<B: Backend> GpuModel<B> {
                     let row = p0 * kv_w * 2;
                     op!("store_f16", store_f16(d.kn, View { buf: a.k_cache.buf, off: a.k_cache.off + row }, n * kv_w));
                     op!("store_f16", store_f16(d.v, View { buf: a.v_cache.buf, off: a.v_cache.off + row }, n * kv_w));
-                    // one launch per query, over exactly the keys a one-token
-                    // pass at that position sees (same key split, same bits)
-                    for t in 0..n {
-                        op!(
-                            "attention",
-                            attention(&AttnArgs {
-                                q: d.qn.add_f32(t * attn_w),
-                                k_cache: a.k_cache,
-                                v_cache: a.v_cache,
-                                out: d.ao.add_f32(t * attn_w),
-                                n_tok: 1,
-                                n_kv: p0 + t + 1,
-                                n_head: nh,
-                                n_head_kv: nkv,
-                                hd,
-                                scale: 1.0 / (hd as f32).sqrt()
-                            })
-                        );
+                    // each query over exactly the keys a one-token pass at its
+                    // position sees (same key split, same bits); the pair shares
+                    // one read of the cache
+                    let at = AttnArgs { q: d.qn, k_cache: a.k_cache, v_cache: a.v_cache, out: d.ao, n_tok: n, n_kv: p0 + n, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
+                    if n == 2 {
+                        op!("attention", attention_pair(&at));
+                    } else {
+                        op!("attention", attention(&at));
                     }
                     op!("sigmoid_mul", sigmoid_mul(d.qf.add_f32(hd), 2 * hd, d.ao, d.ao, n * nh, hd));
                     let xin = r.fold(a.out.fold, d.ao, d.ao, attn_w)?;

@@ -597,6 +597,21 @@ pub trait Backend {
         Err(Error::Unavailable(format!("{}: Q6_K matrices are not implemented", self.name())))
     }
 
+    /// [`Backend::attention`] for exactly two new queries (`a.n_tok == 2`:
+    /// the tokens of a draft-and-verify pass), with the guarantee that each
+    /// query's output is **bit-identical** to a one-query `attention` call at
+    /// its position (`n_tok = 1`, `n_kv = a.n_kv - 1` resp. `a.n_kv`).
+    fn attention_pair(&mut self, a: &AttnArgs) -> Result<()> {
+        if a.n_tok != 2 || a.n_kv < 2 {
+            return Err(Error::Shape("attention_pair: exactly two query tokens".into()));
+        }
+        let w = a.n_head * a.hd;
+        for t in 0..2 {
+            self.attention(&AttnArgs { q: a.q.add_f32(t * w), out: a.out.add_f32(t * w), n_tok: 1, n_kv: a.n_kv - 1 + t, ..*a })?;
+        }
+        Ok(())
+    }
+
     /// Index of the largest of `n` f32 at `x` (the lowest index on ties).
     /// A synchronisation point.
     fn argmax(&mut self, x: View, n: usize) -> Result<u32> {

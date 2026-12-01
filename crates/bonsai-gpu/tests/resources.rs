@@ -26,8 +26,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // (65536/1024) and <= 24 KiB shared each
     ("ptq_mma", 64, 16 * 1024),
     // two-column decode mat-vec: its 63 KiB of (dynamic) shared memory allow
-    // one CTA per SM whatever the registers; 64 keeps 1024-thread CTAs legal
-    ("ptq_matvec2", 64, 0),
+    // one CTA per SM whatever the registers; 85 keeps CTAs of up to 768
+    // threads legal (the plans use 256 and 512)
+    ("ptq_matvec2", 85, 0),
     ("ptq_reduce_n", 42, 0),
     // speculative-tail gdn / conv: same budgets as the kernels they mirror
     ("gdn_delta_spec", 64, 0),
@@ -46,6 +47,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // full occupancy (6 CTAs x 256 threads per SM) needs <= 42 regs and
     // <= 16 KiB shared each (6 x 14.3 KiB < 100 KiB)
     ("attention_g", 42, 16 * 1024),
+    // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
+    // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
+    ("attention_g2", 85, 30 * 1024),
     // gdn: one 128-thread CTA per head (shared memory is dynamic, 66 KiB at
     // launch, so one CTA per SM); anything <= 64 regs keeps it trivially resident
     ("gdn_delta", 64, 0),

@@ -601,7 +601,7 @@ fn sweep2() {
             let mut best = (f64::MAX, MatvecTune::default());
             for threads in [256u32, 512, 768, 1024] {
                 let mut line = format!("  T={:4}:", threads);
-                for nj in [2u32, 3, 4, 5, 6, 7, 8] {
+                for nj in [4u32, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
                     let tune = MatvecTune { threads, nj, kc: 0, skip: 0 };
                     nv.set_matvec2_tune(tune);
                     let s = rep.time(&mut nv, reps / 2, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());

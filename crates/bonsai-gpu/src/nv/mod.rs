@@ -179,6 +179,7 @@ pub struct NvBackend {
     pub(crate) mv2_smem_set: bool,
     pub(crate) gdn_spec_smem_set: bool,
     pub(crate) q6_kc: u32,
+    pub(crate) attn_pair_off: bool,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -298,6 +299,7 @@ impl NvBackend {
                 mv2_smem_set: false,
                 gdn_spec_smem_set: false,
                 q6_kc: 0,
+                attn_pair_off: false,
             })
         }
     }

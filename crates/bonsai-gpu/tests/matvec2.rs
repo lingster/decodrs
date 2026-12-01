@@ -90,7 +90,7 @@ fn two_columns_geometry_sweep_bitwise() {
         // kc belongs to the one-column plan; the two-column kernel follows it
         nv.set_matvec_tune(MatvecTune { threads: 256, nj: 4, kc, skip: 0 });
         for threads in [256u32, 512, 768, 1024] {
-            for nj in [1u32, 3, 4, 7, 8] {
+            for nj in [1u32, 3, 4, 7, 8, 9, 13, 16] {
                 nv.set_matvec2_tune(MatvecTune { threads, nj, kc: 0, skip: 0 });
                 check(&mut nv, &format!("T={threads} nj={nj} kc={kc}"), rows, cols, &[rows], false, 7);
             }
