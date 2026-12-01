@@ -102,6 +102,9 @@ impl NvBackend {
         if a.k_cache.off % 2 != 0 || a.v_cache.off % 2 != 0 {
             return Err(Error::Shape("attention: unaligned f16 cache view".into()));
         }
+        if self.attention_mma(a)? {
+            return Ok(());
+        }
         let pq = self.ptr_f32(a.q, nt * nh * hd)?;
         let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
         let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
@@ -151,6 +154,9 @@ impl NvBackend {
         }
         if !s.is_power_of_two() || !(32..=128).contains(&s) || hk == 0 || hv == 0 {
             return Err(Error::Shape("gdn_delta: head dim must be 32, 64 or 128".into()));
+        }
+        if self.gdn_rows(a)? {
+            return Ok(());
         }
         let w = 2 * hk * s + hv * s;
         let args = [

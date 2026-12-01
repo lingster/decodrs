@@ -25,6 +25,15 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // tensor-core batch kernel: 4 CTAs x 256 threads per SM need <= 64 regs
     // (65536/1024) and <= 24 KiB shared each
     ("ptq_mma", 64, 16 * 1024),
+    // integer tensor-core batch kernel: one CTA per SM of up to 24 warps
+    // (22 compute + 2 copiers) needs <= 80 regs (65536 / 768, allocated in
+    // eights); its shared
+    // memory is dynamic (ring: two plane records + the CTA's weights, 55 KiB
+    // for P = 4).
+    ("ptq_s4_p3", 80, 0),
+    ("ptq_s4_p4", 80, 0),
+    ("act_s4_p3", 42, 0),
+    ("act_s4_p4", 42, 0),
     // two-column decode mat-vec: its 63 KiB of (dynamic) shared memory allow
     // one CTA per SM whatever the registers; 85 keeps CTAs of up to 768
     // threads legal (the plans use 256 and 512)
@@ -48,12 +57,22 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // full occupancy (6 CTAs x 256 threads per SM) needs <= 42 regs and
     // <= 16 KiB shared each (6 x 14.3 KiB < 100 KiB)
     ("attention_g", 42, 16 * 1024),
+    // tensor-core attention: one CTA of up to 7 warps per SM (its shared
+    // memory, ~96 KiB, is dynamic); 128 f32 accumulators per thread, and the
+    // copier holds a block of K and V rows in registers. 7 x 32 threads fit
+    // an SM up to 292 registers each, i.e. always.
+    ("attn_mma", 255, 0),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),
     // gdn: one 128-thread CTA per head (shared memory is dynamic, 66 KiB at
     // launch, so one CTA per SM); anything <= 64 regs keeps it trivially resident
     ("gdn_delta", 64, 0),
+    // batched gdn: 4 state rows per warp in registers; 3 CTAs x 256 threads
+    // per SM (204 slots for the model's 192 CTAs: one wave) need <= 85 regs
+    // and <= 33 KiB shared each
+    ("gdn_rows", 85, 21 * 1024),
+    ("gdn_prep", 42, 0),
     // --- glue kernels: full occupancy (<= 42 regs), tiny or no shared memory ---
     ("ptq_reduce", 42, 0),
     ("xh_prepare", 42, 0),
@@ -67,6 +86,16 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("linear_dense", 42, 128),
     ("linear_dense_b", 42, 1024),
     ("conv_silu", 42, 0),
+    // batch glue: no shared memory; conv_silu_b keeps 23 inputs and 8 taps
+    // of its 16 tokens in registers (2 CTAs x 128 threads would fit 255)
+    ("conv_silu_b", 64, 0),
+    ("conv_carry", 42, 0),
+    // in-register folds: a block (32 values) and one operand (32) per lane
+    ("norm_hadamard_b", 96, 8 * 4224 + 32),
+    ("gated_fold_b", 96, 4 * 4224),
+    // 512-thread CTAs with a 32 KiB tile and 48 values in registers (a
+    // chunk's 16 weights, 16 tokens of x, 16 accumulators): 2 per SM need <= 64
+    ("linear_dense_t", 64, 32768),
     ("add_f32", 42, 0),
     ("silu_mul", 42, 0),
     ("sigmoid_mul", 42, 0),
@@ -74,6 +103,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("regroup_heads", 42, 0),
     ("rope", 42, 0),
     ("bench_read", 42, 0),
+    ("bench_mma_f16", 64, 0),
+    ("bench_mma_s8", 64, 0),
+    ("bench_mma_s4", 64, 0),
 ];
 
 fn embedded() -> Option<Vec<(String, Vec<KernelRes>)>> {
@@ -94,6 +126,9 @@ fn every_kernel_is_within_its_budget() {
     let mut seen = 0;
     for (module, kernels) in &all {
         for k in kernels {
+            if k.name.starts_with("bench_ov_") || k.name.starts_with("bench_chain_") || k.name.starts_with("bench_ins_") {
+                continue; // tensor-core overhead probes (bench only), 24 generated variants
+            }
             let b = BUDGETS.iter().find(|b| b.0 == k.name).unwrap_or_else(|| panic!("kernel `{}` ({}.ptx) has no declared resource budget", k.name, module));
             println!("{:<14} {:<14} regs {:>3}/{:<3} shared {:>6}/{:<6} stack {}", module, k.name, k.regs, b.1, k.shared, b.2, k.stack);
             assert!(k.regs > 0, "{}: register count missing", k.name);

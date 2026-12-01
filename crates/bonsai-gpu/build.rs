@@ -2,6 +2,7 @@
 //! assembles each file with `ptxas -arch=sm_86 -O3` into a SASS cubin that
 //! `src/nv` embeds with `include_bytes!`.
 //!
+//! * A line `// ptxas: -O0` in a kernel file replaces the default `-O3`.
 //! * `PTXAS` overrides the assembler path (default `/opt/cuda/bin/ptxas`,
 //!   then `ptxas` on `PATH`).
 //! * If no assembler is found the expanded PTX text is embedded instead and
@@ -511,8 +512,12 @@ fn main() {
         let mut embedded = None;
         if let Some(ptxas) = &ptxas {
             let cubin = out_dir.join(format!("{}.cubin", stem));
+            // `// ptxas: -O0` in a kernel file overrides the optimisation
+            // level (ptxas -O1 and up sink loads down to their first use,
+            // which undoes software pipelining of shared loads)
+            let opt = expanded.lines().find_map(|l| l.trim().strip_prefix("// ptxas: ")).map(|o| o.trim().to_string()).unwrap_or_else(|| "-O3".to_string());
             let res = Command::new(ptxas)
-                .args(["-arch=sm_86", "-O3", "-m64"])
+                .args(["-arch=sm_86", opt.as_str(), "-m64"])
                 .arg(&ptx_path)
                 .arg("-o")
                 .arg(&cubin)

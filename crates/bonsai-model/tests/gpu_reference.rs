@@ -290,8 +290,13 @@ fn snapshot_restore() {
     gpu.restore(snap).unwrap();
     let again = gpu.eval(rest).unwrap();
     assert_eq!(first, again);
+    // (compared with the bytes held right before the drop, not with `held0`:
+    // the backend grows its scratch buffers on first use of a kernel, and the
+    // token-by-token passes above were the first to need the per-query
+    // attention's partial records)
+    let held2 = gpu.backend().allocated_bytes();
     gpu.drop_snapshot(snap);
-    assert_eq!(gpu.backend().allocated_bytes(), held0, "dropping the snapshot returns its memory");
+    assert_eq!(held2 - gpu.backend().allocated_bytes(), gpu.bytes_per_snapshot(), "dropping the snapshot returns its memory");
 }
 
 /// Greedy generation from a chat prompt: sensible text, and the same tokens

@@ -166,6 +166,16 @@ impl Backend for NvBackend {
         // decoding relies on that), at one launch for all of them.
         let exact = n_tok < self.opts.mma_min_tokens;
         let block = if cols < 4096 { 128 } else if exact { 1024 } else { 256 };
+        if n_tok >= self.opts.glue_batch_min_tokens && cols % 32 == 0 && px % 16 == 0 {
+            // 16 rows x 8 tokens per CTA, x chunks through shared memory
+            return self.launch(
+                "linear_dense_t",
+                (rows.div_ceil(16) as u32, n_tok.div_ceil(8) as u32),
+                512,
+                0,
+                &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind), Arg::U32(n_tok as u32)],
+            );
+        }
         if !exact {
             // batches: one CTA per (row, 8 tokens), each weight read once for the 8
             return self.launch(
@@ -272,6 +282,17 @@ impl Backend for NvBackend {
             Some(v) => self.ptr_f32(v, width)?,
             None => 0,
         };
+        // batches: the transform in registers, one warp per 1024-wide block
+        let al = |p: u64| p % 16 == 0;
+        if n_tok >= self.opts.glue_batch_min_tokens && block == 1024 && width <= 8192 && al(px) && al(py) && al(pyn) && al(pw) && al(ps) {
+            return self.launch(
+                "norm_hadamard_b",
+                (n_tok as u32, 1),
+                (32 * width / 1024) as u32,
+                0,
+                &[Arg::Ptr(px), Arg::Ptr(pyn), Arg::Ptr(py), Arg::Ptr(pw), Arg::Ptr(ps), Arg::U32(width as u32), Arg::F32(eps), Arg::F32(1.0 / (block as f32).sqrt())],
+            );
+        }
         self.launch(
             "norm_hadamard",
             ((width / block) as u32, n_tok as u32),
@@ -342,6 +363,35 @@ impl Backend for NvBackend {
             None => (0, 0.0),
         };
         let (nk, rep) = regroup.map(|r| (r.1, r.2)).unwrap_or((0, 0));
+        // batches: the transform in registers, one warp per 1024-wide block
+        let al = |p: u64| p % 16 == 0;
+        // Only with a head norm: there it saves the one-token kernel's
+        // barriers (43.8 -> 38.5 us for the gdn tail at 256 tokens). The plain
+        // gate + fold of the FFN streams 53 MB through DRAM either way and
+        // measured slower in this form (80.5 -> 87.9 us).
+        let heads_ok = hd != 0 && hd % 32 == 0 && 1024 % hd == 0;
+        if n_tok >= self.opts.glue_batch_min_tokens && block == 1024 && pnw != 0 && heads_ok && al(px) && al(py) && al(pg) && al(ps) && al(pnw) {
+            return self.launch(
+                "gated_fold_b",
+                ((n_tok * (width / 1024)).div_ceil(4) as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::Ptr(px),
+                    Arg::Ptr(pg),
+                    Arg::Ptr(py),
+                    Arg::Ptr(ps),
+                    Arg::Ptr(pnw),
+                    Arg::U32(n_tok as u32),
+                    Arg::U32(width as u32),
+                    Arg::F32(1.0 / (block as f32).sqrt()),
+                    Arg::U32(hd as u32),
+                    Arg::U32(nk as u32),
+                    Arg::U32(rep as u32),
+                    Arg::F32(eps),
+                ],
+            );
+        }
         self.launch(
             "gated_fold",
             ((width / block) as u32, n_tok as u32),
@@ -490,6 +540,11 @@ impl Backend for NvBackend {
             Arg::U32(ch as u32),
             Arg::U32(ks as u32),
         ];
+        if n_tok >= self.opts.glue_batch_min_tokens {
+            // one thread per (channel, 16 tokens), then the state carry
+            self.launch("conv_silu_b", (ch.div_ceil(128) as u32, n_tok.div_ceil(16) as u32), 128, 0, &args)?;
+            return self.launch_1d("conv_carry", ch, 128, &[args[0], args[1], args[4], args[5], args[6]]);
+        }
         // one thread per channel, sequential over tokens
         self.launch_1d("conv_silu", ch, 128, &args)
     }

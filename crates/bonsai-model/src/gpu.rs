@@ -76,7 +76,8 @@
 //!
 //! Chunks of fewer tokens than the backend's batch threshold (4 on the
 //! NVIDIA backend) run exact f32 linears; larger chunks round the linear's
-//! input activations to f16. The KV cache is f16 in both regimes. See the
+//! input activations to 16-bit fixed point per 128-column block (integer
+//! tensor cores). The KV cache is f16 in both regimes. See the
 //! `gpu_reference` test for measured differences against `CpuModel`.
 
 use std::borrow::Cow;

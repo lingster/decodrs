@@ -1,0 +1,644 @@
+// Glue ops for token batches (prompt prefill).
+//
+// The one-token kernels are bound by launch overhead and are left alone; with
+// 256 tokens the same ops are bound by *global* loads: one costs ~7 SM-cycles
+// of throughput (a shared load 0.3, an FMA 0.28), and a thread that loads,
+// uses, loads again is serial at the load latency. So here every value is
+// loaded from global memory once, coalesced, and all loads of a thread are
+// issued together.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// ---------------------------------------------------------------------
+// conv_silu_b(x, state, kernel, y, n_tok, ch, ks): conv_silu for batches,
+// one thread per (channel, 16 tokens) instead of one per channel walking
+// the tokens (2048 dependent loads per thread at 256 tokens).
+//   in_c = state[c, 0..ks-1] ++ x[0..n_tok, c]
+//   y[t, c] = silu(sum_{i<ks} in_c[t+i] * kernel[c, i])   (mul, add in order)
+// The carried state is *not* updated here (other threads still read it):
+// conv_carry does that afterwards.
+//   grid.x = channel tile (ntid channels), grid.y = token group; ks <= 8.
+// ---------------------------------------------------------------------
+#def TG 16
+.visible .entry conv_silu_b(
+    .param .u64 p_x, .param .u64 p_state, .param .u64 p_kernel, .param .u64 p_y,
+    .param .u32 p_ntok, .param .u32 p_ch, .param .u32 p_ks)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %c, %t, %ntok, %ch, %ks, %ks1, %t0, %j, %e, %last;
+    .reg .b64 %x, %st, %kr, %y, %off, %a, %rowb;
+    .reg .f32 %in<24>, %kv<8>, %sum, %v, %fe;
+
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %ch, [p_ch];
+    ld.param.u32 %ks, [p_ks];
+    add.u32 %ks1, %ks, -1;
+    #GIDX %c, %t
+    setp.ge.u32 %p, %c, %ch;
+    @%p bra L_done;
+    mov.u32 %t0, %ctaid.y;
+    mul.lo.u32 %t0, %t0, $(TG);
+    mul.wide.u32 %rowb, %ch, 4;
+    ld.param.u64 %x, [p_x];
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %x, %x, %off;            // &x[0, c]
+    ld.param.u64 %y, [p_y];
+    add.u64 %y, %y, %off;
+    mul.wide.u32 %off, %t0, %ch;
+    shl.b64 %off, %off, 2;
+    add.u64 %y, %y, %off;            // &y[t0, c]
+    mul.lo.u32 %t, %c, %ks1;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %st, [p_state];
+    add.u64 %st, %st, %off;          // &state[c, 0]
+    mul.lo.u32 %t, %c, %ks;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %kr, [p_kernel];
+    add.u64 %kr, %kr, %off;          // &kernel[c, 0]
+    // inputs in_c[t0 + i], i < TG + ks - 1 (clamped to the last one that exists)
+    add.u32 %last, %ntok, %ks1;
+    add.u32 %last, %last, -1;
+#rep i 0 $(TG + 7)
+    setp.ge.s32 %p, %ks1, $(i - TG + 1);   // i < TG + ks - 1
+    add.u32 %j, %t0, $(i);
+    min.u32 %j, %j, %last;
+    setp.lt.u32 %q, %j, %ks1;
+    and.pred %q, %q, %p;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %st, %off;
+    @%q ld.global.f32 %in$(i), [%a];
+    setp.ge.u32 %q, %j, %ks1;
+    and.pred %q, %q, %p;
+    sub.u32 %e, %j, %ks1;
+    mul.wide.u32 %off, %e, %ch;
+    shl.b64 %off, %off, 2;
+    add.u64 %a, %x, %off;
+    @%q ld.global.f32 %in$(i), [%a];
+#endrep
+#rep i 0 8
+    setp.gt.u32 %p, %ks, $(i);
+    mov.f32 %kv$(i), 0f00000000;
+    @%p ld.global.f32 %kv$(i), [%kr + $(4 * i)];
+#endrep
+#rep o 0 TG
+    add.u32 %j, %t0, $(o);
+    setp.ge.u32 %p, %j, %ntok;
+    @%p bra L_done;
+    mov.f32 %sum, 0f00000000;
+#rep i 0 8
+    setp.le.u32 %p, %ks, $(i);
+    @%p bra L_sum$(o);
+    mul.rn.f32 %v, %in$(o + i), %kv$(i);
+    add.rn.f32 %sum, %sum, %v;
+#endrep
+L_sum$(o):
+    #EXPNEG %fe, %sum
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %sum, %sum, %fe;
+    st.global.f32 [%y], %sum;
+    add.u64 %y, %y, %rowb;
+#endrep
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// conv_carry(x, state, n_tok, ch, ks): state[c, :] = last ks-1 entries of
+// state[c, :] ++ x[0..n_tok, c]; one thread per channel.
+// ---------------------------------------------------------------------
+.visible .entry conv_carry(
+    .param .u64 p_x, .param .u64 p_state, .param .u32 p_ntok, .param .u32 p_ch, .param .u32 p_ks)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %c, %t, %ntok, %ch, %ks1, %i, %j, %e;
+    .reg .b64 %x, %st, %off, %a;
+    .reg .f32 %v;
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %ch, [p_ch];
+    ld.param.u32 %ks1, [p_ks];
+    add.u32 %ks1, %ks1, -1;
+    #GIDX %c, %t
+    setp.ge.u32 %p, %c, %ch;
+    @%p bra L_done;
+    ld.param.u64 %x, [p_x];
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %x, %x, %off;
+    mul.lo.u32 %t, %c, %ks1;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %st, [p_state];
+    add.u64 %st, %st, %off;
+    // ascending i: a read never trails a write
+    mov.u32 %i, 0;
+L_carry:
+    add.u32 %j, %ntok, %i;
+    setp.lt.u32 %q, %j, %ks1;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %st, %off;
+    @%q ld.global.f32 %v, [%a];
+    sub.u32 %e, %j, %ks1;
+    mul.wide.u32 %off, %e, %ch;
+    shl.b64 %off, %off, 2;
+    add.u64 %a, %x, %off;
+    @!%q ld.global.f32 %v, [%a];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %st, %off;
+    st.global.f32 [%a], %v;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %ks1;
+    @%p bra L_carry;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// linear_dense_t(w, x, y, rows, cols, kind, n_tok): dense linear for
+// batches, y[t, r] = sum_c W[r, c] x[t, c] (kind 0 = f32, 1 = f16,
+// 2 = bf16 weights).
+//
+// A CTA is 16 rows (one per warp) x TT tokens, sweeping the columns in
+// chunks of 512: the chunk of x for its TT tokens is copied to shared
+// memory once (not loaded once per row from global memory), each warp walks
+// its weight row 32 columns at a time (lane = column, coalesced) and
+// accumulates TT tokens in registers. Per token: one FMA chain per lane
+// over its columns, then a warp butterfly.
+//   grid.x = row group, grid.y = token group, 512 threads;
+//   cols % 32 == 0, x 16-byte aligned.
+// ---------------------------------------------------------------------
+#def TT 8
+.shared .align 16 .b8 ldt_sm[$(TT * 2048)];
+
+.visible .entry linear_dense_t(
+    .param .u64 p_w, .param .u64 p_x, .param .u64 p_y,
+    .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_kind, .param .u32 p_ntok)
+{
+    .reg .pred %p, %q, %isf32, %isbf, %rok, %lead;
+    .reg .b32 %me, %lane, %warp, %row, %rowc, %rows, %cols, %kind, %ntok, %t0, %c0, %t, %r, %e, %x, %z, %u, %base, %pt, %col, %esz;
+    .reg .b64 %w, %a, %off, %xb;
+    .reg .f32 %fw<16>, %ft, %acc<16>, %fx<16>, %cx<4>;
+    .reg .b32 %hw<16>;
+    .reg .b16 %h;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %cols, [p_cols];
+    ld.param.u32 %kind, [p_kind];
+    ld.param.u32 %ntok, [p_ntok];
+    setp.eq.u32 %isf32, %kind, 0;
+    setp.eq.u32 %isbf, %kind, 2;
+    mov.u32 %esz, 2;
+    selp.b32 %esz, 4, %esz, %isf32;
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    setp.eq.u32 %lead, %lane, 0;
+    mov.u32 %row, %ctaid.x;
+    shl.b32 %row, %row, 4;
+    add.u32 %row, %row, %warp;
+    setp.lt.u32 %rok, %row, %rows;
+    add.u32 %rowc, %rows, -1;
+    min.u32 %rowc, %rowc, %row;      // rows past the end recompute the last one
+    mov.u32 %t0, %ctaid.y;
+    mul.lo.u32 %t0, %t0, $(TT);
+    mov.u32 %base, ldt_sm;
+#rep j 0 TT
+    mov.f32 %acc$(j), 0f00000000;
+#endrep
+    // &W[row, lane]
+    mul.wide.u32 %off, %rowc, %cols;
+    cvt.u64.u32 %a, %lane;
+    add.u64 %off, %off, %a;
+    cvt.u64.u32 %a, %esz;
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %w, [p_w];
+    add.u64 %w, %w, %off;
+    ld.param.u64 %xb, [p_x];
+
+    mov.u32 %c0, 0;
+L_chunk:
+    bar.sync 0;                      // every warp is done with the previous chunk
+    // x[t0 .. t0+TT-1][c0 .. c0+511] -> shared: TT*128 units of 16 bytes
+    add.u32 %u, %ntok, -1;
+#rep j 0 $(TT / 4)
+    add.u32 %x, %me, $(512 * j);
+    shr.u32 %e, %x, 7;               // token within the group
+    add.u32 %e, %e, %t0;
+    min.u32 %e, %e, %u;
+    and.b32 %z, %x, 127;
+    shl.b32 %z, %z, 2;
+    add.u32 %z, %z, %c0;             // column
+    setp.lt.u32 %q, %z, %cols;
+    mul.wide.u32 %off, %e, %cols;
+    cvt.u64.u32 %a, %z;
+    add.u64 %off, %off, %a;
+    shl.b64 %off, %off, 2;
+    add.u64 %a, %xb, %off;
+    @%q ld.global.v4.f32 {%cx0, %cx1, %cx2, %cx3}, [%a];
+    shl.b32 %z, %x, 4;
+    add.u32 %z, %z, %base;
+    @%q st.shared.v4.f32 [%z], {%cx0, %cx1, %cx2, %cx3};
+#endrep
+    bar.sync 0;
+
+    // the chunk's 16 weights of this lane (columns c0 + 32 i + lane): all
+    // loads issued together, one latency for the 16
+    add.u32 %col, %c0, %lane;
+#rep i 0 16
+    mov.f32 %fw$(i), 0f00000000;
+#endrep
+    @%isf32 bra L_f32;
+#rep i 0 16
+    add.u32 %x, %col, $(32 * i);
+    setp.lt.u32 %q, %x, %cols;
+    mov.u32 %hw$(i), 0;
+    @%q ld.global.u16 %hw$(i), [%w + $(64 * i)];
+#endrep
+    @%isbf bra L_bf16;
+#rep i 0 16
+    cvt.u16.u32 %h, %hw$(i);
+    cvt.f32.f16 %fw$(i), %h;
+#endrep
+    bra L_have;
+L_bf16:
+#rep i 0 16
+    shl.b32 %hw$(i), %hw$(i), 16;
+    mov.b32 %fw$(i), %hw$(i);
+#endrep
+    bra L_have;
+L_f32:
+#rep i 0 16
+    add.u32 %x, %col, $(32 * i);
+    setp.lt.u32 %q, %x, %cols;
+    @%q ld.global.f32 %fw$(i), [%w + $(128 * i)];
+#endrep
+L_have:
+    // 16 steps of 32 columns: the tokens' x from the tile, then the FMAs
+    shl.b32 %pt, %lane, 2;
+    add.u32 %pt, %pt, %base;         // &tile[0][lane]
+#rep i 0 16
+    // columns past the end: nothing was copied there (cols % 32 == 0, so
+    // this is the same for every lane)
+    add.u32 %x, %c0, $(32 * i);
+    setp.ge.u32 %p, %x, %cols;
+    @%p bra L_steps_done;
+#rep j 0 TT
+    ld.shared.f32 %fx$(j), [%pt + $(2048 * j + 128 * i)];
+#endrep
+#rep j 0 TT
+    fma.rn.f32 %acc$(j), %fw$(i), %fx$(j), %acc$(j);
+#endrep
+#endrep
+L_steps_done:
+    mul.lo.u32 %z, %esz, 512;
+    cvt.u64.u32 %off, %z;
+    add.u64 %w, %w, %off;
+    add.u32 %c0, %c0, 512;
+    setp.lt.u32 %p, %c0, %cols;
+    @%p bra L_chunk;
+
+    // y[t0 + j, row]
+    mul.wide.u32 %off, %t0, %rows;
+    cvt.u64.u32 %a, %row;
+    add.u64 %off, %off, %a;
+    shl.b64 %off, %off, 2;
+    ld.param.u64 %a, [p_y];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %off, %rows, 4;
+#rep j 0 TT
+    #WARPSUM %acc$(j), %r, %ft
+    add.u32 %t, %t0, $(j);
+    setp.lt.u32 %p, %t, %ntok;
+    and.pred %p, %p, %rok;
+    and.pred %p, %p, %lead;
+    @%p st.global.f32 [%a], %acc$(j);
+    add.u64 %a, %a, %off;
+#endrep
+    ret;
+}
+
+// =====================================================================
+// Hadamard folds for batches: a 1024-wide block is one warp, 32 lanes x 32
+// registers, lane a holding elements 32a .. 32a+31, and the transform runs
+// in registers:
+//   5 butterfly stages over the registers            (bits 0..4)
+//   transpose through shared memory                  (lane <-> register)
+//   5 butterfly stages over the registers            (bits 5..9)
+//   transpose back
+// No barrier per stage (the one-token kernels keep the block in shared
+// memory, one barrier per stage: 10 per block), 8 coalesced 128-bit global
+// loads per operand and block. The transposes use rows of 33 words so that
+// neither the stores (lane a -> word 33a + b) nor the loads (lane b ->
+// word 33a + b) put two lanes on one bank.
+// =====================================================================
+
+// one butterfly stage set: bits 0..4 of the register index
+#macro FWHT5
+#rep st 0 5
+#rep p 0 16
+    add.f32 %ft, %v$((p / (1 << st)) * (2 << st) + (p % (1 << st))), %v$((p / (1 << st)) * (2 << st) + (p % (1 << st)) + (1 << st));
+    sub.f32 %v$((p / (1 << st)) * (2 << st) + (p % (1 << st)) + (1 << st)), %v$((p / (1 << st)) * (2 << st) + (p % (1 << st))), %v$((p / (1 << st)) * (2 << st) + (p % (1 << st)) + (1 << st));
+    mov.f32 %v$((p / (1 << st)) * (2 << st) + (p % (1 << st))), %ft;
+#endrep
+#endrep
+#endmacro
+
+// lane <-> register: %ta = warp tile + lane*132, %tc = warp tile + lane*4
+#macro TRANSPOSE
+#rep b 0 32
+    st.shared.f32 [%ta + $(4 * b)], %v$(b);
+#endrep
+#rep a 0 32
+    ld.shared.f32 %v$(a), [%tc + $(132 * a)];
+#endrep
+#endmacro
+
+// 32 consecutive f32 at [%a] -> REG0..31 (8 loads of 128 bits)
+#macro LOAD32 REG
+#rep i 0 8
+    ld.global.v4.f32 {$(REG)$(4*i), $(REG)$(4*i+1), $(REG)$(4*i+2), $(REG)$(4*i+3)}, [%a + $(16 * i)];
+#endrep
+#endmacro
+
+// ---------------------------------------------------------------------
+// norm_hadamard_b(x, yn, y, w, s, width, eps, norm): RMS layer norm of a
+// row fused with the fold of the result, block 1024, width <= 8192:
+//   h = x / sqrt(mean(x^2) + eps) * w        (written to yn when yn != 0)
+//   y_blk = H (s o h_blk) * norm
+// grid.x = token, one warp per block of the row (ntid = 32 * width / 1024);
+// the warps meet once, at the row's sum of squares.
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 nhb_sm[$(8 * 4224 + 32)];
+
+.visible .entry norm_hadamard_b(
+    .param .u64 p_x, .param .u64 p_yn, .param .u64 p_y, .param .u64 p_w, .param .u64 p_s,
+    .param .u32 p_width, .param .f32 p_eps, .param .f32 p_norm)
+{
+    .reg .pred %p, %hasw, %hass, %hasn;
+    .reg .b32 %me, %lane, %warp, %nw, %width, %e, %r, %i, %base, %ta, %tc;
+    .reg .b64 %a, %off, %row, %bw, %bs;
+    .reg .f32 %v<32>, %u<32>, %ss<4>, %ft, %f, %scale, %norm;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %nw, %ntid.x;
+    shr.u32 %nw, %nw, 5;
+    ld.param.u32 %width, [p_width];
+    mov.u32 %base, nhb_sm;
+    mul.lo.u32 %e, %warp, 4224;
+    add.u32 %tc, %base, %e;
+    mad.lo.u32 %ta, %lane, 132, %tc;
+    shl.b32 %e, %lane, 2;
+    add.u32 %tc, %tc, %e;
+    // element offset of this lane in the row, and the row
+    shl.b32 %e, %warp, 10;
+    shl.b32 %r, %lane, 5;
+    add.u32 %e, %e, %r;
+    mul.wide.u32 %off, %e, 4;
+    mov.u32 %r, %ctaid.x;
+    mul.wide.u32 %row, %r, %width;
+    shl.b64 %row, %row, 2;
+    add.u64 %row, %row, %off;        // byte offset of the lane's 32 elements
+    ld.param.u64 %bw, [p_w];
+    setp.ne.u64 %hasw, %bw, 0;
+    add.u64 %bw, %bw, %off;
+    ld.param.u64 %bs, [p_s];
+    setp.ne.u64 %hass, %bs, 0;
+    add.u64 %bs, %bs, %off;
+
+    ld.param.u64 %a, [p_x];
+    add.u64 %a, %a, %row;
+    #LOAD32 %v
+    @!%hasw bra L_now;
+    mov.u64 %a, %bw;
+    #LOAD32 %u
+L_now:
+    // ---- sum of squares of the row
+#rep j 0 4
+    mul.f32 %ss$(j), %v$(j), %v$(j);
+#endrep
+#rep j 4 32
+    fma.rn.f32 %ss$(j % 4), %v$(j), %v$(j), %ss$(j % 4);
+#endrep
+    add.f32 %ss0, %ss0, %ss1;
+    add.f32 %ss2, %ss2, %ss3;
+    add.f32 %ss0, %ss0, %ss2;
+    #WARPSUM %ss0, %r, %ft
+    shl.b32 %e, %warp, 2;
+    add.u32 %e, %e, %base;
+    st.shared.f32 [%e + $(8 * 4224)], %ss0;
+    bar.sync 0;
+    mov.f32 %ss0, 0f00000000;
+    mov.u32 %i, 0;
+    add.u32 %e, %base, $(8 * 4224);
+L_ws:
+    ld.shared.f32 %f, [%e];
+    add.f32 %ss0, %ss0, %f;
+    add.u32 %e, %e, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_ws;
+    cvt.rn.f32.u32 %f, %width;
+    div.rn.f32 %ss0, %ss0, %f;
+    ld.param.f32 %f, [p_eps];
+    add.f32 %ss0, %ss0, %f;
+    sqrt.rn.f32 %ss0, %ss0;
+    rcp.rn.f32 %scale, %ss0;
+#rep j 0 32
+    mul.f32 %v$(j), %v$(j), %scale;
+#endrep
+    @!%hasw bra L_scaled;
+#rep j 0 32
+    mul.f32 %v$(j), %v$(j), %u$(j);
+#endrep
+L_scaled:
+    ld.param.u64 %a, [p_yn];
+    setp.ne.u64 %hasn, %a, 0;
+    add.u64 %a, %a, %row;
+    @!%hasn bra L_noyn;
+#rep i 0 8
+    st.global.v4.f32 [%a + $(16 * i)], {%v$(4*i), %v$(4*i+1), %v$(4*i+2), %v$(4*i+3)};
+#endrep
+L_noyn:
+    @!%hass bra L_nos;
+    mov.u64 %a, %bs;
+    #LOAD32 %u
+#rep j 0 32
+    mul.f32 %v$(j), %v$(j), %u$(j);
+#endrep
+L_nos:
+    #FWHT5
+    #TRANSPOSE
+    #FWHT5
+    #TRANSPOSE
+    ld.param.f32 %norm, [p_norm];
+#rep j 0 32
+    mul.f32 %v$(j), %v$(j), %norm;
+#endrep
+    ld.param.u64 %a, [p_y];
+    add.u64 %a, %a, %row;
+#rep i 0 8
+    st.global.v4.f32 [%a + $(16 * i)], {%v$(4*i), %v$(4*i+1), %v$(4*i+2), %v$(4*i+3)};
+#endrep
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// gated_fold_b(x, gate, y, s, nw, n_tok, width, norm, hd, nk, rep, eps):
+// gated_fold for batches, block 1024. For destination element e of a row:
+//   src = nk ? regroup source of e : e
+//   v = x[src]
+//   nw   != 0:  v = v / sqrt(mean_head(x^2) + eps) * nw[src % hd]
+//   gate != 0:  v = gate[src] / (1 + exp(-gate[src])) * v
+//   v = v * s[e]                                   (s != 0)
+//   y_blk = H (v_blk) * norm
+// One warp per block, 4 blocks per CTA (grid.x = block / 4 over all tokens),
+// no barrier. hd % 32 == 0 and 1024 % hd == 0 when nw or nk is used (a
+// lane's 32 elements then lie in one head, at most 32 lanes per head).
+// In place (y == x) is fine when nk == 0.
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 gfb_sm[$(4 * 4224)];
+
+.visible .entry gated_fold_b(
+    .param .u64 p_x, .param .u64 p_gate, .param .u64 p_y, .param .u64 p_s, .param .u64 p_nw,
+    .param .u32 p_ntok, .param .u32 p_width, .param .f32 p_norm,
+    .param .u32 p_hd, .param .u32 p_nk, .param .u32 p_rep, .param .f32 p_eps)
+{
+    .reg .pred %p, %hasg, %hass, %hasn;
+    .reg .b32 %me, %lane, %warp, %width, %nblk, %blk, %tok, %e0, %src, %hd, %nk, %rep, %e, %r, %x, %k, %ta, %tc, %lph;
+    .reg .b64 %a, %off, %row;
+    .reg .f32 %v<32>, %u<32>, %ss<4>, %ft, %f, %scale, %norm;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    ld.param.u32 %width, [p_width];
+    shr.u32 %nblk, %width, 10;
+    mov.u32 %blk, %ctaid.x;
+    shl.b32 %blk, %blk, 2;
+    add.u32 %blk, %blk, %warp;       // block index over all tokens
+    div.u32 %tok, %blk, %nblk;
+    rem.u32 %blk, %blk, %nblk;
+    ld.param.u32 %x, [p_ntok];
+    setp.ge.u32 %p, %tok, %x;
+    @%p bra L_done;
+    mov.u32 %tc, gfb_sm;
+    mul.lo.u32 %e, %warp, 4224;
+    add.u32 %tc, %tc, %e;
+    mad.lo.u32 %ta, %lane, 132, %tc;
+    shl.b32 %e, %lane, 2;
+    add.u32 %tc, %tc, %e;
+    shl.b32 %e0, %blk, 10;
+    shl.b32 %r, %lane, 5;
+    add.u32 %e0, %e0, %r;            // first destination element of the lane
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %nk, [p_nk];
+    ld.param.u32 %rep, [p_rep];
+    // regroup source: slot = e0 / hd, k = slot / rep, r = slot % rep,
+    // src = (r*nk + k)*hd + e0 % hd
+    mov.u32 %src, %e0;
+    setp.eq.u32 %p, %nk, 0;
+    @%p bra L_src;
+    div.u32 %x, %e0, %hd;
+    rem.u32 %e, %e0, %hd;
+    div.u32 %k, %x, %rep;
+    rem.u32 %r, %x, %rep;
+    mad.lo.u32 %x, %r, %nk, %k;
+    mad.lo.u32 %src, %x, %hd, %e;
+L_src:
+    mul.wide.u32 %row, %tok, %width;
+    shl.b64 %row, %row, 2;           // byte offset of the token's row
+    mul.wide.u32 %off, %src, 4;
+    add.u64 %off, %off, %row;
+    ld.param.u64 %a, [p_x];
+    add.u64 %a, %a, %off;
+    #LOAD32 %v
+    ld.param.u64 %a, [p_gate];
+    setp.ne.u64 %hasg, %a, 0;
+    add.u64 %a, %a, %off;
+    @!%hasg bra L_nogate_load;
+    #LOAD32 %u
+L_nogate_load:
+    // ---- head RMS norm: sum of squares over the hd/32 lanes of the head
+    ld.param.u64 %a, [p_nw];
+    setp.ne.u64 %hasn, %a, 0;
+    @!%hasn bra L_nonorm;
+#rep j 0 4
+    mul.f32 %ss$(j), %v$(j), %v$(j);
+#endrep
+#rep j 4 32
+    fma.rn.f32 %ss$(j % 4), %v$(j), %v$(j), %ss$(j % 4);
+#endrep
+    add.f32 %ss0, %ss0, %ss1;
+    add.f32 %ss2, %ss2, %ss3;
+    add.f32 %ss0, %ss0, %ss2;
+    shr.u32 %lph, %hd, 5;            // lanes per head (a power of two)
+#rep st 0 5
+    setp.le.u32 %p, %lph, $(1 << st);
+    @%p bra L_ssdone;
+    mov.b32 %r, %ss0;
+    shfl.sync.bfly.b32 %r, %r, $(1 << st), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %ss0, %ss0, %ft;
+#endrep
+L_ssdone:
+    cvt.rn.f32.u32 %f, %hd;
+    div.rn.f32 %ss0, %ss0, %f;
+    ld.param.f32 %f, [p_eps];
+    add.f32 %ss0, %ss0, %f;
+    sqrt.rn.f32 %ss0, %ss0;
+    rcp.rn.f32 %scale, %ss0;
+#rep j 0 32
+    mul.f32 %v$(j), %v$(j), %scale;
+#endrep
+L_nonorm:
+    // ---- SiLU gate
+    @!%hasg bra L_nogate;
+#rep j 0 32
+    #EXPNEG %f, %u$(j)
+    add.f32 %f, %f, $(f32 1.0);
+    div.rn.f32 %f, %u$(j), %f;
+    mul.f32 %v$(j), %f, %v$(j);
+#endrep
+L_nogate:
+    // ---- head norm weights nw[src % hd ..]
+    @!%hasn bra L_nonw;
+    rem.u32 %e, %src, %hd;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_nw];
+    add.u64 %a, %a, %off;
+    #LOAD32 %u
+#rep j 0 32
+    mul.f32 %v$(j), %v$(j), %u$(j);
+#endrep
+L_nonw:
+    // ---- signs s[e0 ..]
+    ld.param.u64 %a, [p_s];
+    setp.ne.u64 %hass, %a, 0;
+    mul.wide.u32 %off, %e0, 4;
+    add.u64 %a, %a, %off;
+    @!%hass bra L_nos2;
+    #LOAD32 %u
+#rep j 0 32
+    mul.f32 %v$(j), %v$(j), %u$(j);
+#endrep
+L_nos2:
+    #FWHT5
+    #TRANSPOSE
+    #FWHT5
+    #TRANSPOSE
+    ld.param.f32 %norm, [p_norm];
+#rep j 0 32
+    mul.f32 %v$(j), %v$(j), %norm;
+#endrep
+    mul.wide.u32 %off, %e0, 4;
+    add.u64 %off, %off, %row;
+    ld.param.u64 %a, [p_y];
+    add.u64 %a, %a, %off;
+#rep i 0 8
+    st.global.v4.f32 [%a + $(16 * i)], {%v$(4*i), %v$(4*i+1), %v$(4*i+2), %v$(4*i+3)};
+#endrep
+L_done:
+    ret;
+}

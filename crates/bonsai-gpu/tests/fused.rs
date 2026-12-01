@@ -143,3 +143,88 @@ fn linear_add_matches_definition() {
         }
     }
 }
+
+/// The batch kernels of both folds (16 tokens and up, block 1024, 16-byte
+/// aligned views): the transform runs in registers, one warp per block.
+/// Same tolerances as the one-token kernels above.
+#[test]
+fn batch_folds_match_cpu() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    let mut rng = Rng(77);
+    // ---- norm_hadamard_b
+    for (n_tok, width) in [(16usize, 5120usize), (40, 1024), (17, 8192), (33, 6144)] {
+        let x = rng.normals(n_tok * width, 3.0);
+        let w = rng.normals(width, 1.0);
+        let s = signs(&mut rng, width);
+        for (with_norm_out, with_w, with_s) in [(true, true, true), (false, true, true), (true, false, false), (false, false, true)] {
+            let (c, g) = both(&mut cpu, &mut nv, |be| {
+                let bx = be.alloc_f32(&x).unwrap();
+                let bw = be.alloc_f32(&w).unwrap();
+                let bs = be.alloc_f32(&s).unwrap();
+                let yn = be.alloc(n_tok * width * 4 + 32).unwrap();
+                let y = be.alloc(n_tok * width * 4 + 32).unwrap();
+                be.norm_hadamard(bx.into(), with_norm_out.then_some(yn.at(16)), y.at(16), n_tok, width, with_w.then_some(bw.into()), 1e-6, 1024, with_s.then_some(bs.into())).unwrap();
+                let r = (be.download_f32(yn.into(), n_tok * width + 8).unwrap(), be.download_f32(y.into(), n_tok * width + 8).unwrap(), be.download_f32(bx.into(), n_tok * width).unwrap());
+                for b in [bx, bw, bs, yn, y] {
+                    be.free(b).unwrap();
+                }
+                r
+            });
+            let what = format!("norm_hadamard_b n_tok={n_tok} width={width} yn={with_norm_out} w={with_w} s={with_s}");
+            assert_close(&format!("{what} (norm)"), &g.0, &c.0, 1e-5, 1e-7);
+            assert_close(&what, &g.1, &c.1, 2e-5, 2e-5 * rms(&c.1));
+            assert_eq!(g.2, x, "{what}: input modified");
+            let n = n_tok * width;
+            assert!(g.1[..4].iter().chain(&g.1[n + 4..]).all(|v| *v == 0.0), "{what}: wrote outside y");
+            if !with_norm_out {
+                assert!(g.0.iter().all(|v| *v == 0.0), "{what}: wrote yn");
+            }
+        }
+    }
+    // ---- gated_fold_b: (n_tok, width, gate, head norm dim, regroup)
+    #[allow(clippy::type_complexity)]
+    // (the batch kernel is used with a head norm only; the other cases run
+    // the one-token kernel on a batch)
+    let cases: &[(usize, usize, bool, Option<usize>, Option<(usize, usize, usize)>)] = &[
+        (16, 17408, true, None, None),
+        (19, 6144, true, Some(128), Some((128, 16, 3))),
+        (16, 6144, false, None, Some((128, 16, 3))),
+        (16, 6144, false, Some(128), None),
+        (20, 2048, true, Some(32), Some((32, 16, 4))),
+        (16, 2048, true, Some(1024), None),
+        (17, 3072, false, Some(256), Some((256, 4, 3))),
+        (33, 1024, false, None, None),
+    ];
+    for &(n_tok, width, with_gate, head, regroup) in cases {
+        let n = n_tok * width;
+        let x = rng.normals(n, 2.0);
+        let gate = rng.normals(n, 2.0);
+        let s = signs(&mut rng, width);
+        let nw = rng.normals(head.unwrap_or(1), 1.0);
+        for in_place in [false, true] {
+            if in_place && regroup.is_some() {
+                continue;
+            }
+            let (c, g) = both(&mut cpu, &mut nv, |be| {
+                let bx = be.alloc_f32(&x).unwrap();
+                let bg = be.alloc_f32(&gate).unwrap();
+                let bs = be.alloc_f32(&s).unwrap();
+                let bw = be.alloc_f32(&nw).unwrap();
+                let by = be.alloc(n * 4 + 32).unwrap();
+                let y = if in_place { bx.into() } else { by.at(16) };
+                be.gated_fold(bx.into(), with_gate.then_some(bg.into()), y, n_tok, width, 1024, Some(bs.into()), head.map(|hd| (bw.into(), hd, 1e-6)), regroup).unwrap();
+                let r = (be.download_f32(y, n).unwrap(), be.download_f32(by.into(), n + 8).unwrap(), be.download_f32(bg.into(), n).unwrap());
+                for b in [bx, bg, bs, bw, by] {
+                    be.free(b).unwrap();
+                }
+                r
+            });
+            let what = format!("gated_fold_b n_tok={n_tok} width={width} gate={with_gate} head={head:?} regroup={regroup:?} in_place={in_place}");
+            assert_close(&what, &g.0, &c.0, 4e-5, 4e-5 * rms(&c.0));
+            assert_eq!(g.2, gate, "{what}: gate modified");
+            if !in_place {
+                assert!(g.1[..4].iter().chain(&g.1[n + 4..]).all(|v| *v == 0.0), "{what}: wrote outside y");
+            }
+        }
+    }
+}

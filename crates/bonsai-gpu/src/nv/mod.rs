@@ -12,18 +12,54 @@
 //! | op | kernel(s) | notes |
 //! |----|-----------|-------|
 //! | `linear_ptq1_0[_split]`, `n_tok < mma_min_tokens` | `ptq_matvec` + `ptq_reduce` | exact f32; per k-block 26 x 256-entry tables of 5-activation sums in shared memory, 26 lookups per 128 weights |
-//! | `linear_ptq1_0[_split]`, batches | `xh_prepare` + `ptq_mma` | tensor cores (`mma.sync m16n8k16`), trits decoded straight into A fragments, f16 activations |
-//! | `linear_ptq1_0_add` | as `linear_ptq1_0`; the residual is added in `ptq_reduce` | no extra launch below `mma_min_tokens`; batches add with `add_f32` |
-//! | `linear_dense` | `linear_dense`, `linear_dense_b` | F32/F16/BF16; one CTA per output, or per (output row, 8 tokens) for batches |
+//! | `linear_ptq1_0[_split]`, batches | `act_s4_p4` + `ptq_s4_p4` | integer tensor cores (`mma.sync m16n8k64`, 4-bit): ternary weights x 4 nibble planes of 16-bit fixed-point activations, exact integer products; see `kernels/ptq_s4.ptx` |
+//! | `linear_ptq1_0_add` | as `linear_ptq1_0`; the residual is added in `ptq_reduce` / at the store of `ptq_s4` | no extra launch in either regime |
+//! | `linear_dense` | `linear_dense`, `linear_dense_b`, `linear_dense_t` | F32/F16/BF16; one CTA per output, per (output row, 8 tokens) for small batches, or 16 rows x 8 tokens with the activations staged in shared memory from `glue_batch_min_tokens` tokens |
 //! | `embed_ptq1_0` | `embed_ptq1_0` | row-major table |
 //! | `hadamard` | `hadamard` | shared-memory FWHT, one CTA per block |
 //! | `norm` | `group_norm` | RMS / L2, strided input |
 //! | `norm_hadamard` | `norm_hadamard` | layer norm + fold in one launch (rows up to 8192 wide; wider rows take two) |
 //! | `gated_fold` | `gated_fold` | per-head RMS norm, SiLU gate, head regroup and fold in one launch |
 //! | `add`, `silu_mul`, `sigmoid_mul`, `rope`, `store_f16`, `regroup_heads` | same names (`elem.ptx`) | one thread per element |
-//! | `attention` | `attention_g` (or `attention`) + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs; `attention_g` serves the (up to 6) query heads of one KV head from one CTA so K/V rows are read once per KV head |
-//! | `conv_silu` | `conv_silu` | one thread per channel |
+//! | `attention`, `n_tok >= attn_mma_min_tokens`, head dim 256 | `attn_mma` | tensor cores, flash-attention style: 96 query rows of a KV head per CTA, K/V blocks streamed through a shared-memory ring by copier warps, online softmax in registers; f16 queries and weights |
+//! | `attention`, otherwise | `attention_g` (or `attention`) + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs; `attention_g` serves the (up to 6) query heads of one KV head from one CTA so K/V rows are read once per KV head |
+//! | `conv_silu` | `conv_silu`; `conv_silu_b` + `conv_carry` | one thread per channel; batches: one thread per (channel, 16 tokens) |
+//! | `norm_hadamard`, `gated_fold`, batches with block 1024 | `norm_hadamard_b`, `gated_fold_b` | the transform in registers, one warp per block (5 + 5 butterfly stages around a transpose through shared memory), no barrier per stage |
 //! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
+//! | `gdn_delta`, `n_tok >= gdn_rows_min_tokens`, head dim 128 | `gdn_prep` + `gdn_rows` | one warp per state row, the row in registers; q/k normalised and gates computed once per token |
+//!
+//! # What instructions cost on this card
+//!
+//! Measured with `examples/prefill_tune.rs` (`ins-cost`, `mma-ceiling`,
+//! `mma-overhead`, `mma-latency`), in SM-cycles of throughput per warp
+//! instruction with the SM full of warps. The batch kernels are designed
+//! from this table; re-measure before porting to another architecture.
+//!
+//! | instruction | cost | notes |
+//! |---|---|---|
+//! | `mma.sync` (any shape: f16 m16n8k16, s8 m16n8k32, s4 m16n8k64) | 4 | 29 G/s on the card; a dependent mma can issue 24 cycles after the one it reads (16 is a quadrant's issue interval), so two interleaved accumulators run at full rate |
+//! | shared store | 2 | 32 lanes x 4 bytes; the dominant cost of staging data in shared memory |
+//! | `shfl.sync` | 2 | 30 cycles of latency; a 32-lane reduction is 5 of them |
+//! | shared load, 128 bit | 1 | 0.5 when lanes share addresses |
+//! | shared load, 64 bit | 0.5 | |
+//! | shared load, 32 bit | 0.27 | one address for all lanes costs the same |
+//! | FMA / FP add, mul | 0.28 | |
+//! | integer (mul, shift, logic) | 0.04 | |
+//! | global load | ~7 | and ~1000 cycles of latency unless it hits L1: issue them together, never one per loop iteration |
+//!
+//! Three things that are easy to get wrong:
+//!
+//! * **Bank conflicts.** A shared-memory pass serves one lane per bank
+//!   (word address mod 32). Lanes 16 words apart, or a table indexed by data,
+//!   turn a 0.5-cycle load into 4..16 cycles. Lay shared data out in the
+//!   order the lanes read it (fragment order for mma operands).
+//! * **`ptxas` sinks loads to their first use**, so `load; mma; load; mma`
+//!   is what runs even when the source issues the loads ahead; with few
+//!   warps per SM that exposes the load latency on every mma.
+//! * **CTA-wide barriers are slow** (hundreds of cycles each, and the warps
+//!   of a CTA then run in lockstep). The batch kernels stream their operands
+//!   through a ring in shared memory filled by dedicated copier warps:
+//!   readers check a counter and `bar.arrive`, only the copiers `bar.sync`.
 //!
 //! # Things a caller should know
 //!
@@ -39,8 +75,11 @@
 //!   tests. Embedding tables (`embed_ptq1_0`) are always row-major.
 //! * **Two accuracy regimes.** Below [`NvOptions::mma_min_tokens`] tokens a
 //!   linear is the exact f32 product (up to summation order); at and above
-//!   it activations are rounded to f16 (saturating at +-65504), giving
-//!   ~1.4e-4 relative noise per output.
+//!   it activations are clamped to +-65504 and rounded to 16-bit fixed point
+//!   per (token, 128-column block), step `max|x| / 32767`: ~2.5e-5 relative
+//!   noise per output for Gaussian-like blocks (the f16 kernel this
+//!   replaced: 1.4e-4). [`NvOptions::act_planes`] `= 3` trades that for
+//!   12 bits (~4e-4) and 4/3 of the tensor-core throughput.
 //! * **Stack projections that share an input** (`ffn_up ++ ffn_gate`, ...)
 //!   and use `linear_ptq1_0_split`: one launch instead of two or three.
 //! * **Prefer the fused ops in decode.** A one-token pass is launch-bound
@@ -59,6 +98,7 @@
 pub mod cubin;
 pub mod ffi;
 mod attn;
+mod batch;
 pub mod linear;
 mod ops;
 mod spec;
@@ -97,6 +137,22 @@ pub struct NvOptions {
     pub mma_min_tokens: usize,
     /// Spin instead of yielding while waiting in `sync`/`download`.
     pub spin: bool,
+    /// Activation precision of the batched linear: 4 (16-bit fixed point per
+    /// token and 128-column block, the default) or 3 (12-bit, 4/3 faster)
+    /// nibble planes on the integer tensor cores; 0 selects the older f16
+    /// kernel `ptq_mma`. `BONSAI_ACT_PLANES`.
+    pub act_planes: u32,
+    /// `n_tok` at and above which `attention` with head dim 256 runs on the
+    /// tensor cores (`attn_mma`: queries and softmax weights rounded to
+    /// f16). `BONSAI_ATTN_MMA_MIN_TOKENS`.
+    pub attn_mma_min_tokens: usize,
+    /// `n_tok` at and above which `gdn_delta` with head dim 128 runs as one
+    /// warp per state row (`gdn_prep` + `gdn_rows`). `BONSAI_GDN_ROWS_MIN_TOKENS`.
+    pub gdn_rows_min_tokens: usize,
+    /// `n_tok` at and above which the glue ops (`conv_silu`, `linear_dense`,
+    /// the Hadamard folds) use their batch kernels (`kernels/glue_b.ptx`).
+    /// `BONSAI_GLUE_BATCH_MIN_TOKENS`.
+    pub glue_batch_min_tokens: usize,
     /// Below `mma_min_tokens`, take activation columns two at a time with
     /// the two-column mat-vec (same results bit for bit, weights read once).
     /// `BONSAI_MATVEC2=0` turns it off (one launch per column).
@@ -111,8 +167,12 @@ impl Default for NvOptions {
             _ => PtqLayout::BlockMajor,
         };
         let mma_min_tokens = std::env::var("BONSAI_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+        let act_planes = std::env::var("BONSAI_ACT_PLANES").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+        let attn_mma_min_tokens = std::env::var("BONSAI_ATTN_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        let gdn_rows_min_tokens = std::env::var("BONSAI_GDN_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+        let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, matvec2 }
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2 }
     }
 }
 
@@ -175,6 +235,10 @@ pub struct NvBackend {
     pub(crate) mv_tune: linear::MatvecTune,
     pub(crate) gdn_smem_set: bool,
     pub(crate) attn_ungrouped: bool,
+    pub(crate) s4_tune_warps: usize,
+    pub(crate) attn_tune_warps: usize,
+    pub(crate) attn_mma_smem_set: bool,
+    pub(crate) s4_smem_set: [bool; 2],
     pub(crate) mv2_tune: linear::MatvecTune,
     pub(crate) mv2_smem_set: bool,
     pub(crate) gdn_spec_smem_set: bool,
@@ -297,6 +361,10 @@ impl NvBackend {
                 mv_tune: Default::default(),
                 gdn_smem_set: false,
                 attn_ungrouped: false,
+                s4_tune_warps: 0,
+                attn_tune_warps: 0,
+                attn_mma_smem_set: false,
+                s4_smem_set: [false; 2],
                 mv2_tune: Default::default(),
                 mv2_smem_set: false,
                 gdn_spec_smem_set: false,

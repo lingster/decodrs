@@ -272,7 +272,8 @@ pub trait Backend {
     ///
     /// Accuracy contract: for `n_tok` below the backend's batch threshold the
     /// result is the exact f32 dot product up to summation order; above it
-    /// the NVIDIA backend rounds activations to f16 first (see `nv`).
+    /// the NVIDIA backend rounds activations to 16-bit fixed point per
+    /// 128-column block first (see `nv`).
     fn linear_ptq1_0(&mut self, w: &PtqMat, x: View, y: View, n_tok: usize) -> Result<()>;
 
     /// [`Backend::linear_ptq1_0`] for a *stacked* matrix: several projections

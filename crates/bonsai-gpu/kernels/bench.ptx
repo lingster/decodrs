@@ -44,3 +44,288 @@ L_loop:
 L_done:
     ret;
 }
+
+// ---------------------------------------------------------------------
+// Tensor-core ceilings: every thread runs `iters` x 8 mma instructions on
+// register fragments (no memory traffic), then stores one word.
+//   bench_mma_f16: m16n8k16 f16 x f16 -> f32     (2048 MAC / instruction)
+//   bench_mma_s8:  m16n8k32 s8 x s8 -> s32       (4096 MAC / instruction)
+//   bench_mma_s4:  m16n8k64 s4 x s4 -> s32       (8192 MAC / instruction)
+// ---------------------------------------------------------------------
+#macro BENCH_MMA NAME, OP, CT, ZERO, ADD
+.visible .entry $(NAME)(
+    .param .u64 p_out, .param .u32 p_iters)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %n, %c;
+    .reg .b32 %a<4>, %b<16>;
+    .reg $(CT) %c<32>;
+    .reg .b64 %out, %off;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %n, [p_iters];
+    #GIDX %i, %t
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %out, %out, %off;
+#rep k 0 4
+    mul.lo.u32 %a$(k), %i, $(0x01010101 * (k + 1));
+    and.b32 %a$(k), %a$(k), 0x01010101;
+#endrep
+#rep k 0 16
+    add.u32 %b$(k), %i, $(k);
+    and.b32 %b$(k), %b$(k), 0x03030303;
+#endrep
+#rep k 0 32
+    mov.b32 %c$(k), $(ZERO);
+#endrep
+    mov.u32 %c, 0;
+L_loop$(UID):
+#rep f 0 8
+    $(OP) {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)}, {%a0, %a1, %a2, %a3}, {%b$(2*f), %b$(2*f+1)}, {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)};
+#endrep
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop$(UID);
+#rep f 1 32
+    $(ADD) %c0, %c0, %c$(f);
+#endrep
+    st.global.b32 [%out], %c0;
+    ret;
+}
+#endmacro
+
+#BENCH_MMA bench_mma_f16, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32
+#BENCH_MMA bench_mma_s8, mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32, .b32, 0, add.s32
+#BENCH_MMA bench_mma_s4, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32
+
+// ---------------------------------------------------------------------
+// The same loops with per-mma overhead, to find what the tensor cores
+// tolerate next to them: LDS = shared-memory loads of the B fragment per
+// mma (0, 1 = one 64-bit load, 2 = two 32-bit loads), ALU = integer
+// instructions per mma (a dependent chain on a private register, like a
+// trit decode).
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 bench_sm[8192];
+
+#macro BENCH_MMA_OV NAME, OP, CT, ZERO, ADD, LDS, ALU
+.visible .entry $(NAME)(
+    .param .u64 p_out, .param .u32 p_iters)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %n, %c, %pl, %x;
+    .reg .b32 %a<4>, %b<16>;
+    .reg $(CT) %c<32>;
+    .reg .b64 %out, %off;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %n, [p_iters];
+    #GIDX %i, %t
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %out, %out, %off;
+    mov.u32 %t, %tid.x;
+    and.b32 %t, %t, 31;
+    shl.b32 %t, %t, 3;
+    mov.u32 %pl, bench_sm;
+    add.u32 %pl, %pl, %t;
+    mov.u32 %x, %i;
+#rep k 0 4
+    mul.lo.u32 %a$(k), %i, $(0x01010101 * (k + 1));
+    and.b32 %a$(k), %a$(k), 0x01010101;
+#endrep
+#rep k 0 16
+    add.u32 %b$(k), %i, $(k);
+    and.b32 %b$(k), %b$(k), 0x03030303;
+#endrep
+#rep k 0 32
+    mov.b32 %c$(k), $(ZERO);
+#endrep
+    mov.u32 %c, 0;
+L_loop$(UID):
+#rep f 0 8
+#if LDS == 1
+    ld.shared.v2.u32 {%b$(2*f), %b$(2*f+1)}, [%pl + $(f * 256)];
+#endif
+#if LDS == 2
+    ld.shared.u32 %b$(2*f), [%pl + $(f * 256)];
+    ld.shared.u32 %b$(2*f+1), [%pl + $(f * 256 + 4)];
+#endif
+#rep q 0 ALU
+#if q % 2 == 0
+    mul.lo.u32 %x, %x, 3;
+#else
+    and.b32 %x, %x, 0x00FF00FF;
+#endif
+#endrep
+    $(OP) {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)}, {%a0, %a1, %a2, %a3}, {%b$(2*f), %b$(2*f+1)}, {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)};
+#endrep
+    xor.b32 %a0, %a0, %x;
+    and.b32 %a0, %a0, 0x01010101;
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop$(UID);
+#rep f 1 32
+    $(ADD) %c0, %c0, %c$(f);
+#endrep
+    st.global.b32 [%out], %c0;
+    ret;
+}
+#endmacro
+
+#rep L 0 3
+#rep U 0 4
+#BENCH_MMA_OV bench_ov_f16_$(L)_$(U * 4), mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, $(L), $(U * 4)
+#BENCH_MMA_OV bench_ov_s4_$(L)_$(U * 4), mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, $(L), $(U * 4)
+#endrep
+#endrep
+
+// The f16 loop with only NCH independent accumulators (8 mma per iteration
+// still): how long a warp must wait for an mma result before the next mma
+// into the same accumulator can issue.
+#macro BENCH_CHAIN NAME, OP, CT, ZERO, ADD, NCH
+.visible .entry $(NAME)(
+    .param .u64 p_out, .param .u32 p_iters)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %n, %c;
+    .reg .b32 %a<4>, %b<16>;
+    .reg $(CT) %c<32>;
+    .reg .b64 %out, %off;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %n, [p_iters];
+    #GIDX %i, %t
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %out, %out, %off;
+#rep k 0 4
+    mul.lo.u32 %a$(k), %i, $(0x01010101 * (k + 1));
+    and.b32 %a$(k), %a$(k), 0x01010101;
+#endrep
+#rep k 0 16
+    add.u32 %b$(k), %i, $(k);
+    and.b32 %b$(k), %b$(k), 0x03030303;
+#endrep
+#rep k 0 32
+    mov.b32 %c$(k), $(ZERO);
+#endrep
+    mov.u32 %c, 0;
+L_loop$(UID):
+#rep f 0 8
+    $(OP) {%c$(4*(f%NCH)), %c$(4*(f%NCH)+1), %c$(4*(f%NCH)+2), %c$(4*(f%NCH)+3)}, {%a0, %a1, %a2, %a3}, {%b$(2*f), %b$(2*f+1)}, {%c$(4*(f%NCH)), %c$(4*(f%NCH)+1), %c$(4*(f%NCH)+2), %c$(4*(f%NCH)+3)};
+#endrep
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop$(UID);
+#rep f 1 32
+    $(ADD) %c0, %c0, %c$(f);
+#endrep
+    st.global.b32 [%out], %c0;
+    ret;
+}
+#endmacro
+#BENCH_CHAIN bench_chain_f16_1, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, 1
+#BENCH_CHAIN bench_chain_f16_2, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, 2
+#BENCH_CHAIN bench_chain_f16_4, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, 4
+#BENCH_CHAIN bench_chain_f16_8, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, 8
+#BENCH_CHAIN bench_chain_s4_1, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, 1
+#BENCH_CHAIN bench_chain_s4_2, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, 2
+#BENCH_CHAIN bench_chain_s4_8, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, 8
+
+// ---------------------------------------------------------------------
+// Cost of the non-tensor instructions, one kind at a time: every thread
+// runs `iters` x 16 of them.  PAT selects the instruction:
+//   0  ld.shared.u32, 32 lanes -> 32 consecutive words
+//   1  ld.shared.u32, all lanes one address
+//   2  ld.shared.v4.u32, 32 lanes -> 128 consecutive words
+//   3  ld.shared.v4.u32, all lanes one address
+//   4  ld.shared.v4.u32, lanes 8 apart share an address (32 words, 4 lanes each)
+//   5  ld.shared.v2.u32, 64 consecutive words
+//   6  fma.rn.f32 (4 independent chains)
+//   7  shfl.sync.bfly + add (one chain)
+//   8  mul.lo.u32 / and (integer, 4 chains)
+//   9  st.shared.u32, 32 consecutive words
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 bench_lsu_sm[16384];
+
+#macro BENCH_INS NAME, PAT
+.visible .entry $(NAME)(
+    .param .u64 p_out, .param .u32 p_iters)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %n, %c, %pl, %lane, %x<4>, %acc<4>, %r;
+    .reg .f32 %f<4>, %g, %ft;
+    .reg .b64 %out, %off;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %n, [p_iters];
+    #GIDX %i, %t
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %out, %out, %off;
+    mov.u32 %lane, %tid.x;
+    and.b32 %lane, %lane, 31;
+    mov.u32 %pl, bench_lsu_sm;
+#if (PAT == 0) || (PAT == 9)
+    shl.b32 %t, %lane, 2;
+    add.u32 %pl, %pl, %t;
+#endif
+#if PAT == 2
+    shl.b32 %t, %lane, 4;
+    add.u32 %pl, %pl, %t;
+#endif
+#if PAT == 4
+    and.b32 %t, %lane, 7;
+    shl.b32 %t, %t, 4;
+    add.u32 %pl, %pl, %t;
+#endif
+#if PAT == 5
+    shl.b32 %t, %lane, 3;
+    add.u32 %pl, %pl, %t;
+#endif
+#rep k 0 4
+    mov.u32 %acc$(k), %i;
+    cvt.rn.f32.u32 %f$(k), %i;
+#endrep
+    mov.f32 %g, 0f3F800001;
+    mov.u32 %c, 0;
+L_loop$(UID):
+#rep k 0 16
+#if PAT <= 1
+    ld.shared.u32 %x0, [%pl + $(128 * k)];
+    xor.b32 %acc$(k % 4), %acc$(k % 4), %x0;
+#endif
+#if (PAT >= 2) && (PAT <= 4)
+    ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%pl + $(512 * k)];
+    xor.b32 %acc$(k % 4), %acc$(k % 4), %x0;
+#endif
+#if PAT == 5
+    ld.shared.v2.u32 {%x0, %x1}, [%pl + $(256 * k)];
+    xor.b32 %acc$(k % 4), %acc$(k % 4), %x0;
+#endif
+#if PAT == 6
+    fma.rn.f32 %f$(k % 4), %f$(k % 4), %g, %g;
+#endif
+#if PAT == 7
+    mov.b32 %r, %f0;
+    shfl.sync.bfly.b32 %r, %r, $(1 << (k % 5)), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %f0, %f0, %ft;
+#endif
+#if PAT == 8
+    mul.lo.u32 %acc$(k % 4), %acc$(k % 4), 3;
+#endif
+#if PAT == 9
+    st.shared.u32 [%pl + $(128 * k)], %acc$(k % 4);
+    add.u32 %acc$(k % 4), %acc$(k % 4), 1;
+#endif
+#endrep
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop$(UID);
+#rep k 1 4
+    xor.b32 %acc0, %acc0, %acc$(k);
+    add.f32 %f0, %f0, %f$(k);
+#endrep
+    mov.b32 %r, %f0;
+    xor.b32 %acc0, %acc0, %r;
+    st.global.b32 [%out], %acc0;
+    ret;
+}
+#endmacro
+#rep P 0 10
+#BENCH_INS bench_ins_$(P), $(P)
+#endrep
