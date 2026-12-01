@@ -180,6 +180,8 @@ dependencies = [
  "bonsai-api",
  "bonsai-chat",
  "bonsai-engine",
+ "bonsai-gpu",
+ "bonsai-model",
  "bytes",
  "clap",
  "futures-util",

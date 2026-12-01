@@ -13,6 +13,8 @@ path = "src/main.rs"
 bonsai-api = { path = "../bonsai-api" }
 bonsai-chat = { path = "../bonsai-chat" }
 bonsai-engine = { path = "../bonsai-engine" }
+bonsai-model = { path = "../bonsai-model" }
+bonsai-gpu = { path = "../bonsai-gpu" }
 axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }

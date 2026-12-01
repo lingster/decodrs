@@ -135,13 +135,13 @@ fn normalize_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
 
 // ============================================================================
 // INTEGRATION POINT (GPU): construct the GPU forward pass here.
-// Connect to `bonsai_model::gpu::GpuModel` once feat/gpu-forward is merged,
-// e.g. `Ok(Box::new(bonsai_model::gpu::GpuModel::load(path, n_ctx)?))`.
+// To target another GPU, construct `GpuModel` with a different `bonsai_gpu::Backend`.
 // Everything else (tokenizer, prompt cache, sampler) is backend-independent.
 // ============================================================================
 fn gpu_forward(path: &str, n_ctx: usize) -> Result<Box<dyn Forward>, String> {
-    let _ = (path, n_ctx);
-    Err("GPU forward not merged yet (use --backend cpu)".into())
+    let nv = bonsai_gpu::nv::NvBackend::new().map_err(|e| e.to_string())?;
+    let model = bonsai_model::GpuModel::load(path, nv, n_ctx).map_err(|e| e.to_string())?;
+    Ok(Box::new(model))
 }
 
 fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
