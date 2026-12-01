@@ -14,7 +14,7 @@
 //! | `linear_ptq1_0[_split]`, `n_tok < mma_min_tokens` | `ptq_matvec` + `ptq_reduce` | exact f32; per k-block 26 x 256-entry tables of 5-activation sums in shared memory, 26 lookups per 128 weights |
 //! | `linear_ptq1_0[_split]`, batches | `act_s4_p4` + `ptq_s4_p4` | integer tensor cores (`mma.sync m16n8k64`, 4-bit): ternary weights x 4 nibble planes of 16-bit fixed-point activations, exact integer products; see `kernels/ptq_s4.ptx` |
 //! | `linear_ptq1_0_add` | as `linear_ptq1_0`; the residual is added in `ptq_reduce` / at the store of `ptq_s4` | no extra launch in either regime |
-//! | `linear_dense` | `linear_dense`, `linear_dense_b` | F32/F16/BF16; one CTA per output, or per (output row, 8 tokens) for batches |
+//! | `linear_dense` | `linear_dense`, `linear_dense_b`, `linear_dense_t` | F32/F16/BF16; one CTA per output, per (output row, 8 tokens) for small batches, or 16 rows x 8 tokens with the activations staged in shared memory from `glue_batch_min_tokens` tokens |
 //! | `embed_ptq1_0` | `embed_ptq1_0` | row-major table |
 //! | `hadamard` | `hadamard` | shared-memory FWHT, one CTA per block |
 //! | `norm` | `group_norm` | RMS / L2, strided input |
@@ -23,9 +23,43 @@
 //! | `add`, `silu_mul`, `sigmoid_mul`, `rope`, `store_f16`, `regroup_heads` | same names (`elem.ptx`) | one thread per element |
 //! | `attention`, `n_tok >= attn_mma_min_tokens`, head dim 256 | `attn_mma` | tensor cores, flash-attention style: 96 query rows of a KV head per CTA, K/V blocks streamed through a shared-memory ring by copier warps, online softmax in registers; f16 queries and weights |
 //! | `attention`, otherwise | `attention_g` (or `attention`) + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs; `attention_g` serves the (up to 6) query heads of one KV head from one CTA so K/V rows are read once per KV head |
-//! | `conv_silu` | `conv_silu` | one thread per channel |
+//! | `conv_silu` | `conv_silu`; `conv_silu_b` + `conv_carry` | one thread per channel; batches: one thread per (channel, 16 tokens) |
+//! | `norm_hadamard`, `gated_fold`, batches with block 1024 | `norm_hadamard_b`, `gated_fold_b` | the transform in registers, one warp per block (5 + 5 butterfly stages around a transpose through shared memory), no barrier per stage |
 //! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
 //! | `gdn_delta`, `n_tok >= gdn_rows_min_tokens`, head dim 128 | `gdn_prep` + `gdn_rows` | one warp per state row, the row in registers; q/k normalised and gates computed once per token |
+//!
+//! # What instructions cost on this card
+//!
+//! Measured with `examples/prefill_tune.rs` (`ins-cost`, `mma-ceiling`,
+//! `mma-overhead`, `mma-latency`), in SM-cycles of throughput per warp
+//! instruction with the SM full of warps. The batch kernels are designed
+//! from this table; re-measure before porting to another architecture.
+//!
+//! | instruction | cost | notes |
+//! |---|---|---|
+//! | `mma.sync` (any shape: f16 m16n8k16, s8 m16n8k32, s4 m16n8k64) | 4 | 29 G/s on the card; a dependent mma can issue 24 cycles after the one it reads (16 is a quadrant's issue interval), so two interleaved accumulators run at full rate |
+//! | shared store | 2 | 32 lanes x 4 bytes; the dominant cost of staging data in shared memory |
+//! | `shfl.sync` | 2 | 30 cycles of latency; a 32-lane reduction is 5 of them |
+//! | shared load, 128 bit | 1 | 0.5 when lanes share addresses |
+//! | shared load, 64 bit | 0.5 | |
+//! | shared load, 32 bit | 0.27 | one address for all lanes costs the same |
+//! | FMA / FP add, mul | 0.28 | |
+//! | integer (mul, shift, logic) | 0.04 | |
+//! | global load | ~7 | and ~1000 cycles of latency unless it hits L1: issue them together, never one per loop iteration |
+//!
+//! Three things that are easy to get wrong:
+//!
+//! * **Bank conflicts.** A shared-memory pass serves one lane per bank
+//!   (word address mod 32). Lanes 16 words apart, or a table indexed by data,
+//!   turn a 0.5-cycle load into 4..16 cycles. Lay shared data out in the
+//!   order the lanes read it (fragment order for mma operands).
+//! * **`ptxas` sinks loads to their first use**, so `load; mma; load; mma`
+//!   is what runs even when the source issues the loads ahead; with few
+//!   warps per SM that exposes the load latency on every mma.
+//! * **CTA-wide barriers are slow** (hundreds of cycles each, and the warps
+//!   of a CTA then run in lockstep). The batch kernels stream their operands
+//!   through a ring in shared memory filled by dedicated copier warps:
+//!   readers check a counter and `bar.arrive`, only the copiers `bar.sync`.
 //!
 //! # Things a caller should know
 //!

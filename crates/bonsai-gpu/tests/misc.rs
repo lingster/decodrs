@@ -30,7 +30,7 @@ fn linear_dense_matches_cpu() {
     // n_tok > 1 runs the 8-tokens-per-CTA kernel: partial and several groups
     // 16 tokens and up with cols % 32 == 0 run the tiled kernel (16 rows x 16
     // tokens per CTA, 512-column chunks): partial groups, partial last chunk
-    for (rows, cols, n_tok) in [(48usize, 5120usize, 1usize), (48, 5120, 5), (3, 100, 2), (1, 7, 1), (48, 5120, 8), (5, 4100, 19), (7, 300, 33), (48, 5120, 64), (17, 1056, 16), (33, 96, 50), (1, 2048, 17)] {
+    for (rows, cols, n_tok) in [(48usize, 5120usize, 1usize), (48, 5120, 5), (3, 100, 2), (1, 7, 1), (48, 5120, 8), (5, 4100, 19), (7, 300, 33), (48, 5120, 64), (17, 1056, 16), (33, 96, 50), (1, 2048, 17), (4, 128, 21)] {
         let wf = rng.normals(rows * cols, 0.05);
         let x = rng.normals(n_tok * cols, 2.0);
         for dt in [DType::F32, DType::F16, DType::BF16] {

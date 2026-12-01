@@ -70,6 +70,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // of its 16 tokens in registers (2 CTAs x 128 threads would fit 255)
     ("conv_silu_b", 64, 0),
     ("conv_carry", 42, 0),
+    // in-register folds: a block (32 values) and one operand (32) per lane
+    ("norm_hadamard_b", 96, 8 * 4224 + 32),
+    ("gated_fold_b", 96, 4 * 4224),
     // 512-thread CTAs with a 32 KiB tile and 48 values in registers (a
     // chunk's 16 weights, 16 tokens of x, 16 accumulators): 2 per SM need <= 64
     ("linear_dense_t", 64, 32768),

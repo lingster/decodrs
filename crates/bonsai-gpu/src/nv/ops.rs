@@ -267,6 +267,17 @@ impl Backend for NvBackend {
             Some(v) => self.ptr_f32(v, width)?,
             None => 0,
         };
+        // batches: the transform in registers, one warp per 1024-wide block
+        let al = |p: u64| p % 16 == 0;
+        if n_tok >= self.opts.glue_batch_min_tokens && block == 1024 && width <= 8192 && al(px) && al(py) && al(pyn) && al(pw) && al(ps) {
+            return self.launch(
+                "norm_hadamard_b",
+                (n_tok as u32, 1),
+                (32 * width / 1024) as u32,
+                0,
+                &[Arg::Ptr(px), Arg::Ptr(pyn), Arg::Ptr(py), Arg::Ptr(pw), Arg::Ptr(ps), Arg::U32(width as u32), Arg::F32(eps), Arg::F32(1.0 / (block as f32).sqrt())],
+            );
+        }
         self.launch(
             "norm_hadamard",
             ((width / block) as u32, n_tok as u32),
@@ -337,6 +348,35 @@ impl Backend for NvBackend {
             None => (0, 0.0),
         };
         let (nk, rep) = regroup.map(|r| (r.1, r.2)).unwrap_or((0, 0));
+        // batches: the transform in registers, one warp per 1024-wide block
+        let al = |p: u64| p % 16 == 0;
+        // Only with a head norm: there it saves the one-token kernel's
+        // barriers (43.8 -> 38.5 us for the gdn tail at 256 tokens). The plain
+        // gate + fold of the FFN streams 53 MB through DRAM either way and
+        // measured slower in this form (80.5 -> 87.9 us).
+        let heads_ok = hd != 0 && hd % 32 == 0 && 1024 % hd == 0;
+        if n_tok >= self.opts.glue_batch_min_tokens && block == 1024 && pnw != 0 && heads_ok && al(px) && al(py) && al(pg) && al(ps) && al(pnw) {
+            return self.launch(
+                "gated_fold_b",
+                ((n_tok * (width / 1024)).div_ceil(4) as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::Ptr(px),
+                    Arg::Ptr(pg),
+                    Arg::Ptr(py),
+                    Arg::Ptr(ps),
+                    Arg::Ptr(pnw),
+                    Arg::U32(n_tok as u32),
+                    Arg::U32(width as u32),
+                    Arg::F32(1.0 / (block as f32).sqrt()),
+                    Arg::U32(hd as u32),
+                    Arg::U32(nk as u32),
+                    Arg::U32(rep as u32),
+                    Arg::F32(eps),
+                ],
+            );
+        }
         self.launch(
             "gated_fold",
             ((width / block) as u32, n_tok as u32),
