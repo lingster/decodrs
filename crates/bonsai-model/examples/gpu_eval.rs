@@ -280,6 +280,42 @@ fn run_mode<B: Backend + Send>(m: &mut GpuModel<B>, run: &str) {
         let logits = m.eval(&prompt).expect("eval");
         let (ids1, dt, (made, acc)) = generate_draft(m, None, logits, 200);
         println!("drafted decode: {} tokens in {dt:.3} s = {:.1} tok/s, {acc}/{made} accepted, {:.2} ms per cycle, tokens {}", ids1.len(), ids1.len() as f64 / dt, dt * 1e3 / made as f64, if ids0 == ids1 { "identical" } else { "DIFFER" });
+        // what the pieces cost, teacher-forced on the plain run's tokens:
+        // a plain pass, a draft pass whose guess is wrong, one whose guess is
+        // right, and the draft step itself
+        let n = ids0.len() - (ids0.len() % 2);
+        let time = |m: &mut GpuModel<B>, f: &mut dyn FnMut(&mut GpuModel<B>)| {
+            m.reset();
+            m.eval(&prompt).expect("eval");
+            let t = Instant::now();
+            f(m);
+            m.backend_mut().sync().ok();
+            t.elapsed().as_secs_f64() * 1e3
+        };
+        let t_plain = time(m, &mut |m| ids0[..n].iter().for_each(|t| drop(m.eval(&[*t]).unwrap()))) / n as f64;
+        let t_rej = time(m, &mut |m| {
+            for t in &ids0[..n] {
+                m.eval_draft(*t, t ^ 1).unwrap();
+                m.reject_draft();
+            }
+        }) / n as f64;
+        let t_acc = time(m, &mut |m| {
+            for pair in ids0[..n].chunks(2) {
+                m.eval_draft(pair[0], pair[1]).unwrap();
+                m.accept_draft().unwrap();
+            }
+        }) / (n / 2) as f64;
+        let t_draft = time(m, &mut |m| {
+            for t in &ids0[..n] {
+                m.draft(*t).unwrap();
+                m.eval(&[*t]).unwrap();
+            }
+        }) / n as f64
+            - t_plain;
+        println!(
+            "ms per pass at depth {np}: plain 1 token {t_plain:.2}; [token, wrong draft] + reject {t_rej:.2} (rejecting costs {:.2} over a plain pass, nothing by itself); [token, right draft] + accept {t_acc:.2} for 2 tokens; draft step {t_draft:.2}",
+            t_rej - t_plain
+        );
         m.reset();
         let logits = m.eval(&prompt).expect("eval");
         m.set_profiling(true);

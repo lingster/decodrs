@@ -24,9 +24,10 @@
 //!
 //! | what | size (real model) | notes |
 //! |---|---|---|
-//! | weights | 5.94 GB | PTQ1_0 kept packed at the on-disk size; `blk.64` (MTP) skipped |
+//! | weights | 5.94 GB | PTQ1_0 kept packed at the on-disk size (5.66 GB with the draft head: the embedding table then stays on the host) |
+//! | draft head | 364 MB | `blk.64` (MTP), see [`draft`]: six matrices kept 6-bit, `attn_k`/`attn_v` f16; with [`GpuOptions::mtp`] |
 //! | recurrent state | 156.9 MB | per GDN layer: conv `[10240][3]` + delta memory `[48][128][128]`, f32 |
-//! | KV cache + RoPE table | 65 792 B per context token | 16 layers x (K + V) x 1024 f16, plus 256 B of cos/sin |
+//! | KV cache + RoPE table | 65 792 B per context token | 16 layers x (K + V) x 1024 f16, plus 256 B of cos/sin; + 4096 B for the draft head's own K + V |
 //! | activation arena | ~0.39 MB per chunk token | sized for [`GpuOptions::chunk`] tokens |
 //! | one snapshot | 156.9 MB | a device copy of the recurrent state |
 //!
@@ -37,7 +38,8 @@
 //! (the matrices are announced with `reserve_weights`, so they share one
 //! allocation instead of each being rounded up to a 2 MiB page): with
 //! 8557 MiB free and 300 MiB reserved the largest context is 36 730 tokens,
-//! or 27 191 with four snapshots.
+//! or 27 191 with four snapshots (without the draft head; with it, at
+//! 9012 MiB free: 40 018, or 31 037 with four snapshots).
 //!
 //! # Stacked projections
 //!
@@ -216,7 +218,7 @@ impl SlotWidths {
     }
 }
 
-/// `blk.N.*` with `N >= n_layer`: the MTP draft head, never loaded.
+/// `blk.N.*` with `N >= n_layer`: the MTP draft head (loaded by [`draft`], not part of the trunk).
 fn is_extra_block(name: &str, n_layer: usize) -> bool {
     name.strip_prefix("blk.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok()).is_some_and(|il| il >= n_layer)
 }
@@ -1265,7 +1267,7 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
         if !s.valid {
             return Err(format!("snapshot {id} is stale: other tokens were evaluated below its position {} since it was taken", s.tokens.len()));
         }
-        if let Some(r) = self.dec.dirty_row.filter(|r| *r < s.tokens.len()) {
+        if let Some(r) = self.dec.dirty_rows.iter().copied().find(|r| *r < s.tokens.len()) {
             return Err(format!("snapshot {id} is stale: the KV row of position {r} holds a rejected draft until that position is evaluated again"));
         }
         self.be.copy(s.buf.into(), self.state.into(), self.plan.state).map_err(|e| format!("restore: {e}"))?;

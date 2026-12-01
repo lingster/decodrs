@@ -27,7 +27,7 @@
 //! plain decoding produce the same logits and the same state, bit for bit.
 //!
 //! KV rows of a rejected draft stay in the caches until the next token
-//! overwrites them (`dirty_row`); a snapshot that lies beyond such a row
+//! overwrites them (`dirty_rows`); a snapshot that lies beyond such a row
 //! cannot be restored until then.
 //!
 //! # The draft head
@@ -98,8 +98,8 @@ pub(super) struct Decode {
     pub(super) lag: bool,
     /// the speculative token of the last pass, not yet accepted or rejected
     pub(super) pending: Option<u32>,
-    /// trunk KV row holding a rejected draft
-    pub(super) dirty_row: Option<usize>,
+    /// trunk KV rows that hold a rejected draft (until evaluated again)
+    pub(super) dirty_rows: Vec<usize>,
     pub(super) h_src: HSrc,
     /// route passes of <= 2 tokens through the decode pass
     pub(super) enabled: bool,
@@ -162,7 +162,7 @@ impl Decode {
             cur: 0,
             lag: false,
             pending: None,
-            dirty_row: None,
+            dirty_rows: Vec::new(),
             h_src: HSrc::State,
             enabled: true,
         };
@@ -375,13 +375,25 @@ struct MtpScratch {
     v: View,
 }
 
-/// Dequantise table rows on the host: `[tokens.len()][n_in]`.
+/// Dequantise table rows on the host: `[tokens.len()][n_in]`. A prefill
+/// chunk's rows are decoded in parallel (256 rows of the two tables cost
+/// ~4 ms on one core).
 pub(super) fn host_rows(g: &GgufFile, t: &TensorInfo, tokens: &[u32]) -> Result<Vec<f32>, bonsai_gpu::Error> {
+    use rayon::prelude::*;
     let n_in = t.dims[0] as usize;
-    let mut out = Vec::with_capacity(tokens.len() * n_in);
-    for &tok in tokens {
-        out.extend(g.dequantize_rows_f32(t, tok as usize, 1).map_err(|e| bonsai_gpu::Error::Shape(e.to_string()))?);
+    let row = |tok: &u32| g.dequantize_rows_f32(t, *tok as usize, 1).map_err(|e| bonsai_gpu::Error::Shape(e.to_string()));
+    if tokens.len() < 8 {
+        let mut out = Vec::with_capacity(tokens.len() * n_in);
+        for tok in tokens {
+            out.extend(row(tok)?);
+        }
+        return Ok(out);
     }
+    let mut out = vec![0f32; tokens.len() * n_in];
+    out.par_chunks_mut(n_in).zip(tokens.par_iter()).try_for_each(|(o, tok)| {
+        o.copy_from_slice(&row(tok)?);
+        Ok::<(), bonsai_gpu::Error>(())
+    })?;
     Ok(out)
 }
 
@@ -607,7 +619,9 @@ impl<B: Backend> GpuModel<B> {
         if self.dec.pending.take().is_some() {
             // the trunk KV rows at n_past hold the rejected token until the
             // next token overwrites them
-            self.dec.dirty_row = Some(self.n_past);
+            if !self.dec.dirty_rows.contains(&self.n_past) {
+                self.dec.dirty_rows.push(self.n_past);
+            }
         }
     }
 
@@ -660,9 +674,10 @@ impl<B: Backend> GpuModel<B> {
         op!("mtp attn_q", linear_q6k(&m.q, a, &[(2 * attn_w, d.qf)], 1, None));
         op!("mtp norm", norm(NormKind::Rms, d.qf, 2 * hd, d.qn, nh, hd, Some(m.q_norm), eps));
         op!("mtp rope/store", rope(d.qn, rope.at_f32(p * hp.n_rot), 1, nh, hd, hp.n_rot));
+        // (the decode pass's attention kernel: same result, faster on a deep cache)
         op!(
             "mtp attention",
-            attention(&AttnArgs { q: d.qn, k_cache: m.k_cache, v_cache: m.v_cache, out: d.ao, n_tok: 1, n_kv: p + 1, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() })
+            attention_pair(&AttnArgs { q: d.qn, k_cache: m.k_cache, v_cache: m.v_cache, out: d.ao, n_tok: 1, n_kv: p + 1, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() })
         );
         op!("mtp gate", sigmoid_mul(d.qf.add_f32(hd), 2 * hd, d.ao, d.ao, nh, hd));
         op!("mtp attn_out", linear_q6k(&m.o, d.ao, &[(e, x)], 1, Some(x)));
@@ -805,11 +820,7 @@ impl<B: Backend> GpuModel<B> {
                 s.valid = false;
             }
         }
-        if let Some(r) = self.dec.dirty_row {
-            if (p0..p0 + tokens.len()).contains(&r) {
-                self.dec.dirty_row = None;
-            }
-        }
+        self.dec.dirty_rows.retain(|r| !(p0..p0 + tokens.len()).contains(r));
     }
 
     fn check_token(&self, t: u32) -> Result<(), String> {
@@ -881,6 +892,17 @@ impl<B: Backend> GpuModel<B> {
     }
 
     pub(super) fn draft_impl(&mut self, token: u32) -> Result<Option<u32>, String> {
+        self.draft_step(token, false).map(|d| d.map(|d| d.0))
+    }
+
+    /// [`Forward::draft`](bonsai_api::Forward::draft), also returning the
+    /// draft head's logits (`n_vocab`; the draft is their arg-max). For
+    /// tests and diagnostics: it reads the whole row back.
+    pub fn draft_with_logits(&mut self, token: u32) -> Result<Option<(u32, Vec<f32>)>, String> {
+        self.draft_step(token, true)
+    }
+
+    fn draft_step(&mut self, token: u32, want_logits: bool) -> Result<Option<(u32, Vec<f32>)>, String> {
         if self.mtp.is_none() || !self.dec.enabled {
             return Ok(None);
         }
@@ -895,14 +917,15 @@ impl<B: Backend> GpuModel<B> {
         self.reject_pending();
         // the head's KV row at n_past is about to be (re)written for `token`
         self.check_snapshots(&[token]);
-        let run = |m: &mut Self| -> DevResult<u32> {
+        let run = |m: &mut Self| -> DevResult<(u32, Vec<f32>)> {
             m.mtp_catch_up(Some(token))?;
             let (v, n) = (m.dec.logits, m.hp.n_vocab);
             let d = m.be.argmax(v, n)?;
             if let Some(p) = m.prof.as_mut() {
                 p.add("mtp argmax");
             }
-            Ok(d)
+            let logits = if want_logits { m.be.download_f32(v, n)? } else { Vec::new() };
+            Ok((d, logits))
         };
         match run(self) {
             Ok(d) => Ok(Some(d)),

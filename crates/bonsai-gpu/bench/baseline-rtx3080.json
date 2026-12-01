@@ -63,7 +63,24 @@
     {"name": "attention/n_kv=256", "n_tok": 256, "us": 318.414},
     {"name": "embed_ptq1_0/5120", "n_tok": 256, "us": 13.850},
     {"name": "layer/gdn", "n_tok": 256, "us": 4905.242},
-    {"name": "layer/attention n_kv=256", "n_tok": 256, "us": 3933.023}
+    {"name": "layer/attention n_kv=256", "n_tok": 256, "us": 3933.023},
+    {"name": "ptq_matvec2/ffn_up+gate 5120->34816", "n_tok": 2, "us": 90.198},
+    {"name": "ptq_matvec2/ffn_down 17408->5120", "n_tok": 2, "us": 47.318},
+    {"name": "ptq_matvec2/gdn qkv+gate 5120->16384", "n_tok": 2, "us": 48.116},
+    {"name": "ptq_matvec2/ssm_out/attn_out 6144->5120", "n_tok": 2, "us": 25.736},
+    {"name": "ptq_matvec2/attn q+k+v 5120->14336", "n_tok": 2, "us": 42.421},
+    {"name": "ptq_matvec2/lm_head 5120->248320", "n_tok": 2, "us": 603.242},
+    {"name": "q6_matvec/ffn gate+up 5120->34816", "n_tok": 1, "us": 210.709},
+    {"name": "q6_matvec/ffn_down 17408->5120", "n_tok": 1, "us": 108.309},
+    {"name": "q6_matvec/eh_proj half 5120->5120", "n_tok": 2, "us": 36.203},
+    {"name": "q6_matvec/eh_proj half 5120->5120", "n_tok": 256, "us": 1678.125},
+    {"name": "attention_pair/n_kv=1024", "n_tok": 2, "us": 46.390},
+    {"name": "attention_pair/n_kv=8192", "n_tok": 2, "us": 127.145},
+    {"name": "attention_pair/n_kv=8192", "n_tok": 1, "us": 88.281},
+    {"name": "conv_silu_spec/10240x4 pre+2", "n_tok": 3, "us": 3.402},
+    {"name": "gdn_delta_spec/48 heads pre+2", "n_tok": 3, "us": 16.562},
+    {"name": "top_candidates/248320 k=20", "n_tok": 1, "us": 28.593},
+    {"name": "argmax/248320", "n_tok": 1, "us": 16.388}
   ],
   "derived": {"decode_ms_per_token": 13.9521, "decode_tok_per_s": 71.67, "prefill_tok_per_s": 858.0}
 }

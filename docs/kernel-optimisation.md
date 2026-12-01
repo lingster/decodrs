@@ -142,6 +142,29 @@ Only once layout, occupancy and the SASS are sound.
 - **VRAM:** the card has a few hundred MiB of headroom at most with the model
   loaded. Assert peak allocation at load and at full context.
 
+## 8. Latency before bandwidth (lessons from the decode pass)
+
+"Memory-bound" has two meanings, and they need opposite fixes.
+
+- **Bandwidth-bound:** the kernel streams at the DRAM rate. Only reading fewer
+  bytes helps.
+- **Latency-bound:** every step waits for one DRAM (or shared-memory) round
+  trip before it can continue. The kernel reads far below the DRAM rate and is
+  far below the instruction rate too. Test for it: halve the resident CTAs; a
+  latency-bound kernel takes twice as long, a compute-bound one does not.
+  Fix it by requesting data one step before it is used (`KLOAD` / `VLOAD` in
+  `attn2.ptx`: attention over 8200 keys went from 217 to 128 us for two
+  queries). No arithmetic changes, so results stay bit-identical.
+- **Shared-memory bank conflicts** are compute cost that no instruction count
+  shows. Thirty-two lanes reading 32 different addresses in one bank take 32
+  passes. Random table lookups cannot avoid this (the two-column mat-vec is
+  bound by it: 83 us with the weights served from cache, 42 us when every
+  lookup hits one address); structured accesses can (pad rows to 33 words).
+  Measure with a run where all lanes read the same address.
+- Measure a hypothesis before building on it. Issuing loads ahead of the FMA
+  chain, four weight rows in flight instead of two, and a three-set pipeline
+  for the gated-delta-net state load each looked right and changed nothing.
+
 ## Checklist for one tuning change
 
 - [ ] Stated which limit the change targets (memory, compute, launch).

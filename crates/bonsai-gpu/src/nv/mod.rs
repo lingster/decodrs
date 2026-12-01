@@ -328,12 +328,20 @@ impl NvBackend {
         self.launches
     }
 
-    /// Make the context current on the calling thread if it changed.
+    /// Make the context current on the calling thread unless it already is
+    /// (another thread used this backend last, or this thread used another
+    /// backend's context in between).
     pub(crate) fn enter(&mut self) -> Result<()> {
+        thread_local! {
+            /// the context this thread made current last
+            static CURRENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
         let me = std::thread::current().id();
-        if me != self.owner {
+        let ctx = self.ctx as usize;
+        if me != self.owner || CURRENT.with(|c| c.get()) != ctx {
             cu!(self, (self.cu.ctx_set_current)(self.ctx));
             self.owner = me;
+            CURRENT.with(|c| c.set(ctx));
         }
         Ok(())
     }

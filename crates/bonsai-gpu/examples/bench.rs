@@ -445,6 +445,105 @@ fn bench_layers(nv: &mut NvBackend, rep: &mut Report) -> (f64, f64) {
     (tok, NB as f64 / batch)
 }
 
+// ------------------------------------------- draft-and-verify decode
+
+/// The kernels of the draft-and-verify decode pass and of the MTP draft
+/// head, at the model's shapes.
+fn bench_draft(nv: &mut NvBackend, rep: &mut Report) {
+    use bonsai_gpu::{q6, GdnSpecArgs};
+    println!("\ndraft-and-verify decode kernels:");
+    let mut rng = Rng(91);
+    let t = |rep: &mut Report, nv: &mut NvBackend, name: &str, n: usize, reps: usize, f: &mut dyn FnMut(&mut NvBackend)| {
+        let s = rep.time(nv, reps, |nv| f(nv));
+        rep.add(name, n, s);
+        println!("  {:<48} n_tok={:<4} {:>10.1} us", name, n, s * 1e6);
+    };
+    // two activation columns per pass over the ternary weights
+    for &(name, rows, cols) in &[
+        ("ffn_up+gate 5120->34816", 34816usize, 5120usize),
+        ("ffn_down 17408->5120", 5120, 17408),
+        ("gdn qkv+gate 5120->16384", 16384, 5120),
+        ("ssm_out/attn_out 6144->5120", 5120, 6144),
+        ("attn q+k+v 5120->14336", 14336, 5120),
+        ("lm_head 5120->248320", 248320, 5120),
+    ] {
+        let (w, _) = rand_mat(nv, rows, cols);
+        let x = rand_buf(nv, &mut rng, 2 * cols, 1.0);
+        let y = nv.alloc(2 * rows * 4).unwrap();
+        t(rep, nv, &format!("ptq_matvec2/{}", name), 2, if rows > 100000 { 20 } else { 200 }, &mut |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+    // the draft head's 6-bit matrices
+    for &(name, rows, cols, n_tok, reps) in &[
+        ("q6_matvec/ffn gate+up 5120->34816", 34816usize, 5120usize, 1usize, 100usize),
+        ("q6_matvec/ffn_down 17408->5120", 5120, 17408, 1, 100),
+        ("q6_matvec/eh_proj half 5120->5120", 5120, 5120, 2, 100),
+        ("q6_matvec/eh_proj half 5120->5120", 5120, 5120, NB, 3),
+    ] {
+        let data = q6::random_matrix(&mut rng, rows, cols);
+        let w = nv.load_q6k(&data, rows, cols).unwrap();
+        let x = rand_buf(nv, &mut rng, n_tok * cols, 1.0);
+        let y = nv.alloc(n_tok * rows * 4).unwrap();
+        t(rep, nv, name, n_tok, reps, &mut |nv| nv.linear_q6k(&w, x.into(), &[(rows, y.into())], n_tok, None).unwrap());
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+    // attention of the decode pass over a deep cache
+    let max_kv = 8192usize;
+    let kv = rand_buf(nv, &mut rng, max_kv * 1024, 1.0);
+    let kc = nv.alloc(max_kv * 2048).unwrap();
+    let vc = nv.alloc(max_kv * 2048).unwrap();
+    nv.store_f16(kv.into(), kc.into(), max_kv * 1024).unwrap();
+    nv.store_f16(kv.into(), vc.into(), max_kv * 1024).unwrap();
+    let q = rand_buf(nv, &mut rng, 2 * 6144, 1.0);
+    let out = nv.alloc(2 * 6144 * 4).unwrap();
+    for (n_tok, n_kv) in [(2usize, 1024usize), (2, 8192), (1, 8192)] {
+        let a = AttnArgs { q: q.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok, n_kv, n_head: 24, n_head_kv: 4, hd: 256, scale: 1.0 / 16.0 };
+        t(rep, nv, &format!("attention_pair/n_kv={}", n_kv), n_tok, 100, &mut |nv| nv.attention_pair(&a).unwrap());
+    }
+    for b in [kv, kc, vc, q, out] {
+        nv.free(b).unwrap();
+    }
+    // recurrent ops: replayed draft + token + speculative token
+    let (hk, hv, sd, conv) = (16usize, 48usize, 128usize, 10240usize);
+    let qkv = rand_buf(nv, &mut rng, 3 * conv, 1.0);
+    let gates = rand_buf(nv, &mut rng, 3 * 2 * hv, 1.0);
+    let dt = rand_buf(nv, &mut rng, hv, 0.5);
+    let a_neg: Vec<f32> = rng.normals(hv, 0.3).iter().map(|v| -v.abs() - 0.05).collect();
+    let a = nv.alloc_f32(&a_neg).unwrap();
+    let state = rand_buf(nv, &mut rng, hv * sd * sd, 0.01);
+    let go = nv.alloc(3 * hv * sd * 4).unwrap();
+    let cstate = rand_buf(nv, &mut rng, conv * 3, 1.0);
+    let ck = rand_buf(nv, &mut rng, conv * 4, 0.5);
+    let cv = nv.alloc(3 * conv * 4).unwrap();
+    t(rep, nv, "conv_silu_spec/10240x4 pre+2", 3, 300, &mut |nv| nv.conv_silu_spec(Some(qkv.into()), qkv.at_f32(conv), cstate.into(), ck.into(), cv.into(), 2, conv, 4, 2).unwrap());
+    t(rep, nv, "gdn_delta_spec/48 heads pre+2", 3, 300, &mut |nv| {
+        nv.gdn_delta_spec(&GdnSpecArgs {
+            gdn: GdnArgs { qkv: qkv.into(), alpha: gates.at_f32(2 * hv), beta: gates.at_f32(3 * hv), dt_bias: dt.into(), a: a.into(), state: state.into(), out: go.into(), n_tok: 3, hk, hv, s: sd, eps: 1e-6 },
+            gate_stride: 2 * hv,
+            pre: Some((gates.into(), gates.at_f32(hv))),
+            spec: true,
+        })
+        .unwrap()
+    });
+    for b in [qkv, gates, dt, a, state, go, cstate, ck, cv] {
+        nv.free(b).unwrap();
+    }
+    // logits: the k best instead of the whole row
+    let logits: Vec<f32> = rng.normals(248320, 2.5);
+    let lb = nv.alloc_f32(&logits).unwrap();
+    t(rep, nv, "top_candidates/248320 k=20", 1, 100, &mut |nv| {
+        nv.top_candidates(lb.into(), 248320, 20).unwrap();
+    });
+    t(rep, nv, "argmax/248320", 1, 100, &mut |nv| {
+        nv.argmax(lb.into(), 248320).unwrap();
+    });
+    nv.free(lb).unwrap();
+}
+
 // ------------------------------------------------------------- JSON
 
 fn write_json(path: &str, nv: &NvBackend, rep: &Report, decode_s: f64, prefill_tps: f64) {
@@ -743,6 +842,7 @@ fn main() {
     let mut rep = Report { recs: Vec::new(), quick: has("--quick") };
     bench_linears(&mut nv, &mut rep);
     let (decode_s, prefill_tps) = bench_layers(&mut nv, &mut rep);
+    bench_draft(&mut nv, &mut rep);
     let (free, total) = nv.mem_info().unwrap();
     println!("\ndevice memory now: {:.0} MiB free of {:.0} MiB", free as f64 / 1048576.0, total as f64 / 1048576.0);
     if let Some(path) = val("--json") {

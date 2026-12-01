@@ -370,4 +370,25 @@ mod tests {
         assert_eq!(a.flash_attn, Some(Some("off".into())));
         assert_eq!(a.ctx, 1024);
     }
+
+    #[test]
+    fn speculative_decoding_flags() {
+        let draft = |line: &str| {
+            let a = parse(line);
+            let (on, notes) = want_draft(&a);
+            assert_eq!(default_params(&a).draft, on);
+            (on, notes.len())
+        };
+        // on by default, and with the runbook's flags
+        assert_eq!(draft("-m m.gguf"), (true, 0));
+        assert_eq!(draft("-m m.gguf --spec-type draft-mtp --spec-draft-n-max 1"), (true, 0));
+        // off three ways
+        assert_eq!(draft("-m m.gguf --spec-type none"), (false, 0));
+        assert_eq!(draft("-m m.gguf --spec-type draft-mtp --spec-draft-n-max 0"), (false, 0));
+        assert_eq!(draft("-m m.gguf --no-draft"), (false, 0));
+        // requests this server does not implement are answered with a note
+        assert_eq!(draft("-m m.gguf --spec-draft-n-max 4"), (true, 1));
+        assert_eq!(draft("-m m.gguf --spec-type ngram-cache"), (true, 1));
+        assert_eq!(draft("-m m.gguf --spec-draft-n-max many"), (true, 1));
+    }
 }
