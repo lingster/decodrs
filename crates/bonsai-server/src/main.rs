@@ -1,9 +1,14 @@
 //! `bonsai-server` binary: OpenAI-compatible server for Ternary-Bonsai-2-27B.
+//!
+//! Accepts the llama-server flags the runbook launchers pass (`-ngl`, `-fa`,
+//! `-ctk`, `-ctv`, `--jinja`, `-np`, `--spec-*`, ...) so the same launch line
+//! works; the ones that have no meaning here are ignored.
 
 use std::sync::Arc;
 
-use bonsai_api::Engine;
+use bonsai_api::{Engine, Forward, GenParams};
 use bonsai_chat::ChatDefaults;
+use bonsai_engine::{CacheConfig, CpuForward, ModelEngine};
 use bonsai_server::mock::MockEngine;
 use bonsai_server::{router, ServerConfig};
 use clap::Parser;
@@ -23,9 +28,22 @@ struct Args {
     /// Path to the GGUF model.
     #[arg(short = 'm', long)]
     model: Option<String>,
-    /// Context size in tokens.
-    #[arg(short = 'c', long = "ctx", default_value_t = 4096)]
+    /// Context size in tokens (one slot, so this is also n_ctx_slot).
+    #[arg(short = 'c', long = "ctx", alias = "ctx-size", default_value_t = 4096)]
     ctx: usize,
+    /// Forward-pass backend.
+    #[arg(long, default_value = "gpu", value_parser = ["cpu", "gpu"])]
+    backend: String,
+    /// Maximum number of prompt-cache snapshots (recurrent states; ~157 MB
+    /// of VRAM each on the GPU backend). 0 = only reuse the live state.
+    #[arg(long, default_value_t = 8)]
+    snapshots: usize,
+    /// Snapshot every N absolute positions during long prefills (0 = off).
+    #[arg(long, default_value_t = 4096)]
+    snapshot_interval: usize,
+    /// Tokens per forward call during prompt processing.
+    #[arg(long, default_value_t = 512)]
+    prefill_chunk: usize,
     /// Reasoning effort given to the chat template ("default" keeps the
     /// template default; this template accepts low / medium / xhigh).
     #[arg(long, default_value = "medium")]
@@ -48,25 +66,138 @@ struct Args {
     /// Log request bodies and rendered prompts to stderr.
     #[arg(long)]
     log_requests: bool,
+
+    // --- sampling defaults (requests may override) ---
+    /// Default temperature.
+    #[arg(long)]
+    temp: Option<f32>,
+    /// Default top-p.
+    #[arg(long)]
+    top_p: Option<f32>,
+    /// Default top-k (0 = disabled).
+    #[arg(long)]
+    top_k: Option<usize>,
+    /// Default min-p (0 = disabled).
+    #[arg(long)]
+    min_p: Option<f32>,
+
+    // --- llama-server flags accepted for launch-line compatibility ---
+    /// Slots (-np). Only 1 is supported.
+    #[arg(long = "parallel", default_value_t = 1)]
+    parallel: usize,
+    /// (-ngl) ignored.
+    #[arg(long = "n-gpu-layers", alias = "gpu-layers", hide = true)]
+    n_gpu_layers: Option<String>,
+    /// (-fa [on|off|auto]) ignored.
+    #[arg(long = "flash-attn", num_args = 0..=1, hide = true)]
+    flash_attn: Option<Option<String>>,
+    /// (-ctk) ignored.
+    #[arg(long = "cache-type-k", hide = true)]
+    cache_type_k: Option<String>,
+    /// (-ctv) ignored.
+    #[arg(long = "cache-type-v", hide = true)]
+    cache_type_v: Option<String>,
+    /// Ignored (the chat template is always applied with Jinja).
+    #[arg(long, hide = true)]
+    jinja: bool,
+    /// Ignored (no speculative decoding yet).
+    #[arg(long, hide = true)]
+    spec_type: Option<String>,
+    /// Ignored.
+    #[arg(long, hide = true)]
+    spec_draft_n_max: Option<String>,
+}
+
+/// Map llama-server's multi-letter single-dash flags to long options clap
+/// understands (`-ngl 99` -> `--n-gpu-layers 99`, `-fa=on` -> `--flash-attn=on`).
+fn normalize_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    const MAP: &[(&str, &str)] = &[
+        ("-ngl", "--n-gpu-layers"),
+        ("-fa", "--flash-attn"),
+        ("-ctk", "--cache-type-k"),
+        ("-ctv", "--cache-type-v"),
+        ("-np", "--parallel"),
+    ];
+    args.into_iter()
+        .map(|a| {
+            for (short, long) in MAP {
+                if a == *short {
+                    return long.to_string();
+                }
+                if let Some(v) = a.strip_prefix(&format!("{short}=")) {
+                    return format!("{long}={v}");
+                }
+            }
+            a
+        })
+        .collect()
 }
 
 // ============================================================================
-// INTEGRATION POINT: construct the real engine here.
-// Replace the body with e.g. `Ok(Arc::new(bonsai_model::Model::load(path, args.ctx)?))`.
-// Everything else in the server only depends on `bonsai_api::Engine`.
+// INTEGRATION POINT (GPU): construct the GPU forward pass here.
+// Connect to `bonsai_model::gpu::GpuModel` once feat/gpu-forward is merged,
+// e.g. `Ok(Box::new(bonsai_model::gpu::GpuModel::load(path, n_ctx)?))`.
+// Everything else (tokenizer, prompt cache, sampler) is backend-independent.
 // ============================================================================
+fn gpu_forward(path: &str, n_ctx: usize) -> Result<Box<dyn Forward>, String> {
+    let _ = (path, n_ctx);
+    Err("GPU forward not merged yet (use --backend cpu)".into())
+}
+
 fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     let Some(path) = &args.model else {
         return Err("--model <gguf> is required (or use --mock)".into());
     };
-    Err(format!(
-        "real engine not wired yet (model {path}); run with --mock for now"
-    ))
+    let forward: Box<dyn Forward> = match args.backend.as_str() {
+        "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
+        _ => gpu_forward(path, args.ctx)?,
+    };
+    let cache = CacheConfig {
+        max_snapshots: args.snapshots,
+        snapshot_interval: args.snapshot_interval,
+        prefill_chunk: args.prefill_chunk,
+        verbose: true,
+        ..CacheConfig::default()
+    };
+    Ok(Arc::new(ModelEngine::from_gguf(path, forward, cache)?))
+}
+
+fn default_params(args: &Args) -> GenParams {
+    let mut p = GenParams::default();
+    if let Some(t) = args.temp {
+        p.temperature = t;
+    }
+    if let Some(v) = args.top_p {
+        p.top_p = v;
+    }
+    if let Some(k) = args.top_k {
+        p.top_k = k;
+    }
+    if let Some(m) = args.min_p {
+        p.min_p = m;
+    }
+    p
 }
 
 #[tokio::main]
 async fn main() {
-    let args = Args::parse();
+    let args = Args::parse_from(normalize_args(std::env::args()));
+
+    if args.parallel > 1 {
+        eprintln!(
+            "srv  llama_server: warning: -np {} requested but only 1 slot is supported; using 1",
+            args.parallel
+        );
+    }
+    let _ignored = (
+        &args.n_gpu_layers,
+        &args.flash_attn,
+        &args.cache_type_k,
+        &args.cache_type_v,
+        args.jinja,
+        &args.spec_type,
+        &args.spec_draft_n_max,
+    );
 
     let engine: Arc<dyn Engine> = if args.mock {
         let mut m = MockEngine::chat_default();
@@ -74,6 +205,11 @@ async fn main() {
         m.token_delay = std::time::Duration::from_millis(args.mock_delay_ms);
         Arc::new(m)
     } else {
+        eprintln!(
+            "srv    load_model: loading model '{}' (backend {})",
+            args.model.as_deref().unwrap_or(""),
+            args.backend
+        );
         match load_engine(&args) {
             Ok(e) => e,
             Err(e) => {
@@ -82,6 +218,10 @@ async fn main() {
             }
         }
     };
+    eprintln!(
+        "srv    load_model: initializing, n_slots = 1, n_ctx_slot = {}, kv_unified = 'false'",
+        engine.n_ctx()
+    );
 
     let mut chat = ChatDefaults::with_reasoning_effort(&args.reasoning_effort);
     match args.reasoning.as_str() {
@@ -110,6 +250,8 @@ async fn main() {
         model_alias: alias,
         chat,
         log_requests: args.log_requests,
+        default_params: default_params(&args),
+        log_timings: true,
     };
     let app = match router(engine, cfg) {
         Ok(a) => a,
@@ -126,7 +268,8 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!("bonsai-server listening on http://{addr}");
+    eprintln!("srv  llama_server: model loaded");
+    eprintln!("srv  llama_server: listening on http://{addr}");
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -135,5 +278,48 @@ async fn main() {
         .await
     {
         eprintln!("server error: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Args {
+        let argv = std::iter::once("bonsai-server".to_string())
+            .chain(line.split_whitespace().map(String::from));
+        Args::try_parse_from(normalize_args(argv)).unwrap()
+    }
+
+    #[test]
+    fn runbook_launch_line_parses() {
+        let a = parse(
+            "-m /x/model.gguf -ngl 99 -fa on -c 65536 -np 1 -ctk q4_0 -ctv q4_0 --jinja \
+             --reasoning-effort medium --temp 1.0 --top-p 0.95 --top-k 20 \
+             --spec-type draft-mtp --spec-draft-n-max 1 --host 127.0.0.1 --port 8899",
+        );
+        assert_eq!(a.model.as_deref(), Some("/x/model.gguf"));
+        assert_eq!(a.ctx, 65536);
+        assert_eq!(a.port, 8899);
+        assert_eq!(a.parallel, 1);
+        assert_eq!(a.backend, "gpu");
+        let p = default_params(&a);
+        assert_eq!(
+            (p.temperature, p.top_p, p.top_k, p.min_p),
+            (1.0, 0.95, 20, 0.05)
+        );
+    }
+
+    #[test]
+    fn bare_fa_and_backend_flags() {
+        let a = parse("--model m.gguf -fa --jinja --backend cpu --snapshots 3 -np 2 --min-p 0.1");
+        assert_eq!(a.backend, "cpu");
+        assert_eq!(a.snapshots, 3);
+        assert_eq!(a.parallel, 2);
+        assert_eq!(a.flash_attn, Some(None));
+        assert_eq!(default_params(&a).min_p, 0.1);
+        let a = parse("-m m.gguf -fa=off --ctx-size 1024");
+        assert_eq!(a.flash_attn, Some(Some("off".into())));
+        assert_eq!(a.ctx, 1024);
     }
 }
