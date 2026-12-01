@@ -21,7 +21,8 @@
 //! | `norm_hadamard` | `norm_hadamard` | layer norm + fold in one launch (rows up to 8192 wide; wider rows take two) |
 //! | `gated_fold` | `gated_fold` | per-head RMS norm, SiLU gate, head regroup and fold in one launch |
 //! | `add`, `silu_mul`, `sigmoid_mul`, `rope`, `store_f16`, `regroup_heads` | same names (`elem.ptx`) | one thread per element |
-//! | `attention` | `attention_g` (or `attention`) + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs; `attention_g` serves the (up to 6) query heads of one KV head from one CTA so K/V rows are read once per KV head |
+//! | `attention`, `n_tok >= attn_mma_min_tokens`, head dim 256 | `attn_mma` | tensor cores, flash-attention style: 96 query rows of a KV head per CTA, K/V blocks streamed through a shared-memory ring by copier warps, online softmax in registers; f16 queries and weights |
+//! | `attention`, otherwise | `attention_g` (or `attention`) + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs; `attention_g` serves the (up to 6) query heads of one KV head from one CTA so K/V rows are read once per KV head |
 //! | `conv_silu` | `conv_silu` | one thread per channel |
 //! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
 //!
@@ -105,6 +106,10 @@ pub struct NvOptions {
     /// nibble planes on the integer tensor cores; 0 selects the older f16
     /// kernel `ptq_mma`. `BONSAI_ACT_PLANES`.
     pub act_planes: u32,
+    /// `n_tok` at and above which `attention` with head dim 256 runs on the
+    /// tensor cores (`attn_mma`: queries and softmax weights rounded to
+    /// f16). `BONSAI_ATTN_MMA_MIN_TOKENS`.
+    pub attn_mma_min_tokens: usize,
 }
 
 impl Default for NvOptions {
@@ -116,7 +121,8 @@ impl Default for NvOptions {
         };
         let mma_min_tokens = std::env::var("BONSAI_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
         let act_planes = std::env::var("BONSAI_ACT_PLANES").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes }
+        let attn_mma_min_tokens = std::env::var("BONSAI_ATTN_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens }
     }
 }
 
@@ -180,6 +186,8 @@ pub struct NvBackend {
     pub(crate) gdn_smem_set: bool,
     pub(crate) attn_ungrouped: bool,
     pub(crate) s4_tune_warps: usize,
+    pub(crate) attn_tune_warps: usize,
+    pub(crate) attn_mma_smem_set: bool,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -296,6 +304,8 @@ impl NvBackend {
                 gdn_smem_set: false,
                 attn_ungrouped: false,
                 s4_tune_warps: 0,
+                attn_tune_warps: 0,
+                attn_mma_smem_set: false,
             })
         }
     }

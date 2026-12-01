@@ -39,6 +39,11 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // full occupancy (6 CTAs x 256 threads per SM) needs <= 42 regs and
     // <= 16 KiB shared each (6 x 14.3 KiB < 100 KiB)
     ("attention_g", 42, 16 * 1024),
+    // tensor-core attention: one CTA of up to 7 warps per SM (its shared
+    // memory, ~96 KiB, is dynamic); 128 f32 accumulators per thread, and the
+    // copier holds a block of K and V rows in registers. 7 x 32 threads fit
+    // an SM up to 292 registers each, i.e. always.
+    ("attn_mma", 255, 0),
     // gdn: one 128-thread CTA per head (shared memory is dynamic, 66 KiB at
     // launch, so one CTA per SM); anything <= 64 regs keeps it trivially resident
     ("gdn_delta", 64, 0),
@@ -85,7 +90,7 @@ fn every_kernel_is_within_its_budget() {
     let mut seen = 0;
     for (module, kernels) in &all {
         for k in kernels {
-            if k.name.starts_with("bench_ov_") {
+            if k.name.starts_with("bench_ov_") || k.name.starts_with("bench_chain_") {
                 continue; // tensor-core overhead probes (bench only), 24 generated variants
             }
             let b = BUDGETS.iter().find(|b| b.0 == k.name).unwrap_or_else(|| panic!("kernel `{}` ({}.ptx) has no declared resource budget", k.name, module));

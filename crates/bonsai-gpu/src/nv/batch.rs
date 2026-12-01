@@ -2,7 +2,7 @@
 
 use super::{Arg, NvBackend};
 use crate::ptq::QK;
-use crate::{Backend, Buf, Error, Result};
+use crate::{AttnArgs, Backend, Buf, Error, Result};
 
 /// Column order of a PTQ1_0 block as the integer tensor-core kernel decodes
 /// it (`kernels/ptq_s4.ptx`): entry `(t*4 + r)*8 + i` is the block-local
@@ -108,6 +108,53 @@ impl NvBackend {
         self.s4_tune_warps = warps;
     }
 
+    /// Tensor-core attention (`kernels/attn_mma.ptx`) for many queries with
+    /// head dim 256. Returns `Ok(false)` when the shape is not one it
+    /// handles (the caller then runs the per-query kernels).
+    pub(crate) fn attention_mma(&mut self, a: &AttnArgs) -> Result<bool> {
+        const QBYTES: usize = 49152;
+        const ENTRY: usize = 16896;
+        const NRING: usize = 3;
+        const NCOP: usize = 4;
+        let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
+        if hd != 256 || nt < self.opts.attn_mma_min_tokens || self.attn_ungrouped {
+            return Ok(false);
+        }
+        let pq = self.ptr_f32(a.q, nt * nh * hd)?;
+        let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
+        let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
+        let po = self.ptr_f32(a.out, nt * nh * hd)?;
+        if pk % 16 != 0 || pv % 16 != 0 {
+            return Ok(false); // the copier moves 16-byte units
+        }
+        let smem = (QBYTES + NRING * ENTRY + 16) as u32;
+        if smem > self.info.max_smem_optin {
+            return Ok(false);
+        }
+        if !self.attn_mma_smem_set {
+            self.set_max_smem("attn_mma", smem)?;
+            self.attn_mma_smem_set = true;
+        }
+        // 16 query rows per compute warp; as many warps per CTA (<= 6) as
+        // keep one CTA on every SM
+        let rows = nt * (nh / nkv);
+        let warps = if self.attn_tune_warps != 0 { self.attn_tune_warps } else { (rows * nkv).div_ceil(16 * self.info.sm_count as usize).clamp(1, 6) };
+        let tiles = rows.div_ceil(16 * warps);
+        self.launch(
+            "attn_mma",
+            (tiles as u32, nkv as u32),
+            32 * (warps + NCOP) as u32,
+            smem,
+            &[Arg::Ptr(pq), Arg::Ptr(pk), Arg::Ptr(pv), Arg::Ptr(po), Arg::U32(nt as u32), Arg::U32(a.n_kv as u32), Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale)],
+        )?;
+        Ok(true)
+    }
+
+    /// Bench only: compute warps per CTA of `attn_mma` (0 = automatic).
+    pub fn set_attn_mma_warps(&mut self, warps: usize) {
+        self.attn_tune_warps = warps.min(6);
+    }
+
     /// Bench only: `ctas` CTAs of 256 threads each run `iters` x 8 mma
     /// instructions on register fragments. `kind`: 0 = f16 m16n8k16,
     /// 1 = s8 m16n8k32, 2 = s4 m16n8k64. `out` needs `ctas * 1024` bytes.
@@ -115,6 +162,22 @@ impl NvBackend {
         let po = self.ptr(out.into(), ctas as usize * 1024)?;
         let name = ["bench_mma_f16", "bench_mma_s8", "bench_mma_s4"][kind as usize];
         self.launch(name, (ctas, 1), 256, 0, &[Arg::Ptr(po), Arg::U32(iters)])
+    }
+
+    /// Bench only: the mma loop with `chains` (1, 2, 4, 8; s4: 1, 2, 8)
+    /// independent accumulators, `ctas` CTAs of `warps` warps.
+    pub fn bench_mma_chain(&mut self, s4: bool, chains: u32, ctas: u32, warps: u32, iters: u32, out: Buf) -> Result<()> {
+        let name = match (s4, chains) {
+            (false, 1) => "bench_chain_f16_1",
+            (false, 2) => "bench_chain_f16_2",
+            (false, 4) => "bench_chain_f16_4",
+            (false, _) => "bench_chain_f16_8",
+            (true, 1) => "bench_chain_s4_1",
+            (true, 2) => "bench_chain_s4_2",
+            (true, _) => "bench_chain_s4_8",
+        };
+        let po = self.ptr(out.into(), ctas as usize * warps as usize * 128)?;
+        self.launch(name, (ctas, 1), 32 * warps, 0, &[Arg::Ptr(po), Arg::U32(iters)])
     }
 
     /// Bench only: the mma loop with per-mma overhead (`lds` 0..=2 shared

@@ -175,3 +175,54 @@ L_loop$(UID):
 #BENCH_MMA_OV bench_ov_s4_$(L)_$(U * 4), mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, $(L), $(U * 4)
 #endrep
 #endrep
+
+// The f16 loop with only NCH independent accumulators (8 mma per iteration
+// still): how long a warp must wait for an mma result before the next mma
+// into the same accumulator can issue.
+#macro BENCH_CHAIN NAME, OP, CT, ZERO, ADD, NCH
+.visible .entry $(NAME)(
+    .param .u64 p_out, .param .u32 p_iters)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %n, %c;
+    .reg .b32 %a<4>, %b<16>;
+    .reg $(CT) %c<32>;
+    .reg .b64 %out, %off;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %n, [p_iters];
+    #GIDX %i, %t
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %out, %out, %off;
+#rep k 0 4
+    mul.lo.u32 %a$(k), %i, $(0x01010101 * (k + 1));
+    and.b32 %a$(k), %a$(k), 0x01010101;
+#endrep
+#rep k 0 16
+    add.u32 %b$(k), %i, $(k);
+    and.b32 %b$(k), %b$(k), 0x03030303;
+#endrep
+#rep k 0 32
+    mov.b32 %c$(k), $(ZERO);
+#endrep
+    mov.u32 %c, 0;
+L_loop$(UID):
+#rep f 0 8
+    $(OP) {%c$(4*(f%NCH)), %c$(4*(f%NCH)+1), %c$(4*(f%NCH)+2), %c$(4*(f%NCH)+3)}, {%a0, %a1, %a2, %a3}, {%b$(2*f), %b$(2*f+1)}, {%c$(4*(f%NCH)), %c$(4*(f%NCH)+1), %c$(4*(f%NCH)+2), %c$(4*(f%NCH)+3)};
+#endrep
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop$(UID);
+#rep f 1 32
+    $(ADD) %c0, %c0, %c$(f);
+#endrep
+    st.global.b32 [%out], %c0;
+    ret;
+}
+#endmacro
+#BENCH_CHAIN bench_chain_f16_1, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, 1
+#BENCH_CHAIN bench_chain_f16_2, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, 2
+#BENCH_CHAIN bench_chain_f16_4, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, 4
+#BENCH_CHAIN bench_chain_f16_8, mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32, .f32, 0f00000000, add.f32, 8
+#BENCH_CHAIN bench_chain_s4_1, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, 1
+#BENCH_CHAIN bench_chain_s4_2, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, 2
+#BENCH_CHAIN bench_chain_s4_8, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, 8

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use bonsai_gpu::host::Rng;
 use bonsai_gpu::nv::NvBackend;
-use bonsai_gpu::{ptq, Backend};
+use bonsai_gpu::{ptq, AttnArgs, Backend};
 
 /// Best-of-5 seconds per call of `f` (queued `reps` times, one sync).
 fn time(nv: &mut NvBackend, reps: usize, mut f: impl FnMut(&mut NvBackend)) -> f64 {
@@ -103,6 +103,36 @@ fn mma_ceiling() {
     }
 }
 
+/// mma latency: G mma/s per SM-warp count with 1, 2, 4, 8 independent
+/// accumulators per warp (a dependent mma must wait for the previous result).
+fn mma_latency() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let sms = nv.info().sm_count;
+    let out = nv.alloc(68 * 64 * 128).unwrap();
+    println!("G mma/s (ceiling 29); rows: warps per SM, columns: independent accumulators per warp");
+    for s4 in [false, true] {
+        for warps in [1u32, 2, 4, 8, 16, 32] {
+            let mut row = format!("{} {warps:>2} warps/SM:", if s4 { "s4 " } else { "f16" });
+            for chains in [1u32, 2, 4, 8] {
+                if s4 && chains == 4 {
+                    continue;
+                }
+                let iters = 2000u32;
+                let mut best = f64::MAX;
+                for _ in 0..4 {
+                    let t = Instant::now();
+                    nv.bench_mma_chain(s4, chains, sms, warps, iters, out).unwrap();
+                    nv.sync().unwrap();
+                    best = best.min(t.elapsed().as_secs_f64());
+                }
+                let n_mma = sms as f64 * warps as f64 * iters as f64 * 8.0;
+                row.push_str(&format!("  x{chains} {:>5.2}", n_mma / best / 1e9));
+            }
+            println!("{row}");
+        }
+    }
+}
+
 /// How much per-mma overhead (shared loads, integer work) the tensor cores
 /// tolerate before throughput drops.
 fn mma_overhead() {
@@ -133,12 +163,41 @@ fn mma_overhead() {
     }
 }
 
+/// Tensor-core attention at the model's geometry: ms per call and TMAC/s
+/// (2 * n_tok * heads * keys * hd products) per depth and CTA size.
+fn attn() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let mut rng = Rng(77);
+    let (nh, nkv, hd) = (24usize, 4usize, 256usize);
+    let max_kv = 16384usize;
+    let kv = nv.alloc_f32(&rng.normals(max_kv * nkv * hd, 1.0)).unwrap();
+    let kc = nv.alloc(max_kv * nkv * hd * 2).unwrap();
+    let vc = nv.alloc(max_kv * nkv * hd * 2).unwrap();
+    nv.store_f16(kv.into(), kc.into(), max_kv * nkv * hd).unwrap();
+    nv.store_f16(kv.into(), vc.into(), max_kv * nkv * hd).unwrap();
+    let q = nv.alloc_f32(&rng.normals(256 * nh * hd, 1.0)).unwrap();
+    let out = nv.alloc(256 * nh * hd * 4).unwrap();
+    println!("{:>6} {:>7} {:>6} {:>10} {:>8}", "n_tok", "n_kv", "warps", "ms/call", "TMAC/s");
+    for (n_tok, n_kv) in [(256usize, 256usize), (256, 2048), (256, 8192), (256, 16384), (64, 8192), (16, 8192)] {
+        for warps in [0usize, 3, 6] {
+            nv.set_attn_mma_warps(warps);
+            let args = AttnArgs { q: q.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok, n_kv, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / 16.0 };
+            let s = time(&mut nv, 4, |nv| nv.attention(&args).unwrap());
+            // causal: query t sees n_kv - n_tok + t + 1 keys
+            let keys = (n_kv - n_tok) as f64 + (n_tok as f64 + 1.0) / 2.0;
+            println!("{:>6} {:>7} {:>6} {:>10.3} {:>8.1}", n_tok, n_kv, warps, s * 1e3, 2.0 * (n_tok * nh * hd) as f64 * keys / s / 1e12);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("mma-ceiling") => mma_ceiling(),
         Some("mma-overhead") => mma_overhead(),
+        Some("mma-latency") => mma_latency(),
         Some("linears") => linears(&args[1..]),
+        Some("attn") => attn(),
         _ => eprintln!("usage: prefill_tune mma-ceiling | mma-overhead | linears [n_tok]"),
     }
 }

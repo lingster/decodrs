@@ -26,6 +26,8 @@ fn run_attn(be: &mut dyn Backend, q: &[f32], k: &[f32], v: &[f32], n_tok: usize,
 #[test]
 fn attention_matches_cpu() {
     let Some((mut cpu, mut nv)) = backends() else { return };
+    // the per-query f32 kernels; the tensor-core kernel has its own test
+    nv.options_mut().attn_mma_min_tokens = usize::MAX;
     let mut rng = Rng(41);
     // (n_tok, n_kv, n_head, n_head_kv, hd): decode with short/long past (splits),
     // prefill from empty and with past, odd sizes, the model's 24/4/256 geometry
@@ -65,6 +67,56 @@ fn attention_matches_cpu() {
         nv.set_attention_ungrouped(false);
         assert_close(&format!("attn (per head) n_tok={} n_kv={} {}/{}/{}", n_tok, n_kv, nh, nkv, hd), &g1, &c, 2e-4, 2e-4 * rms(&c));
     }
+}
+
+/// The tensor-core kernel (`attn_mma`: many queries, head dim 256).
+///
+/// It rounds the scaled queries and the softmax weights to f16 (K and V are
+/// f16 in the cache on both sides) and accumulates in f32:
+/// * a score is a sum of 256 products q_i k_i with relative error 2^-12/sqrt(3)
+///   = 1.4e-4 each (uniform f16 rounding of q_i), i.e. an absolute error of
+///   1.4e-4 * rms(q) rms(k) * scale * 16 per score. Here rms(q) = 3,
+///   rms(k) = 1, scale = 1/16: 4e-4 per score, which is the relative error
+///   of each softmax weight;
+/// * each weight is rounded to f16: another 1.4e-4 relative.
+/// So each weight carries sigma_w = 4.5e-4 relative noise, and an output
+/// element sum_j w_j v_j picks up sigma_w * sqrt(sum_j w_j^2 v_j^2), which
+/// is sigma_w * rms(V) / sqrt(n) for n comparable keys: at most
+/// 4.5e-4 * 2 / sqrt(2) = 6.4e-4 absolute where two keys share a query
+/// (one key alone is exact). Measured: rms error 2.4..3.5e-4 * rms(out),
+/// largest error of 1.5e6 outputs 4.5e-3 (7 sigma of the two-key case).
+/// The check allows 10 sigma, 6.4e-3 absolute, and requires the rms error
+/// to be at the 1 sigma level (< 6e-4 * rms(out)).
+#[test]
+fn attention_tensor_core_matches_cpu() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    let mut rng = Rng(43);
+    for (n_tok, n_kv, nh, nkv, warps) in [
+        (33usize, 33usize, 24usize, 4usize, 0usize),
+        (16, 16, 24, 4, 0),
+        (256, 256, 24, 4, 0),
+        (64, 1000, 24, 4, 0),
+        (100, 777, 24, 4, 3),
+        (17, 300, 10, 2, 0),
+        (50, 131, 8, 8, 1),
+        (37, 2500, 6, 1, 6),
+        (256, 1300, 24, 4, 0),
+    ] {
+        let hd = 256;
+        let q = rng.normals(n_tok * nh * hd, 3.0);
+        let k = rng.normals(n_kv * nkv * hd, 1.0);
+        let v = rng.normals(n_kv * nkv * hd, 2.0);
+        let c = run_attn(&mut cpu, &q, &k, &v, n_tok, n_kv, nh, nkv, hd);
+        nv.set_attn_mma_warps(warps);
+        let g = run_attn(&mut nv, &q, &k, &v, n_tok, n_kv, nh, nkv, hd);
+        let what = format!("attn_mma n_tok={n_tok} n_kv={n_kv} {nh}/{nkv}/{hd} warps={warps}");
+        let err: Vec<f32> = c.iter().zip(&g).map(|(a, b)| a - b).collect();
+        let (e, s) = (rms(&err), rms(&c));
+        println!("{what}: rms error {:.2e} x rms(out), max {:.2e}", e / s, err.iter().fold(0f32, |a, b| a.max(b.abs())) / s);
+        assert!(e < 6e-4 * s, "{what}: rms error {e:.3e} vs rms(out) {s:.3e}");
+        assert_close(&what, &g, &c, 0.0, 6.4e-3);
+    }
+    nv.set_attn_mma_warps(0);
 }
 
 #[test]
