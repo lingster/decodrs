@@ -16,6 +16,8 @@ pub enum ModelError {
     MissingTensor(String),
     /// Metadata / tensor shapes that this implementation does not support.
     Unsupported(String),
+    /// The compute backend failed or is too small (device forward pass only).
+    Device(String),
 }
 
 impl fmt::Display for ModelError {
@@ -25,6 +27,7 @@ impl fmt::Display for ModelError {
             ModelError::MissingKey(k) => write!(f, "missing or mistyped GGUF key '{k}'"),
             ModelError::MissingTensor(t) => write!(f, "missing tensor '{t}'"),
             ModelError::Unsupported(m) => write!(f, "unsupported model: {m}"),
+            ModelError::Device(m) => write!(f, "device: {m}"),
         }
     }
 }

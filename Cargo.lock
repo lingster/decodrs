@@ -155,7 +155,10 @@ version = "0.1.0"
 name = "bonsai-model"
 version = "0.1.0"
 dependencies = [
+ "bonsai-api",
  "bonsai-gguf",
+ "bonsai-gpu",
+ "bonsai-tok",
  "rayon",
 ]
 

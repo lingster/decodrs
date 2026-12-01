@@ -242,8 +242,10 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod cpu;
+pub mod gpu;
 pub mod hparams;
 pub mod ops;
 
 pub use cpu::{CpuModel, CpuState, LayerState, Numerics, TraceItem};
+pub use gpu::{mem_plan, GpuModel, GpuOptions, LoadReport, MemPlan, Profile};
 pub use hparams::{Hadamard, Hparams, ModelError};
