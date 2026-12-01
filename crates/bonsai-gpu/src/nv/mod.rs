@@ -5,8 +5,44 @@
 //! libcudart, no cuBLAS/cuDNN, no wrapper crates. See [`ffi`] for the exact
 //! symbols.
 //!
-//! Tuned for a single RTX 3080 (GA102, 68 SMs, sm_86, 10 GB). The op
-//! implementations live in the submodules next to the kernels they launch.
+//! Tuned for a single RTX 3080 (GA102, 68 SMs, sm_86, 10 GB).
+//!
+//! # Kernels (`kernels/*.ptx`, one module each)
+//!
+//! | op | kernel(s) | notes |
+//! |----|-----------|-------|
+//! | `linear_ptq1_0[_split]`, `n_tok < mma_min_tokens` | `ptq_matvec` + `ptq_reduce` | exact f32; per k-block 26 x 256-entry tables of 5-activation sums in shared memory, 26 lookups per 128 weights |
+//! | `linear_ptq1_0[_split]`, batches | `xh_prepare` + `ptq_mma` | tensor cores (`mma.sync m16n8k16`), trits decoded straight into A fragments, f16 activations |
+//! | `linear_dense` | `linear_dense` | F32/F16/BF16, one CTA per output |
+//! | `embed_ptq1_0` | `embed_ptq1_0` | row-major table |
+//! | `hadamard` | `hadamard` | shared-memory FWHT, one CTA per block |
+//! | `norm` | `group_norm` | RMS / L2, strided input |
+//! | `add`, `silu_mul`, `sigmoid_mul`, `rope`, `store_f16`, `regroup_heads` | same names (`elem.ptx`) | one thread per element |
+//! | `attention` | `attention` + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs |
+//! | `conv_silu` | `conv_silu` | one thread per channel |
+//! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
+//!
+//! # Things a caller should know
+//!
+//! * **Weight layout.** `load_ptq1_0` stores the on-disk 28-byte blocks
+//!   unmodified and at the on-disk size, but by default *reorders whole
+//!   blocks* to [`PtqLayout::BlockMajor`], which the mat-vec streams ~1.5x
+//!   faster. `BONSAI_PTQ_LAYOUT=row` / [`NvOptions::ptq_layout`] keeps the
+//!   exact GGUF byte stream; both layouts run through the same kernels and
+//!   tests. Embedding tables (`embed_ptq1_0`) are always row-major.
+//! * **Two accuracy regimes.** Below [`NvOptions::mma_min_tokens`] tokens a
+//!   linear is the exact f32 product (up to summation order); at and above
+//!   it activations are rounded to f16 (saturating at +-65504), giving
+//!   ~1.4e-4 relative noise per output.
+//! * **Stack projections that share an input** (`ffn_up ++ ffn_gate`, ...)
+//!   and use `linear_ptq1_0_split`: one launch instead of two or three.
+//! * Ops are queued on the default stream and return immediately;
+//!   `download` / `sync` wait. Internal scratch buffers (mat-vec partial
+//!   sums, f16 activations, attention partials) grow on demand and are
+//!   reused, so calls on one backend must not be issued from two threads at
+//!   once (`&mut self` enforces this).
+//! * `KV cache`: plain f16 buffers owned by the caller, `[pos][n_head_kv][hd]`,
+//!   appended with `store_f16`; snapshots of any state are `copy`.
 
 pub mod cubin;
 pub mod ffi;

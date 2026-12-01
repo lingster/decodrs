@@ -3,7 +3,9 @@ mod common;
 use bonsai_gpu::host::Rng;
 use bonsai_gpu::nv::linear::MatvecTune;
 use bonsai_gpu::nv::{NvBackend, NvOptions, PtqLayout};
+#[allow(unused_imports)]
 use bonsai_gpu::{ptq, Backend};
+#[allow(unused_imports)]
 use common::*;
 
 /// y = W x for random genuine-format PTQ1_0 W; returns (cpu, gpu).

@@ -1,7 +1,7 @@
 //! Embedding gather, dense linear, conv, small glue ops vs the CPU oracle.
 mod common;
 use bonsai_gpu::host::{self, Rng};
-use bonsai_gpu::{ptq, Backend, DType};
+use bonsai_gpu::{ptq, DType};
 use common::*;
 
 #[test]

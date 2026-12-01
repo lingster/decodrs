@@ -31,10 +31,29 @@ pub struct MatvecTune {
 }
 
 impl NvBackend {
-    /// Geometry heuristic, tuned on the RTX 3080 (68 SMs; see the bench).
+    /// Launch geometry for a `rows x (128*bpr)` matrix.
+    ///
+    /// The model's own shapes use plans measured on the RTX 3080 with
+    /// `bench -- sweep` (the landscape is flat to ~10 % but has scheduling
+    /// ripples of a few µs, so the measured optimum is pinned); every other
+    /// shape falls back to the heuristic below.
     pub fn plan_matvec(&self, rows: usize, bpr: usize) -> MatvecPlan {
         let tune = self.mv_tune;
-        let threads = if tune.threads != 0 { tune.threads } else { 512 };
+        // (rows, bpr) -> (threads, nj, kc), RTX 3080, block-major layout
+        const TUNED: &[((usize, usize), (u32, u32, u32))] = &[
+            ((34816, 40), (256, 8, 6)),  // ffn_up ++ ffn_gate
+            ((17408, 40), (256, 8, 3)),  // ffn_up or ffn_gate alone
+            ((5120, 136), (256, 8, 2)),  // ffn_down
+            ((16384, 40), (256, 8, 3)),  // attn_qkv ++ attn_gate (gdn)
+            ((5120, 48), (256, 4, 2)),   // ssm_out / attn_output
+            ((14336, 40), (256, 6, 2)),  // attn_q ++ attn_k ++ attn_v
+        ];
+        if tune.threads == 0 && tune.nj == 0 && tune.kc == 0 && self.info.sm_count == 68 {
+            if let Some((_, (threads, nj, kc))) = TUNED.iter().find(|t| t.0 == (rows, bpr)) {
+                return MatvecPlan { threads: *threads, nj: *nj, kc: *kc };
+            }
+        }
+        let threads = if tune.threads != 0 { tune.threads } else { 256 };
         let t = threads as usize;
         // rows per thread: as many as possible (amortises the table build over
         // more rows). Thread-rows past the end are clamped re-reads of the
@@ -63,9 +82,9 @@ impl NvBackend {
         let kc = if tune.kc != 0 {
             tune.kc as usize
         } else {
-            // ~1.4 CTAs per SM: fewer, longer CTAs mean fewer partial sums
+            // ~2 CTAs per SM: fewer, longer CTAs mean fewer partial sums
             // (4 bytes written per 28*kc weight bytes) at full SM coverage
-            let target = self.info.sm_count as usize * 7 / 5;
+            let target = self.info.sm_count as usize * 2;
             ((n_rc * bpr + target / 2) / target).max(1)
         };
         MatvecPlan { threads, nj: nj as u32, kc: kc.min(bpr) as u32 }

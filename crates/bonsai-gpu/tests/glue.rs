@@ -1,6 +1,7 @@
 //! Elementwise / glue ops: NVIDIA kernels vs the scalar CPU oracle.
 mod common;
 use bonsai_gpu::host::Rng;
+#[allow(unused_imports)]
 use bonsai_gpu::{Backend, NormKind};
 use common::*;
 

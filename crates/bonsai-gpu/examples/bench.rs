@@ -4,7 +4,7 @@
 //! cargo run --release -p bonsai-gpu --example bench                      # full report
 //! cargo run --release -p bonsai-gpu --example bench -- --json out.json   # + machine-readable timings
 //! cargo run --release -p bonsai-gpu --example bench -- --baseline base.json [--tolerance 0.25]
-//!                                   # exit status 2 if any kernel is slower than baseline*(1+tol)
+//!                                   # exit status 2 if any kernel is slower than baseline*(1+tol) + 1 us
 //! cargo run --release -p bonsai-gpu --example bench -- sweep [row]       # mat-vec geometry sweep
 //! cargo run --release -p bonsai-gpu --example bench -- ceiling           # raw DRAM read ceiling
 //! ```
@@ -360,7 +360,7 @@ impl Layer {
     /// The individual non-linear kernels at this layer's sizes.
     fn kernels(&self, nv: &mut NvBackend, rep: &mut Report) {
         let n = self.n_tok;
-        let mut t = |rep: &mut Report, nv: &mut NvBackend, name: &str, reps: usize, f: &mut dyn FnMut(&mut NvBackend)| {
+        let t = |rep: &mut Report, nv: &mut NvBackend, name: &str, reps: usize, f: &mut dyn FnMut(&mut NvBackend)| {
             let s = rep.time(nv, reps, |nv| f(nv));
             rep.add(name, n, s);
             println!("  {:<44} {:>10.1} us", name, s * 1e6);
@@ -479,7 +479,9 @@ fn compare(base: &[Rec], now: &[Rec], tol: f64) -> usize {
         match now.iter().find(|r| r.name == b.name && r.n_tok == b.n_tok) {
             Some(r) => {
                 let ratio = r.us / b.us;
-                let flag = if ratio > 1.0 + tol {
+                // 1 us of absolute slack: the smallest kernels sit at the
+                // ~2 us launch floor where scheduling noise is +-30 %
+                let flag = if r.us > b.us * (1.0 + tol) + 1.0 {
                     bad += 1;
                     "REGRESSION"
                 } else if ratio < 1.0 - tol {
