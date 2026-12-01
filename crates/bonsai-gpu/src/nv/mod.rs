@@ -25,6 +25,7 @@
 //! | `attention`, otherwise | `attention_g` (or `attention`) + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs; `attention_g` serves the (up to 6) query heads of one KV head from one CTA so K/V rows are read once per KV head |
 //! | `conv_silu` | `conv_silu` | one thread per channel |
 //! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
+//! | `gdn_delta`, `n_tok >= gdn_rows_min_tokens`, head dim 128 | `gdn_prep` + `gdn_rows` | one warp per state row, the row in registers; q/k normalised and gates computed once per token |
 //!
 //! # Things a caller should know
 //!
@@ -110,6 +111,9 @@ pub struct NvOptions {
     /// tensor cores (`attn_mma`: queries and softmax weights rounded to
     /// f16). `BONSAI_ATTN_MMA_MIN_TOKENS`.
     pub attn_mma_min_tokens: usize,
+    /// `n_tok` at and above which `gdn_delta` with head dim 128 runs as one
+    /// warp per state row (`gdn_prep` + `gdn_rows`). `BONSAI_GDN_ROWS_MIN_TOKENS`.
+    pub gdn_rows_min_tokens: usize,
 }
 
 impl Default for NvOptions {
@@ -122,7 +126,8 @@ impl Default for NvOptions {
         let mma_min_tokens = std::env::var("BONSAI_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
         let act_planes = std::env::var("BONSAI_ACT_PLANES").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
         let attn_mma_min_tokens = std::env::var("BONSAI_ATTN_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens }
+        let gdn_rows_min_tokens = std::env::var("BONSAI_GDN_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens }
     }
 }
 

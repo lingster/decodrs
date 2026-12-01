@@ -201,7 +201,9 @@ fn gdn_data(rng: &mut Rng, n_tok: usize, hk: usize, hv: usize, s: usize) -> GdnD
 fn gdn_delta_matches_cpu() {
     let Some((mut cpu, mut nv)) = backends() else { return };
     let mut rng = Rng(43);
-    for (n_tok, hk, hv, s) in [(1usize, 16usize, 48usize, 128usize), (9, 16, 48, 128), (4, 2, 6, 64), (3, 1, 1, 32)] {
+    // 9 tokens and up with head dim 128 run the one-warp-per-row kernels
+    // (gdn_prep + gdn_rows), across one and several 16-token refills
+    for (n_tok, hk, hv, s) in [(1usize, 16usize, 48usize, 128usize), (9, 16, 48, 128), (4, 2, 6, 64), (3, 1, 1, 32), (16, 16, 48, 128), (50, 16, 48, 128), (33, 3, 7, 128), (256, 16, 48, 128)] {
         let d = gdn_data(&mut rng, n_tok, hk, hv, s);
         let (co, cs) = run_gdn(&mut cpu, &d, &[n_tok]);
         let (go, gs) = run_gdn(&mut nv, &d, &[n_tok]);

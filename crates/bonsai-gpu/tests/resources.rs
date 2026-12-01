@@ -47,6 +47,11 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // gdn: one 128-thread CTA per head (shared memory is dynamic, 66 KiB at
     // launch, so one CTA per SM); anything <= 64 regs keeps it trivially resident
     ("gdn_delta", 64, 0),
+    // batched gdn: 4 state rows per warp in registers; 3 CTAs x 256 threads
+    // per SM (204 slots for the model's 192 CTAs: one wave) need <= 85 regs
+    // and <= 33 KiB shared each
+    ("gdn_rows", 85, 21 * 1024),
+    ("gdn_prep", 42, 0),
     // --- glue kernels: full occupancy (<= 42 regs), tiny or no shared memory ---
     ("ptq_reduce", 42, 0),
     ("xh_prepare", 42, 0),
@@ -90,7 +95,7 @@ fn every_kernel_is_within_its_budget() {
     let mut seen = 0;
     for (module, kernels) in &all {
         for k in kernels {
-            if k.name.starts_with("bench_ov_") || k.name.starts_with("bench_chain_") {
+            if k.name.starts_with("bench_ov_") || k.name.starts_with("bench_chain_") || k.name.starts_with("bench_ins_") {
                 continue; // tensor-core overhead probes (bench only), 24 generated variants
             }
             let b = BUDGETS.iter().find(|b| b.0 == k.name).unwrap_or_else(|| panic!("kernel `{}` ({}.ptx) has no declared resource budget", k.name, module));

@@ -65,7 +65,7 @@
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
     .param .f32 p_scale)
 {
-    .reg .pred %p, %q, %okA, %okB;
+    .reg .pred %p, %q, %okA, %okB, %lead0;
     .reg .b32 %me, %T, %lane, %warp, %nw, %g, %t, %base, %ntok, %nkv, %nh, %nkvh, %G, %kvh;
     .reg .b32 %rows, %R0, %x, %z, %e, %u, %nblk, %kb, %posA, %posB, %pmin, %qs, %rd, %rdk, %rdv, %rdkoff, %rdvoff, %ready, %key, %stride;
     .reg .b64 %qA, %qB, %oA, %oB, %a, %off, %kcb, %vcb;
@@ -116,6 +116,7 @@
     @%p bra L_copier;
 
     // =================================================== compute warps
+    setp.eq.u32 %lead0, %lane, 0;
     ld.param.f32 %scale, [p_scale];
     shl.b32 %x, %warp, 4;
     add.u32 %x, %x, %R0;             // first row of the warp
@@ -192,12 +193,17 @@
 
     mov.u32 %kb, 0;
 L_block:
+    // Only lane 0 reads the counters: 32 lanes loading one address are
+    // served one lane per cycle (a shared-memory pass moves at most one
+    // lane per bank, same address or not), 128 cycles for this load.
 L_wait:
-    ld.volatile.shared.v4.u32 {%w0, %w1, %w2, %w3}, [%ready];
+    @%lead0 ld.volatile.shared.v4.u32 {%w0, %w1, %w2, %w3}, [%ready];
 #rep ci 1 NCOP
     min.u32 %w0, %w0, %w$(ci);
 #endrep
     setp.le.u32 %p, %w0, %kb;
+    and.pred %p, %p, %lead0;
+    vote.sync.any.pred %p, %p, 0xffffffff;
     @%p bra L_wait;
     rem.u32 %e, %kb, $(NRING);
     mad.lo.u32 %rd, %e, $(ENTRY), %base;

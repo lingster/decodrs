@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use bonsai_gpu::host::Rng;
 use bonsai_gpu::nv::NvBackend;
-use bonsai_gpu::{ptq, AttnArgs, Backend};
+use bonsai_gpu::{ptq, AttnArgs, Backend, GdnArgs};
 
 /// Best-of-5 seconds per call of `f` (queued `reps` times, one sync).
 fn time(nv: &mut NvBackend, reps: usize, mut f: impl FnMut(&mut NvBackend)) -> f64 {
@@ -133,6 +133,44 @@ fn mma_latency() {
     }
 }
 
+/// What the instructions around an mma cost: warp-instructions per cycle
+/// and SM (at 1.9 GHz) for shared loads of several address patterns, FMA,
+/// shuffles and integer work, at several occupancies.
+fn ins_cost() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let sms = nv.info().sm_count;
+    let out = nv.alloc(68 * 48 * 128).unwrap();
+    let names = [
+        "LDS.32  32 consecutive words",
+        "LDS.32  one address, all lanes",
+        "LDS.128 128 consecutive words",
+        "LDS.128 one address, all lanes",
+        "LDS.128 8 addresses x 4 lanes",
+        "LDS.64  64 consecutive words",
+        "FFMA (4 chains)",
+        "SHFL + FADD (1 chain)",
+        "IMUL (4 chains)",
+        "STS.32  32 consecutive words",
+    ];
+    println!("G warp-instructions/s (whole card); columns: warps per SM");
+    for (pat, name) in names.iter().enumerate() {
+        let mut row = format!("{name:<32}");
+        for warps in [1u32, 4, 8, 16, 32] {
+            let iters = 4000u32;
+            let mut best = f64::MAX;
+            for _ in 0..4 {
+                let t = Instant::now();
+                nv.bench_ins(pat as u32, sms, warps, iters, out).unwrap();
+                nv.sync().unwrap();
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            let n = sms as f64 * warps as f64 * iters as f64 * 16.0;
+            row.push_str(&format!("  {warps:>2}w {:>6.1}", n / best / 1e9));
+        }
+        println!("{row}");
+    }
+}
+
 /// How much per-mma overhead (shared loads, integer work) the tensor cores
 /// tolerate before throughput drops.
 fn mma_overhead() {
@@ -190,14 +228,42 @@ fn attn() {
     }
 }
 
+/// The gated-delta-net recurrence at the model's geometry (16 q/k heads,
+/// 48 v heads, head dim 128): ms per call for both kernels.
+fn gdn() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let mut rng = Rng(9);
+    let (hk, hv, s, n) = (16usize, 48usize, 128usize, 256usize);
+    let w = 2 * hk * s + hv * s;
+    let qkv = nv.alloc_f32(&rng.normals(n * w, 1.0)).unwrap();
+    let alpha = nv.alloc_f32(&rng.normals(n * hv, 3.0)).unwrap();
+    let beta = nv.alloc_f32(&rng.normals(n * hv, 2.0)).unwrap();
+    let dt = nv.alloc_f32(&rng.normals(hv, 1.0)).unwrap();
+    let a = nv.alloc_f32(&(0..hv).map(|_| -0.05 - 0.3 * rng.uniform()).collect::<Vec<f32>>()).unwrap();
+    let state = nv.alloc_f32(&rng.normals(hv * s * s, 0.2)).unwrap();
+    let out = nv.alloc(n * hv * s * 4).unwrap();
+    println!("{:>6} {:>12} {:>12}", "n_tok", "gdn_delta ms", "gdn_rows ms");
+    for n_tok in [1usize, 4, 8, 16, 64, 256] {
+        let args = GdnArgs { qkv: qkv.into(), alpha: alpha.into(), beta: beta.into(), dt_bias: dt.into(), a: a.into(), state: state.into(), out: out.into(), n_tok, hk, hv, s, eps: 1e-6 };
+        let mut t = [0f64; 2];
+        for (i, min) in [usize::MAX, 1].into_iter().enumerate() {
+            nv.options_mut().gdn_rows_min_tokens = min;
+            t[i] = time(&mut nv, 8, |nv| nv.gdn_delta(&args).unwrap());
+        }
+        println!("{:>6} {:>12.4} {:>12.4}", n_tok, t[0] * 1e3, t[1] * 1e3);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         Some("mma-ceiling") => mma_ceiling(),
         Some("mma-overhead") => mma_overhead(),
         Some("mma-latency") => mma_latency(),
+        Some("ins-cost") => ins_cost(),
         Some("linears") => linears(&args[1..]),
         Some("attn") => attn(),
+        Some("gdn") => gdn(),
         _ => eprintln!("usage: prefill_tune mma-ceiling | mma-overhead | linears [n_tok]"),
     }
 }

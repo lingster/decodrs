@@ -226,3 +226,106 @@ L_loop$(UID):
 #BENCH_CHAIN bench_chain_s4_1, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, 1
 #BENCH_CHAIN bench_chain_s4_2, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, 2
 #BENCH_CHAIN bench_chain_s4_8, mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32, .b32, 0, add.s32, 8
+
+// ---------------------------------------------------------------------
+// Cost of the non-tensor instructions, one kind at a time: every thread
+// runs `iters` x 16 of them.  PAT selects the instruction:
+//   0  ld.shared.u32, 32 lanes -> 32 consecutive words
+//   1  ld.shared.u32, all lanes one address
+//   2  ld.shared.v4.u32, 32 lanes -> 128 consecutive words
+//   3  ld.shared.v4.u32, all lanes one address
+//   4  ld.shared.v4.u32, lanes 8 apart share an address (32 words, 4 lanes each)
+//   5  ld.shared.v2.u32, 64 consecutive words
+//   6  fma.rn.f32 (4 independent chains)
+//   7  shfl.sync.bfly + add (one chain)
+//   8  mul.lo.u32 / and (integer, 4 chains)
+//   9  st.shared.u32, 32 consecutive words
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 bench_lsu_sm[16384];
+
+#macro BENCH_INS NAME, PAT
+.visible .entry $(NAME)(
+    .param .u64 p_out, .param .u32 p_iters)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %n, %c, %pl, %lane, %x<4>, %acc<4>, %r;
+    .reg .f32 %f<4>, %g, %ft;
+    .reg .b64 %out, %off;
+    ld.param.u64 %out, [p_out];
+    ld.param.u32 %n, [p_iters];
+    #GIDX %i, %t
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %out, %out, %off;
+    mov.u32 %lane, %tid.x;
+    and.b32 %lane, %lane, 31;
+    mov.u32 %pl, bench_lsu_sm;
+#if (PAT == 0) || (PAT == 9)
+    shl.b32 %t, %lane, 2;
+    add.u32 %pl, %pl, %t;
+#endif
+#if PAT == 2
+    shl.b32 %t, %lane, 4;
+    add.u32 %pl, %pl, %t;
+#endif
+#if PAT == 4
+    and.b32 %t, %lane, 7;
+    shl.b32 %t, %t, 4;
+    add.u32 %pl, %pl, %t;
+#endif
+#if PAT == 5
+    shl.b32 %t, %lane, 3;
+    add.u32 %pl, %pl, %t;
+#endif
+#rep k 0 4
+    mov.u32 %acc$(k), %i;
+    cvt.rn.f32.u32 %f$(k), %i;
+#endrep
+    mov.f32 %g, 0f3F800001;
+    mov.u32 %c, 0;
+L_loop$(UID):
+#rep k 0 16
+#if PAT <= 1
+    ld.shared.u32 %x0, [%pl + $(128 * k)];
+    xor.b32 %acc$(k % 4), %acc$(k % 4), %x0;
+#endif
+#if (PAT >= 2) && (PAT <= 4)
+    ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%pl + $(512 * k)];
+    xor.b32 %acc$(k % 4), %acc$(k % 4), %x0;
+#endif
+#if PAT == 5
+    ld.shared.v2.u32 {%x0, %x1}, [%pl + $(256 * k)];
+    xor.b32 %acc$(k % 4), %acc$(k % 4), %x0;
+#endif
+#if PAT == 6
+    fma.rn.f32 %f$(k % 4), %f$(k % 4), %g, %g;
+#endif
+#if PAT == 7
+    mov.b32 %r, %f0;
+    shfl.sync.bfly.b32 %r, %r, $(1 << (k % 5)), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %f0, %f0, %ft;
+#endif
+#if PAT == 8
+    mul.lo.u32 %acc$(k % 4), %acc$(k % 4), 3;
+#endif
+#if PAT == 9
+    st.shared.u32 [%pl + $(128 * k)], %acc$(k % 4);
+    add.u32 %acc$(k % 4), %acc$(k % 4), 1;
+#endif
+#endrep
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop$(UID);
+#rep k 1 4
+    xor.b32 %acc0, %acc0, %acc$(k);
+    add.f32 %f0, %f0, %f$(k);
+#endrep
+    mov.b32 %r, %f0;
+    xor.b32 %acc0, %acc0, %r;
+    st.global.b32 [%out], %acc0;
+    ret;
+}
+#endmacro
+#rep P 0 10
+#BENCH_INS bench_ins_$(P), $(P)
+#endrep

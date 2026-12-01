@@ -82,6 +82,9 @@ impl NvBackend {
         if !s.is_power_of_two() || !(32..=128).contains(&s) || hk == 0 || hv == 0 {
             return Err(Error::Shape("gdn_delta: head dim must be 32, 64 or 128".into()));
         }
+        if self.gdn_rows(a)? {
+            return Ok(());
+        }
         let w = 2 * hk * s + hv * s;
         let args = [
             Arg::Ptr(self.ptr_f32(a.qkv, nt * w)?),

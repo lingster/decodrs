@@ -2,7 +2,7 @@
 
 use super::{Arg, NvBackend};
 use crate::ptq::QK;
-use crate::{AttnArgs, Backend, Buf, Error, Result};
+use crate::{AttnArgs, Backend, Buf, Error, GdnArgs, Result};
 
 /// Column order of a PTQ1_0 block as the integer tensor-core kernel decodes
 /// it (`kernels/ptq_s4.ptx`): entry `(t*4 + r)*8 + i` is the block-local
@@ -150,6 +150,43 @@ impl NvBackend {
         Ok(true)
     }
 
+    /// The gated-delta-net recurrence with one warp per state row
+    /// (`kernels/gdn_rows.ptx`), for token batches with head dim 128.
+    /// Returns `Ok(false)` when the shape is not one it handles.
+    pub(crate) fn gdn_rows(&mut self, a: &GdnArgs) -> Result<bool> {
+        let (nt, hk, hv, s) = (a.n_tok, a.hk, a.hv, a.s);
+        if s != 128 || nt < self.opts.gdn_rows_min_tokens || hv.div_ceil(hk) > 32 {
+            return Ok(false);
+        }
+        let w = 2 * hk * s + hv * s;
+        let pqkv = self.ptr_f32(a.qkv, nt * w)?;
+        let palpha = self.ptr_f32(a.alpha, nt * hv)?;
+        let pbeta = self.ptr_f32(a.beta, nt * hv)?;
+        let pdt = self.ptr_f32(a.dt_bias, hv)?;
+        let pa = self.ptr_f32(a.a, hv)?;
+        let pstate = self.ptr_f32(a.state, hv * s * s)?;
+        let pout = self.ptr_f32(a.out, nt * hv * s)?;
+        let (nkq, nsc) = (nt * hk * 2 * s * 4, nt * hv * 16);
+        let kq = self.scratch("gdn_kq", nkq)?;
+        let pkq = self.ptr(kq.into(), nkq)?;
+        let sc = self.scratch("gdn_sc", nsc)?;
+        let psc = self.ptr(sc.into(), nsc)?;
+        self.launch_1d(
+            "gdn_prep",
+            nt * hk * 32,
+            256,
+            &[Arg::Ptr(pqkv), Arg::Ptr(palpha), Arg::Ptr(pbeta), Arg::Ptr(pdt), Arg::Ptr(pa), Arg::Ptr(pkq), Arg::Ptr(psc), Arg::U32(nt as u32), Arg::U32(hk as u32), Arg::U32(hv as u32), Arg::F32(a.eps)],
+        )?;
+        self.launch(
+            "gdn_rows",
+            ((hv * s / 32) as u32, 1),
+            256,
+            0,
+            &[Arg::Ptr(pkq), Arg::Ptr(psc), Arg::Ptr(pqkv), Arg::Ptr(pstate), Arg::Ptr(pout), Arg::U32(nt as u32), Arg::U32(hk as u32), Arg::U32(hv as u32), Arg::F32(1.0 / (s as f32).sqrt())],
+        )?;
+        Ok(true)
+    }
+
     /// Bench only: compute warps per CTA of `attn_mma` (0 = automatic).
     pub fn set_attn_mma_warps(&mut self, warps: usize) {
         self.attn_tune_warps = warps.min(6);
@@ -178,6 +215,14 @@ impl NvBackend {
         };
         let po = self.ptr(out.into(), ctas as usize * warps as usize * 128)?;
         self.launch(name, (ctas, 1), 32 * warps, 0, &[Arg::Ptr(po), Arg::U32(iters)])
+    }
+
+    /// Bench only: `iters` x 16 instructions of kind `pat` (see
+    /// `bench_ins_*` in `kernels/bench.ptx`) in `ctas` CTAs of `warps` warps.
+    pub fn bench_ins(&mut self, pat: u32, ctas: u32, warps: u32, iters: u32, out: Buf) -> Result<()> {
+        const NAMES: [&str; 10] = ["bench_ins_0", "bench_ins_1", "bench_ins_2", "bench_ins_3", "bench_ins_4", "bench_ins_5", "bench_ins_6", "bench_ins_7", "bench_ins_8", "bench_ins_9"];
+        let po = self.ptr(out.into(), ctas as usize * warps as usize * 128)?;
+        self.launch(NAMES[pat as usize], (ctas, 1), 32 * warps, 0, &[Arg::Ptr(po), Arg::U32(iters)])
     }
 
     /// Bench only: the mma loop with per-mma overhead (`lds` 0..=2 shared
