@@ -193,6 +193,7 @@ pub struct NvBackend {
     pub(crate) s4_tune_warps: usize,
     pub(crate) attn_tune_warps: usize,
     pub(crate) attn_mma_smem_set: bool,
+    pub(crate) s4_smem_set: [bool; 2],
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -311,6 +312,7 @@ impl NvBackend {
                 s4_tune_warps: 0,
                 attn_tune_warps: 0,
                 attn_mma_smem_set: false,
+                s4_smem_set: [false; 2],
             })
         }
     }

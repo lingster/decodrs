@@ -25,12 +25,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // tensor-core batch kernel: 4 CTAs x 256 threads per SM need <= 64 regs
     // (65536/1024) and <= 24 KiB shared each
     ("ptq_mma", 64, 16 * 1024),
-    // integer tensor-core batch kernel: CTAs of 9 warps (8 compute + the
-    // copier). Two per SM need <= 113 regs (65536 / (2 * 288)) and <= 50 KiB
-    // of shared memory each; the P = 4 ring is sized to the byte so that
-    // three still fit in an SM's 100 KiB (3 * 34052 = 102156 <= 102400).
-    ("ptq_s4_p3", 113, 25860),
-    ("ptq_s4_p4", 113, 34052),
+    // integer tensor-core batch kernel: one CTA per SM of up to 24 warps
+    // (22 compute + 2 copiers) needs <= 80 regs (65536 / 768, allocated in
+    // eights); its shared
+    // memory is dynamic (ring: two plane records + the CTA's weights, 55 KiB
+    // for P = 4).
+    ("ptq_s4_p3", 80, 0),
+    ("ptq_s4_p4", 80, 0),
     ("act_s4_p3", 42, 0),
     ("act_s4_p4", 42, 0),
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs

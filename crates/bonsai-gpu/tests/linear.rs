@@ -128,7 +128,7 @@ fn s4_planes_precision_and_geometry() {
     nv.options_mut().mma_min_tokens = 1;
     for (planes, lo, hi) in [(4u32, 1.0e-5f32, 6.0e-5f32), (3, 2.0e-4, 8.0e-4)] {
         nv.options_mut().act_planes = planes;
-        for warps in [0usize, 1, 3, 8, 13] {
+        for warps in [0usize, 1, 3, 8, 13, 22] {
             nv.set_s4_warps(warps);
             for (i, (rows, cols, n_tok)) in [(700usize, 1280usize, 64usize), (300, 640, 67), (129, 256, 200), (33, 128, 9)].iter().enumerate() {
                 let (c, g, s) = run_linear(&mut nv, *rows, *cols, *n_tok, 900 + i as u64);

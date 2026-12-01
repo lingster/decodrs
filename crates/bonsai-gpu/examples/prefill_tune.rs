@@ -45,7 +45,7 @@ fn linears(args: &[String]) {
         ("ssm_out/attn_out 6144->5120", 5120, 6144, 64),
         ("attn q+k+v 5120->14336", 14336, 5120, 16),
     ];
-    let variants: Vec<(u32, usize)> = vec![(0, 0), (4, 7), (4, 8), (4, 10), (3, 7), (3, 8), (3, 10)];
+    let variants: Vec<(u32, usize)> = vec![(0, 0), (4, 0), (4, 16), (4, 19), (3, 0), (3, 16), (3, 19)];
     print!("{:<30}", format!("ms per call, n_tok {n_tok}"));
     for (p, w) in &variants {
         print!(" {:>9}", if *p == 0 { "f16".to_string() } else { format!("p{p}/w{w}") });

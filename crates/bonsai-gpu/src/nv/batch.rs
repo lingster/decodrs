@@ -1,27 +1,38 @@
 //! Batched (prompt prefill) launch logic and the tensor-core ceiling probes.
 
 use super::{Arg, NvBackend};
-use crate::ptq::QK;
+use crate::ptq::{BLOCK_BYTES, QK};
+
+/// `NCOP`, `WMAX` of `kernels/ptq_s4.ptx`.
+const S4_NCOP: usize = 2;
+const S4_WMAX: usize = 22;
 use crate::{AttnArgs, Backend, Buf, Error, GdnArgs, Result};
 
 /// Column order of a PTQ1_0 block as the integer tensor-core kernel decodes
 /// it (`kernels/ptq_s4.ptx`): entry `(t*4 + r)*8 + i` is the block-local
-/// element held in nibble `i` of A/B register `r` of lane `t`.
+/// element held in nibble `i` of A/B register `r` of lane `t`. Lane `t` owns
+/// bytes `6t..6t+5` of `qs` as three little-endian words; chain step
+/// `c = 4r + (i & 3)` peels trit `c % 5` of word `c / 5`, low byte into
+/// nibbles 0..3, high byte into nibbles 4..7; step 15 is trit `t` of the
+/// `qh` pair.
 pub fn s4_perm() -> [u8; QK] {
     let mut perm = [0u8; QK];
     for t in 0..4 {
-        for u in 0..32 {
-            let el = if u < 30 {
-                let (m, n) = (6 * t + u / 5, u % 5);
-                if m < 16 {
-                    16 * n + m
+        for r in 0..4 {
+            for i in 0..8 {
+                let (c, half) = (4 * r + (i & 3), i >> 2);
+                let el = if c < 15 {
+                    let (m, n) = (6 * t + 2 * (c / 5) + half, c % 5);
+                    if m < 16 {
+                        16 * n + m
+                    } else {
+                        80 + 8 * n + (m - 16)
+                    }
                 } else {
-                    80 + 8 * n + (m - 16)
-                }
-            } else {
-                120 + 2 * t + (u - 30)
-            };
-            perm[t * 32 + u] = el as u8;
+                    120 + 2 * t + half
+                };
+                perm[(t * 4 + r) * 8 + i] = el as u8;
+            }
         }
     }
     perm
@@ -58,13 +69,23 @@ impl NvBackend {
         let records = self.scratch("s4_records", nb)?;
         let pb = self.ptr(records.into(), nb)?;
         self.launch_1d(act, n_slots * bpr * 32, 256, &[Arg::Ptr(px), Arg::Ptr(pb), Arg::Ptr(pperm), Arg::U32(n_tok as u32), Arg::U32(bpr as u32), Arg::U32(nfrag as u32), Arg::U32(n_slots as u32)])?;
-        let warps = self.s4_warps(rows, tok_tiles);
+        // The copiers also stream the weights when a CTA's rows of a block
+        // are contiguous 16-byte units (block-major layout, rows % 4 == 0);
+        // otherwise each compute warp loads its own.
+        let wshared = row_stride == BLOCK_BYTES as u64 && blk_stride == (rows * BLOCK_BYTES) as u64 && rows % 4 == 0 && pw % 16 == 0;
+        let warps = self.s4_warps(rows, tok_tiles).min(S4_WMAX);
         let row_tiles = rows.div_ceil(16 * warps);
+        // ring: 2 x (plane record of 8 fragments + 448 weight bytes per warp), counters
+        let smem = (2 * (8 * (2 * planes * 256 + 32) + S4_WMAX * 448) + 16) as u32;
+        if !self.s4_smem_set[planes - 3] {
+            self.set_max_smem(mma, smem)?;
+            self.s4_smem_set[planes - 3] = true;
+        }
         self.launch(
             mma,
             (row_tiles as u32, tok_tiles as u32),
-            32 * (warps as u32 + 1),
-            0,
+            32 * (warps + S4_NCOP) as u32,
+            smem,
             &[
                 Arg::Ptr(pw),
                 Arg::Ptr(pb),
@@ -80,26 +101,40 @@ impl NvBackend {
                 Arg::U32(nfrag as u32),
                 Arg::U32(seg.0 as u32),
                 Arg::U32(seg.1 as u32),
+                Arg::U32(wshared as u32),
             ],
         )
     }
 
     /// Compute warps (16 rows each) per CTA of the integer tensor-core
-    /// kernel; the CTA has one more warp, the copier.
+    /// kernel; the CTA has two more warps, the copiers.
     ///
-    /// A CTA runs for the whole K sweep, so a launch is a handful of waves
-    /// of CTAs and its time depends on how evenly the last wave fills the
-    /// SMs. The model's shapes use sizes measured with
-    /// `prefill_tune linears` on the RTX 3080.
+    /// One CTA per SM (its ring is ~48 KiB, its warps 80 registers a
+    /// thread), running for the whole K sweep: a launch is a few waves of
+    /// `sm_count` CTAs and each wave takes time proportional to the warps
+    /// per CTA. Pick the size that needs the least (waves x warps), from 12
+    /// warps to the 22 that fit the register file. Measured per-warp
+    /// efficiency peaks at 16 warps (12: -7 %, 22: -3 %), hence the 1 % per
+    /// warp penalty away from 16.
     pub(crate) fn s4_warps(&self, rows: usize, tok_tiles: usize) -> usize {
-        let _ = tok_tiles;
         if self.s4_tune_warps != 0 {
             return self.s4_tune_warps;
         }
-        match rows {
-            5120 => 10, // ffn_down, ssm_out, attn_output
-            _ => 8,
+        let sms = self.info.sm_count as usize;
+        // a matrix too small to fill the card once: one row tile per SM
+        let small = rows.div_ceil(16 * sms.div_ceil(tok_tiles).max(1)).max(1);
+        if small < 12 {
+            return small;
         }
+        let mut best = (u64::MAX, 12);
+        for w in 12..=S4_WMAX {
+            let ctas = rows.div_ceil(16 * w) * tok_tiles;
+            let cost = (ctas.div_ceil(sms) * w) as u64 * (100 + w.abs_diff(16) as u64);
+            if cost < best.0 {
+                best = (cost, w);
+            }
+        }
+        best.1
     }
 
     /// Bench only: force the CTA size of the integer tensor-core kernel
