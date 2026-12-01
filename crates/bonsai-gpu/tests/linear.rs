@@ -81,3 +81,65 @@ fn matvec_model_shapes() {
         check_exact(&format!("{}x{}", rows, cols), &c, &g, s);
     }
 }
+
+/// Batched (tensor-core) regime tolerance. Activations are rounded to f16:
+/// each term d*x_i picks up a relative error uniform in +-2^-12 (half an ulp
+/// of an 11-bit significand), i.e. sigma = 2^-12/sqrt(3) = 1.4e-4 per term.
+/// With random signs the output is itself a sum of the same terms, so the
+/// error of y is ~1.4e-4 * rms(y) (1 sigma), plus the tensor core's f32
+/// accumulation. We allow 1.5e-3 * rms(y) absolute + 1.5e-3 relative, about
+/// 10 sigma (the max over ~1e5..1e6 outputs sits near 5 sigma).
+fn check_f16(what: &str, c: &[f32], g: &[f32], scale: f32) {
+    assert_close(what, g, c, 1.5e-3, 1.5e-3 * scale);
+    // and the typical error must really be at the f16 level
+    let err: Vec<f32> = c.iter().zip(g).map(|(a, b)| a - b).collect();
+    assert!(rms(&err) < 4e-4 * scale, "{}: rms error {:.3e} vs scale {:.3e}", what, rms(&err), scale);
+}
+
+#[test]
+fn mma_batches_both_layouts() {
+    for layout in [PtqLayout::BlockMajor, PtqLayout::RowMajor] {
+        let mut o = NvOptions::default();
+        o.ptq_layout = layout;
+        o.mma_min_tokens = 1; // force the tensor-core path for every n_tok
+        let Ok(mut nv) = NvBackend::with_options(o) else { return };
+        for (i, (rows, cols, n_tok)) in
+            [(16usize, 128usize, 8usize), (1, 128, 1), (130, 256, 5), (257, 384, 17), (1000, 1280, 64), (300, 640, 67), (129, 256, 200)].iter().enumerate()
+        {
+            let (c, g, s) = run_linear(&mut nv, *rows, *cols, *n_tok, 300 + i as u64);
+            check_f16(&format!("{:?} {}x{} n_tok={}", layout, rows, cols, n_tok), &c, &g, s);
+        }
+    }
+}
+
+#[test]
+fn mma_model_shape() {
+    let Some((_, mut nv)) = backends() else { return };
+    let (c, g, s) = run_linear(&mut nv, 5120, 6144, 32, 9);
+    check_f16("5120x6144 n_tok=32", &c, &g, s);
+}
+
+#[test]
+fn mma_saturates_instead_of_nan() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    nv.options_mut().mma_min_tokens = 1;
+    let mut rng = Rng(77);
+    let (rows, cols, n_tok) = (64usize, 256usize, 8usize);
+    let wq = ptq::random_matrix(&mut rng, rows, cols, 0.5);
+    let mut x = rng.normals(n_tok * cols, 1.0);
+    x[3] = 3.0e5; // beyond f16 range: must saturate to 65504, not become inf (inf * 0 = NaN)
+    let w = nv.load_ptq1_0(&wq, rows, cols).unwrap();
+    let bx = nv.alloc_f32(&x).unwrap();
+    let by = nv.alloc(n_tok * rows * 4).unwrap();
+    nv.linear_ptq1_0(&w, bx.into(), by.into(), n_tok).unwrap();
+    let y = nv.download_f32(by.into(), n_tok * rows).unwrap();
+    assert!(y.iter().all(|v| v.is_finite()));
+    // tokens 1.. are unaffected by the outlier in token 0
+    x[3] = 0.0;
+    let wc = cpu.load_ptq1_0(&wq, rows, cols).unwrap();
+    let cx = cpu.alloc_f32(&x).unwrap();
+    let cy = cpu.alloc(n_tok * rows * 4).unwrap();
+    cpu.linear_ptq1_0(&wc, cx.into(), cy.into(), n_tok).unwrap();
+    let yc = cpu.download_f32(cy.into(), n_tok * rows).unwrap();
+    check_f16("rows of other tokens", &yc[rows..], &y[rows..], rms(&yc));
+}

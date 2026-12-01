@@ -36,8 +36,10 @@ impl NvBackend {
         let tune = self.mv_tune;
         let threads = if tune.threads != 0 { tune.threads } else { 512 };
         let t = threads as usize;
-        // rows per thread: as many as possible (amortises the table build)
-        // while wasting at most ~3 % of the thread-rows on the tail chunk
+        // rows per thread: as many as possible (amortises the table build over
+        // more rows). Thread-rows past the end are clamped re-reads of the
+        // last row (cached, compute only), so up to ~20 % waste is cheaper
+        // than a smaller nj.
         let nj = if tune.nj != 0 {
             tune.nj as usize
         } else {
@@ -46,7 +48,7 @@ impl NvBackend {
             for nj in (1..=8).rev() {
                 let n_rc = rows.div_ceil(t * nj);
                 let waste = n_rc * t * nj - rows;
-                if waste * 32 <= rows {
+                if waste * 5 <= rows {
                     best = nj;
                     break;
                 }
@@ -61,9 +63,10 @@ impl NvBackend {
         let kc = if tune.kc != 0 {
             tune.kc as usize
         } else {
-            // enough CTAs to fill every SM about three times over in one wave
-            let slots = self.info.sm_count as usize * 3;
-            (n_rc * bpr / slots).max(1)
+            // ~1.4 CTAs per SM: fewer, longer CTAs mean fewer partial sums
+            // (4 bytes written per 28*kc weight bytes) at full SM coverage
+            let target = self.info.sm_count as usize * 7 / 5;
+            ((n_rc * bpr + target / 2) / target).max(1)
         };
         MatvecPlan { threads, nj: nj as u32, kc: kc.min(bpr) as u32 }
     }
@@ -141,8 +144,35 @@ impl NvBackend {
         Ok(())
     }
 
+    /// Tensor-core path: activations to saturated f16, then `ptq_mma` over a
+    /// (row tile) x (token tile) grid.
     #[allow(clippy::too_many_arguments)]
-    fn linear_mma(&mut self, _pw: u64, _px: u64, _py: u64, _rows: usize, _bpr: usize, _row_stride: u64, _blk_stride: u64, _n_tok: usize) -> Result<()> {
-        Err(Error::Unavailable("ptq_mma not implemented".into()))
+    fn linear_mma(&mut self, pw: u64, px: u64, py: u64, rows: usize, bpr: usize, row_stride: u64, blk_stride: u64, n_tok: usize) -> Result<()> {
+        let k = bpr * QK;
+        let xh = self.scratch("ptq_xh", n_tok * k * 2)?;
+        let pxh = self.ptr(xh.into(), n_tok * k * 2)?;
+        self.launch_1d("xh_prepare", n_tok * k, 256, &[Arg::Ptr(px), Arg::Ptr(pxh), Arg::U32((n_tok * k) as u32)])?;
+        // 8 tokens per B fragment, up to 8 fragments (64 tokens) per CTA
+        let nfrag = n_tok.div_ceil(8).min(8);
+        let tok_tiles = n_tok.div_ceil(8 * nfrag);
+        let threads = 256u32; // 8 warps = 128 rows per CTA
+        let row_tiles = rows.div_ceil(threads as usize / 2);
+        self.launch(
+            "ptq_mma",
+            (row_tiles as u32, tok_tiles as u32),
+            threads,
+            0,
+            &[
+                Arg::Ptr(pw),
+                Arg::Ptr(pxh),
+                Arg::Ptr(py),
+                Arg::U32(rows as u32),
+                Arg::U32(bpr as u32),
+                Arg::Ptr(row_stride),
+                Arg::Ptr(blk_stride),
+                Arg::U32(n_tok as u32),
+                Arg::U32(nfrag as u32),
+            ],
+        )
     }
 }

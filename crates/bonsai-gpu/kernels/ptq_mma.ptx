@@ -1,0 +1,283 @@
+// PTQ1_0 linear for token batches (prompt prefill) on the tensor cores.
+//
+//   Y[tok, row] = sum_k W[row, k] * X[tok, k]
+//
+// uses mma.sync m16n8k16 (f16 x f16 -> f32 accumulate): A = a 16-row x 16-k
+// tile of W, B = 16 k x 8 tokens of X^T, C/D = [16 rows][8 tokens].
+//
+// * A fragments are decoded from the packed trits *directly into the
+//   fragment registers*: the PTQ1_0 element order (byte m, trit n -> element
+//   16n+m) is exactly "k16 step n, column m", so lane (g, t) of a warp only
+//   needs bytes 2t, 2t+1, 2t+8, 2t+9 (+ 16+2t, 17+2t and qh) of rows g and
+//   g+8 and peels one trit per mma step with the 16-bit-lane multiply chain
+//   (v*3: trit = lane >> 8, v &= 0x00FF00FF). Trits become f16 {-d, 0, +d}
+//   with the block scale d folded in (d is stored as f16, so this is exact
+//   and no post-scaling is needed).
+// * B fragments come from a shared-memory copy of the f16 activations of the
+//   current k-block, stored in fragment order so the 32 lanes of a warp read
+//   32 consecutive words (no bank conflicts). The tile holds 8*nfrag tokens
+//   (nfrag <= 8) and is shared by every warp (= 16 rows each) of the CTA.
+// * Each thread keeps 4 f32 accumulators per B fragment (<= 32) in registers
+//   for the whole K sweep and writes Y once at the end.
+//
+// Activations are f16 here (xh_prepare saturates at +-65504): the batched
+// path trades the exactness of ptq_matvec for ~2^-11 relative rounding per
+// activation, far better than the 8-bit activations of the dp4a designs.
+//
+// grid.x = row tile (16 * ntid/32 rows), grid.y = token tile (8*nfrag tokens)
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.shared .align 16 .b8 mma_sm[16384];
+
+// Advance the trit chain of the two bytes held in the 16-bit lanes of v and
+// produce their next trits as an f16 pair {(t-1)*d} in dst. dd = d|d<<16.
+#macro TRITS dst, v, dd
+    mul.lo.u32 $(v), $(v), 3;
+    shr.u32 %x, $(v), 8;
+    and.b32 %x, %x, 0x00030003;      // trits 0,1,2 per lane
+    and.b32 $(v), $(v), 0x00FF00FF;
+    and.b32 %z, %x, 0x00010001;      // 1 where the weight is zero
+    mul.lo.u32 %z, %z, 0xFFFF;       // -> lane mask
+    not.b32 %s, %x;
+    shl.b32 %s, %s, 14;
+    and.b32 %s, %s, 0x80008000;      // sign bit where trit == 0 (weight -d)
+    xor.b32 %s, %s, $(dd);
+    not.b32 %z, %z;
+    and.b32 $(dst), %s, %z;
+#endmacro
+
+// u16 at [addr] -> its two bytes in 16-bit lanes
+#macro LOAD2 dst, off
+    ld.global.u16 %x, [%a + $(off)];
+    shl.b32 %z, %x, 8;
+    or.b32 %x, %x, %z;
+    and.b32 $(dst), %x, 0x00FF00FF;
+#endmacro
+
+// all fragments of one k16 step s: acc[f] += A * B[f][s]
+#macro MMASTEP s
+#rep f 0 8
+    setp.le.u32 %p, %nfrag, $(f);
+    @%p bra L_step$(s)_done;
+    ld.shared.u32 %b0, [%pl + $(((f * 8 + s) * 2 + 0) * 128)];
+    ld.shared.u32 %b1, [%pl + $(((f * 8 + s) * 2 + 1) * 128)];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c$(4*f), %c$(4*f+1), %c$(4*f+2), %c$(4*f+3)};
+#endrep
+L_step$(s)_done:
+#endmacro
+
+.visible .entry ptq_mma(
+    .param .u64 p_w, .param .u64 p_xh, .param .u64 p_y,
+    .param .u32 p_rows, .param .u32 p_bpr,
+    .param .u64 p_row_stride, .param .u64 p_blk_stride,
+    .param .u32 p_ntok, .param .u32 p_nfrag)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %me, %T, %lane, %g, %t, %rows, %ntok, %nfrag, %k, %kend, %tok0;
+    .reg .b32 %rowa, %rowb, %x, %z, %s, %u, %e, %pl, %n;
+    .reg .b32 %va<2>, %vb<2>, %vc<2>, %aq<2>, %dd<2>, %vq;
+    .reg .b32 %a<4>, %b0, %b1;
+    .reg .b64 %blk, %a, %off, %xk, %roffa, %roffb, %st;
+    .reg .f32 %c<32>;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %nfrag, [p_nfrag];
+    ld.param.u32 %kend, [p_bpr];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %g, %lane, 2;
+    and.b32 %t, %lane, 3;
+    mov.u32 %pl, mma_sm;
+    shl.b32 %x, %lane, 2;
+    add.u32 %pl, %pl, %x;            // &tile[lane]
+
+    // token tile and the two rows of this lane
+    mov.u32 %tok0, %ctaid.y;
+    mul.lo.u32 %tok0, %tok0, %nfrag;
+    shl.b32 %tok0, %tok0, 3;
+    shr.u32 %x, %T, 1;               // rows per CTA = 16 * warps
+    mov.u32 %rowa, %ctaid.x;
+    mul.lo.u32 %rowa, %rowa, %x;
+    shr.u32 %x, %me, 5;
+    shl.b32 %x, %x, 4;
+    add.u32 %rowa, %rowa, %x;
+    add.u32 %rowa, %rowa, %g;
+    add.u32 %rowb, %rowa, 8;
+    add.u32 %u, %rows, -1;
+    ld.param.u64 %st, [p_row_stride];
+    min.u32 %x, %rowa, %u;
+    cvt.u64.u32 %off, %x;
+    mul.lo.u64 %roffa, %off, %st;
+    min.u32 %x, %rowb, %u;
+    cvt.u64.u32 %off, %x;
+    mul.lo.u64 %roffb, %off, %st;
+#rep i 0 32
+    mov.f32 %c$(i), 0f00000000;
+#endrep
+
+    mov.u32 %k, 0;
+L_kloop:
+    // ---- copy the f16 activations of k-block k for this token tile into
+    // shared memory in fragment order. Unit u (16 bytes):
+    //   gg = u % 8 (token within fragment), r = u / 8,
+    //   half = r % 2, s = (r / 2) % 8, f = r / 16
+    //   src = xh[(tok0 + 8f + gg) * K + 128k + 16s + 8half]   (8 f16)
+    //   dst = tile + 16u
+    ld.param.u64 %xk, [p_xh];
+    mul.wide.u32 %off, %k, 256;
+    add.u64 %xk, %xk, %off;
+    shl.b32 %n, %nfrag, 7;           // units = 128 * nfrag
+    mov.u32 %u, %me;
+L_copy:
+    setp.ge.u32 %p, %u, %n;
+    @%p bra L_copied;
+    and.b32 %e, %u, 7;               // gg
+    shr.u32 %x, %u, 7;               // f
+    shl.b32 %x, %x, 3;
+    add.u32 %e, %e, %x;
+    add.u32 %e, %e, %tok0;           // token
+    add.u32 %x, %ntok, -1;
+    min.u32 %e, %e, %x;
+    mul.lo.u32 %e, %e, %kend;        // token * bpr  (K = 128*bpr f16 = 256*bpr bytes)
+    mul.wide.u32 %off, %e, 256;
+    add.u64 %a, %xk, %off;
+    shr.u32 %x, %u, 3;
+    and.b32 %x, %x, 15;              // s*2 + half
+    mul.wide.u32 %off, %x, 16;
+    add.u64 %a, %a, %off;
+    ld.global.v4.u32 {%a0, %a1, %a2, %a3}, [%a];
+    shl.b32 %x, %u, 4;
+    mov.u32 %z, mma_sm;
+    add.u32 %x, %x, %z;
+    st.shared.v4.u32 [%x], {%a0, %a1, %a2, %a3};
+    add.u32 %u, %u, %T;
+    bra L_copy;
+L_copied:
+
+    // ---- packed weights of this lane's two rows for k-block k -------------
+    cvt.u64.u32 %off, %k;
+    ld.param.u64 %st, [p_blk_stride];
+    mul.lo.u64 %off, %off, %st;
+    ld.param.u64 %blk, [p_w];
+    add.u64 %blk, %blk, %off;
+    cvt.u64.u32 %off, %t;
+    add.u64 %blk, %blk, %off;
+    add.u64 %blk, %blk, %off;        // + 2t
+#rep i 0 2
+#if i == 0
+    add.u64 %a, %blk, %roffa;
+#else
+    add.u64 %a, %blk, %roffb;
+#endif
+    #LOAD2 %va$(i), 0
+    #LOAD2 %vb$(i), 8
+    #LOAD2 %vc$(i), 16
+    sub.u64 %a, %a, %off;
+    sub.u64 %a, %a, %off;
+    ld.global.u32 %x, [%a + 24];     // qh[0], qh[1], d
+    shr.u32 %z, %x, 16;
+    and.b32 %dd$(i), %x, 0xFFFF0000;
+    or.b32 %dd$(i), %dd$(i), %z;
+    and.b32 %vq, %x, 0xFF;
+    and.b32 %z, %x, 0xFF00;
+    shl.b32 %z, %z, 8;
+    or.b32 %vq, %vq, %z;
+    // elements 120 + 2n + h live in trit n of qh[h]; this lane needs n = t
+    mov.u32 %aq$(i), 0;
+#rep n 0 4
+    #TRITS %e, %vq, %dd$(i)
+    setp.eq.u32 %q, %t, $(n);
+    selp.b32 %aq$(i), %e, %aq$(i), %q;
+#endrep
+#endrep
+    bar.sync 0;                      // tile complete
+
+    // ---- 8 mma steps over the 128 columns of the block --------------------
+#rep s 0 5
+    #TRITS %a0, %va0, %dd0
+    #TRITS %a1, %va1, %dd1
+    #TRITS %a2, %vb0, %dd0
+    #TRITS %a3, %vb1, %dd1
+    #MMASTEP $(s)
+#endrep
+#rep s 5 7
+    #TRITS %a0, %vc0, %dd0
+    #TRITS %a1, %vc1, %dd1
+    #TRITS %a2, %vc0, %dd0
+    #TRITS %a3, %vc1, %dd1
+    #MMASTEP $(s)
+#endrep
+    #TRITS %a0, %vc0, %dd0
+    #TRITS %a1, %vc1, %dd1
+    mov.b32 %a2, %aq0;
+    mov.b32 %a3, %aq1;
+    #MMASTEP 7
+    bar.sync 0;                      // everyone done with the tile
+
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_kloop;
+
+    // ---- store: c0 (rowa, tok 2t), c1 (rowa, 2t+1), c2 (rowb, 2t), c3 (rowb, 2t+1)
+    ld.param.u64 %blk, [p_y];
+    shl.b32 %t, %t, 1;
+    add.u32 %t, %t, %tok0;
+#rep f 0 8
+    setp.le.u32 %p, %nfrag, $(f);
+    @%p bra L_end;
+#rep i 0 4
+    add.u32 %e, %t, $(8 * f + (i & 1));
+#if i < 2
+    mov.u32 %u, %rowa;
+#else
+    mov.u32 %u, %rowb;
+#endif
+    setp.lt.u32 %p, %e, %ntok;
+    setp.lt.u32 %q, %u, %rows;
+    and.pred %p, %p, %q;
+    mad.lo.u32 %e, %e, %rows, %u;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %blk, %off;
+    @%p st.global.f32 [%a], %c$(4 * f + i);
+#endrep
+#endrep
+L_end:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// xh_prepare(x, xh, n): xh[i] = (f16) clamp(x[i], -65504, 65504)
+// (saturating so that a huge activation times a zero weight is 0, not NaN)
+// ---------------------------------------------------------------------
+.visible .entry xh_prepare(
+    .param .u64 p_x, .param .u64 p_y, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %x, %y, %off;
+    .reg .f32 %fx;
+    .reg .b16 %h;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %off, %i, 2;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fx, [%x];
+    min.f32 %fx, %fx, $(f32 65504.0);
+    max.f32 %fx, %fx, $(f32 -65504.0);
+    cvt.rn.f16.f32 %h, %fx;
+    st.global.b16 [%y], %h;
+L_done:
+    ret;
+}

@@ -56,7 +56,7 @@ impl Default for NvOptions {
             Ok("row") => PtqLayout::RowMajor,
             _ => PtqLayout::BlockMajor,
         };
-        let mma_min_tokens = std::env::var("BONSAI_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+        let mma_min_tokens = std::env::var("BONSAI_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
         NvOptions { device, ptq_layout, mma_min_tokens, spin: true }
     }
 }

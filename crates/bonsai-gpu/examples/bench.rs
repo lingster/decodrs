@@ -53,12 +53,17 @@ fn unload(nv: &mut NvBackend, l: Loaded) {
 /// Seconds per call of `linear_ptq1_0` with `n_tok` tokens (back-to-back
 /// launches, one sync at the end).
 fn time_linear(nv: &mut NvBackend, l: &Loaded, n_tok: usize, reps: usize) -> f64 {
-    for _ in 0..3 {
-        nv.linear_ptq1_0(&l.w, l.x.into(), l.y.into(), n_tok).unwrap();
+    // The card idles in a low power state; give it ~0.2 s of this workload
+    // before timing so clocks have ramped, then take the best of 5 batches.
+    let warm = Instant::now();
+    while warm.elapsed().as_secs_f64() < 0.2 {
+        for _ in 0..10 {
+            nv.linear_ptq1_0(&l.w, l.x.into(), l.y.into(), n_tok).unwrap();
+        }
+        nv.sync().unwrap();
     }
-    nv.sync().unwrap();
     let mut best = f64::MAX;
-    for _ in 0..3 {
+    for _ in 0..5 {
         let t = Instant::now();
         for _ in 0..reps {
             nv.linear_ptq1_0(&l.w, l.x.into(), l.y.into(), n_tok).unwrap();
@@ -172,24 +177,41 @@ fn main() {
     );
     println!("ptq layout: {:?}, mma from n_tok >= {}", nv.options().ptq_layout, nv.options().mma_min_tokens);
     println!();
-    println!("{:<30} {:>9} {:>9} {:>8} {:>11}", "matrix", "MB", "us/matvec", "GB/s", "plan");
+    const NB: usize = 256;
+    println!(
+        "{:<30} {:>8} {:>10} {:>7} {:>11} {:>12} {:>10}",
+        "matrix", "MB", "us/matvec", "GB/s", "plan", "ms/256tok", "TMAC/s"
+    );
     let mut tok_us = 0.0;
     let mut tok_bytes = 0usize;
+    let mut batch_ms = 0.0;
     for &(name, rows, cols, per_gdn, per_attn, per_tok) in SHAPES {
-        let l = load(&mut nv, rows, cols, 1);
+        // the LM head only ever sees the last token
+        let nb = if per_tok > 0 { 1 } else { NB };
+        let l = load(&mut nv, rows, cols, nb);
         let reps = if rows > 100000 { 20 } else { 200 };
         let s = time_linear(&mut nv, &l, 1, reps);
         let plan = nv.plan_matvec(rows, cols / 128);
         let uses = per_gdn * N_GDN + per_attn * N_ATTN + per_tok;
         tok_us += s * 1e6 * uses as f64;
         tok_bytes += l.bytes * uses;
+        let (bs, tmac) = if nb > 1 {
+            let bs = time_linear(&mut nv, &l, nb, 3);
+            batch_ms += bs * 1e3 * uses as f64;
+            (format!("{:.2}", bs * 1e3), format!("{:.1}", (rows * cols * nb) as f64 / bs / 1e12))
+        } else {
+            batch_ms += s * 1e3;
+            ("-".into(), "-".into())
+        };
         println!(
-            "{:<30} {:>9.1} {:>9.1} {:>8.0} {:>11}",
+            "{:<30} {:>8.1} {:>10.1} {:>7.0} {:>11} {:>12} {:>10}",
             name,
             l.bytes as f64 / 1e6,
             s * 1e6,
             l.bytes as f64 / s / 1e9,
-            format!("{}x{}x{}", plan.threads, plan.nj, plan.kc)
+            format!("{}x{}x{}", plan.threads, plan.nj, plan.kc),
+            bs,
+            tmac
         );
         unload(&mut nv, l);
     }
@@ -200,5 +222,12 @@ fn main() {
         tok_bytes as f64 / 1e9,
         tok_bytes as f64 / (tok_us * 1e-6) / 1e9,
         1e6 / tok_us
+    );
+    println!(
+        "prefill (n_tok = {}): all PTQ1_0 linears of one {}-token batch = {:.1} ms -> {:.0} tok/s upper bound from linears alone",
+        NB,
+        NB,
+        batch_ms,
+        NB as f64 / (batch_ms / 1e3)
     );
 }
