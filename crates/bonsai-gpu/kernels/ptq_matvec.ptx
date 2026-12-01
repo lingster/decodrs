@@ -1,0 +1,375 @@
+// PTQ1_0 mat-vec (decode regime, one activation column), exact f32.
+//
+// Idea: a ternary weight byte packs 5 trits, i.e. it selects one of 243
+// signed sums of 5 activations. For one 128-column block of W every data
+// byte position m (0..25) therefore has a 256-entry table
+//     T[m][b] = sum_n (trit_n(b) - 1) * x[elem(m, n)]
+// that depends on the activations only. With the 26 tables of a k-block in
+// shared memory a weight row costs 26 lookups + 26 adds for 128 weights
+// (4 instructions per 5 weights) instead of decoding trits, and the
+// activations stay exact f32 (no int8 quantisation as in the dp4a designs).
+//
+// Work split: grid.x = k-chunk (kc consecutive k-blocks), grid.y = row chunk
+// (nj * ntid rows). A CTA walks its k-blocks sequentially: build the 26
+// tables for the block (two-level, see below), then every thread adds the
+// block's contribution for its nj (<= 4) rows into registers. Per-chunk
+// partial sums go to part[kchunk][row]; ptq_reduce sums them in fixed order,
+// so results are deterministic.
+//
+// Table build (per k-block, ~7.6k shared-memory entries):
+//   phase 1: A[m][hi] over trits 0..2 (27 values), B[m][lo] over trits 3..4
+//            (9 values) straight from x; one thread per table  (26*36 entries)
+//   phase 2: T[m][b] = A[m][hi(b)] + B[m][lo(b)], with (hi, lo) decoded from
+//            b by the reference multiply chain, so non-canonical bytes behave
+//            exactly like the reference dequantiser.
+//
+// Addressing is stride-generic so both device layouts work:
+//   block(row, k) = w + row*row_stride + k*blk_stride
+//   row-major (on disk): row_stride = 28*bpr, blk_stride = 28
+//   block-major:         row_stride = 28,     blk_stride = 28*rows
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// Register budget (the SM register file holds 65536 registers): with
+// R = 2 rows "in flight" the kernel needs <= 42 registers, which is what
+// lets three 512-thread CTAs (48 warps, 3 * 31.6 KiB shared) live on one SM.
+// The first R rows of a k-block are loaded *before* the table build so
+// their DRAM latency overlaps it.
+#def R 2
+#def NJMAX 8
+#def OFF_A 26624
+#def OFF_B 29952
+#def SMEM_BYTES 31616
+
+.shared .align 16 .b8 mv_sm[$(SMEM_BYTES)];
+
+// one table lookup: sum += T[m][byte bi of word wreg]
+#macro LOOKUP wreg, bi, m
+#if bi == 0
+    shl.b32 %t, $(wreg), 2;
+#else
+    shr.u32 %t, $(wreg), $(8 * bi - 2);
+#endif
+    and.b32 %t, %t, 1020;
+    add.u32 %t, %t, %base;
+    ld.shared.f32 %f, [%t + $(m * 1024)];
+    add.f32 %sum, %sum, %f;
+#endmacro
+
+// issue the 7 word loads of row slot j into %w(7*(j % R)) ..
+#macro LOADROW j
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_ld$(j / R)_$(kk);
+    mad.lo.u32 %e, %T, $(j), %row0;
+    add.u32 %u, %rows, -1;
+    min.u32 %e, %e, %u;
+    cvt.u64.u32 %off, %e;
+    ld.param.u64 %a, [p_row_stride];
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %a, %blk, %off;
+#rep i 0 7
+    ld.global.nc.u32 %w$((j % R) * 7 + i), [%a + $(4 * i)];
+#endrep
+#endmacro
+
+// 26 lookups + scale for row slot j
+#macro SUMROW j
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_summed;
+    mov.f32 %sum, 0f00000000;
+#rep i 0 6
+#rep bi 0 4
+    #LOOKUP %w$((j % R) * 7 + i), $(bi), $(4 * i + bi)
+#endrep
+#endrep
+    #LOOKUP %w$((j % R) * 7 + 6), 0, 24
+    #LOOKUP %w$((j % R) * 7 + 6), 1, 25
+    shr.u32 %t, %w$((j % R) * 7 + 6), 16;
+    cvt.u16.u32 %h, %t;
+    cvt.f32.f16 %fd, %h;
+    fma.rn.f32 %acc$(j), %fd, %sum, %acc$(j);
+#endmacro
+
+.visible .entry ptq_matvec(
+    .param .u64 p_w, .param .u64 p_x, .param .u64 p_part,
+    .param .u32 p_rows, .param .u32 p_bpr,
+    .param .u64 p_row_stride, .param .u64 p_blk_stride,
+    .param .u32 p_kc, .param .u32 p_nj)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %me, %T, %rows, %nj, %k, %kend, %row0;
+    .reg .b32 %t, %u, %m, %b, %hi, %lo, %e, %s, %r, %mstep;
+    .reg .b32 %d<5>;
+    .reg .b32 %pa, %pb, %pt, %base;
+    .reg .b32 %w<$(7 * R)>;
+    .reg .b64 %blk, %xblk, %a, %off;
+    .reg .f32 %acc<$(NJMAX)>, %sum, %f, %fd, %x0, %x1, %x2, %x3, %x4, %c0, %c1;
+    .reg .b16 %h;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %nj, [p_nj];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %base, mv_sm;            // folded to a constant by ptxas
+
+    // first row of this thread: row0 = ctaid.y*nj*T + tid; row slot j is
+    // row0 + j*T (clamped for addressing; clamped rows are never stored)
+    mov.u32 %t, %ctaid.y;
+    mul.lo.u32 %t, %t, %nj;
+    mad.lo.u32 %row0, %t, %T, %me;
+#rep j 0 NJMAX
+    mov.f32 %acc$(j), 0f00000000;
+#endrep
+
+    // k range of this CTA
+    mov.u32 %k, %ctaid.x;
+    ld.param.u32 %t, [p_kc];
+    mul.lo.u32 %k, %k, %t;
+    add.u32 %kend, %k, %t;
+    ld.param.u32 %t, [p_bpr];
+    min.u32 %kend, %kend, %t;
+
+L_kloop:
+    // x of this k-block, weight base of this k-block
+    ld.param.u64 %xblk, [p_x];
+    mul.wide.u32 %off, %k, 512;
+    add.u64 %xblk, %xblk, %off;
+    cvt.u64.u32 %off, %k;
+    ld.param.u64 %a, [p_blk_stride];
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %blk, [p_w];
+    add.u64 %blk, %blk, %off;
+
+    // ---- first R rows: issue the weight loads now -------------------------
+#def kk 0
+#rep j 0 R
+    #LOADROW $(j)
+#endrep
+L_ld0_0:
+
+    // ---- phase 1: A[m][hi] (27 sums over trits 0..2) and B[m][lo] (9 sums
+    // over trits 3..4). 78 threads: thread (m = me % 26, c = me / 26) builds
+    // the 9 A entries with trit0 = c and the 3 B entries with trit3 = c of
+    // table m: 5 loads, ~12 flops, 12 stores. Everyone else goes straight to
+    // the barrier. This may overlap other threads' lookups of the previous
+    // k-block: those only read T, this only writes A/B.
+    setp.ge.u32 %p, %me, 78;
+    @%p bra L_b_done;
+    rem.u32 %m, %me, 26;
+    div.u32 %r, %me, 26;
+    // element base (e) / stride (u) of table m
+    setp.lt.u32 %p, %m, 16;
+    setp.lt.u32 %q, %m, 24;
+    add.u32 %e, %m, 96;
+    mov.u32 %u, 2;
+    add.u32 %t, %m, 64;
+    selp.b32 %e, %t, %e, %q;
+    selp.b32 %u, 8, %u, %q;
+    selp.b32 %e, %m, %e, %p;
+    selp.b32 %u, 16, %u, %p;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %xblk, %off;
+    mul.wide.u32 %off, %u, 4;
+    ld.global.f32 %x0, [%a];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x1, [%a];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x2, [%a];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x3, [%a];
+    add.u64 %a, %a, %off;
+    mov.f32 %x4, 0f00000000;         // qh bytes have no 5th trit
+    @%q ld.global.f32 %x4, [%a];
+    // pa -> A[m][9c], pb -> B[m][3c]
+    shl.b32 %pa, %m, 5;
+    mad.lo.u32 %pa, %r, 9, %pa;
+    shl.b32 %pa, %pa, 2;
+    add.u32 %pa, %pa, %base;
+    shl.b32 %pb, %m, 4;
+    mad.lo.u32 %pb, %r, 3, %pb;
+    shl.b32 %pb, %pb, 2;
+    add.u32 %pb, %pb, %base;
+    add.s32 %r, %r, -1;
+    cvt.rn.f32.s32 %c0, %r;          // c - 1 in {-1, 0, 1}
+    mul.f32 %x0, %x0, %c0;           // (trit0 - 1) * x0   (exact)
+    mul.f32 %x3, %x3, %c0;           // (trit3 - 1) * x3
+#rep t1 0 3
+#if t1 == 0
+    sub.f32 %f, %x0, %x1;
+#endif
+#if t1 == 1
+    mov.f32 %f, %x0;
+#endif
+#if t1 == 2
+    add.f32 %f, %x0, %x1;
+#endif
+    sub.f32 %c0, %f, %x2;
+    add.f32 %c1, %f, %x2;
+    st.shared.f32 [%pa + $(OFF_A + (t1 * 3 + 0) * 4)], %c0;
+    st.shared.f32 [%pa + $(OFF_A + (t1 * 3 + 1) * 4)], %f;
+    st.shared.f32 [%pa + $(OFF_A + (t1 * 3 + 2) * 4)], %c1;
+#endrep
+    sub.f32 %c0, %x3, %x4;
+    add.f32 %c1, %x3, %x4;
+    st.shared.f32 [%pb + $(OFF_B + 0)], %c0;
+    st.shared.f32 [%pb + $(OFF_B + 4)], %x3;
+    st.shared.f32 [%pb + $(OFF_B + 8)], %c1;
+L_b_done:
+    bar.sync 0;
+
+    // ---- phase 2: T[m][b] = A[m][hi(b)] + B[m][lo(b)] -------------------
+    // b = tid & 255 and its trits by the reference multiply chain
+    // (recomputed per k-block: cheaper than holding 7 registers live)
+    and.b32 %b, %me, 255;
+    mov.u32 %r, %b;
+#rep n 0 5
+    mul.lo.u32 %r, %r, 3;
+    shr.u32 %d$(n), %r, 8;
+    and.b32 %r, %r, 255;
+#endrep
+    mul.lo.u32 %hi, %d0, 9;
+    mad.lo.u32 %hi, %d1, 3, %hi;
+    add.u32 %hi, %hi, %d2;
+    mad.lo.u32 %lo, %d3, 3, %d4;
+    shr.u32 %mstep, %T, 8;
+    // pointer walk: pa -> A[m][hi], pb -> B[m][lo], pt -> T[m][b]
+    shr.u32 %m, %me, 8;
+    shl.b32 %pa, %m, 5;
+    add.u32 %pa, %pa, %hi;
+    shl.b32 %pa, %pa, 2;
+    add.u32 %pa, %pa, %base;
+    shl.b32 %pb, %m, 4;
+    add.u32 %pb, %pb, %lo;
+    shl.b32 %pb, %pb, 2;
+    add.u32 %pb, %pb, %base;
+    shl.b32 %pt, %m, 8;
+    add.u32 %pt, %pt, %b;
+    shl.b32 %pt, %pt, 2;
+    add.u32 %pt, %pt, %base;
+    setp.ne.u32 %p, %mstep, 2;
+    @%p bra L_t_generic;
+    // T = 512: this thread owns tables m0, m0+2, .. (13 entries), unrolled
+    // with immediate offsets: 2 LDS + FADD + STS per entry
+#rep i 0 13
+    ld.shared.f32 %x0, [%pa + $(OFF_A + i * 256)];
+    ld.shared.f32 %x1, [%pb + $(OFF_B + i * 128)];
+    add.f32 %x0, %x0, %x1;
+    st.shared.f32 [%pt + $(i * 2048)], %x0;
+#endrep
+    bra L_t_done;
+L_t_generic:
+    shl.b32 %hi, %mstep, 7;          // pointer strides in bytes
+    shl.b32 %lo, %mstep, 6;
+    shl.b32 %b, %mstep, 10;
+    setp.ge.u32 %p, %m, 26;
+    @%p bra L_t_done;
+L_t_loop:
+    ld.shared.f32 %x0, [%pa + $(OFF_A)];
+    ld.shared.f32 %x1, [%pb + $(OFF_B)];
+    add.u32 %m, %m, %mstep;
+    add.f32 %x0, %x0, %x1;
+    st.shared.f32 [%pt], %x0;
+    add.u32 %pa, %pa, %hi;
+    add.u32 %pb, %pb, %lo;
+    add.u32 %pt, %pt, %b;
+    setp.lt.u32 %p, %m, 26;
+    @%p bra L_t_loop;
+L_t_done:
+    bar.sync 0;
+
+    // ---- rows, R at a time: look up the loaded group, load the next -------
+#rep g 0 (NJMAX / R)
+#if g > 0
+#def kk $(g)
+#rep j $(g*R) $(g*R+R)
+    #LOADROW $(j)
+#endrep
+L_ld$(g)_$(g):
+#endif
+#rep j $(g*R) $(g*R+R)
+    #SUMROW $(j)
+#endrep
+#endrep
+L_summed:
+    // no barrier here: the next phase 1 only writes A/B; the barrier after
+    // it is what guarantees every lookup of this k-block is done before
+    // phase 2 overwrites T
+
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_kloop;
+
+    // ---- store the partial sums: part[ctaid.x*rows + row_j] --------------
+    mov.u32 %t, %ctaid.x;
+    mul.lo.u32 %t, %t, %rows;
+    ld.param.u64 %blk, [p_part];
+#rep j 0 NJMAX
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_end;
+    mad.lo.u32 %e, %T, $(j), %row0;
+    setp.ge.u32 %p, %e, %rows;
+    add.u32 %u, %t, %e;
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %blk, %off;
+    @!%p st.global.f32 [%a], %acc$(j);
+#endrep
+L_end:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// ptq_reduce(part, y0, y1, y2, rows, nchunks, r0, r1)
+//   sum[r] = sum_c part[c*rows + r]   (fixed order c = 0..nchunks-1)
+//   rows [0, r0) -> y0[r], [r0, r1) -> y1[r - r0], [r1, rows) -> y2[r - r1]
+// (a "stacked" matrix: several projections of the same input concatenated
+// row-wise, each with its own output buffer). One thread per row.
+// ---------------------------------------------------------------------
+.visible .entry ptq_reduce(
+    .param .u64 p_part, .param .u64 p_y0, .param .u64 p_y1, .param .u64 p_y2,
+    .param .u32 p_rows, .param .u32 p_n, .param .u32 p_r0, .param .u32 p_r1)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %i, %t, %rows, %n, %c, %r0, %r1, %loc;
+    .reg .b64 %part, %y, %y1, %off, %step;
+    .reg .f32 %s, %f;
+    ld.param.u64 %part, [p_part];
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %r0, [p_r0];
+    ld.param.u32 %r1, [p_r1];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %rows;
+    @%p bra L_done;
+    // destination segment
+    setp.lt.u32 %p, %i, %r0;
+    setp.lt.u32 %q, %i, %r1;
+    ld.param.u64 %y, [p_y2];
+    sub.u32 %loc, %i, %r1;
+    ld.param.u64 %y1, [p_y1];
+    sub.u32 %t, %i, %r0;
+    selp.b64 %y, %y1, %y, %q;
+    selp.b32 %loc, %t, %loc, %q;
+    ld.param.u64 %y1, [p_y0];
+    selp.b64 %y, %y1, %y, %p;
+    selp.b32 %loc, %i, %loc, %p;
+    mul.wide.u32 %off, %loc, 4;
+    add.u64 %y, %y, %off;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %part, %part, %off;
+    mul.wide.u32 %step, %rows, 4;
+    mov.f32 %s, 0f00000000;
+    mov.u32 %c, 0;
+L_loop:
+    ld.global.f32 %f, [%part];
+    add.f32 %s, %s, %f;
+    add.u64 %part, %part, %step;
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %n;
+    @%p bra L_loop;
+    st.global.f32 [%y], %s;
+L_done:
+    ret;
+}

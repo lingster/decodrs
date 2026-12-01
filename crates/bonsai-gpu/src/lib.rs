@@ -1,0 +1,361 @@
+//! `bonsai-gpu`: the tensor ops qwen35 / PTQ1_0 inference needs, behind a thin
+//! backend trait.
+//!
+//! * [`Backend`] is the only thing model code sees: opaque buffer handles,
+//!   alloc / upload / download / copy, and a modest set of (partly fused)
+//!   tensor ops. It is object safe (`Box<dyn Backend>`).
+//! * [`cpu::CpuBackend`] is a plain scalar Rust implementation. It is the
+//!   test oracle for the GPU kernels and proves the trait is not
+//!   NVIDIA-shaped.
+//! * [`nv::NvBackend`] drives an NVIDIA GPU through the *driver* library
+//!   `libcuda.so.1` only (hand-declared FFI, `dlopen`), with kernels
+//!   hand-written in PTX (`kernels/*.ptx`) and assembled to SASS at build
+//!   time. Tuned for an RTX 3080 (sm_86).
+//!
+//! # Conventions shared by every op
+//!
+//! * Activations are `f32`, little endian, row-major `[n_tok, dim]`
+//!   ("token-major"): element `(t, i)` lives at `t*dim + i`. This is the same
+//!   memory order as ggml's `[dim, n_tok]` tensors.
+//! * A [`View`] is `(buffer, byte offset)`. Offsets of f32 data must be
+//!   multiples of 4 (f16 data: 2). Ops never bounds-check on the GPU; the
+//!   backends check sizes on the host and return [`Error::Shape`].
+//! * Unless an op says "in place OK", inputs and outputs must not overlap.
+//! * Only one sequence (ggml `n_seqs == 1`) is supported.
+//! * Ops are asynchronous on GPU backends; [`Backend::download`] and
+//!   [`Backend::sync`] are the synchronisation points.
+
+pub mod cpu;
+pub mod host;
+pub mod nv;
+pub mod ptq;
+
+use std::fmt;
+
+/// Error type of every backend call.
+#[derive(Debug, Clone)]
+pub enum Error {
+    /// The backend cannot run on this machine (no device / driver).
+    Unavailable(String),
+    /// A driver / device call failed.
+    Device(String),
+    /// Arguments are inconsistent (sizes, alignment, unknown handle).
+    Shape(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Unavailable(s) => write!(f, "backend unavailable: {}", s),
+            Error::Device(s) => write!(f, "device error: {}", s),
+            Error::Shape(s) => write!(f, "bad arguments: {}", s),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Opaque handle to a backend-owned buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Buf(pub(crate) u32);
+
+impl Buf {
+    /// View starting `off` **bytes** into the buffer.
+    pub fn at(self, off: usize) -> View {
+        View { buf: self, off }
+    }
+    /// View starting `n` f32 elements into the buffer.
+    pub fn at_f32(self, n: usize) -> View {
+        View { buf: self, off: n * 4 }
+    }
+}
+
+/// A position inside a buffer: `(buffer, byte offset)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    pub buf: Buf,
+    pub off: usize,
+}
+
+impl From<Buf> for View {
+    fn from(b: Buf) -> View {
+        View { buf: b, off: 0 }
+    }
+}
+
+impl View {
+    /// Advance by `n` f32 elements.
+    pub fn add_f32(self, n: usize) -> View {
+        View { buf: self.buf, off: self.off + 4 * n }
+    }
+}
+
+/// A PTQ1_0 weight matrix living on the backend, `rows x cols`
+/// (`rows` = output features, `cols` = input features, `cols % 128 == 0`).
+///
+/// The device copy holds the on-disk 28-byte `block_ptq1_0` blocks
+/// unmodified and at the same total size; a backend may only choose the
+/// *order* of whole blocks (see [`nv::PtqLayout`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PtqMat {
+    pub buf: Buf,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// Element type of a dense (non-ternary) weight matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DType {
+    F32,
+    /// IEEE binary16.
+    F16,
+    /// bfloat16 (upper 16 bits of an f32), ggml type 30.
+    BF16,
+}
+
+impl DType {
+    pub fn size(self) -> usize {
+        match self {
+            DType::F32 => 4,
+            _ => 2,
+        }
+    }
+}
+
+/// Which normalisation [`Backend::norm`] applies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NormKind {
+    /// `y = x / sqrt(mean(x^2) + eps) * w` (ggml `rms_norm` + `mul`).
+    Rms,
+    /// `y = x / max(sqrt(sum(x^2)), eps) * w` (ggml `l2_norm`).
+    L2,
+}
+
+/// Arguments of [`Backend::gdn_delta`] (gated-delta-net recurrence).
+#[derive(Clone, Copy, Debug)]
+pub struct GdnArgs {
+    /// `[n_tok, 2*hk*s + hv*s]` f32: per token `q[hk][s] | k[hk][s] | v[hv][s]`
+    /// (the SiLU'd conv output, *before* the q/k L2 norm).
+    pub qkv: View,
+    /// `[n_tok, hv]` f32 raw (pre-softplus) decay logits.
+    pub alpha: View,
+    /// `[n_tok, hv]` f32 raw (pre-sigmoid) write gates.
+    pub beta: View,
+    /// `[hv]` f32 `ssm_dt.bias`.
+    pub dt_bias: View,
+    /// `[hv]` f32 `ssm_a`.
+    pub a: View,
+    /// `[hv, s, s]` f32 recurrent state, updated in place. Element
+    /// `(h, j, i)` at `(h*s + j)*s + i` is ggml's `s_out[j*S + i]`
+    /// (i.e. `S[i][j]`, row `j` contiguous).
+    pub state: View,
+    /// `[n_tok, hv, s]` f32 output.
+    pub out: View,
+    pub n_tok: usize,
+    /// number of q/k heads (16); v head `h` uses q/k head `h % hk`.
+    pub hk: usize,
+    /// number of v heads (48).
+    pub hv: usize,
+    /// head dim (128).
+    pub s: usize,
+    /// eps of the q/k L2 norm (`f_norm_rms_eps`).
+    pub eps: f32,
+}
+
+/// Arguments of [`Backend::attention`].
+#[derive(Clone, Copy, Debug)]
+pub struct AttnArgs {
+    /// `[n_tok, n_head, hd]` f32 queries (normed + RoPE'd).
+    pub q: View,
+    /// key cache, f16 `[n_kv.., n_head_kv, hd]`; row `p` = absolute position `p`.
+    pub k_cache: View,
+    /// value cache, same layout as `k_cache`.
+    pub v_cache: View,
+    /// `[n_tok, n_head, hd]` f32 output.
+    pub out: View,
+    /// number of query tokens; they are the *last* `n_tok` cache rows.
+    pub n_tok: usize,
+    /// total number of valid cache rows (past + the `n_tok` new ones).
+    pub n_kv: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub hd: usize,
+    /// score scale, `1/sqrt(hd)` for qwen35.
+    pub scale: f32,
+}
+
+/// The op-level GPU adapter. A different vendor implements this trait with
+/// its own kernels; model code is written against it only.
+pub trait Backend {
+    /// Short backend name (`"cpu"`, `"nv"`).
+    fn name(&self) -> &'static str;
+
+    // ------------------------------------------------------------ memory
+
+    /// Allocate `bytes` bytes, zero-initialised.
+    fn alloc(&mut self, bytes: usize) -> Result<Buf>;
+    /// Release a buffer (also for [`PtqMat::buf`]).
+    fn free(&mut self, buf: Buf) -> Result<()>;
+    /// Size in bytes of a buffer.
+    fn size_of(&self, buf: Buf) -> Result<usize>;
+    /// Copy host bytes into a buffer.
+    fn upload(&mut self, dst: View, data: &[u8]) -> Result<()>;
+    /// Copy buffer bytes to the host. Waits for all pending ops.
+    fn download(&mut self, src: View, out: &mut [u8]) -> Result<()>;
+    /// Device-to-device copy (state snapshot / restore, KV shifts).
+    /// Regions must not overlap.
+    fn copy(&mut self, src: View, dst: View, bytes: usize) -> Result<()>;
+    /// Wait until every queued op has finished.
+    fn sync(&mut self) -> Result<()>;
+    /// `(free, total)` device memory in bytes (host RAM figures are not
+    /// reported by the CPU backend: it returns `(usize::MAX, usize::MAX)`).
+    fn mem_info(&self) -> Result<(usize, usize)>;
+
+    // ----------------------------------------------------------- weights
+
+    /// Take a PTQ1_0 matrix exactly as stored in the GGUF: `rows` rows of
+    /// `cols/128` 28-byte blocks (`data.len() == rows*cols/128*28`).
+    fn load_ptq1_0(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<PtqMat>;
+
+    // ------------------------------------------------------------ linear
+
+    /// `y[t, r] = sum_c W[r, c] * x[t, c]`, `x: [n_tok, cols]`,
+    /// `y: [n_tok, rows]`. No bias. This is >90 % of the run time.
+    ///
+    /// Accuracy contract: for `n_tok` below the backend's batch threshold the
+    /// result is the exact f32 dot product up to summation order; above it
+    /// the NVIDIA backend rounds activations to f16 first (see `nv`).
+    fn linear_ptq1_0(&mut self, w: &PtqMat, x: View, y: View, n_tok: usize) -> Result<()>;
+
+    /// [`Backend::linear_ptq1_0`] for a *stacked* matrix: several projections
+    /// of the same input whose on-disk bytes were concatenated row-wise and
+    /// loaded as one matrix (e.g. `ffn_up ++ ffn_gate`, `attn_qkv ++
+    /// attn_gate`, `attn_q ++ attn_k ++ attn_v`). `outs` lists 1..=3
+    /// `(rows_i, y_i)` segments in row order, `sum rows_i == w.rows`; segment
+    /// `i` is written as its own `[n_tok, rows_i]` array at `y_i`.
+    ///
+    /// One call replaces up to three and shares the per-input work between
+    /// them; prefer it wherever projections share an input.
+    fn linear_ptq1_0_split(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize) -> Result<()>;
+
+    /// Dense `y[t, r] = sum_c W[r, c] * x[t, c]` for small F32/F16/BF16
+    /// matrices stored row-major `[rows, cols]` at `w` (e.g. `ssm_alpha`,
+    /// `ssm_beta`: 48 x 5120 BF16).
+    fn linear_dense(&mut self, w: View, dtype: DType, rows: usize, cols: usize, x: View, y: View, n_tok: usize) -> Result<()>;
+
+    /// Token-embedding gather: `y[t, :] = dequant(table[ids[t], :])`.
+    /// `table` is an on-disk-order (row-major) PTQ1_0 matrix uploaded with
+    /// [`Backend::upload`] (`cols/128*28` bytes per row); `y: [ids.len(), cols]`.
+    fn embed_ptq1_0(&mut self, table: View, cols: usize, ids: &[u32], y: View) -> Result<()>;
+
+    // ------------------------------------------------------------- glue
+
+    /// Blockwise normalised Walsh-Hadamard transform (Sylvester order) of
+    /// every `block`-wide slice of every token row:
+    /// `y = H (s ∘ x) / sqrt(block)` when `sign_after == false`, or
+    /// `y = s ∘ (H x) / sqrt(block)` when `sign_after == true`
+    /// (`signs: [width]` f32 of ±1, `None` = all ones).
+    /// `width % block == 0`, `block` a power of two ≤ 1024. In place OK.
+    #[allow(clippy::too_many_arguments)]
+    fn hadamard(&mut self, x: View, y: View, n_tok: usize, width: usize, block: usize, signs: Option<View>, sign_after: bool) -> Result<()>;
+
+    /// Group normalisation over `n_groups` groups of `dim` elements:
+    /// group `g` reads `x[g*x_stride .. g*x_stride + dim]` (strides in f32
+    /// elements) and writes `y[g*dim .. (g+1)*dim]`.
+    /// `weight: [dim]` is applied elementwise (broadcast over groups),
+    /// `None` = ones. In place OK when `x_stride == dim`.
+    ///
+    /// Used for layer norms (`n_groups = n_tok, dim = 5120`), per-head Q/K
+    /// norms (`dim = 256`, Q read with `x_stride = 512` out of the joint
+    /// Q|gate projection), the GDN output norm (`dim = 128`).
+    #[allow(clippy::too_many_arguments)]
+    fn norm(&mut self, kind: NormKind, x: View, x_stride: usize, y: View, n_groups: usize, dim: usize, weight: Option<View>, eps: f32) -> Result<()>;
+
+    /// `y[i] = a[i] + b[i]`, `n` elements. In place OK (y may be a or b).
+    fn add(&mut self, a: View, b: View, y: View, n: usize) -> Result<()>;
+
+    /// `y[i] = silu(gate[i]) * x[i]`, `silu(g) = g / (1 + exp(-g))`.
+    /// (SwiGLU FFN, GDN gated norm.) In place OK.
+    fn silu_mul(&mut self, gate: View, x: View, y: View, n: usize) -> Result<()>;
+
+    /// `y[g*dim + i] = x[g*dim + i] * sigmoid(gate[g*gate_stride + i])`
+    /// for `g < n_groups, i < dim` (attention output gate; the gate lives
+    /// interleaved in the joint Q|gate projection). In place OK for x/y.
+    #[allow(clippy::too_many_arguments)]
+    fn sigmoid_mul(&mut self, gate: View, gate_stride: usize, x: View, y: View, n_groups: usize, dim: usize) -> Result<()>;
+
+    /// Rotary embedding, in place, NEOX pairing as used by ggml's MROPE:
+    /// for each token `t`, head `h`, `i < n_rot/2`:
+    /// `(x0, x1) = (x[i], x[i + n_rot/2])` ->
+    /// `(x0*cos - x1*sin, x0*sin + x1*cos)` with
+    /// `(cos, sin) = cs[t, i, 0..2]`. Elements `>= n_rot` are untouched.
+    /// `x: [n_tok, n_head, hd]`, `cs: [n_tok, n_rot/2, 2]` f32
+    /// (see [`host::mrope_table`]).
+    fn rope(&mut self, x: View, cs: View, n_tok: usize, n_head: usize, hd: usize, n_rot: usize) -> Result<()>;
+
+    /// Convert `n` f32 at `x` to IEEE f16 (round to nearest even) at `dst`.
+    /// This is how K/V rows are appended to a KV cache.
+    fn store_f16(&mut self, x: View, dst: View, n: usize) -> Result<()>;
+
+    /// Tiled -> grouped head order (the `gdn_v_grouped` Hadamard fold):
+    /// `y[t, k*rep + r, :] = x[t, r*nk + k, :]` for `k < nk, r < rep`,
+    /// heads `hd` wide; `x, y: [n_tok, nk*rep, hd]`.
+    fn regroup_heads(&mut self, x: View, y: View, n_tok: usize, hd: usize, nk: usize, rep: usize) -> Result<()>;
+
+    // -------------------------------------------------------- attention
+
+    /// Causal scaled-dot-product attention of `n_tok` new queries over a
+    /// KV cache. Query `t` sits at absolute position `p = n_kv - n_tok + t`
+    /// and attends cache rows `0..=p`. Head `h` uses KV head
+    /// `h / (n_head / n_head_kv)`.
+    ///
+    /// `out[t, h, :] = sum_j softmax_j(scale * <q[t,h], K[j,kvh]>) * V[j,kvh]`
+    fn attention(&mut self, a: &AttnArgs) -> Result<()>;
+
+    // ---------------------------------------------------- gated delta net
+
+    /// Causal depthwise conv1d with carried state, then SiLU.
+    ///
+    /// `x: [n_tok, ch]`, `state: [ch, ks-1]` (per channel the previous
+    /// `ks-1` inputs, oldest first), `kernel: [ch, ks]`.
+    /// With `in_c = state[c] ++ x[:, c]`:
+    /// `y[t, c] = silu(sum_{i<ks} in_c[t + i] * kernel[c, i])`,
+    /// then `state[c] = last ks-1 entries of in_c`. `y: [n_tok, ch]`.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_silu(&mut self, x: View, state: View, kernel: View, y: View, n_tok: usize, ch: usize, ks: usize) -> Result<()>;
+
+    /// The gated-delta-rule recurrence (ggml `gated_delta_net` with raw
+    /// gates), sequential over tokens, independent per v-head. Per token `t`
+    /// and v-head `h` (q/k head `hq = h % hk`), with
+    /// `q̂ = l2norm(q[t,hq])`, `k̂ = l2norm(k[t,hq])` (`x / max(|x|, eps)`),
+    /// `β = sigmoid(beta[t,h])`,
+    /// `g = a[h] * softplus(alpha[t,h] + dt_bias[h])` (softplus(x) = x for x > 20):
+    ///
+    /// ```text
+    /// M        *= exp(g)                      (M = state[h], [s, s])
+    /// d[j]      = (v[t,h,j] - <M[j,:], k̂>) * β
+    /// M[j,:]   += d[j] * k̂
+    /// out[t,h,j] = <M[j,:], q̂> / sqrt(s)
+    /// ```
+    fn gdn_delta(&mut self, a: &GdnArgs) -> Result<()>;
+
+    // -------------------------------------------------- provided helpers
+
+    /// Upload f32 values.
+    fn upload_f32(&mut self, dst: View, data: &[f32]) -> Result<()> {
+        self.upload(dst, host::f32_bytes(data))
+    }
+    /// Download `n` f32 values.
+    fn download_f32(&mut self, src: View, n: usize) -> Result<Vec<f32>> {
+        let mut v = vec![0f32; n];
+        self.download(src, host::f32_bytes_mut(&mut v))?;
+        Ok(v)
+    }
+    /// Allocate a buffer holding `data`.
+    fn alloc_f32(&mut self, data: &[f32]) -> Result<Buf> {
+        let b = self.alloc(data.len().max(1) * 4)?;
+        self.upload_f32(b.into(), data)?;
+        Ok(b)
+    }
+}

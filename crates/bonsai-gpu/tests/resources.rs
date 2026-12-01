@@ -1,0 +1,116 @@
+//! Resource gate: registers per thread, shared memory per CTA and stack use
+//! of every kernel, read back from the assembled cubins that are embedded in
+//! the library, must stay within the budgets declared here.
+//!
+//! Why this matters on the RTX 3080: an SM has 65536 registers, 100 KiB of
+//! shared memory and room for 48 warps. Registers/thread and shared/CTA
+//! decide how many CTAs are resident per SM, i.e. how much DRAM latency the
+//! kernel can hide. A careless edit that pushes ptq_matvec from 40 to 43
+//! registers silently drops it from 3 to 2 resident CTAs per SM.
+//!
+//! The numbers come from our own ELF reader (`nv::cubin`); when
+//! `cuobjdump` is installed (`CUOBJDUMP`, default /opt/cuda/bin/cuobjdump)
+//! its `-res-usage` report must agree with it.
+
+use bonsai_gpu::nv::cubin::{resource_usage, KernelRes};
+use bonsai_gpu::nv::MODULES;
+use std::process::Command;
+
+/// (kernel, max registers/thread, max static shared bytes/CTA). Stack must be 0 everywhere.
+const BUDGETS: &[(&str, u32, u32)] = &[
+    // --- hot kernels: budgets are occupancy cliffs, not "current value + slack" ---
+    // decode mat-vec: 3 CTAs x 512 threads per SM need <= 42 regs (65536/1536)
+    // and <= 33 KiB shared each (3 x 31.6 KiB < 100 KiB)
+    ("ptq_matvec", 42, 32 * 1024),
+    // tensor-core batch kernel: 4 CTAs x 256 threads per SM need <= 64 regs
+    // (65536/1024) and <= 24 KiB shared each
+    ("ptq_mma", 64, 16 * 1024),
+    // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
+    ("attention", 42, 2048),
+    // gdn: one 128-thread CTA per head (shared memory is dynamic, 66 KiB at
+    // launch, so one CTA per SM); anything <= 64 regs keeps it trivially resident
+    ("gdn_delta", 64, 0),
+    // --- glue kernels: full occupancy (<= 42 regs), tiny or no shared memory ---
+    ("ptq_reduce", 42, 0),
+    ("xh_prepare", 42, 0),
+    ("attn_merge", 42, 0),
+    ("group_norm", 42, 128),
+    ("hadamard", 42, 4096),
+    ("embed_ptq1_0", 42, 0),
+    ("linear_dense", 42, 128),
+    ("conv_silu", 42, 0),
+    ("add_f32", 42, 0),
+    ("silu_mul", 42, 0),
+    ("sigmoid_mul", 42, 0),
+    ("store_f16", 42, 0),
+    ("regroup_heads", 42, 0),
+    ("rope", 42, 0),
+    ("bench_read", 42, 0),
+];
+
+fn embedded() -> Option<Vec<(String, Vec<KernelRes>)>> {
+    let mut all = Vec::new();
+    for m in MODULES {
+        if m.is_ptx {
+            eprintln!("resource gate skipped: kernels were embedded as PTX text (no ptxas at build time)");
+            return None;
+        }
+        all.push((m.name.to_string(), resource_usage(m.image).unwrap_or_else(|e| panic!("{}: {}", m.name, e))));
+    }
+    Some(all)
+}
+
+#[test]
+fn every_kernel_is_within_its_budget() {
+    let Some(all) = embedded() else { return };
+    let mut seen = 0;
+    for (module, kernels) in &all {
+        for k in kernels {
+            let b = BUDGETS.iter().find(|b| b.0 == k.name).unwrap_or_else(|| panic!("kernel `{}` ({}.ptx) has no declared resource budget", k.name, module));
+            println!("{:<14} {:<14} regs {:>3}/{:<3} shared {:>6}/{:<6} stack {}", module, k.name, k.regs, b.1, k.shared, b.2, k.stack);
+            assert!(k.regs > 0, "{}: register count missing", k.name);
+            assert!(k.regs <= b.1, "{}: {} registers/thread exceed the budget of {}", k.name, k.regs, b.1);
+            assert!(k.shared <= b.2, "{}: {} bytes of shared memory exceed the budget of {}", k.name, k.shared, b.2);
+            assert_eq!(k.stack, 0, "{}: ptxas spilled registers to a {}-byte stack frame", k.name, k.stack);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, BUDGETS.len(), "a budgeted kernel is missing from the embedded modules");
+}
+
+#[test]
+fn elf_reader_agrees_with_cuobjdump() {
+    let Some(all) = embedded() else { return };
+    let tool = std::env::var("CUOBJDUMP").unwrap_or_else(|_| "/opt/cuda/bin/cuobjdump".into());
+    let dir = std::env::temp_dir().join(format!("bonsai-gpu-res-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (m, (module, ours)) in MODULES.iter().zip(&all) {
+        let path = dir.join(format!("{}.cubin", module));
+        std::fs::write(&path, m.image).unwrap();
+        let out = match Command::new(&tool).arg("-res-usage").arg(&path).output() {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+            _ => {
+                eprintln!("cuobjdump not available ({}): cross-check skipped", tool);
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        // " Function NAME:" then "  REG:40 STACK:0 SHARED:31616 LOCAL:0 ..."
+        let mut theirs = Vec::new();
+        let mut name = None;
+        for line in out.lines() {
+            let l = line.trim();
+            if let Some(n) = l.strip_prefix("Function ") {
+                name = Some(n.trim_end_matches(':').to_string());
+            } else if l.starts_with("REG:") {
+                let field = |key: &str| -> u32 { l.split_whitespace().find_map(|f| f.strip_prefix(key)).and_then(|v| v.parse().ok()).unwrap() };
+                theirs.push(KernelRes { name: name.take().unwrap(), regs: field("REG:"), shared: field("SHARED:"), stack: field("STACK:") });
+            }
+        }
+        let mut a = ours.clone();
+        a.sort_by(|x, y| x.name.cmp(&y.name));
+        theirs.sort_by(|x, y| x.name.cmp(&y.name));
+        assert_eq!(a, theirs, "module {}", module);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

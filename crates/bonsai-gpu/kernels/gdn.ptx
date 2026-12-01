@@ -1,0 +1,309 @@
+// Gated-delta-net recurrence (ggml gated_delta_net with raw gates).
+//
+// One CTA per value head h, ntid = s (head dim, a power of two, 32..128).
+// The head's s x s state M lives in *shared memory* for the whole call: it
+// is read from the device once, every token then runs entirely out of
+// shared memory, and it is written back once. Thread j owns row j of M
+// (ggml's s_out[j*S + i]).
+//
+// Per token (k^, q^ = L2-normalised k, q of head h % hk):
+//   dk_j = <M[j,:], k^>, dq_j = <M[j,:], q^>          (one pass over row j)
+//   d_j  = (v_j - e^g dk_j) * beta
+//   out_j = (e^g dq_j + d_j <k^, q^>) / sqrt(s)        (= <M_new[j,:], q^>/sqrt(s))
+//   M[j,i] = e^g M[j,i] + d_j k^_i                     (second pass)
+// so the decay M *= e^g is never a pass of its own.
+//
+// Shared-memory layout: rows are padded to s+1 words. Thread j sweeping
+// columns i = 0..s then touches word j*(s+1) + i, i.e. bank (j + i) mod 32:
+// the 32 lanes of a warp hit 32 different banks (with an unpadded s-word row
+// every lane would hit the same bank, a 32-way conflict), and the sweeps are
+// fully unrolled with immediate offsets, 8 columns at a time (loads first,
+// then the arithmetic): 3 LDS + 2 FFMA per element in pass 1,
+// 2 LDS + FMUL + FFMA + STS in pass 2. k and q are read at the same
+// address by all lanes (a broadcast, not a conflict).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.extern .shared .align 16 .b8 gdn_sm[];
+
+// issue the global loads of token `tok` into the "next" registers:
+// raw q, k of head hq, v of head h (element me), alpha and beta of head h
+#macro FETCH tok
+    mul.lo.u32 %i, $(tok), %wrow;
+    mad.lo.u32 %r, %hq, %s, %me;
+    add.u32 %r, %r, %i;
+    mul.wide.u32 %off, %r, 4;
+    ld.param.u64 %qrow, [p_qkv];
+    add.u64 %a, %qrow, %off;
+    ld.global.f32 %nqr, [%a];
+    mul.lo.u32 %r, %hk, %s;
+    mul.wide.u32 %off, %r, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %nkr, [%a];
+    shl.b32 %r, %hk, 1;
+    add.u32 %r, %r, %h;
+    mad.lo.u32 %r, %r, %s, %me;
+    add.u32 %r, %r, %i;
+    mul.wide.u32 %off, %r, 4;
+    add.u64 %a, %qrow, %off;
+    ld.global.f32 %nv, [%a];
+    mad.lo.u32 %r, $(tok), %hv, %h;
+    mul.wide.u32 %off, %r, 4;
+    ld.param.u64 %a, [p_beta];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %nbeta, [%a];
+    ld.param.u64 %a, [p_alpha];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %nalpha, [%a];
+#endmacro
+
+.visible .entry gdn_delta(
+    .param .u64 p_qkv, .param .u64 p_alpha, .param .u64 p_beta,
+    .param .u64 p_dt, .param .u64 p_a, .param .u64 p_state, .param .u64 p_out,
+    .param .u32 p_ntok, .param .u32 p_hk, .param .u32 p_hv, .param .u32 p_s,
+    .param .f32 p_eps, .param .f32 p_oscale)
+{
+    .reg .pred %p;
+    .reg .b32 %me, %s, %h, %hq, %hk, %hv, %tk, %ntok, %t, %u, %r, %i, %nw;
+    .reg .b32 %wrow;
+    .reg .f32 %nqr, %nkr, %nv, %nbeta, %nalpha, %alpha;
+    .reg .f32 %m<8>, %kk<8>, %qq<8>, %dk<4>, %dq<4>;
+    .reg .b32 %base, %pm, %pk, %pq, %pr, %row;
+    .reg .b64 %a, %off, %st, %qrow, %wbytes;
+    .reg .f32 %f, %ft, %kr, %qr, %v, %sq, %sk, %skq, %scq, %sck, %kq;
+    .reg .f32 %dt, %av, %beta, %eg, %dk, %dq, %d, %c, %o, %eps, %mji;
+
+    ld.param.u32 %s, [p_s];
+    ld.param.u32 %hk, [p_hk];
+    ld.param.u32 %hv, [p_hv];
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.f32 %eps, [p_eps];
+    mov.u32 %me, %tid.x;
+    mov.u32 %h, %ctaid.x;
+    rem.u32 %hq, %h, %hk;
+    shr.u32 %nw, %s, 5;
+    mov.u32 %base, gdn_sm;
+    add.u32 %t, %s, 1;
+    mul.lo.u32 %t, %t, %s;
+    shl.b32 %t, %t, 2;
+    add.u32 %pk, %base, %t;          // raw k   [s]
+    shl.b32 %t, %s, 2;
+    add.u32 %pq, %pk, %t;            // raw q   [s]
+    add.u32 %pr, %pq, %t;            // warp partial sums [4][3]
+    add.u32 %row, %s, 1;
+    mul.lo.u32 %row, %row, %me;
+    shl.b32 %row, %row, 2;
+    add.u32 %row, %row, %base;       // &M[me][0]  (rows padded to s+1 words)
+
+    // ---- M <- state[h]: thread reads column me of every row (coalesced
+    // across the warp), 8 loads in flight at a time ---------------------------
+    mul.lo.u32 %t, %h, %s;
+    mul.lo.u32 %t, %t, %s;
+    add.u32 %t, %t, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %st, [p_state];
+    add.u64 %st, %st, %off;          // &state[h][0][me]
+    mul.wide.u32 %wbytes, %s, 4;
+    mov.u64 %a, %st;
+    shl.b32 %pm, %me, 2;
+    add.u32 %pm, %pm, %base;
+    add.u32 %u, %s, 1;
+    shl.b32 %u, %u, 2;
+#rep c 0 4
+    setp.le.u32 %p, %s, $(32 * c);
+    @%p bra L_loaded;
+#rep b 0 4
+#rep i 0 8
+    ld.global.f32 %m$(i), [%a];
+    add.u64 %a, %a, %wbytes;
+#endrep
+#rep i 0 8
+    st.shared.f32 [%pm], %m$(i);
+    add.u32 %pm, %pm, %u;
+#endrep
+#endrep
+#endrep
+L_loaded:
+
+    // per-head constants
+    ld.param.u64 %a, [p_dt];
+    mul.wide.u32 %off, %h, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %dt, [%a];
+    ld.param.u64 %a, [p_a];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %av, [%a];
+    // row width of qkv in elements: (2*hk + hv) * s
+    shl.b32 %wrow, %hk, 1;
+    add.u32 %wrow, %wrow, %hv;
+    mul.lo.u32 %wrow, %wrow, %s;
+    bar.sync 0;
+
+    // Per-token inputs are fetched one token ahead (software pipelining):
+    // the global loads of token t+1 are issued at the top of token t and are
+    // long back by the time they are consumed, instead of stalling every
+    // token on DRAM latency.
+    mov.u32 %tk, 0;
+    #FETCH %tk
+L_tok:
+    mov.f32 %qr, %nqr;
+    mov.f32 %kr, %nkr;
+    mov.f32 %v, %nv;
+    mov.f32 %beta, %nbeta;
+    mov.f32 %alpha, %nalpha;
+    add.u32 %t, %tk, 1;
+    add.u32 %u, %ntok, -1;
+    min.u32 %t, %t, %u;
+    #FETCH %t
+    shl.b32 %t, %me, 2;
+    add.u32 %u, %t, %pk;
+    st.shared.f32 [%u], %kr;
+    add.u32 %u, %t, %pq;
+    st.shared.f32 [%u], %qr;
+    mul.f32 %sq, %qr, %qr;
+    mul.f32 %sk, %kr, %kr;
+    mul.f32 %skq, %kr, %qr;
+    #WARPSUM %sq, %r, %ft
+    #WARPSUM %sk, %r, %ft
+    #WARPSUM %skq, %r, %ft
+    shr.u32 %t, %me, 5;
+    mul.lo.u32 %t, %t, 12;
+    add.u32 %t, %t, %pr;
+    st.shared.f32 [%t], %sq;
+    st.shared.f32 [%t + 4], %sk;
+    st.shared.f32 [%t + 8], %skq;
+    bar.sync 0;
+    mov.f32 %sq, 0f00000000;
+    mov.f32 %sk, 0f00000000;
+    mov.f32 %skq, 0f00000000;
+    mov.u32 %t, %pr;
+    mov.u32 %i, 0;
+L_ws:
+    ld.shared.f32 %f, [%t];
+    add.f32 %sq, %sq, %f;
+    ld.shared.f32 %f, [%t + 4];
+    add.f32 %sk, %sk, %f;
+    ld.shared.f32 %f, [%t + 8];
+    add.f32 %skq, %skq, %f;
+    add.u32 %t, %t, 12;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_ws;
+    sqrt.rn.f32 %sq, %sq;
+    max.f32 %sq, %sq, %eps;
+    rcp.rn.f32 %scq, %sq;
+    sqrt.rn.f32 %sk, %sk;
+    max.f32 %sk, %sk, %eps;
+    rcp.rn.f32 %sck, %sk;
+    mul.f32 %kq, %skq, %scq;
+    mul.f32 %kq, %kq, %sck;
+
+    // ---- gates: beta = sigmoid(b), g = a * softplus(alpha + dt), eg = e^g ---
+    #EXPNEG %f, %beta
+    add.f32 %f, %f, $(f32 1.0);
+    rcp.rn.f32 %beta, %f;
+    mov.f32 %f, %alpha;
+    add.f32 %f, %f, %dt;
+    #EXP %ft, %f
+    add.f32 %ft, %ft, $(f32 1.0);
+    lg2.approx.f32 %ft, %ft;
+    mul.f32 %ft, %ft, $(f32 0.6931471805599453);
+    setp.gt.f32 %p, %f, $(f32 20.0);
+    selp.f32 %f, %f, %ft, %p;
+    mul.f32 %f, %f, %av;
+    #EXP %eg, %f
+
+    // ---- pass 1: dk = <M[me,:], k>, dq = <M[me,:], q> ----------------------
+#rep i 0 4
+    mov.f32 %dk$(i), 0f00000000;
+    mov.f32 %dq$(i), 0f00000000;
+#endrep
+#rep c 0 $(128 / 8)
+    setp.le.u32 %p, %s, $(8 * c);
+    @%p bra L_p1_done;
+    // 24 shared loads first, then 16 FFMAs: a load is never consumed by the
+    // very next instruction (with 4 warps per SM there is nobody else to
+    // schedule while a warp waits on its own LDS)
+#rep i 0 8
+    ld.shared.f32 %m$(i), [%row + $(4 * (8 * c + i))];
+    ld.shared.f32 %kk$(i), [%pk + $(4 * (8 * c + i))];
+    ld.shared.f32 %qq$(i), [%pq + $(4 * (8 * c + i))];
+#endrep
+#rep i 0 8
+    fma.rn.f32 %dk$(i % 4), %m$(i), %kk$(i), %dk$(i % 4);
+    fma.rn.f32 %dq$(i % 4), %m$(i), %qq$(i), %dq$(i % 4);
+#endrep
+#endrep
+L_p1_done:
+    add.f32 %dk0, %dk0, %dk1;
+    add.f32 %dk2, %dk2, %dk3;
+    add.f32 %dk, %dk0, %dk2;
+    add.f32 %dq0, %dq0, %dq1;
+    add.f32 %dq2, %dq2, %dq3;
+    add.f32 %dq, %dq0, %dq2;
+    mul.f32 %dk, %dk, %sck;
+    mul.f32 %dq, %dq, %scq;
+    mul.f32 %f, %eg, %dk;
+    sub.f32 %d, %v, %f;
+    mul.f32 %d, %d, %beta;
+    mul.f32 %o, %eg, %dq;
+    fma.rn.f32 %o, %d, %kq, %o;
+    ld.param.f32 %f, [p_oscale];
+    mul.f32 %o, %o, %f;
+    mad.lo.u32 %t, %tk, %hv, %h;
+    mad.lo.u32 %t, %t, %s, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_out];
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %o;
+
+    // ---- pass 2: M[me,i] = eg*M[me,i] + (d*sck) * k_i ----------------------
+    mul.f32 %c, %d, %sck;
+#rep c 0 $(128 / 8)
+    setp.le.u32 %p, %s, $(8 * c);
+    @%p bra L_p2_done;
+#rep i 0 8
+    ld.shared.f32 %m$(i), [%row + $(4 * (8 * c + i))];
+    ld.shared.f32 %kk$(i), [%pk + $(4 * (8 * c + i))];
+#endrep
+#rep i 0 8
+    mul.f32 %m$(i), %m$(i), %eg;
+    fma.rn.f32 %m$(i), %c, %kk$(i), %m$(i);
+#endrep
+#rep i 0 8
+    st.shared.f32 [%row + $(4 * (8 * c + i))], %m$(i);
+#endrep
+#endrep
+L_p2_done:
+    bar.sync 0;                      // k/q/partials are overwritten next token
+
+    add.u32 %tk, %tk, 1;
+    setp.lt.u32 %p, %tk, %ntok;
+    @%p bra L_tok;
+
+    // ---- state[h] <- M ------------------------------------------------------
+    mul.wide.u32 %wbytes, %s, 4;
+    shl.b32 %pm, %me, 2;
+    add.u32 %pm, %pm, %base;
+    add.u32 %u, %s, 1;
+    shl.b32 %u, %u, 2;
+#rep c 0 4
+    setp.le.u32 %p, %s, $(32 * c);
+    @%p bra L_saved;
+#rep b 0 4
+#rep i 0 8
+    ld.shared.f32 %m$(i), [%pm];
+    add.u32 %pm, %pm, %u;
+#endrep
+#rep i 0 8
+    st.global.f32 [%st], %m$(i);
+    add.u64 %st, %st, %wbytes;
+#endrep
+#endrep
+#endrep
+L_saved:
+    ret;
+}
