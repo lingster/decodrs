@@ -227,6 +227,15 @@
 //! reference server — only to about 1e-2 in logprob for confident tokens
 //! (more in the tail) unless they are bit-identical in every float op.
 //!
+//! # The device forward pass
+//!
+//! [`GpuModel`] ([`gpu`]) runs the same math through the op-level
+//! [`bonsai_gpu::Backend`] trait: weights packed on the device, an f16 KV
+//! cache for a fixed context, recurrent state with device-side snapshots,
+//! and the [`bonsai_api::Forward`] interface an engine drives. It is checked
+//! against [`CpuModel`] checkpoint by checkpoint (`tests/gpu_synthetic.rs`
+//! in plain `cargo test`, `tests/gpu_reference.rs` on the real model).
+//!
 //! # Performance
 //!
 //! Ternary weights are used packed straight from the mmap (resident memory
@@ -236,14 +245,18 @@
 //! over output rows with rayon. On a 16-core / 32-thread Ryzen 5950X: ~0.6 s
 //! for a single token, ~3 s for a 17-token batch, ~50 s for a 217-token batch
 //! (batches cost ~0.2 s per token). This is a reference, not an inference
-//! engine.
+//! engine. `GpuModel` on an RTX 3080: ~70 tokens/s decoding, ~740 tokens/s
+//! for a 2000-token prompt (`cargo run --release -p bonsai-model --example
+//! gpu_eval -- MODEL.gguf`).
 
 // `chunks_exact(N)` + `zip` reads better here than `as_chunks::<N>().0.iter()`.
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod cpu;
+pub mod gpu;
 pub mod hparams;
 pub mod ops;
 
 pub use cpu::{CpuModel, CpuState, LayerState, Numerics, TraceItem};
+pub use gpu::{mem_plan, GpuModel, GpuOptions, LoadReport, MemPlan, Profile};
 pub use hparams::{Hadamard, Hparams, ModelError};

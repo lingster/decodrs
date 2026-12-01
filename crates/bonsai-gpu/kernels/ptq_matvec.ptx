@@ -321,20 +321,23 @@ L_end:
 }
 
 // ---------------------------------------------------------------------
-// ptq_reduce(part, y0, y1, y2, rows, nchunks, r0, r1)
+// ptq_reduce(part, y0, y1, y2, rows, nchunks, r0, r1, add)
 //   sum[r] = sum_c part[c*rows + r]   (fixed order c = 0..nchunks-1)
 //   rows [0, r0) -> y0[r], [r0, r1) -> y1[r - r0], [r1, rows) -> y2[r - r1]
 // (a "stacked" matrix: several projections of the same input concatenated
 // row-wise, each with its own output buffer). One thread per row.
+// With add != 0 the result is sum[r] + add[r] (the residual update
+// x += W h without a separate launch); add may be the output itself.
 // ---------------------------------------------------------------------
 .visible .entry ptq_reduce(
     .param .u64 p_part, .param .u64 p_y0, .param .u64 p_y1, .param .u64 p_y2,
-    .param .u32 p_rows, .param .u32 p_n, .param .u32 p_r0, .param .u32 p_r1)
+    .param .u32 p_rows, .param .u32 p_n, .param .u32 p_r0, .param .u32 p_r1,
+    .param .u64 p_add)
 {
-    .reg .pred %p, %q;
+    .reg .pred %p, %q, %ha;
     .reg .b32 %i, %t, %rows, %n, %c, %r0, %r1, %loc;
-    .reg .b64 %part, %y, %y1, %off, %step;
-    .reg .f32 %s, %f;
+    .reg .b64 %part, %y, %y1, %off, %step, %ad;
+    .reg .f32 %s, %f, %fa;
     ld.param.u64 %part, [p_part];
     ld.param.u32 %rows, [p_rows];
     ld.param.u32 %n, [p_n];
@@ -359,6 +362,11 @@ L_end:
     add.u64 %y, %y, %off;
     mul.wide.u32 %off, %i, 4;
     add.u64 %part, %part, %off;
+    // the addend is loaded up front so its latency hides behind the loop
+    ld.param.u64 %ad, [p_add];
+    setp.ne.u64 %ha, %ad, 0;
+    add.u64 %ad, %ad, %off;
+    @%ha ld.global.f32 %fa, [%ad];
     mul.wide.u32 %step, %rows, 4;
     mov.f32 %s, 0f00000000;
     mov.u32 %c, 0;
@@ -369,6 +377,7 @@ L_loop:
     add.u32 %c, %c, 1;
     setp.lt.u32 %p, %c, %n;
     @%p bra L_loop;
+    @%ha add.f32 %s, %fa, %s;
     st.global.f32 [%y], %s;
 L_done:
     ret;

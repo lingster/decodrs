@@ -181,6 +181,130 @@ L_done:
 }
 
 // ---------------------------------------------------------------------
+// linear_dense_b(w, x, y, rows, cols, kind, n_tok): linear_dense for
+// batches. One CTA per (row, group of 8 tokens): a weight is loaded once
+// and multiplied into 8 tokens' accumulators, so the weights are streamed
+// n_tok/8 times instead of n_tok times and there are 8x fewer CTAs.
+//   grid.x = row, grid.y = token group; ntid <= 1024.
+// Per token the arithmetic and its order are those of linear_dense at the
+// same ntid (per-lane FMA chain, warp butterfly, warps in order).
+// ---------------------------------------------------------------------
+.shared .align 4 .b8 ldb_sm[1024];
+
+.visible .entry linear_dense_b(
+    .param .u64 p_w, .param .u64 p_x, .param .u64 p_y,
+    .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_kind, .param .u32 p_ntok)
+{
+    .reg .pred %p, %isf32, %isbf, %tv<8>;
+    .reg .b32 %me, %T, %row, %tok0, %cols, %kind, %c, %t, %r, %nw, %ntok;
+    .reg .b64 %w, %x, %a, %off, %wstep, %xstep, %rowb;
+    .reg .f32 %fw, %ft, %acc<8>, %fx<8>;
+    .reg .b16 %h;
+
+    ld.param.u32 %cols, [p_cols];
+    ld.param.u32 %kind, [p_kind];
+    ld.param.u32 %ntok, [p_ntok];
+    setp.eq.u32 %isf32, %kind, 0;
+    setp.eq.u32 %isbf, %kind, 2;
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %row, %ctaid.x;
+    mov.u32 %tok0, %ctaid.y;
+    shl.b32 %tok0, %tok0, 3;
+#rep j 0 8
+    add.u32 %t, %tok0, $(j);
+    setp.lt.u32 %tv$(j), %t, %ntok;
+    mov.f32 %acc$(j), 0f00000000;
+#endrep
+    // element size 4 or 2
+    mov.u32 %t, 2;
+    selp.b32 %t, 4, %t, %isf32;
+    mul.lo.u32 %r, %row, %cols;
+    add.u32 %r, %r, %me;
+    mul.wide.u32 %off, %r, %t;
+    ld.param.u64 %w, [p_w];
+    add.u64 %w, %w, %off;
+    mul.wide.u32 %wstep, %T, %t;
+    mul.wide.u32 %off, %tok0, %cols;
+    cvt.u64.u32 %rowb, %me;
+    add.u64 %off, %off, %rowb;
+    shl.b64 %off, %off, 2;
+    ld.param.u64 %x, [p_x];
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %xstep, %T, 4;
+    mul.wide.u32 %rowb, %cols, 4;
+    mov.u32 %c, %me;
+    setp.ge.u32 %p, %c, %cols;
+    @%p bra L_summed;
+L_loop:
+    @%isf32 bra L_f32;
+    ld.global.u16 %h, [%w];
+    @%isbf bra L_bf16;
+    cvt.f32.f16 %fw, %h;
+    bra L_have;
+L_bf16:
+    cvt.u32.u16 %t, %h;
+    shl.b32 %t, %t, 16;
+    mov.b32 %fw, %t;
+    bra L_have;
+L_f32:
+    ld.global.f32 %fw, [%w];
+L_have:
+    // tokens past the end re-read the last valid one (and are not stored)
+    mov.u64 %a, %x;
+#rep j 0 8
+#if j > 0
+    @%tv$(j) add.u64 %a, %a, %rowb;
+#endif
+    ld.global.f32 %fx$(j), [%a];
+#endrep
+#rep j 0 8
+    fma.rn.f32 %acc$(j), %fw, %fx$(j), %acc$(j);
+#endrep
+    add.u64 %w, %w, %wstep;
+    add.u64 %x, %x, %xstep;
+    add.u32 %c, %c, %T;
+    setp.lt.u32 %p, %c, %cols;
+    @%p bra L_loop;
+L_summed:
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %c, ldb_sm;
+    add.u32 %t, %t, %c;
+#rep j 0 8
+    #WARPSUM %acc$(j), %r, %ft
+    st.shared.f32 [%t + $(128 * j)], %acc$(j);
+#endrep
+    bar.sync 0;
+    // thread j < 8 finishes token tok0 + j
+    setp.ge.u32 %p, %me, 8;
+    @%p bra L_done;
+    add.u32 %tok0, %tok0, %me;
+    setp.ge.u32 %p, %tok0, %ntok;
+    @%p bra L_done;
+    shl.b32 %r, %me, 7;
+    add.u32 %r, %r, %c;
+    shr.u32 %nw, %T, 5;
+    mov.f32 %fw, 0f00000000;
+    mov.u32 %c, 0;
+L_ws:
+    ld.shared.f32 %ft, [%r];
+    add.f32 %fw, %fw, %ft;
+    add.u32 %r, %r, 4;
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %nw;
+    @%p bra L_ws;
+    ld.param.u32 %t, [p_rows];
+    mad.lo.u32 %t, %tok0, %t, %row;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %x, [p_y];
+    add.u64 %x, %x, %off;
+    st.global.f32 [%x], %fw;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
 // conv_silu(x, state, kernel, y, n_tok, ch, ks): one thread per channel c,
 // sequential over tokens.
 //   in_c = state[c, 0..ks-1] ++ x[0..n_tok, c]

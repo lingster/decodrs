@@ -201,3 +201,58 @@ fn stacked_matrix_split_outputs() {
         }
     }
 }
+
+/// Matrices carved from a reserved pool behave like individually allocated
+/// ones, the pool overflows into ordinary allocations, and freeing the last
+/// pooled matrix returns the pool's memory.
+#[test]
+fn reserved_weight_pool() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut cpu = bonsai_gpu::cpu::CpuBackend::new();
+    let mut rng = Rng(909);
+    // 40 matrices of ~0.46 MiB: 18 MiB in all. The driver would round each
+    // up to 2 MiB (80 MiB); the pool is sized for 30 of them.
+    let (rows, cols, n_mat) = (2048usize, 1024usize, 40usize);
+    let bytes = ptq::mat_bytes(rows, cols);
+    let x = rng.normals(cols, 2.0);
+    // one product first: the backend keeps its partial-sum scratch buffer
+    let _ = run_linear(&mut nv, rows, cols, 1, 908);
+    let held0 = nv.allocated_bytes();
+    nv.reserve_weights(30 * bytes).unwrap();
+    cpu.reserve_weights(30 * bytes).unwrap(); // a no-op by default
+    let datas: Vec<Vec<u8>> = (0..n_mat).map(|_| ptq::random_matrix(&mut rng, rows, cols, 0.3)).collect();
+    let mats: Vec<_> = datas.iter().map(|d| nv.load_ptq1_0(d, rows, cols).unwrap()).collect();
+    // one allocation for the first 30 (+ slack), 10 on their own
+    let used = nv.allocated_bytes() - held0;
+    assert!(used >= n_mat * bytes && used < n_mat * bytes + (2 << 20), "{} KiB held for {} KiB of matrices", used >> 10, (n_mat * bytes) >> 10);
+    let bx = nv.alloc_f32(&x).unwrap();
+    let by = nv.alloc(rows * 4).unwrap();
+    let cx = cpu.alloc_f32(&x).unwrap();
+    let cy = cpu.alloc(rows * 4).unwrap();
+    // first, a middle one, the last pooled, the first overflow, the last
+    for i in [0usize, 13, 29, 30, 39] {
+        nv.linear_ptq1_0(&mats[i], bx.into(), by.into(), 1).unwrap();
+        let g = nv.download_f32(by.into(), rows).unwrap();
+        let cw = cpu.load_ptq1_0(&datas[i], rows, cols).unwrap();
+        cpu.linear_ptq1_0(&cw, cx.into(), cy.into(), 1).unwrap();
+        let c = cpu.download_f32(cy.into(), rows).unwrap();
+        check_exact(&format!("pooled matrix {i}"), &c, &g, rms(&c));
+    }
+    // free in an arbitrary order; a new reserve + load works in between
+    for i in (0..n_mat).filter(|i| i % 2 == 0) {
+        nv.free(mats[i].buf).unwrap();
+    }
+    nv.reserve_weights(2 * bytes).unwrap();
+    let again = nv.load_ptq1_0(&datas[5], rows, cols).unwrap();
+    nv.linear_ptq1_0(&mats[5], bx.into(), by.into(), 1).unwrap();
+    let a = nv.download_f32(by.into(), rows).unwrap();
+    nv.linear_ptq1_0(&again, bx.into(), by.into(), 1).unwrap();
+    assert_eq!(a, nv.download_f32(by.into(), rows).unwrap(), "same matrix from two pools");
+    for i in (0..n_mat).filter(|i| i % 2 == 1) {
+        nv.free(mats[i].buf).unwrap();
+    }
+    for b in [again.buf, bx, by] {
+        nv.free(b).unwrap();
+    }
+    assert_eq!(nv.allocated_bytes(), held0, "pool memory not returned");
+}

@@ -113,10 +113,20 @@ impl NvBackend {
     }
 
     /// `outs`: up to 3 `(rows_i, y_i)` segments covering the matrix rows.
-    pub(crate) fn linear_ptq1_0_impl(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize) -> Result<()> {
+    ///
+    /// `add`: with a single segment, `[n_tok, rows]` values added to the
+    /// product (`y = add + W x`); it may be the output itself.
+    pub(crate) fn linear_ptq1_0_impl(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>) -> Result<()> {
         if n_tok == 0 {
             return Ok(());
         }
+        if add.is_some() && outs.len() != 1 {
+            return Err(Error::Shape("linear_ptq1_0: a residual addend needs a single output segment".into()));
+        }
+        let pa = match add {
+            Some(a) => self.ptr_f32(a, n_tok * w.rows)?,
+            None => 0,
+        };
         let (rows, cols) = (w.rows, w.cols);
         if outs.is_empty() || outs.len() > 3 || outs.iter().map(|o| o.0).sum::<usize>() != rows || outs.iter().any(|o| o.0 == 0) {
             return Err(Error::Shape("linear_ptq1_0: 1..=3 non-empty output segments must cover the matrix rows".into()));
@@ -137,7 +147,15 @@ impl NvBackend {
         let r0 = if outs.len() == 1 { rows } else { r0 };
         let (row_stride, blk_stride) = self.ptq_strides(w)?;
         if n_tok >= self.opts.mma_min_tokens {
-            return self.linear_mma(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok);
+            if add.is_none() {
+                return self.linear_mma(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok);
+            }
+            // batches are not launch-bound: product into scratch, then one add
+            let n = n_tok * rows;
+            let tmp = self.scratch("lin_add", n * 4)?;
+            let pt = self.ptr(tmp.into(), n * 4)?;
+            self.linear_mma(pw, px, [pt; 3], (r0, r1), rows, bpr, row_stride, blk_stride, n_tok)?;
+            return self.launch_1d("add_f32", n, 256, &[Arg::Ptr(pa), Arg::Ptr(pt), Arg::Ptr(py[0]), Arg::U32(n as u32)]);
         }
         let plan = self.plan_matvec(rows, bpr);
         let n_kc = bpr.div_ceil(plan.kc as usize);
@@ -180,6 +198,7 @@ impl NvBackend {
                         Arg::U32(n_kc as u32),
                         Arg::U32(r0 as u32),
                         Arg::U32(r1 as u32),
+                        Arg::Ptr(if pa == 0 { 0 } else { pa + (t * rows * 4) as u64 }),
                     ],
                 )?;
             }

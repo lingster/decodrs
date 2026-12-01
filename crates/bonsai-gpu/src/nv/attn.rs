@@ -2,7 +2,17 @@
 use super::{Arg, NvBackend};
 use crate::{AttnArgs, Error, GdnArgs, Result};
 
+/// Most query heads per KV head the K/V-sharing kernel `attention_g` is
+/// unrolled for (`GMAX` in `kernels/attn.ptx`); wider groups use `attention`.
+const ATTN_GMAX: usize = 6;
+
 impl NvBackend {
+    /// Bench / test only: force the one-CTA-per-head `attention` kernel even
+    /// where `attention_g` applies.
+    pub fn set_attention_ungrouped(&mut self, on: bool) {
+        self.attn_ungrouped = on;
+    }
+
     pub(crate) fn attention_impl(&mut self, a: &AttnArgs) -> Result<()> {
         let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
         if nt == 0 {
@@ -18,18 +28,23 @@ impl NvBackend {
         let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
         let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
         let po = self.ptr_f32(a.out, nt * nh * hd)?;
-        // Split the key range so that a single decode token still fills the
-        // card (6 resident 256-thread CTAs per SM), but never below 64 keys
-        // per split.
-        let want = (6 * self.info.sm_count as usize).div_ceil(nh * nt);
-        let nsplit = want.clamp(1, (a.n_kv / 64).max(1));
+        // One CTA per (query, head, key split), or per (query, KV head, key
+        // split) when the kernel that shares K/V loads between the query
+        // heads of a KV head applies. Split the key range so that a single
+        // decode token still fills the card, but never below `min_keys`
+        // keys per split (each split costs a merge record per head).
+        let group = nh / nkv;
+        let grouped = group <= ATTN_GMAX && !self.attn_ungrouped;
+        let (kernel, units, resident, min_keys) = if grouped { ("attention_g", nkv, 4, 32) } else { ("attention", nh, 6, 64) };
+        let want = (resident * self.info.sm_count as usize).div_ceil(units * nt);
+        let nsplit = want.clamp(1, (a.n_kv / min_keys).max(1));
         let klen = a.n_kv.div_ceil(nsplit).div_ceil(8) * 8;
         let rec = hd + 2;
         let part = self.scratch("attn_part", nt * nh * nsplit * rec * 4)?;
         let pp = self.ptr(part.into(), nt * nh * nsplit * rec * 4)?;
         self.launch(
-            "attention",
-            ((nh * nsplit) as u32, nt as u32),
+            kernel,
+            ((units * nsplit) as u32, nt as u32),
             256,
             0,
             &[

@@ -6,5 +6,10 @@ license.workspace = true
 description = "Hparams and a plain-Rust CPU reference forward pass for qwen35 (Ternary-Bonsai-2-27B)"
 
 [dependencies]
+bonsai-api = { path = "../bonsai-api" }
 bonsai-gguf = { path = "../bonsai-gguf" }
+bonsai-gpu = { path = "../bonsai-gpu" }
 rayon = "1"
+
+[dev-dependencies]
+bonsai-tok = { path = "../bonsai-tok" }

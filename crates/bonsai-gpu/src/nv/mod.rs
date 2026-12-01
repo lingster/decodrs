@@ -13,17 +13,24 @@
 //! |----|-----------|-------|
 //! | `linear_ptq1_0[_split]`, `n_tok < mma_min_tokens` | `ptq_matvec` + `ptq_reduce` | exact f32; per k-block 26 x 256-entry tables of 5-activation sums in shared memory, 26 lookups per 128 weights |
 //! | `linear_ptq1_0[_split]`, batches | `xh_prepare` + `ptq_mma` | tensor cores (`mma.sync m16n8k16`), trits decoded straight into A fragments, f16 activations |
-//! | `linear_dense` | `linear_dense` | F32/F16/BF16, one CTA per output |
+//! | `linear_ptq1_0_add` | as `linear_ptq1_0`; the residual is added in `ptq_reduce` | no extra launch below `mma_min_tokens`; batches add with `add_f32` |
+//! | `linear_dense` | `linear_dense`, `linear_dense_b` | F32/F16/BF16; one CTA per output, or per (output row, 8 tokens) for batches |
 //! | `embed_ptq1_0` | `embed_ptq1_0` | row-major table |
 //! | `hadamard` | `hadamard` | shared-memory FWHT, one CTA per block |
 //! | `norm` | `group_norm` | RMS / L2, strided input |
+//! | `norm_hadamard` | `norm_hadamard` | layer norm + fold in one launch (rows up to 8192 wide; wider rows take two) |
+//! | `gated_fold` | `gated_fold` | per-head RMS norm, SiLU gate, head regroup and fold in one launch |
 //! | `add`, `silu_mul`, `sigmoid_mul`, `rope`, `store_f16`, `regroup_heads` | same names (`elem.ptx`) | one thread per element |
-//! | `attention` | `attention` + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs |
+//! | `attention` | `attention_g` (or `attention`) + `attn_merge` | online softmax in chunks of 8 keys, key range split across CTAs; `attention_g` serves the (up to 6) query heads of one KV head from one CTA so K/V rows are read once per KV head |
 //! | `conv_silu` | `conv_silu` | one thread per channel |
 //! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
 //!
 //! # Things a caller should know
 //!
+//! * **Announce the weights.** The driver rounds every allocation up to a
+//!   2 MiB page; a model is ~290 matrices, i.e. ~270 MiB lost. Call
+//!   `reserve_weights(total bytes)` before the `load_ptq1_0` calls and they
+//!   are carved from one allocation instead.
 //! * **Weight layout.** `load_ptq1_0` stores the on-disk 28-byte blocks
 //!   unmodified and at the on-disk size, but by default *reorders whole
 //!   blocks* to [`PtqLayout::BlockMajor`], which the mat-vec streams ~1.5x
@@ -36,6 +43,11 @@
 //!   ~1.4e-4 relative noise per output.
 //! * **Stack projections that share an input** (`ffn_up ++ ffn_gate`, ...)
 //!   and use `linear_ptq1_0_split`: one launch instead of two or three.
+//! * **Prefer the fused ops in decode.** A one-token pass is launch-bound
+//!   outside the mat-vecs: a kernel costs 1.7 us merely to exist and the
+//!   small ones 2-5 us. `norm_hadamard`, `gated_fold` and
+//!   `linear_ptq1_0_add` bring a gated-delta-net layer from 24 launches to
+//!   15 (227 -> 207 us).
 //! * Ops are queued on the default stream and return immediately;
 //!   `download` / `sync` wait. Internal scratch buffers (mat-vec partial
 //!   sums, f16 activations, attention partials) grow on demand and are
@@ -124,6 +136,19 @@ pub(crate) enum Arg {
 pub(crate) struct DevBuf {
     pub ptr: CUdeviceptr,
     pub size: usize,
+    /// carved out of `pools[i]` instead of being its own driver allocation
+    pub pool: Option<usize>,
+}
+
+/// One driver allocation that weight matrices are carved from (see
+/// `Backend::reserve_weights`): the driver rounds every allocation up to
+/// its 2 MiB page, which costs ~1 MiB per matrix when each has its own.
+pub(crate) struct Pool {
+    ptr: CUdeviceptr,
+    size: usize,
+    used: usize,
+    /// buffers still alive in this pool; the memory is freed with the last
+    live: usize,
 }
 
 /// The NVIDIA implementation of [`crate::Backend`].
@@ -133,6 +158,7 @@ pub struct NvBackend {
     modules: Vec<CUmodule>,
     funcs: HashMap<&'static str, CUfunction>,
     pub(crate) bufs: Vec<Option<DevBuf>>,
+    pub(crate) pools: Vec<Pool>,
     pub(crate) ptq_layouts: HashMap<u32, PtqLayout>,
     pub(crate) scratch: HashMap<&'static str, Buf>,
     pub(crate) opts: NvOptions,
@@ -142,6 +168,7 @@ pub struct NvBackend {
     pub(crate) launches: u64,
     pub(crate) mv_tune: linear::MatvecTune,
     pub(crate) gdn_smem_set: bool,
+    pub(crate) attn_ungrouped: bool,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -247,6 +274,7 @@ impl NvBackend {
                 modules,
                 funcs: HashMap::new(),
                 bufs: Vec::new(),
+                pools: Vec::new(),
                 ptq_layouts: HashMap::new(),
                 scratch: HashMap::new(),
                 opts,
@@ -255,6 +283,7 @@ impl NvBackend {
                 launches: 0,
                 mv_tune: Default::default(),
                 gdn_smem_set: false,
+                attn_ungrouped: false,
             })
         }
     }
@@ -267,6 +296,13 @@ impl NvBackend {
     }
     pub fn options_mut(&mut self) -> &mut NvOptions {
         &mut self.opts
+    }
+    /// Bytes this backend has requested from the driver and not freed
+    /// (buffers, weight pools, internal scratch), before the driver's own
+    /// rounding. Unlike `mem_info` it is not affected by other processes.
+    pub fn allocated_bytes(&self) -> usize {
+        let own: usize = self.bufs.iter().flatten().filter(|b| b.pool.is_none()).map(|b| b.size).sum();
+        own + self.pools.iter().map(|p| p.size).sum::<usize>()
     }
     /// Number of kernel launches issued so far (for launch-overhead studies).
     pub fn launch_count(&self) -> u64 {
@@ -314,8 +350,11 @@ impl NvBackend {
         if zero {
             cu!(self, (self.cu.memset_d8_async)(p, 0, padded, std::ptr::null_mut()));
         }
+        Ok(self.register(DevBuf { ptr: p, size, pool: None }))
+    }
+
+    fn register(&mut self, d: DevBuf) -> Buf {
         let slot = self.bufs.iter().position(|b| b.is_none());
-        let d = DevBuf { ptr: p, size };
         let id = match slot {
             Some(i) => {
                 self.bufs[i] = Some(d);
@@ -326,7 +365,54 @@ impl NvBackend {
                 self.bufs.len() - 1
             }
         };
-        Ok(Buf(id as u32))
+        Buf(id as u32)
+    }
+
+    /// Reserve one allocation for about `bytes` bytes of weights to come.
+    pub(crate) fn reserve_pool(&mut self, bytes: usize) -> Result<()> {
+        self.enter()?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        // room for the 256-byte alignment of each matrix
+        let size = bytes + bytes / 1024 + (1 << 20);
+        let mut p: CUdeviceptr = 0;
+        cu!(self, (self.cu.mem_alloc)(&mut p, size));
+        self.pools.push(Pool { ptr: p, size, used: 0, live: 0 });
+        Ok(())
+    }
+
+    /// Uninitialised buffer for a weight matrix: from the most recently
+    /// reserved pool while it has room, else its own allocation.
+    pub(crate) fn alloc_weights(&mut self, bytes: usize) -> Result<Buf> {
+        let size = bytes.max(4);
+        let padded = (size + 255) & !255;
+        if let Some((i, pool)) = self.pools.iter_mut().enumerate().last() {
+            if pool.ptr != 0 && pool.used + padded <= pool.size {
+                let d = DevBuf { ptr: pool.ptr + pool.used as u64, size, pool: Some(i) };
+                pool.used += padded;
+                pool.live += 1;
+                return Ok(self.register(d));
+            }
+        }
+        self.alloc_raw(bytes, false)
+    }
+
+    /// Give a buffer's memory back (after the caller synchronised).
+    pub(crate) fn release(&mut self, d: DevBuf) -> Result<()> {
+        match d.pool {
+            None => cu!(self, (self.cu.mem_free)(d.ptr)),
+            Some(i) => {
+                let pool = &mut self.pools[i];
+                pool.live -= 1;
+                if pool.live == 0 {
+                    let p = std::mem::replace(&mut pool.ptr, 0);
+                    pool.size = 0;
+                    cu!(self, (self.cu.mem_free)(p));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Internal scratch buffer `name`, grown to at least `bytes`.
@@ -338,7 +424,7 @@ impl NvBackend {
             // queued kernels may still use the old one
             cu!(self, (self.cu.ctx_synchronize)());
             let d = self.bufs[b.0 as usize].take().unwrap();
-            cu!(self, (self.cu.mem_free)(d.ptr));
+            self.release(d)?;
         }
         let b = self.alloc_raw(bytes, false)?;
         self.scratch.insert(name, b);
@@ -409,8 +495,11 @@ impl Drop for NvBackend {
         unsafe {
             (self.cu.ctx_set_current)(self.ctx);
             (self.cu.ctx_synchronize)();
-            for b in self.bufs.iter().flatten() {
+            for b in self.bufs.iter().flatten().filter(|b| b.pool.is_none()) {
                 (self.cu.mem_free)(b.ptr);
+            }
+            for p in self.pools.iter().filter(|p| p.ptr != 0) {
+                (self.cu.mem_free)(p.ptr);
             }
             for m in &self.modules {
                 (self.cu.module_unload)(*m);
