@@ -141,6 +141,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bonsai-engine"
+version = "0.1.0"
+dependencies = [
+ "bonsai-api",
+ "bonsai-gguf",
+ "bonsai-model",
+ "bonsai-tok",
+]
+
+[[package]]
 name = "bonsai-gguf"
 version = "0.1.0"
 dependencies = [
@@ -166,6 +176,7 @@ dependencies = [
  "axum",
  "bonsai-api",
  "bonsai-chat",
+ "bonsai-engine",
  "bytes",
  "clap",
  "futures-util",

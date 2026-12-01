@@ -38,6 +38,10 @@ pub struct ServerConfig {
     pub chat: ChatDefaults,
     /// Log request bodies to stderr.
     pub log_requests: bool,
+    /// Sampling defaults for fields a request leaves out (`--temp`, `--top-p`, ...).
+    pub default_params: GenParams,
+    /// Print llama-server style per-request timing lines to stderr.
+    pub log_timings: bool,
 }
 
 impl Default for ServerConfig {
@@ -46,6 +50,8 @@ impl Default for ServerConfig {
             model_alias: "bonsai".into(),
             chat: ChatDefaults::with_reasoning_effort("medium"),
             log_requests: false,
+            default_params: GenParams::default(),
+            log_timings: false,
         }
     }
 }
@@ -295,7 +301,8 @@ fn as_f32(v: Option<&Value>) -> Option<f32> {
     v.and_then(|x| x.as_f64()).map(|x| x as f32)
 }
 
-pub fn request_options(body: &Value) -> Result<RequestOptions, String> {
+/// Parse the request's sampling / stopping options; missing fields take `defaults`.
+pub fn request_options(body: &Value, defaults: &GenParams) -> Result<RequestOptions, String> {
     let stream = body
         .get("stream")
         .and_then(|v| v.as_bool())
@@ -325,7 +332,7 @@ pub fn request_options(body: &Value) -> Result<RequestOptions, String> {
             .collect(),
         Some(_) => return Err("'stop' must be a string or an array of strings".into()),
     };
-    let mut params = GenParams::default();
+    let mut params = defaults.clone();
     if let Some(t) = as_f32(body.get("temperature")) {
         params.temperature = t;
     }
@@ -334,6 +341,9 @@ pub fn request_options(body: &Value) -> Result<RequestOptions, String> {
     }
     if let Some(k) = body.get("top_k").and_then(|v| v.as_i64()) {
         params.top_k = k.max(0) as usize;
+    }
+    if let Some(m) = as_f32(body.get("min_p")) {
+        params.min_p = m;
     }
     if let Some(s) = body.get("seed").and_then(|v| v.as_i64()) {
         // llama.cpp: -1 (or 0xFFFFFFFF) = random.
@@ -366,6 +376,36 @@ enum GenEvent {
     Error(String),
 }
 
+static NEXT_TASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// llama-server's `print_timings` lines (the runbook's harness parses them).
+pub fn timing_lines(task: u64, s: &GenStats) -> String {
+    let per = |ms: f64, n: usize| if n > 0 { ms / n as f64 } else { 0.0 };
+    let rate = |ms: f64, n: usize| {
+        if ms > 0.0 {
+            1e3 * n as f64 / ms
+        } else {
+            0.0
+        }
+    };
+    let head = format!("slot print_timing: id  0 | task {task} | ");
+    format!(
+        "{head}prompt eval time = {:10.2} ms / {:5} tokens ({:8.2} ms per token, {:8.2} tokens per second)\n\
+         {head}       eval time = {:10.2} ms / {:5} tokens ({:8.2} ms per token, {:8.2} tokens per second)\n\
+         {head}      total time = {:10.2} ms / {:5} tokens",
+        s.prompt_ms,
+        s.prompt_eval_tokens,
+        per(s.prompt_ms, s.prompt_eval_tokens),
+        rate(s.prompt_ms, s.prompt_eval_tokens),
+        s.completion_ms,
+        s.completion_tokens,
+        per(s.completion_ms, s.completion_tokens),
+        rate(s.completion_ms, s.completion_tokens),
+        s.prompt_ms + s.completion_ms,
+        s.prompt_eval_tokens + s.completion_tokens,
+    )
+}
+
 /// Blocking generation: tokens -> UTF-8 -> stop strings -> parser -> events.
 fn run_generation<E: Engine + ?Sized>(
     engine: &E,
@@ -374,7 +414,9 @@ fn run_generation<E: Engine + ?Sized>(
     stop: Vec<String>,
     mut parser: OutputParser,
     tx: &mpsc::UnboundedSender<GenEvent>,
+    log_timings: bool,
 ) {
+    let task = NEXT_TASK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut dec = Utf8Decoder::new();
     let mut stopper = StopMatcher::new(stop);
     let mut hit_stop = false;
@@ -400,6 +442,11 @@ fn run_generation<E: Engine + ?Sized>(
         }
         true
     });
+    if log_timings {
+        if let Ok((stats, _)) = &res {
+            eprintln!("{}", timing_lines(task, stats));
+        }
+    }
     if client_gone {
         return;
     }
@@ -572,7 +619,7 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
         Ok(b) => b,
         Err(r) => return r,
     };
-    let opts = match request_options(&body) {
+    let opts = match request_options(&body, &st.cfg.default_params) {
         Ok(o) => o,
         Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
     };
@@ -611,8 +658,9 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
     let engine = st.engine.clone();
     let parser = OutputParser::new(prepared.parser.clone());
     let stop = opts.stop.clone();
+    let log_timings = st.cfg.log_timings;
     tokio::task::spawn_blocking(move || {
-        run_generation(&*engine, &tokens, &params, stop, parser, &tx);
+        run_generation(&*engine, &tokens, &params, stop, parser, &tx, log_timings);
     });
 
     let meta = ChunkMeta {

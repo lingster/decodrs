@@ -1,0 +1,12 @@
+[package]
+name = "bonsai-engine"
+description = "ModelEngine: bonsai_api::Engine over a Forward (prompt cache with recurrent-state snapshots, llama.cpp-compatible sampler, GGUF tokenizer glue)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+bonsai-api = { path = "../bonsai-api" }
+bonsai-gguf = { path = "../bonsai-gguf" }
+bonsai-model = { path = "../bonsai-model" }
+bonsai-tok = { path = "../bonsai-tok" }
