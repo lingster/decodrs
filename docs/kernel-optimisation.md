@@ -50,8 +50,9 @@ If a kernel is already within about 20% of its ceiling, move on.
 
 Usually the biggest win, and the cheapest to reason about.
 
-- **Read fewer bytes.** Keep weights packed exactly as on disk (26 bytes per
-  128 weights). Never expand them to a wider format on the GPU.
+- **Read fewer bytes.** Keep weights packed at their on-disk size (28 bytes per
+  128 weights, 1.75 bits each). Never expand them to a wider format on the GPU;
+  reordering whole blocks for streaming is fine.
 - **Coalesce.** Neighbouring threads must read neighbouring addresses, so a
   warp's loads become a few wide memory transactions.
 - **Fuse passes.** Fold the sign flip and Hadamard transform into the front of

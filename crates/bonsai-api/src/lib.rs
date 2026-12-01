@@ -8,6 +8,8 @@ pub struct GenParams {
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: usize,
+    /// Drop tokens whose probability is below `min_p` x the top probability (0 disables).
+    pub min_p: f32,
     pub seed: Option<u64>,
     /// Reuse the longest common token prefix with the previous request.
     pub cache_prompt: bool,
@@ -15,7 +17,7 @@ pub struct GenParams {
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { max_tokens: 4096, temperature: 1.0, top_p: 0.95, top_k: 20, seed: None, cache_prompt: true }
+        Self { max_tokens: 4096, temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, seed: None, cache_prompt: true }
     }
 }
 
@@ -64,4 +66,29 @@ pub trait Engine: Send + Sync {
         params: &GenParams,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(GenStats, StopReason), String>;
+}
+
+/// Identifier of a saved model state (see [`Forward::snapshot`]).
+pub type SnapshotId = u64;
+
+/// One sequence of a loaded model: the stateful forward pass an [`Engine`] is
+/// built on. The model has recurrent layers, so its state cannot be truncated
+/// to an arbitrary position; rewinding is only possible to a snapshot.
+pub trait Forward: Send {
+    fn n_ctx(&self) -> usize;
+    fn n_vocab(&self) -> usize;
+    /// Number of tokens evaluated so far in the current state.
+    fn n_past(&self) -> usize;
+    /// Evaluate `tokens` at positions `n_past()..` and return the logits
+    /// (`n_vocab`) for the last one. `tokens` must be non-empty and fit in `n_ctx`.
+    fn eval(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String>;
+    /// Forget everything (n_past = 0). Does not drop snapshots.
+    fn reset(&mut self);
+    /// Save the state at the current `n_past()` so it can be restored later.
+    /// May fail when out of memory; callers should then drop older snapshots.
+    fn snapshot(&mut self) -> Result<SnapshotId, String>;
+    /// Return to a snapshot's state and position. The snapshot stays valid.
+    /// Only valid if the tokens up to that position are the ones it was taken with.
+    fn restore(&mut self, id: SnapshotId) -> Result<(), String>;
+    fn drop_snapshot(&mut self, id: SnapshotId);
 }
