@@ -84,6 +84,13 @@ impl NvBackend {
     }
 
     pub(crate) fn linear_kquant_impl(&mut self, w: &KqMat, x: View, y: View, n_tok: usize) -> Result<()> {
+        self.linear_kquant_q8_impl(w, x, y, n_tok, false)
+    }
+
+    /// `linear_kquant` on `round_q8(x; 32)` when `q8` (x itself is not
+    /// modified): the rounding happens where the kernels stage the
+    /// activations, bit-identical to `round_q8` followed by the same kernel.
+    pub(crate) fn linear_kquant_q8_impl(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, q8: bool) -> Result<()> {
         if n_tok == 0 {
             return Ok(());
         }
@@ -97,7 +104,7 @@ impl NvBackend {
         let nb = cols / QK;
         let nrc = rows.div_ceil(32);
         if n_tok >= self.opts.kq_mma_min_tokens.max(self.opts.mma_min_tokens) {
-            return self.linear_kq_mma(w.fmt, pw, px, py, rows, nb, bstride, rcstride, n_tok);
+            return self.linear_kq_mma(w.fmt, pw, px, py, rows, nb, bstride, rcstride, n_tok, q8);
         }
         let plan = self.plan_kq(w.fmt, rows, nb);
         let (bstride, rcstride) = if self.kq_tune.probe == 1 { (0, 0) } else { (bstride, rcstride) };
@@ -138,6 +145,7 @@ impl NvBackend {
                     Arg::Ptr(if n_kc > 1 { pstride as u64 } else { (rows * 4) as u64 }),
                     Arg::Ptr(bstride),
                     Arg::Ptr(rcstride),
+                    Arg::U32(q8 as u32),
                 ],
             )?;
             if n_kc > 1 && self.kq_tune.probe != 2 {
@@ -154,14 +162,15 @@ impl NvBackend {
         Ok(())
     }
 
-    /// Tensor-core path: activations to saturated f16 (`xh_prepare`), then
-    /// `kq*_mma` over a (row tile) x (token tile) grid.
+    /// Tensor-core path: activations to saturated f16 (`xh_prepare`, or
+    /// `g4_xh_prepare_q8` which rounds them to 8 bits per block of 32
+    /// first), then `kq*_mma` over a (row tile) x (token tile) grid.
     #[allow(clippy::too_many_arguments)]
-    fn linear_kq_mma(&mut self, fmt: KqFormat, pw: u64, px: u64, py: u64, rows: usize, nb: usize, bstride: u64, rcstride: u64, n_tok: usize) -> Result<()> {
+    fn linear_kq_mma(&mut self, fmt: KqFormat, pw: u64, px: u64, py: u64, rows: usize, nb: usize, bstride: u64, rcstride: u64, n_tok: usize, q8: bool) -> Result<()> {
         let k = nb * QK;
         let xh = self.scratch("ptq_xh", n_tok * k * 2)?;
         let pxh = self.ptr(xh.into(), n_tok * k * 2)?;
-        self.launch_1d("xh_prepare", n_tok * k, 256, &[Arg::Ptr(px), Arg::Ptr(pxh), Arg::U32((n_tok * k) as u32)])?;
+        self.launch_1d(if q8 { "g4_xh_prepare_q8" } else { "xh_prepare" }, n_tok * k, 256, &[Arg::Ptr(px), Arg::Ptr(pxh), Arg::U32((n_tok * k) as u32)])?;
         // 8 tokens per B fragment, up to 8 fragments (64 tokens) per CTA
         let nfrag = n_tok.div_ceil(8).min(8);
         let tok_tiles = n_tok.div_ceil(8 * nfrag);

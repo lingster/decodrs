@@ -855,4 +855,28 @@ pub trait Backend {
         }
         self.upload_f32(x, &v)
     }
+
+    // ---- gemma4 decode: products with the activation rounding folded in
+
+    /// [`Backend::linear_kquant`] of the rounded activations:
+    /// `y = W * round_q8(x; block)` per token row, `x` itself unchanged
+    /// (`cols % block == 0`). Defined as the sequence below (a copy,
+    /// [`Backend::round_q8`], the product); a backend that folds the
+    /// rounding into its product must return what its own `round_q8`
+    /// followed by its own `linear_kquant` returns, bit for bit.
+    fn linear_kquant_q8(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
+        let n = n_tok * w.cols;
+        if block == 0 || w.cols % block != 0 {
+            return Err(Error::Shape("linear_kquant_q8: the block must divide the matrix's columns".into()));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let tmp = self.alloc(n * 4)?;
+        let r = self.copy(x, tmp.into(), n * 4).and_then(|_| self.round_q8(tmp.into(), n, block)).and_then(|_| self.linear_kquant(w, tmp.into(), y, n_tok));
+        // the product may still be queued on an asynchronous backend
+        let s = self.sync();
+        self.free(tmp)?;
+        r.and(s)
+    }
 }

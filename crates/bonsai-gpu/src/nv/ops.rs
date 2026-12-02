@@ -648,4 +648,24 @@ impl Backend for NvBackend {
         self.enter()?;
         self.round_q8_impl(x, n, block)
     }
+
+    fn linear_kquant_q8(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
+        self.enter()?;
+        if block == 32 {
+            // one warp per block of 32 where the kernels stage the activations
+            return self.linear_kquant_q8_impl(w, x, y, n_tok, true);
+        }
+        // any other block: round a scratch copy with the separate kernel
+        let n = n_tok * w.cols;
+        if block == 0 || w.cols % block != 0 {
+            return Err(crate::Error::Shape("linear_kquant_q8: the block must divide the matrix's columns".into()));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let tmp: View = self.scratch("kq_q8_x", n * 4)?.into();
+        self.copy(x, tmp, n * 4)?;
+        self.round_q8_impl(tmp, n, block)?;
+        self.linear_kquant_impl(w, tmp, y, n_tok)
+    }
 }

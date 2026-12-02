@@ -23,8 +23,12 @@ fn toks(n: usize, seed: u32) -> Vec<u32> {
     (0..n as u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(seed * 97) >> 7) % G_VOCAB as u32).collect()
 }
 
+/// Options of the comparisons with the exact CPU pass (`reference`): the
+/// device side is exact as well (`act_q8: None`; the default rounds the
+/// activations to 8 bits, which `check_act_q8` covers with the CPU pass in
+/// the same mode).
 fn opts(n_ctx: usize, chunk: usize) -> Gemma4GpuOptions {
-    Gemma4GpuOptions { chunk, ..Gemma4GpuOptions::new(n_ctx) }
+    Gemma4GpuOptions { chunk, act_q8: None, ..Gemma4GpuOptions::new(n_ctx) }
 }
 
 fn reference(file: &TempModel) -> Gemma4Model {
@@ -117,6 +121,25 @@ fn check_act_q8<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str, tol: f32) {
         }
     }
     assert!(Gemma4Gpu::load_with(&file.0, mk(), Gemma4GpuOptions { act_q8: Some(48), ..opts(16, 16) }).is_err());
+    // the default is the reference's CUDA rounding (block 32): the default
+    // options and the explicit ones are the same pass, bit for bit, in one
+    // batch and token by token
+    assert_eq!(Gemma4GpuOptions::new(16).act_q8, Some(32));
+    for chunk in [16usize, 1] {
+        let mut dflt = Gemma4Gpu::load_with(&file.0, mk(), Gemma4GpuOptions { chunk, ..Gemma4GpuOptions::new(16) }).unwrap();
+        let mut explicit = Gemma4Gpu::load_with(&file.0, mk(), Gemma4GpuOptions { act_q8: Some(32), ..opts(16, chunk) }).unwrap();
+        let (a, b) = (dflt.eval(&t).unwrap(), explicit.eval(&t).unwrap());
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "{what}: default options differ from act_q8 = Some(32) (chunk {chunk})");
+        let mut cpu = reference(&file);
+        cpu.set_act_q8(Some(32));
+        let want = cpu.eval(&mut cpu.new_state(), &t);
+        let moved = max_abs_diff(&want, &exact);
+        assert!(max_abs_diff(&a, &want) < 3.0 * moved, "{what}: default pass (chunk {chunk}) is {} from the CPU pass with the same rounding (rounding effect {moved})", max_abs_diff(&a, &want));
+    }
+    assert_eq!(Gemma4GpuOptions::parse_act_q8("0"), Ok(None));
+    assert_eq!(Gemma4GpuOptions::parse_act_q8("exact"), Ok(None));
+    assert_eq!(Gemma4GpuOptions::parse_act_q8("256"), Ok(Some(256)));
+    assert!(Gemma4GpuOptions::parse_act_q8("q8").is_err());
 }
 
 /// One batch, token by token, internal passes and uneven calls agree with

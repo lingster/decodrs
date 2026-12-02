@@ -376,3 +376,148 @@ fn tensor_core_batch_saturates_activations() {
     let g = linear(&mut nv, fmt, &wq, rows, cols, &x, n_tok);
     assert!(g.iter().all(|v| v.is_finite()));
 }
+
+// ---------------------------------------------------------------------------
+// The 8-bit activation rounding folded into the kernels' activation staging
+// ---------------------------------------------------------------------------
+
+/// `(round_q8 then linear_kquant, linear_kquant_q8, x after the folded call)`
+fn q8_pair(be: &mut dyn Backend, fmt: KqFormat, wq: &[u8], rows: usize, cols: usize, x: &[f32], n_tok: usize, block: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let w = be.load_kquant(wq, fmt.ggml_type(), rows, cols).unwrap();
+    let bx = be.alloc_f32(x).unwrap();
+    let br = be.alloc_f32(x).unwrap();
+    let by = be.alloc(n_tok * rows * 4).unwrap();
+    be.round_q8(br.into(), n_tok * cols, block).unwrap();
+    be.linear_kquant(&w, br.into(), by.into(), n_tok).unwrap();
+    let two_step = be.download_f32(by.into(), n_tok * rows).unwrap();
+    be.upload_f32(by.into(), &vec![f32::NAN; n_tok * rows]).unwrap();
+    be.linear_kquant_q8(&w, bx.into(), by.into(), n_tok, block).unwrap();
+    let folded = be.download_f32(by.into(), n_tok * rows).unwrap();
+    let x_after = be.download_f32(bx.into(), n_tok * cols).unwrap();
+    for b in [w.buf, bx, br, by] {
+        be.free(b).unwrap();
+    }
+    (two_step, folded, x_after)
+}
+
+/// Activations with what the rounding has to get right: a block of zeros, a
+/// block whose values are all below half a step of its largest, ties.
+fn q8_input(rng: &mut Rng, n: usize) -> Vec<f32> {
+    let mut x: Vec<f32> = rng.normals(n, 1.5).iter().map(|v| v + 0.4).collect();
+    for (b, blk) in x.chunks_mut(32).enumerate() {
+        match b % 7 {
+            1 => blk.fill(0.0),
+            3 => {
+                blk.iter_mut().for_each(|v| *v *= 1e-4);
+                blk[5] = 9.0;
+            }
+            5 => {
+                // exact multiples of half a step: ties to even
+                blk.iter_mut().enumerate().for_each(|(i, v)| *v = (i as f32 - 15.5) * 0.5);
+                blk[0] = 127.0;
+            }
+            _ => {}
+        }
+    }
+    x
+}
+
+fn bits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|f| f.to_bits()).collect()
+}
+
+/// The equivalence the folded rounding is defined by: `linear_kquant_q8`
+/// with block 32 returns, bit for bit, what `round_q8` followed by
+/// `linear_kquant` returns, at every column count of the exact path (1, 2,
+/// 8 and their mixes), over launch geometries, and leaves `x` alone.
+#[test]
+fn q8_folded_matches_round_then_matvec() {
+    let Some((_, mut nv)) = backends() else { return };
+    exact(&mut nv);
+    let mut rng = Rng(900);
+    for fmt in KqFormat::ALL {
+        for (rows, cols) in [(1usize, 256usize), (33, 512), (70, 768), (513, 1280), (1000, 1536)] {
+            for (threads, kc) in [(0u32, 0u32), (32, 1), (96, 2), (160, 4), (256, 6)] {
+                nv.set_kq_tune(KqTune { threads, kc, probe: 0 });
+                for n_tok in [1usize, 2, 3, 8, 11] {
+                    let wq = kq::random_matrix(&mut rng, fmt, rows, cols);
+                    let x = q8_input(&mut rng, n_tok * cols);
+                    let (two, folded, xa) = q8_pair(&mut nv, fmt, &wq, rows, cols, &x, n_tok, 32);
+                    let what = format!("{fmt:?} {rows}x{cols} n_tok={n_tok} T={threads} kc={kc}");
+                    assert!(folded.iter().all(|v| v.is_finite()), "{what}: non-finite output");
+                    assert_eq!(bits(&two), bits(&folded), "{what}: folded rounding differs from round_q8 + linear_kquant");
+                    assert_eq!(bits(&xa), bits(&x), "{what}: x was modified");
+                }
+            }
+        }
+    }
+    nv.set_kq_tune(KqTune::default());
+}
+
+/// The same on the Gemma shapes at one and two tokens, and against the CPU
+/// backend's definition (copy, round, exact product) within the exact
+/// regime's bound.
+#[test]
+fn q8_folded_gemma_shapes() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    exact(&mut nv);
+    let mut rng = Rng(901);
+    for (name, fmt, rows, cols) in GEMMA {
+        for n_tok in [1usize, 2] {
+            let wq = kq::random_matrix(&mut rng, *fmt, *rows, *cols);
+            let x = q8_input(&mut rng, n_tok * cols);
+            let (two, folded, _) = q8_pair(&mut nv, *fmt, &wq, *rows, *cols, &x, n_tok, 32);
+            let what = format!("{name} {fmt:?} {rows}x{cols} n_tok={n_tok}");
+            assert_eq!(bits(&two), bits(&folded), "{what}: folded rounding differs from round_q8 + linear_kquant");
+            if n_tok == 1 {
+                let (c, cf, _) = q8_pair(&mut cpu, *fmt, &wq, *rows, *cols, &x, n_tok, 32);
+                assert_eq!(bits(&c), bits(&cf), "{what}: CPU default body");
+                let mut xr = x.clone();
+                for b in xr.chunks_mut(32) {
+                    let amax = b.iter().fold(0f32, |m, f| m.max(f.abs()));
+                    if amax > 0.0 {
+                        b.iter_mut().for_each(|f| *f = (*f * (127.0 / amax)).round_ties_even() * (amax / 127.0));
+                    }
+                }
+                check_exact(&what, &c, &folded, abs_scale(*fmt, &wq, *rows, *cols, &xr, n_tok));
+            }
+        }
+    }
+}
+
+/// The tensor-core path: `g4_xh_prepare_q8` + `kq*_mma` equals `round_q8`
+/// + `xh_prepare` + `kq*_mma` bit for bit (the f16 activations are the
+/// same bits, the batch kernel is the same kernel), including activations
+/// beyond the f16 range. Other block sizes take the separate rounding
+/// kernel on a copy.
+#[test]
+fn q8_folded_tensor_core_and_other_blocks() {
+    let Some((_, mut nv)) = backends() else { return };
+    let mut rng = Rng(902);
+    for fmt in KqFormat::ALL {
+        for (rows, cols) in [(17usize, 256usize), (300, 1280), (2048, 3840)] {
+            for n_tok in [7usize, 9, 64, 65] {
+                let wq = kq::random_matrix(&mut rng, fmt, rows, cols);
+                let mut x = q8_input(&mut rng, n_tok * cols);
+                x[cols + 5] = 1.0e9;
+                mma(&mut nv, true);
+                let (two, folded, xa) = q8_pair(&mut nv, fmt, &wq, rows, cols, &x, n_tok, 32);
+                mma(&mut nv, false);
+                let what = format!("mma {fmt:?} {rows}x{cols} n_tok={n_tok}");
+                assert!(folded.iter().all(|v| v.is_finite()), "{what}: non-finite output");
+                assert_eq!(bits(&two), bits(&folded), "{what}: folded rounding differs from round_q8 + linear_kquant");
+                assert_eq!(bits(&xa), bits(&x), "{what}: x was modified");
+            }
+        }
+        exact(&mut nv);
+        for block in [64usize, 256] {
+            let (rows, cols, n_tok) = (70usize, 768usize, 3usize);
+            let wq = kq::random_matrix(&mut rng, fmt, rows, cols);
+            let x = q8_input(&mut rng, n_tok * cols);
+            let (two, folded, xa) = q8_pair(&mut nv, fmt, &wq, rows, cols, &x, n_tok, block);
+            assert_eq!(bits(&two), bits(&folded), "{fmt:?} block {block}");
+            assert_eq!(bits(&xa), bits(&x), "{fmt:?} block {block}: x was modified");
+        }
+        mma(&mut nv, false);
+    }
+}

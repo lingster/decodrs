@@ -17,6 +17,9 @@
 //   alternate so one barrier per block is enough. Per-chunk partial sums go
 //   to part[kchunk][row] per column (ptq_reduce / ptq_reduce_n sum them);
 //   with a single k-chunk the launcher passes y itself as `part`.
+//   p_q8 != 0: the activations are rounded to 8 bits per block of 32 while
+//   they are staged (Backend::round_q8 with block 32, bit-identical), so
+//   the result is that of g4_round_q8 followed by the same kernel.
 //
 // Arithmetic per (row, block):
 //   Q4_K, Q5_K (8 sub-blocks j of 32 weights, w = d*sc_j*q - dmin*m_j):
@@ -214,14 +217,28 @@
 #endif
 #endmacro
 
+// x <- rint(x * (127 / amax)) * (amax / 127), amax = max |x| over the warp's
+// 32 lanes; unchanged when amax is not > 0 (g4_round_q8, gemma_fused.ptx)
+#macro KQ_ROUND8 x, m, id, d, f, r, ft, p
+    abs.f32 $(m), $(x);
+    #WARPMAX $(m), $(r), $(ft)
+    setp.gt.f32 $(p), $(m), 0f00000000;
+    div.rn.f32 $(id), $(f32 127.0), $(m);
+    div.rn.f32 $(d), $(m), $(f32 127.0);
+    mul.rn.f32 $(f), $(x), $(id);
+    cvt.rni.f32.f32 $(f), $(f);
+    mul.rn.f32 $(f), $(f), $(d);
+    selp.f32 $(x), $(f), $(x), $(p);
+#endmacro
+
 #macro KQ_ENTRY name, FMT, NT
 .visible .entry $(name)(
     .param .u64 p_w, .param .u64 p_x, .param .u64 p_part,
     .param .u32 p_rows, .param .u32 p_nb, .param .u32 p_nrc,
     .param .u32 p_kc, .param .u64 p_xstride, .param .u64 p_pstride,
-    .param .u64 p_bstride, .param .u64 p_rcstride)
+    .param .u64 p_bstride, .param .u64 p_rcstride, .param .u32 p_q8)
 {
-    .reg .pred %p, %valid, %lane0, %lane16;
+    .reg .pred %p, %valid, %lane0, %lane16, %q8;
     .reg .b32 %me, %T, %lane, %rc, %rows, %nb, %nrc, %k, %kend, %t, %u, %e, %xb, %base, %sw, %r;
     .reg .b32 %wa<12>, %wb<12>, %h<5>, %qh<8>;
     .reg .b16 %hf;
@@ -250,6 +267,8 @@
     min.u32 %rc, %rc, %u;
     mov.u32 %base, kq_sm;
     mov.u32 %sw, 0;
+    ld.param.u32 %t, [p_q8];
+    setp.ne.u32 %q8, %t, 0;
 #rep tt 0 NT
     mov.f32 %acc$(tt), 0f00000000;
 #endrep
@@ -298,6 +317,14 @@ L_xloop:
     ld.global.f32 %x$(tt), [%a];
     add.u64 %a, %a, %xs;
 #endrep
+    // p_q8: the reference's 8-bit activation rounding, folded in. This warp
+    // holds one block of 32 activations per column: g4_round_q8's
+    // arithmetic on it (Backend::round_q8 with block 32), bit for bit.
+    @!%q8 bra L_xstore;
+#rep tt 0 NT
+    #KQ_ROUND8 %x$(tt), %s, %fq, %fs, %fm, %r, %ft, %p
+#endrep
+L_xstore:
 #rep tt 0 NT
     st.shared.f32 [%t + $(tt * 4)], %x$(tt);
 #endrep

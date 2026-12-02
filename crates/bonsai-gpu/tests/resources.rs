@@ -135,6 +135,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("g4_attn_prep", 42, 0),
     ("g4_geglu_rows", 42, 0),
     ("g4_round_q8", 42, 0),
+    // xh_prepare with the 8-bit rounding in front (one warp per block of 32)
+    ("g4_xh_prepare_q8", 42, 0),
     // attention for head dims up to 512: 512-thread CTAs, 3 per SM (full
     // occupancy) need <= 42 regs
     ("attention_h512", 42, 2112),
