@@ -45,7 +45,7 @@ use std::time::Instant;
 
 use bonsai_api::Logits;
 use bonsai_gguf::{ggml_type, GgufFile, TensorInfo};
-use bonsai_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, GdnSpecArgs, NormKind, Q6Mat, View};
+use bonsai_gpu::{AttnArgs, AttnPrep, Backend, Buf, DType, GdnArgs, GdnSpecArgs, NormKind, Q6Mat, View};
 
 use super::{dev, tensor, unsupported, DevResult, GpuModel, Mixer, Run};
 use crate::hparams::{Hparams, ModelError};
@@ -65,7 +65,7 @@ pub(super) struct Decode {
     #[allow(dead_code)]
     arena: Buf,
     x: View,
-    h: View,
+    pub(super) h: View,
     xh: View,
     /// final-normed hidden states of the last decode pass, `[2][n_embd]`
     hfin: View,
@@ -82,7 +82,7 @@ pub(super) struct Decode {
     up: View,
     gate: View,
     /// `[2][n_vocab]`
-    logits: View,
+    pub(super) logits: View,
     /// draft head scratch, `[2][n_embd]` each
     me: View,
     mhn: View,
@@ -360,19 +360,20 @@ impl Mtp {
 }
 
 /// Scratch views of one draft-head evaluation of `n` rows.
-struct MtpScratch {
+#[derive(Clone, Copy)]
+pub(super) struct MtpScratch {
     /// `[n][n_embd]`: embeddings in, their norm in place
-    e: View,
+    pub(super) e: View,
     /// `[n][n_embd]` normed hidden states
-    hn: View,
+    pub(super) hn: View,
     /// `[n][n_embd]` block input (the residual stream)
-    x: View,
+    pub(super) x: View,
     /// `[n][n_embd]` attn-normed
-    a: View,
+    pub(super) a: View,
     /// `[n][n_embd_kv]` each
-    k: View,
-    kn: View,
-    v: View,
+    pub(super) k: View,
+    pub(super) kn: View,
+    pub(super) v: View,
 }
 
 /// Dequantise table rows on the host: `[tokens.len()][n_in]`. A prefill
@@ -430,6 +431,8 @@ impl<B: Backend> GpuModel<B> {
     /// of all tokens end up in `dec.logits`, the final hidden states in
     /// `dec.hfin`. The caller updates `n_past` / `history` / `lag`.
     pub(super) fn forward_decode(&mut self, tokens: &[u32], spec: bool) -> DevResult<()> {
+        self.leave_wide()?;
+        self.touch_state();
         let GpuModel { be, hp, layers, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, dec: d, .. } = self;
         let n = tokens.len();
         debug_assert!((1..=2).contains(&n) && (!spec || n == 2));
@@ -516,13 +519,11 @@ impl<B: Backend> GpuModel<B> {
                 Mixer::Attn(a) => {
                     let xin = r.norm_fold(d.x, d.h, d.xh, false, e, layer.attn_norm, eps, a.qkv.fold)?;
                     op!("linear attn q+k+v", linear_ptq1_0_split(&a.qkv.w, xin, &[(2 * attn_w, d.qf), (kv_w, d.k), (kv_w, d.v)], n));
-                    op!("norm heads", norm(NormKind::Rms, d.qf, 2 * hd, d.qn, n * nh, hd, Some(a.q_norm), eps));
-                    op!("norm heads", norm(NormKind::Rms, d.k, hd, d.kn, n * nkv, hd, Some(a.k_norm), eps));
-                    op!("rope", rope(d.qn, cs, n, nh, hd, hp.n_rot));
-                    op!("rope", rope(d.kn, cs, n, nkv, hd, hp.n_rot));
+                    // head norms, RoPE and the K/V append (one launch where the backend has it)
                     let row = p0 * kv_w * 2;
-                    op!("store_f16", store_f16(d.kn, View { buf: a.k_cache.buf, off: a.k_cache.off + row }, n * kv_w));
-                    op!("store_f16", store_f16(d.v, View { buf: a.v_cache.buf, off: a.v_cache.off + row }, n * kv_w));
+                    let (k_row, v_row) = (View { buf: a.k_cache.buf, off: a.k_cache.off + row }, View { buf: a.v_cache.buf, off: a.v_cache.off + row });
+                    let prep = AttnPrep { qf: d.qf, k: d.k, v: d.v, qn: d.qn, kn: d.kn, k_row, v_row, q_norm: a.q_norm, k_norm: a.k_norm, cs, n_tok: n, n_head: nh, n_head_kv: nkv, hd, n_rot: hp.n_rot, eps };
+                    op!("attn prep", attn_prep(&prep));
                     // each query over exactly the keys a one-token pass at its
                     // position sees (same key split, same bits); the pair shares
                     // one read of the cache
@@ -560,6 +561,9 @@ impl<B: Backend> GpuModel<B> {
     /// Fold an accepted draft into the recurrent state on its own (what the
     /// next decode pass would do as a pre-roll).
     fn fold_lag(&mut self) -> DevResult<()> {
+        if self.dec.lag {
+            self.touch_state();
+        }
         let GpuModel { be, hp, layers, dec: d, .. } = self;
         if !d.lag {
             return Ok(());
@@ -593,7 +597,7 @@ impl<B: Backend> GpuModel<B> {
 
     /// Where the snapshot-able copy of the last hidden state lives: the tail
     /// of the state buffer (only present with a draft head).
-    fn h_last_state(&self) -> View {
+    pub(super) fn h_last_state(&self) -> View {
         self.state.at(self.plan.state - self.hp.n_embd * 4)
     }
 
@@ -602,6 +606,7 @@ impl<B: Backend> GpuModel<B> {
     /// and put the last hidden state where snapshots copy it. After this the
     /// model is in exactly the state of plain token-by-token evaluation.
     pub(super) fn flush(&mut self) -> DevResult<()> {
+        self.leave_wide()?;
         self.reject_pending();
         self.fold_lag()?;
         if self.mtp.is_some() {
@@ -631,8 +636,9 @@ impl<B: Backend> GpuModel<B> {
     /// with `h` (`[n][n_embd]`) the trunk hidden states of the positions
     /// before them. Writes the head's KV rows; with `draft` also runs the
     /// rest of the block for the last row and leaves its logits in
-    /// `dec.logits` row 0.
-    fn mtp_rows(&mut self, tokens: &[u32], p0: usize, h: View, s: &MtpScratch, draft: bool) -> DevResult<()> {
+    /// `dec.logits` row 0, and with `keep_h` the head's final-normed hidden
+    /// state in `dec.h` (what a chained draft step is fed).
+    pub(super) fn mtp_rows(&mut self, tokens: &[u32], p0: usize, h: View, s: &MtpScratch, draft: bool, keep_h: bool) -> DevResult<()> {
         let GpuModel { be, hp, gguf, rope, output, dec: d, mtp, prof, .. } = self;
         let m = mtp.as_ref().expect("caller checked");
         let n = tokens.len();
@@ -686,7 +692,7 @@ impl<B: Backend> GpuModel<B> {
         op!("mtp gate", silu_mul(d.gate, d.up, d.up, hp.n_ff));
         op!("mtp ffn_down", linear_q6k(&m.down, d.up, &[(e, x)], 1, Some(x)));
         r.n = 1;
-        let xin = r.norm_fold(x, d.h, d.xh, false, e, m.head_norm, eps, output.fold)?;
+        let xin = r.norm_fold(x, d.h, d.xh, keep_h, e, m.head_norm, eps, output.fold)?;
         op!("mtp lm_head", linear_ptq1_0(&output.w, xin, d.logits, 1));
         Ok(())
     }
@@ -740,7 +746,7 @@ impl<B: Backend> GpuModel<B> {
         if toks.is_empty() {
             return Ok(());
         }
-        self.mtp_rows(&toks, p0, h.unwrap(), &s, token.is_some())?;
+        self.mtp_rows(&toks, p0, h.unwrap(), &s, token.is_some(), false)?;
         let m = self.mtp.as_mut().unwrap();
         m.rows = p0 + toks.len();
         m.ahead = token;
@@ -823,7 +829,7 @@ impl<B: Backend> GpuModel<B> {
         self.dec.dirty_rows.retain(|r| !(p0..p0 + tokens.len()).contains(r));
     }
 
-    fn check_token(&self, t: u32) -> Result<(), String> {
+    pub(super) fn check_token(&self, t: u32) -> Result<(), String> {
         if t as usize >= self.hp.n_vocab {
             return Err(format!("token id {t} out of range (n_vocab {})", self.hp.n_vocab));
         }
@@ -833,8 +839,12 @@ impl<B: Backend> GpuModel<B> {
     /// Row `row` of the decode pass's logits: all of them (`k == 0`), or a
     /// superset of the `k` best picked on the device.
     fn download_logits(&mut self, row: usize, k: usize) -> Result<Logits, String> {
+        self.download_logits_at(self.dec.logits.add_f32(row * self.hp.n_vocab), k)
+    }
+
+    /// [`download_logits`](Self::download_logits) of the row at `v`.
+    pub(super) fn download_logits_at(&mut self, v: View, k: usize) -> Result<Logits, String> {
         let n = self.hp.n_vocab;
-        let v = self.dec.logits.add_f32(row * n);
         let r = if k == 0 || k >= n {
             let mut logits = vec![0f32; n];
             self.be.download(v, bonsai_gpu::host::f32_bytes_mut(&mut logits)).map(|_| Logits::Dense(logits))
@@ -856,6 +866,7 @@ impl<B: Backend> GpuModel<B> {
         self.reject_pending();
         self.check_snapshots(tokens);
         let run = |m: &mut Self| -> DevResult<()> {
+            m.leave_wide()?;
             if m.mtp.is_some() {
                 // the head's row of the first token (its previous hidden state
                 // is overwritten by this pass); nothing to do after a draft
@@ -864,7 +875,7 @@ impl<B: Backend> GpuModel<B> {
                 if !(rows == m.n_past + 1 && ahead == Some(tokens[0])) {
                     m.mtp_catch_up(None)?;
                     let (s, h) = (m.mtp_scratch(), m.h_last());
-                    m.mtp_rows(&tokens[..1], m.n_past, h, &s, false)?;
+                    m.mtp_rows(&tokens[..1], m.n_past, h, &s, false, false)?;
                     m.mtp.as_mut().unwrap().rows = m.n_past + 1;
                 } else {
                     m.mtp_catch_up(None)?;
@@ -875,7 +886,7 @@ impl<B: Backend> GpuModel<B> {
             if m.mtp.is_some() && tokens.len() == 2 {
                 // second token: previous hidden state is hfin row 0
                 let (s, h) = (m.mtp_scratch(), m.dec.hfin);
-                m.mtp_rows(&tokens[1..], m.n_past + 1, h, &s, false)?;
+                m.mtp_rows(&tokens[1..], m.n_past + 1, h, &s, false, false)?;
                 m.mtp.as_mut().unwrap().rows = m.n_past + 2;
             }
             Ok(())
@@ -918,6 +929,7 @@ impl<B: Backend> GpuModel<B> {
         // the head's KV row at n_past is about to be (re)written for `token`
         self.check_snapshots(&[token]);
         let run = |m: &mut Self| -> DevResult<(u32, Vec<f32>)> {
+            m.leave_wide()?;
             m.mtp_catch_up(Some(token))?;
             let (v, n) = (m.dec.logits, m.hp.n_vocab);
             let d = m.be.argmax(v, n)?;
@@ -952,13 +964,14 @@ impl<B: Backend> GpuModel<B> {
         // only `token` is committed; the draft's rows are dirt until accepted
         self.check_snapshots(&[token]);
         let run = |m: &mut Self| -> DevResult<()> {
+            m.leave_wide()?;
             if m.mtp.is_some() {
                 let (rows, ahead) = (m.mtp.as_ref().unwrap().rows, m.mtp.as_ref().unwrap().ahead);
                 if !(rows == m.n_past + 1 && ahead == Some(token)) {
                     // no draft step ran for this token: write its row now
                     m.mtp_catch_up(None)?;
                     let (s, h) = (m.mtp_scratch(), m.h_last());
-                    m.mtp_rows(&[token], m.n_past, h, &s, false)?;
+                    m.mtp_rows(&[token], m.n_past, h, &s, false, false)?;
                     m.mtp.as_mut().unwrap().rows = m.n_past + 1;
                 }
                 m.mtp.as_mut().unwrap().ahead = None;

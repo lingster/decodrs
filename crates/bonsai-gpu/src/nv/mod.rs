@@ -102,6 +102,8 @@ mod batch;
 pub mod linear;
 mod ops;
 mod spec;
+mod stage;
+mod tuned;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -137,6 +139,9 @@ pub struct NvOptions {
     pub mma_min_tokens: usize,
     /// Spin instead of yielding while waiting in `sync`/`download`.
     pub spin: bool,
+    /// Use the one-launch `attn_prep` kernel (`BONSAI_FUSED_PREP=0` keeps
+    /// the six launches; for measurements).
+    pub fused_attn_prep: bool,
     /// Activation precision of the batched linear: 4 (16-bit fixed point per
     /// token and 128-column block, the default) or 3 (12-bit, 4/3 faster)
     /// nibble planes on the integer tensor cores; 0 selects the older f16
@@ -172,7 +177,7 @@ impl Default for NvOptions {
         let gdn_rows_min_tokens = std::env::var("BONSAI_GDN_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
         let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2 }
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, fused_attn_prep: !std::env::var("BONSAI_FUSED_PREP").is_ok_and(|v| v == "0"), act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2 }
     }
 }
 
@@ -246,6 +251,8 @@ pub struct NvBackend {
     pub(crate) attn_pair_off: bool,
     /// current threshold distance below the maximum of `top_candidates`
     pub(crate) top_delta: f32,
+    /// pinned staging ring of `upload_staged` (multi-device backend only)
+    pub(crate) stage: stage::Stage,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -371,6 +378,7 @@ impl NvBackend {
                 q6_kc: 0,
                 attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,
+                stage: Default::default(),
             })
         }
     }
@@ -595,6 +603,15 @@ impl Drop for NvBackend {
             }
             for p in self.pools.iter().filter(|p| p.ptr != 0) {
                 (self.cu.mem_free)(p.ptr);
+            }
+            if !self.stage.side.is_null() {
+                (self.cu.stream_destroy)(self.stage.side);
+            }
+            for &e in &self.stage.events {
+                (self.cu.event_destroy)(e);
+            }
+            if !self.stage.ptr.is_null() {
+                (self.cu.mem_free_host)(self.stage.ptr);
             }
             for m in &self.modules {
                 (self.cu.module_unload)(*m);

@@ -95,6 +95,8 @@ impl Backend for NvBackend {
     fn sync(&mut self) -> Result<()> {
         self.enter()?;
         cu!(self, (self.cu.ctx_synchronize)());
+        // nothing queued reads the staging ring any more
+        self.stage.reset();
         Ok(())
     }
 
@@ -584,6 +586,10 @@ impl Backend for NvBackend {
     fn attention_pair(&mut self, a: &AttnArgs) -> Result<()> {
         self.enter()?;
         self.attention_pair_impl(a)
+    }
+
+    fn attn_prep(&mut self, a: &crate::AttnPrep) -> Result<()> {
+        self.attn_prep_impl(a)
     }
 
     fn top_candidates(&mut self, x: View, n: usize, k: usize) -> Result<Vec<(u32, f32)>> {
