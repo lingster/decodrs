@@ -11,7 +11,9 @@ pub mod request;
 pub mod stream;
 pub mod template;
 
-pub use parser::{random_id, Delta, OutputParser, ParsedMessage, ParserConfig, ToolCall, ToolSpec};
+pub use parser::{
+    random_id, ChatFormat, Delta, OutputParser, ParsedMessage, ParserConfig, ToolCall, ToolSpec,
+};
 pub use request::{ChatDefaults, ChatError, ChatFormatter, PreparedChat, ToolChoice, GEN_PREFIX};
 pub use stream::{StopMatcher, Utf8Decoder};
 pub use template::ChatTemplate;

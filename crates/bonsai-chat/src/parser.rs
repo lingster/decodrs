@@ -43,6 +43,31 @@ pub struct ToolSpec {
     pub other_params: Vec<String>,
 }
 
+/// Which model output / chat format to parse. Chosen from the chat template
+/// by [`ChatFormat::detect`] (the [`crate::ChatFormatter`] does this and puts
+/// it into [`ParserConfig::format`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatFormat {
+    /// Ternary-Bonsai-2 / Qwen3.5: `<think>` + `<tool_call><function=...>` XML.
+    #[default]
+    Qwen35,
+    /// Gemma 4: `<|channel>thought ... <channel|>` reasoning and
+    /// `<|tool_call>call:NAME{k:v,...}<tool_call|>` calls with `<|"|>` strings.
+    Gemma4,
+}
+
+impl ChatFormat {
+    /// Same test llama.cpp uses (`common_chat_templates_apply_jinja`): a
+    /// template containing the literal `'<|tool_call>call:'` is Gemma 4.
+    pub fn detect(template_source: &str) -> Self {
+        if template_source.contains("'<|tool_call>call:'") {
+            Self::Gemma4
+        } else {
+            Self::Qwen35
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParserConfig {
     /// The prompt ended inside an open `<think>` block.
@@ -52,6 +77,15 @@ pub struct ParserConfig {
     /// Tools were declared and tool_choice != none.
     pub parse_tool_calls: bool,
     pub tools: Vec<ToolSpec>,
+    /// Output format (default: Qwen35).
+    pub format: ChatFormat,
+    /// Gemma4 only: the generation prompt (text the prompt ends with that the
+    /// model continues from). Like llama.cpp, the Gemma 4 parser parses
+    /// `generation_prompt + output`, so a prefilled reasoning / content part
+    /// of the prompt shows up in the parsed message too.
+    pub generation_prompt: String,
+    /// Gemma4 only: at most one tool call (request `parallel_tool_calls: false`).
+    pub single_tool_call: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

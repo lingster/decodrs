@@ -27,6 +27,7 @@ fn tools_cfg() -> ParserConfig {
                 other_params: vec![],
             },
         ],
+        ..Default::default()
     }
 }
 
@@ -36,6 +37,7 @@ fn plain_cfg() -> ParserConfig {
         extract_reasoning: true,
         parse_tool_calls: false,
         tools: vec![],
+        ..Default::default()
     }
 }
 
