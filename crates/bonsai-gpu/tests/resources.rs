@@ -140,6 +140,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // dynamic shared memory) of at most 4 compute + 4 copier warps, 256
     // threads, which fit an SM at any register count ptxas can emit (255)
     ("attn_mma512", 255, 0),
+    // K/V-sharing f32 attention for head dims up to 512: one 512-thread
+    // CTA per SM (67.6 KiB of dynamic shared memory), which needs <= 128 regs
+    ("attention_g512", 128, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

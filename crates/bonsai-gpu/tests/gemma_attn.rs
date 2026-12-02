@@ -337,3 +337,72 @@ fn window_boundary_is_exact() {
         }
     }
 }
+
+/// The exact kernel that shares K/V rows between the query heads of a KV
+/// head at head dims above 256 (`attention_g512`: the decode pass of the
+/// full layers, batches below `attn_mma_min_tokens`, and every batch under
+/// `--exact`), against the oracle and against the one-CTA-per-head kernel
+/// it replaces (`attention_h512`).
+///
+/// Bound as `attention_matches_cpu` in tests/seq.rs: K and V are the same
+/// f16 values on both sides; an f32 dot of up to 512 terms, `ex2.approx`
+/// and f32 accumulation over the keys stay far below 2e-4 relative plus
+/// 2e-4 * rms(out) absolute (measured: at most 3% of it, either kernel).
+#[test]
+fn shared_kv_exact_512() {
+    let Some((_, mut nv)) = backends() else { return };
+    nv.options_mut().attn_mma_min_tokens = usize::MAX;
+    let mut rng = Rng(77);
+    for cs in [
+        // decode at depth: one query, 16 heads on one KV head
+        c(1, 1, 16, 1, 512, 0),
+        c(1, 2, 16, 1, 512, 0),
+        c(1, 17, 16, 1, 512, 0),
+        c(1, 63, 16, 1, 512, 0),
+        c(1, 64, 16, 1, 512, 0),
+        c(1, 1000, 16, 1, 512, 0),
+        c(1, 1024, 16, 1, 512, 0),
+        c(1, 2049, 16, 1, 512, 0),
+        c(1, 4352, 16, 1, 512, 0),
+        c(1, 8192, 16, 1, 512, 0),
+        c(1, 8201, 16, 1, 512, 0),
+        // small batches and an exact 64-token chunk
+        c(2, 300, 16, 1, 512, 0),
+        c(7, 120, 16, 1, 512, 0),
+        c(15, 3000, 16, 1, 512, 0),
+        c(64, 700, 16, 1, 512, 0),
+        // windows
+        c(1, 200, 16, 1, 512, 48),
+        c(5, 200, 16, 1, 512, 48),
+        c(3, 50, 16, 1, 512, 1),
+        c(2, 2000, 16, 1, 512, 1024),
+        // other groupings and head dims between 257 and 512
+        c(3, 70, 4, 2, 320, 0),
+        c(2, 500, 6, 6, 512, 0),
+        c(4, 333, 10, 2, 384, 0),
+        c(1, 900, 12, 4, 257, 0),
+        c(2, 129, 5, 1, 500, 33),
+    ] {
+        let d = data(&mut rng, &cs);
+        let want = oracle(&cs, &d);
+        let (g, launches) = run_counted(&mut nv, &cs, &d, 0, cs.n_tok, |nv| nv.launch_count());
+        // (the one or two queries of a windowed decode pass are a launch pair each)
+        let calls = if cs.window != 0 && cs.n_kv > cs.window && cs.n_tok <= 2 { cs.n_tok as u64 } else { 1 };
+        assert_eq!(launches, 2 * calls, "{cs:?}: expected one kernel and its merge");
+        let tol = 2e-4 * rms(&want);
+        let (worst_g, _) = worst(&g, &want, 2e-4, tol);
+        assert_close(&format!("{cs:?} (K/V shared)"), &g, &want, 2e-4, tol);
+        nv.set_attention_ungrouped(true);
+        let h = run(&mut nv, &cs, &d, 0, cs.n_tok);
+        nv.set_attention_ungrouped(false);
+        let (worst_h, _) = worst(&h, &want, 2e-4, tol);
+        println!("{cs:?}: worst error / tolerance: shared {worst_g:.3}, per head {worst_h:.3}");
+        assert_close(&format!("{cs:?} (per head)"), &h, &want, 2e-4, tol);
+    }
+    // more than 16 query heads per KV head: the per-head kernel still serves them
+    let cs = c(2, 90, 17, 1, 512, 0);
+    let d = data(&mut rng, &cs);
+    let want = oracle(&cs, &d);
+    let g = run(&mut nv, &cs, &d, 0, cs.n_tok);
+    assert_close(&format!("{cs:?}"), &g, &want, 2e-4, 2e-4 * rms(&want));
+}
