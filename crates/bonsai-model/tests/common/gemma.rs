@@ -40,6 +40,9 @@ pub struct GemmaSpec {
     pub n_swa: usize,
     /// Write `final_logit_softcapping` (else the loader's default, 30, applies).
     pub softcap_key: bool,
+    /// `ffn_gate` and `ffn_up` in the same K-quant format (as in the real
+    /// file), so that a device pass can stack them.
+    pub ffn_same_type: bool,
 }
 
 impl Default for GemmaSpec {
@@ -48,6 +51,7 @@ impl Default for GemmaSpec {
             pattern: G_PATTERN.to_vec(),
             n_swa: G_SWA,
             softcap_key: true,
+            ffn_same_type: false,
         }
     }
 }
@@ -253,7 +257,7 @@ pub fn gemma_model_with(seed: u64, spec: &GemmaSpec) -> PathBuf {
             &norm(&mut rng, G_EMBD, 1.0),
         );
         kquant_tensor(&mut b, &n("ffn_gate.weight"), t(2), G_EMBD, G_FF, &mut rng);
-        kquant_tensor(&mut b, &n("ffn_up.weight"), t(0), G_EMBD, G_FF, &mut rng);
+        kquant_tensor(&mut b, &n("ffn_up.weight"), if spec.ffn_same_type { t(2) } else { t(0) }, G_EMBD, G_FF, &mut rng);
         if il == 3 {
             let w = rng.vec(G_FF * G_EMBD, 1.7 / (G_FF as f32).sqrt());
             b.f32_tensor(&n("ffn_down.weight"), &[G_FF, G_EMBD], &w);

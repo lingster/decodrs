@@ -229,6 +229,36 @@ pub struct KqMat {
     pub cols: usize,
 }
 
+/// Arguments of [`Backend::attn_prep`] (gemma4: what sits between the
+/// q / k / v projections and attention).
+#[derive(Clone, Copy, Debug)]
+pub struct AttnPrepArgs {
+    /// `[n_tok, n_head, hd]` f32 raw Q projection; normed and rotated in place.
+    pub q: View,
+    /// `[n_tok, n_head_kv, hd]` f32 raw K projection. Scratch afterwards.
+    pub k: View,
+    /// `[n_tok, n_head_kv, hd]` f32: the raw V projection, or (with
+    /// `v_from_k`) a scratch area of that size. Scratch afterwards.
+    pub v: View,
+    /// V is the raw K projection (gemma4 full-attention layers).
+    pub v_from_k: bool,
+    /// `[hd]` f32 weights of the per-head RMS norms of Q and K.
+    pub q_norm: View,
+    pub k_norm: View,
+    /// `[n_tok, n_rot/2, 2]` f32 cos/sin, as for [`Backend::rope`].
+    pub cs: View,
+    pub n_rot: usize,
+    /// f16 `[n_tok, n_head_kv, hd]` destinations: these tokens' rows of the
+    /// K and V caches.
+    pub k_dst: View,
+    pub v_dst: View,
+    pub n_tok: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub hd: usize,
+    pub eps: f32,
+}
+
 /// The op-level GPU adapter. A different vendor implements this trait with
 /// its own kernels; model code is written against it only.
 pub trait Backend {
@@ -740,5 +770,89 @@ pub trait Backend {
             }
         }
         Ok(best as u32)
+    }
+
+    // ------------------------------------------- fused glue ops (gemma4)
+    //
+    // As the fused ops above: each is *defined* by its default body.
+
+    /// The end of a residual branch, per `[dim]` row of `n_tok` rows:
+    ///
+    /// ```text
+    /// t = rms_norm(t; post)                 (t is scratch afterwards)
+    /// x = (x + t) * s                       (in place)
+    /// h = rms_norm(x; w)                    if next = Some((w, h))
+    /// ```
+    ///
+    /// i.e. the post-norm of a branch output, the residual add, gemma4's
+    /// layer output scale (`s = 1.0`: none) and the norm in front of the
+    /// next branch. `h` must not overlap `x` or `t`.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_add_norm(&mut self, t: View, post: View, x: View, s: f32, next: Option<(View, View)>, n_tok: usize, dim: usize, eps: f32) -> Result<()> {
+        self.norm(NormKind::Rms, t, dim, t, n_tok, dim, Some(post), eps)?;
+        self.add(x, t, x, n_tok * dim)?;
+        if s != 1.0 {
+            self.scale(x, x, n_tok * dim, s)?;
+        }
+        if let Some((w, h)) = next {
+            self.norm(NormKind::Rms, x, dim, h, n_tok, dim, Some(w), eps)?;
+        }
+        Ok(())
+    }
+
+    /// gemma4's attention input preparation, see [`AttnPrepArgs`]:
+    ///
+    /// ```text
+    /// q     = rope(rms_norm_hd(q; q_norm))                  f32, in place
+    /// v_dst = f16(rms_norm_hd(v_from_k ? k : v))            no weight, no rope
+    /// k_dst = f16(rope(rms_norm_hd(k; k_norm)))
+    /// ```
+    fn attn_prep(&mut self, a: &AttnPrepArgs) -> Result<()> {
+        let (n, hd) = (a.n_tok, a.hd);
+        self.norm(NormKind::Rms, a.q, hd, a.q, n * a.n_head, hd, Some(a.q_norm), a.eps)?;
+        if a.v_from_k {
+            self.norm(NormKind::Rms, a.k, hd, a.v, n * a.n_head_kv, hd, None, a.eps)?;
+        } else {
+            self.norm(NormKind::Rms, a.v, hd, a.v, n * a.n_head_kv, hd, None, a.eps)?;
+        }
+        self.norm(NormKind::Rms, a.k, hd, a.k, n * a.n_head_kv, hd, Some(a.k_norm), a.eps)?;
+        self.rope(a.q, a.cs, n, a.n_head, hd, a.n_rot)?;
+        self.rope(a.k, a.cs, n, a.n_head_kv, hd, a.n_rot)?;
+        self.store_f16(a.k, a.k_dst, n * a.n_head_kv * hd)?;
+        self.store_f16(a.v, a.v_dst, n * a.n_head_kv * hd)
+    }
+
+    /// GEGLU of a row-stacked `gate ++ up` projection (one stacked matrix,
+    /// one product): `y[t, i] = gelu(gu[t, i]) * gu[t, dim + i]` with
+    /// `gu: [n_tok, 2*dim]`, `y: [n_tok, dim]`, gelu as [`Backend::gelu_mul`].
+    /// `y` must not overlap `gu`.
+    fn geglu_rows(&mut self, gu: View, y: View, n_tok: usize, dim: usize) -> Result<()> {
+        for t in 0..n_tok {
+            self.gelu_mul(gu.add_f32(t * 2 * dim), gu.add_f32(t * 2 * dim + dim), y.add_f32(t * dim), dim)?;
+        }
+        Ok(())
+    }
+
+    /// Round `n` f32 at `x` in place to 8 bits per consecutive block of
+    /// `block` values (`n % block == 0`): with `amax = max |x|` over the
+    /// block, `x = rint(x * (127 / amax)) * (amax / 127)` (ties to even;
+    /// a block of zeros is left alone). This is the rounding the reference
+    /// llama.cpp backends apply to the activations in front of every
+    /// mat-mul (ggml-CPU `Q8_K`: block 256; CUDA `q8_1`: block 32); values
+    /// below `amax / 254` become zero. A diagnostic / compatibility step,
+    /// not part of the exact forward pass.
+    fn round_q8(&mut self, x: View, n: usize, block: usize) -> Result<()> {
+        if block == 0 || n % block != 0 {
+            return Err(Error::Shape("round_q8: n must be a multiple of the block".into()));
+        }
+        let mut v = self.download_f32(x, n)?;
+        for b in v.chunks_mut(block) {
+            let amax = b.iter().fold(0f32, |m, f| m.max(f.abs()));
+            if amax > 0.0 {
+                let (id, d) = (127.0 / amax, amax / 127.0);
+                b.iter_mut().for_each(|f| *f = (*f * id).round_ties_even() * d);
+            }
+        }
+        self.upload_f32(x, &v)
     }
 }

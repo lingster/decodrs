@@ -234,8 +234,10 @@
 
 pub mod cpu;
 pub mod forward;
+pub mod gpu;
 pub mod hparams;
 
 pub use cpu::{Gemma4Model, Gemma4State, Gemma4Trace, KvCache};
 pub use forward::Gemma4Forward;
+pub use gpu::{gemma4_mem_plan, Gemma4Gpu, Gemma4GpuOptions, Gemma4MemPlan};
 pub use hparams::Gemma4Hparams;
