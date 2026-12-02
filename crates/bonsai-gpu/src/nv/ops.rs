@@ -164,9 +164,9 @@ impl Backend for NvBackend {
         // one-token kernel at the one-token CTA width: the result for a token
         // is then bit-identical to evaluating it alone (draft-and-verify
         // decoding relies on that), at one launch for all of them.
-        let exact = n_tok < self.opts.mma_min_tokens;
+        let exact = self.rows_exact || n_tok < self.opts.mma_min_tokens; // rows_exact: multi-sequence serving
         let block = if cols < 4096 { 128 } else if exact { 1024 } else { 256 };
-        if n_tok >= self.opts.glue_batch_min_tokens && cols % 32 == 0 && px % 16 == 0 {
+        if !self.rows_exact && n_tok >= self.opts.glue_batch_min_tokens && cols % 32 == 0 && px % 16 == 0 {
             // 16 rows x 8 tokens per CTA, x chunks through shared memory
             return self.launch(
                 "linear_dense_t",
@@ -284,7 +284,7 @@ impl Backend for NvBackend {
         };
         // batches: the transform in registers, one warp per 1024-wide block
         let al = |p: u64| p % 16 == 0;
-        if n_tok >= self.opts.glue_batch_min_tokens && block == 1024 && width <= 8192 && al(px) && al(py) && al(pyn) && al(pw) && al(ps) {
+        if !self.rows_exact && n_tok >= self.opts.glue_batch_min_tokens && block == 1024 && width <= 8192 && al(px) && al(py) && al(pyn) && al(pw) && al(ps) {
             return self.launch(
                 "norm_hadamard_b",
                 (n_tok as u32, 1),
@@ -370,7 +370,7 @@ impl Backend for NvBackend {
         // gate + fold of the FFN streams 53 MB through DRAM either way and
         // measured slower in this form (80.5 -> 87.9 us).
         let heads_ok = hd != 0 && hd % 32 == 0 && 1024 % hd == 0;
-        if n_tok >= self.opts.glue_batch_min_tokens && block == 1024 && pnw != 0 && heads_ok && al(px) && al(py) && al(pg) && al(ps) && al(pnw) {
+        if !self.rows_exact && n_tok >= self.opts.glue_batch_min_tokens && block == 1024 && pnw != 0 && heads_ok && al(px) && al(py) && al(pg) && al(ps) && al(pnw) {
             return self.launch(
                 "gated_fold_b",
                 ((n_tok * (width / 1024)).div_ceil(4) as u32, 1),
@@ -598,9 +598,28 @@ impl Backend for NvBackend {
 
     fn linear_ptq1_0_rows(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_rows: usize, add: Option<View>) -> Result<()> {
         self.enter()?;
-        self.rows_exact = true;
+        let was = std::mem::replace(&mut self.rows_exact, true);
         let r = self.linear_ptq1_0_impl(w, x, outs, n_rows, add);
-        self.rows_exact = false;
+        self.rows_exact = was;
         r
+    }
+
+    fn set_rows_exact(&mut self, on: bool) {
+        self.rows_exact = on;
+    }
+
+    fn rope_rows(&mut self, x: View, table: View, pos: &[u32], n_head: usize, hd: usize, n_rot: usize) -> Result<()> {
+        self.enter()?;
+        self.rope_rows_impl(x, table, pos, n_head, hd, n_rot)
+    }
+
+    fn argmax_rows(&mut self, x: View, n: usize, n_rows: usize) -> Result<Vec<u32>> {
+        self.enter()?;
+        self.argmax_rows_impl(x, n, n_rows)
+    }
+
+    fn top_candidates_rows(&mut self, x: View, n: usize, k: usize, n_rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+        self.enter()?;
+        self.top_candidates_rows_impl(x, n, k, n_rows)
     }
 }

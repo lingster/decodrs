@@ -665,4 +665,43 @@ pub trait Backend {
         }
         Ok(())
     }
+
+    /// Switch the backend's **row regime**. While on, every op that takes
+    /// `n_tok` rows evaluates each row with exactly the arithmetic of a
+    /// one-row call, whatever `n_tok` is: the ternary linears stay exact
+    /// (as [`Backend::linear_ptq1_0_rows`]), and the dense linear and the
+    /// folds do not switch to their batch (prefill) kernels. This is how a
+    /// batched decode pass keeps "a sequence's output does not depend on
+    /// what else is in the pass". A backend whose ops never depend on the
+    /// row count (the CPU backend) ignores it. The recurrent ops and
+    /// attention are per sequence and not affected.
+    fn set_rows_exact(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// [`Backend::rope`] with a position per row: row `t` (`x: [pos.len(),
+    /// n_head, hd]`) is rotated with the table row of position `pos[t]`,
+    /// `table: [n_pos, n_rot/2, 2]` f32 as [`host::mrope_table`] lays it out
+    /// (`n_pos > max(pos)`). Row `t` is bit-identical to a one-row `rope`
+    /// with `cs = table[pos[t]]`.
+    fn rope_rows(&mut self, x: View, table: View, pos: &[u32], n_head: usize, hd: usize, n_rot: usize) -> Result<()> {
+        for (t, p) in pos.iter().enumerate() {
+            self.rope(x.add_f32(t * n_head * hd), table.add_f32(*p as usize * n_rot), 1, n_head, hd, n_rot)?;
+        }
+        Ok(())
+    }
+
+    /// [`Backend::argmax`] of each of `n_rows` rows of `n` f32 at `x`
+    /// (`[n_rows, n]`): the index within its row of every row's largest
+    /// value. One synchronisation point for all rows.
+    fn argmax_rows(&mut self, x: View, n: usize, n_rows: usize) -> Result<Vec<u32>> {
+        (0..n_rows).map(|r| self.argmax(x.add_f32(r * n), n)).collect()
+    }
+
+    /// [`Backend::top_candidates`] of each of `n_rows` rows of `n` f32 at
+    /// `x`: per row a superset of its `k` best as unordered `(index in the
+    /// row, value)` pairs.
+    fn top_candidates_rows(&mut self, x: View, n: usize, k: usize, n_rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+        (0..n_rows).map(|r| self.top_candidates(x.add_f32(r * n), n, k)).collect()
+    }
 }

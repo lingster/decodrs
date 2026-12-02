@@ -123,6 +123,11 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ptq_rows14", 64, 0),
     ("ptq_rows15", 64, 0),
     ("ptq_rows16", 64, 0),
+    // per-row glue of a batched decode pass: full occupancy
+    ("rope_rows", 42, 0),
+    ("argmax_rows_part", 42, 512),
+    ("argmax_rows_final", 42, 512),
+    ("select_ge_rows", 42, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

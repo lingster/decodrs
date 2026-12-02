@@ -21,7 +21,7 @@
 use super::{rand_buf, rand_mat, Layer, Rec, Report, N_ATTN, N_EMBD, N_GDN, SHAPES};
 use bonsai_gpu::host::Rng;
 use bonsai_gpu::nv::NvBackend;
-use bonsai_gpu::Backend;
+use bonsai_gpu::{Backend, GdnArgs};
 
 pub const RS: &[usize] = &[1, 2, 3, 4, 6, 8, 12, 16];
 /// The card's measured sequential read rate (`bench -- ceiling`), GB/s.
@@ -115,6 +115,9 @@ pub fn bench_rows(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>) {
     }
     *nv.options_mut() = saved.clone();
 
+    if wanted(only, "rows_glue") {
+        bench_rows_glue(nv, rep);
+    }
     // ---- one layer of each kind and the head, per R
     if !wanted(only, "rows_layer") {
         return;
@@ -212,4 +215,90 @@ pub fn sweep_rows(nv: &mut NvBackend, rep: &Report, only: Option<&str>) {
         }
     }
     *nv.options_mut() = saved;
+}
+
+/// The per-row glue of a batched pass, and what the recurrent ops cost when
+/// every sequence gets its own call (its own state view).
+fn bench_rows_glue(nv: &mut NvBackend, rep: &mut Report) {
+    println!("\n== per-row glue (us per call) ==");
+    let mut rng = Rng(17);
+    let t = |rep: &mut Report, nv: &mut NvBackend, name: &str, n: usize, reps: usize, f: &mut dyn FnMut(&mut NvBackend)| {
+        let s = rep.time(nv, reps, |nv| f(nv));
+        rep.add(name, n, s);
+        println!("  {:<46} R={:<3} {:>9.1} us", name, n, s * 1e6);
+    };
+    // RoPE: 24 query heads, positions anywhere in a 4096-position table
+    let n_pos = 4096usize;
+    let table_v = bonsai_gpu::host::mrope_table(&bonsai_gpu::host::text_positions(0, n_pos), n_pos, [11, 11, 10, 0], 64, 1.0e7);
+    let table = nv.alloc_f32(&table_v).unwrap();
+    let q = rand_buf(nv, &mut rng, 16 * 6144, 1.0);
+    for r in [1usize, 8, 16] {
+        let pos: Vec<u32> = (0..r).map(|i| (i * 251 % n_pos) as u32).collect();
+        t(rep, nv, "rows_glue/rope_rows 24 heads", r, 300, &mut |nv| nv.rope_rows(q.into(), table.into(), &pos, 24, 256, 64).unwrap());
+    }
+    t(rep, nv, "rows_glue/rope 24 heads (one sequence)", 1, 300, &mut |nv| nv.rope(q.into(), table.into(), 1, 24, 256, 64).unwrap());
+    // logits: arg-max / top-k of every row, one read-back
+    let lg = rand_buf(nv, &mut rng, 16 * 248320, 2.5);
+    for r in [1usize, 8, 16] {
+        t(rep, nv, "rows_glue/argmax_rows 248320", r, 100, &mut |nv| {
+            nv.argmax_rows(lg.into(), 248320, r).unwrap();
+        });
+        t(rep, nv, "rows_glue/argmax x R (one call per row)", r, 100, &mut |nv| {
+            for i in 0..r {
+                nv.argmax(lg.at_f32(i * 248320), 248320).unwrap();
+            }
+        });
+        t(rep, nv, "rows_glue/top_candidates_rows 248320 k=20", r, 100, &mut |nv| {
+            nv.top_candidates_rows(lg.into(), 248320, 20, r).unwrap();
+        });
+        t(rep, nv, "rows_glue/top_candidates x R k=20", r, 100, &mut |nv| {
+            for i in 0..r {
+                nv.top_candidates(lg.at_f32(i * 248320), 248320, 20).unwrap();
+            }
+        });
+    }
+    // recurrent ops: one call per sequence with that sequence's state
+    let (hk, hv, sd, conv) = (16usize, 48usize, 128usize, 10240usize);
+    let rmax = 16usize;
+    let qkv = rand_buf(nv, &mut rng, rmax * conv, 1.0);
+    let gates = rand_buf(nv, &mut rng, rmax * 2 * hv, 1.0);
+    let dt = rand_buf(nv, &mut rng, hv, 0.5);
+    let a_neg: Vec<f32> = rng.normals(hv, 0.3).iter().map(|v| -v.abs() - 0.05).collect();
+    let a = nv.alloc_f32(&a_neg).unwrap();
+    let state = rand_buf(nv, &mut rng, rmax * hv * sd * sd, 0.01);
+    let go = nv.alloc(rmax * hv * sd * 4).unwrap();
+    let cstate = rand_buf(nv, &mut rng, rmax * conv * 3, 1.0);
+    let ck = rand_buf(nv, &mut rng, conv * 4, 0.5);
+    let cv = nv.alloc(rmax * conv * 4).unwrap();
+    for r in [1usize, 2, 4, 8, 16] {
+        let l0 = nv.launch_count();
+        let f = |nv: &mut NvBackend| {
+            for i in 0..r {
+                nv.conv_silu(qkv.at_f32(i * conv), cstate.at_f32(i * conv * 3), ck.into(), cv.at_f32(i * conv), 1, conv, 4).unwrap();
+                nv.gdn_delta(&GdnArgs {
+                    qkv: cv.at_f32(i * conv),
+                    alpha: gates.at_f32(i * 2 * hv),
+                    beta: gates.at_f32(i * 2 * hv + hv),
+                    dt_bias: dt.into(),
+                    a: a.into(),
+                    state: state.at_f32(i * hv * sd * sd),
+                    out: go.at_f32(i * hv * sd),
+                    n_tok: 1,
+                    hk,
+                    hv,
+                    s: sd,
+                    eps: 1e-6,
+                })
+                .unwrap();
+            }
+        };
+        f(nv);
+        let launches = nv.launch_count() - l0;
+        let s = rep.time(nv, 100, |nv| f(nv));
+        rep.add("rows_glue/conv_silu + gdn_delta, one call per sequence", r, s);
+        println!("  {:<46} R={:<3} {:>9.1} us  ({} launches, {:.1} us per sequence)", "conv_silu + gdn_delta, one call per sequence", r, s * 1e6, launches, s * 1e6 / r as f64);
+    }
+    for b in [table, q, lg, qkv, gates, dt, a, state, go, cstate, ck, cv] {
+        nv.free(b).unwrap();
+    }
 }
