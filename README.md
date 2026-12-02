@@ -35,6 +35,16 @@ slow CPU reference; `--mock` runs without a model.
   Decode with it, 200 tokens after prompts of 83 / 2066 / 8210 tokens: 93 / 92 / 89 tok/s greedy
   (original fork with `--spec-draft-n-max 1`: 91 / 89 / 86).
 
+## Porting another GGUF
+
+Other models do not load yet: each needs a forward pass for its architecture and kernels for its
+weight formats. The `gguf-port` skill in `.claude/skills/` walks Claude Code through that. Open
+Claude Code in this repo and run `/gguf-port path/to/model.gguf llama.cpp` (or `vllm`). It
+inspects the file and sizes the job, records the reference server's speed and outputs, builds the
+CPU and GPU forward passes with plain kernels checked against that reference, then tunes one
+kernel at a time: `scripts/kloop.py` runs the tests, measures, and logs keep / revert in a ledger,
+and `scripts/bench_openai.py` runs the same end-to-end benchmark on both servers.
+
 See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
 For a learner's reference to every PTX kernel and the decode and prefill flows, open
 `docs/ptx-kernels/bonsai-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).
