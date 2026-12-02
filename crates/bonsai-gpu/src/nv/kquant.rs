@@ -84,13 +84,13 @@ impl NvBackend {
     pub fn plan_kq_rows(&self, nb: usize, nrc: usize, pair: bool) -> KqRowsPlan {
         let max_splits = if pair { 16 } else { 32 };
         let kc = match self.kq_tune.rows_kc {
+            // About 1920 warps in the launch (28 per SM): measured optimum of
+            // every Gemma 4 12B shape (`bench kqrows`): fewer, longer-lived
+            // warps leave the card short of loads in flight, more of them
+            // only add CTA starts. `sm_count * 28` scales it to another card.
             0 | u32::MAX => {
-                // enough CTAs for every SM, and warps that live for a few blocks
-                if nrc >= 4 * self.info.sm_count as usize {
-                    3
-                } else {
-                    1
-                }
+                let target = self.info.sm_count as usize * 28;
+                ((nrc * nb + target / 2) / target).max(1)
             }
             kc => kc as usize,
         };
@@ -100,6 +100,11 @@ impl NvBackend {
 
     /// Whether a one-token product of these matrices takes the `kq_rows` path.
     pub(crate) fn kq_rows_ok(&self, mats: &[&KqMat]) -> bool {
+        // BONSAI_KQ_ROWS=0: the column-chunk kernels plus reduce launch (A/B runs)
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("BONSAI_KQ_ROWS").map_or(true, |v| v != "0")) {
+            return false;
+        }
         // (a batch threshold of one token sends even those to the tensor cores)
         self.opts.kq_mma_min_tokens.max(self.opts.mma_min_tokens) > 1 && self.kq_tune.rows_kc != u32::MAX && self.kq_tune.probe == 0 && !mats.is_empty() && mats.len() <= 3 && mats.iter().all(|w| w.rows <= KQ_ROWS_MAX_ROWS && w.cols == mats[0].cols)
     }
