@@ -51,6 +51,10 @@ pub struct Nv2Options {
     pub split: f32,
     /// Options of each single-device backend (`device` is overridden).
     pub nv: NvOptions,
+    /// Load every PTQ1_0 matrix on both devices (`BONSAI_NV2_REPLICATE=1`):
+    /// twice the weight memory, and [`crate::Backend::on_replica`] can then
+    /// run any op on either device.
+    pub replicate: bool,
 }
 
 impl Default for Nv2Options {
@@ -63,7 +67,8 @@ impl Default for Nv2Options {
             })
             .unwrap_or([0, 1]);
         let split = std::env::var("BONSAI_NV2_SPLIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.5);
-        Nv2Options { devices, split, nv: NvOptions::default() }
+        let replicate = std::env::var("BONSAI_NV2_REPLICATE").is_ok_and(|v| v == "1");
+        Nv2Options { devices, split, replicate, nv: NvOptions::default() }
     }
 }
 
@@ -107,6 +112,8 @@ pub struct Nv2Backend {
     pub(crate) opts: Nv2Options,
     /// device of the op issued last (ties go here)
     pub(crate) cur: usize,
+    /// device the model asked for (`on_replica`)
+    pub(crate) hint: Option<usize>,
     /// device for the weights being loaded (`place_hint`)
     pub(crate) place: usize,
     /// `(buffer, offset)` of an upload -> device that read it first last time
@@ -157,7 +164,7 @@ impl Nv2Backend {
         if !(0.0..=1.0).contains(&opts.split) {
             return Err(Error::Shape(format!("nv2: split {} is not a fraction", opts.split)));
         }
-        Ok(Nv2Backend { nv: [a, b], bufs: Vec::new(), opts, cur: 0, place: 0, affinity: HashMap::new(), unread: Vec::new(), taint: None, last_was_wr: false, stats: Nv2Stats::default(), segs: Vec::new(), trace: std::env::var("BONSAI_NV2_TRACE").is_ok_and(|v| v == "1"), async_copy: !std::env::var("BONSAI_NV2_SYNC_COPY").is_ok_and(|v| v == "1"), busy: Vec::new(), last: (std::time::Instant::now(), 0, 0, 0, 0) })
+        Ok(Nv2Backend { nv: [a, b], bufs: Vec::new(), opts, cur: 0, hint: None, place: 0, affinity: HashMap::new(), unread: Vec::new(), taint: None, last_was_wr: false, stats: Nv2Stats::default(), segs: Vec::new(), trace: std::env::var("BONSAI_NV2_TRACE").is_ok_and(|v| v == "1"), async_copy: !std::env::var("BONSAI_NV2_SYNC_COPY").is_ok_and(|v| v == "1"), busy: Vec::new(), last: (std::time::Instant::now(), 0, 0, 0, 0) })
     }
 
     /// Static facts about device `d` (0 or 1).

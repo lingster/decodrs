@@ -196,4 +196,28 @@ pub trait Forward: Send {
         let _ = k;
         self.accept_draft().map(Logits::Dense)
     }
+
+    /// Most tokens [`draft_n`](Self::draft_n) drafts per step (0: none).
+    fn max_drafts(&self) -> usize {
+        1
+    }
+
+    /// Like [`draft`](Self::draft), for up to `n` tokens: guesses of the
+    /// tokens that follow `token`, in order (possibly fewer than `n`, or
+    /// none). Each guess is made as if the ones before it were right.
+    fn draft_n(&mut self, token: u32, n: usize) -> Result<Vec<u32>, String> {
+        let _ = n;
+        Ok(self.draft(token)?.into_iter().collect())
+    }
+
+    /// Like [`eval_draft_k`](Self::eval_draft_k) for the chain `drafts` from
+    /// [`draft_n`](Self::draft_n): evaluate `token`, commit it, and return
+    /// its logits. Each `accept_draft_k` then commits the next draft of the
+    /// chain and returns the logits after it; `reject_draft` drops the rest.
+    fn eval_drafts_k(&mut self, token: u32, drafts: &[u32], k: usize) -> Result<Logits, String> {
+        match drafts {
+            [d] => self.eval_draft_k(token, *d, k),
+            _ => Err("this model evaluates one drafted token per pass".into()),
+        }
+    }
 }

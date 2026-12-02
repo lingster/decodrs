@@ -28,6 +28,12 @@ impl Nv2Backend {
         Ok(self.register(e))
     }
 
+    /// Register a weight matrix loaded on both devices (home `d`).
+    pub(crate) fn register_twin(&mut self, d: usize, inner: [Buf; 2]) -> Result<Buf> {
+        let size = self.nv[d].size_of(inner[d])?;
+        Ok(self.register(Entry { size, inner: [Some(inner[0]), Some(inner[1])], valid: RangeMap::new(size, BOTH), home: Some(d), param: false }))
+    }
+
     /// Device and single-device handle of a PTQ1_0 matrix.
     pub(crate) fn mat(&self, w: &PtqMat) -> Result<(usize, PtqMat)> {
         let (d, buf) = self.home(w.buf)?;
@@ -40,6 +46,11 @@ impl Nv2Backend {
     fn home(&self, b: Buf) -> Result<(usize, Buf)> {
         let e = self.entry(b)?;
         match e.home {
+            // a replicated matrix runs where the model asked
+            Some(_) if self.hint.is_some_and(|h| e.inner[h].is_some()) => {
+                let h = self.hint.unwrap();
+                Ok((h, e.inner[h].unwrap()))
+            }
             Some(d) => Ok((d, e.inner[d].expect("weights are allocated at load"))),
             None => Err(shape(format!("{:?} is not a weight matrix of this backend", b))),
         }
@@ -48,6 +59,10 @@ impl Nv2Backend {
     /// Device an op whose main input is `v` runs on: where that input is
     /// current, or the device of the previous op when both hold it.
     pub(crate) fn pick(&self, v: View) -> Result<usize> {
+        if let Some(h) = self.hint {
+            self.entry(v.buf)?;
+            return Ok(h);
+        }
         Ok(match self.entry(v.buf)?.valid.at(v.off) {
             1 => 0,
             2 => 1,
@@ -99,10 +114,15 @@ impl Nv2Backend {
             let (lo, hi) = if param { (0, size) } else { (lo, hi) };
             let mut segs = std::mem::take(&mut self.segs);
             self.entry(v.buf)?.valid.query(lo, hi, &mut segs);
-            let r = segs.iter().filter(|s| s.2 & (1 << d) == 0).try_for_each(|&(s, t, _)| self.peer_copy(v.buf, s, t, d ^ 1, d));
+            // only what was copied is on both devices now: a part that was
+            // current here alone still is
+            let r = segs.iter().filter(|s| s.2 & (1 << d) == 0).try_for_each(|&(s, t, _)| {
+                self.peer_copy(v.buf, s, t, d ^ 1, d)?;
+                self.entry_mut(v.buf)?.valid.set(s, t, BOTH);
+                Ok(())
+            });
             self.segs = segs;
             r?;
-            self.entry_mut(v.buf)?.valid.set(lo, hi, BOTH);
         }
         Ok(inner.at(v.off))
     }

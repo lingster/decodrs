@@ -273,6 +273,21 @@ pub trait Backend {
         Ok(())
     }
 
+    /// How many devices hold a full copy of the PTQ1_0 weights, so that ops
+    /// can be steered to any of them with [`Backend::on_replica`]. 1 unless
+    /// the backend spans devices and was asked to replicate.
+    fn replicas(&self) -> usize {
+        1
+    }
+
+    /// Run the ops issued from now on on replica `r` (`< replicas()`), or
+    /// wherever the backend sees fit with `None`. Results do not depend on
+    /// it. A no-op for single-device backends.
+    fn on_replica(&mut self, r: Option<usize>) -> Result<()> {
+        let _ = r;
+        Ok(())
+    }
+
     /// Take a PTQ1_0 matrix exactly as stored in the GGUF: `rows` rows of
     /// `cols/128` 28-byte blocks (`data.len() == rows*cols/128*28`).
     fn load_ptq1_0(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<PtqMat>;
