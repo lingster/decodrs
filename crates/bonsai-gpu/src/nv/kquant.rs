@@ -45,7 +45,7 @@ pub struct KqI8Tune {
 /// Copier warps of `kq*_i8` (`KQI_NCOP` in `kernels/kq_i8.ptx`).
 const KQI_NCOP: usize = 2;
 /// Record bytes per 8-token fragment and 256-column block (`KQI_FREC`).
-const KQI_FREC: usize = 2560;
+const KQI_FREC: usize = 2592;
 /// Most compute warps per CTA.
 const KQI_WMAX: usize = 16;
 

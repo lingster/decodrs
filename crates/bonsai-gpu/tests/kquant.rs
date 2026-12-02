@@ -408,6 +408,26 @@ fn q8_acts(rng: &mut Rng, n_tok: usize, cols: usize) -> Vec<f32> {
     x
 }
 
+/// What the two-f16 split of the minimum term of Q4_K / Q5_K may cost one
+/// output (row bytes `row`, rounded activations `xr` of its token), beyond
+/// f32 rounding: `2^-39 |dmin| m_j max_j |xs_j S_j|` per sub-block
+/// (`kernels/kq_i8.ptx`, `kq8_act`), here with a factor 2. It is zero for
+/// Q6_K and far below f32 rounding unless a sub-block's activations are
+/// more than 2^16 times smaller than the largest of their block.
+fn min_split_slack(fmt: KqFormat, row: &[u8], xr: &[f32]) -> f64 {
+    if fmt == KqFormat::Q6K {
+        return 0.0;
+    }
+    let mut slack = 0f64;
+    for (blk, xb) in row.chunks_exact(fmt.block_bytes()).zip(xr.chunks_exact(256)) {
+        let dmin = bonsai_gpu::host::f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])).abs() as f64;
+        let big = xb.chunks_exact(32).map(|sb| sb.iter().map(|v| *v as f64).sum::<f64>().abs()).fold(0f64, f64::max);
+        let msum: f64 = (0..8).map(|j| kq::scale_min(&blk[4..16], j).1 as f64).sum();
+        slack += dmin * msum * big;
+    }
+    slack * (0.5f64).powi(38)
+}
+
 /// The integer kernel against the definition (`round_q8(32)`, then the
 /// exact dot product), three ways:
 ///  * the rounded activations (written back to `x` on request) are
@@ -431,7 +451,11 @@ fn q8_acts(rng: &mut Rng, n_tok: usize, cols: usize) -> Vec<f32> {
 /// observed (the test prints the worst). Asserted: 2e-5 * A, the bound of
 /// the exact mat-vec path (per output where A is computed per output, with
 /// the rms of A over a sample of the token's outputs for the full-row
-/// comparison).
+/// comparison), plus [`min_split_slack`] for Q4_K / Q5_K: the one place
+/// where the kernel is not exact integer arithmetic followed by f32
+/// scaling. `q8_acts` puts blocks of 1e9 and 1e-12 times the usual
+/// magnitude next to ordinary ones, so that term is exercised (it reaches
+/// 1e-2 of an output where a 1e9 sub-block meets all-zero weights).
 fn q8_case(nv: &mut NvBackend, fmt: KqFormat, rows: usize, cols: usize, n_tok: usize, seed: u64, what: &str) -> f64 {
     let what = format!("{} {:?} {}x{} n_tok={}", what, fmt, rows, cols, n_tok);
     let mut cpu = CpuBackend::new();
@@ -479,26 +503,34 @@ fn q8_case(nv: &mut NvBackend, fmt: KqFormat, rows: usize, cols: usize, n_tok: u
     let cy = cpu.alloc(toks.len() * rows * 4).unwrap();
     cpu.linear_kquant_q8(&cw, cx.into(), cy.into(), toks.len(), 32).unwrap();
     let c = cpu.download_f32(cy.into(), toks.len() * rows).unwrap();
+    let rb = kq::mat_bytes(fmt, 1, cols);
     for (i, t) in toks.iter().enumerate() {
         // the scale of this token's outputs (the magnitudes differ by token)
-        let a = abs_scale(fmt, &wq, rows, cols, &xr[t * cols..(t + 1) * cols], 1);
-        assert_close(&format!("{what} token {t}"), &g[t * rows..(t + 1) * rows], &c[i * rows..(i + 1) * rows], 0.0, 2e-5 * a);
+        let xt = &xr[t * cols..(t + 1) * cols];
+        let a = abs_scale(fmt, &wq, rows, cols, xt, 1) as f64;
+        for r in 0..rows {
+            let (got, want) = (g[t * rows + r] as f64, c[i * rows + r] as f64);
+            let tol = 2e-5 * a + min_split_slack(fmt, &wq[r * rb..(r + 1) * rb], xt);
+            assert!((got - want).abs() <= tol, "{what} token {t} row {r}: {got} vs {want} (err {:.3e}, tolerance {tol:.3e})", (got - want).abs());
+        }
     }
     // every token, a sample of rows, f64
     let mut rs: Vec<usize> = (0..rows).step_by((rows / 24).max(1)).chain([1, 15, 16, 17, 31, 32, rows.saturating_sub(17), rows.saturating_sub(2), rows - 1]).filter(|r| *r < rows).collect();
     rs.sort();
     rs.dedup();
-    let rb = kq::mat_bytes(fmt, 1, cols);
     let mut wr = vec![0f32; cols];
     let mut worst = 0f64;
     for r in rs {
         kq::dequantize(fmt, &wq[r * rb..(r + 1) * rb], &mut wr);
         for t in 0..n_tok {
-            let (dot, abs) = wr.iter().zip(&xr[t * cols..(t + 1) * cols]).fold((0f64, 0f64), |(d, a), (w, x)| (d + *w as f64 * *x as f64, a + (*w as f64 * *x as f64).abs()));
+            let xt = &xr[t * cols..(t + 1) * cols];
+            let (dot, abs) = wr.iter().zip(xt).fold((0f64, 0f64), |(d, a), (w, x)| (d + *w as f64 * *x as f64, a + (*w as f64 * *x as f64).abs()));
             let got = g[t * rows + r] as f64;
+            let slack = min_split_slack(fmt, &wq[r * rb..(r + 1) * rb], xt);
             let err = (got - dot).abs();
-            assert!(err <= 2e-5 * abs + 1e-30, "{what}: row {r} token {t}: {got} vs {dot} (err {err:.3e}, sum |w x| {abs:.3e})");
-            if abs > 0.0 {
+            assert!(err <= 2e-5 * abs + slack + 1e-30, "{what}: row {r} token {t}: {got} vs {dot} (err {err:.3e}, sum |w x| {abs:.3e}, split slack {slack:.3e})");
+            // the f32 part alone, where the split cannot matter
+            if abs > 0.0 && slack < 1e-9 * abs {
                 worst = worst.max(err / abs);
             }
         }
@@ -585,3 +617,4 @@ fn q8_linear_below_threshold_and_other_blocks() {
         }
     }
 }
+
