@@ -98,6 +98,11 @@ struct Args {
     /// prompt the other card is evaluating.
     #[arg(long)]
     no_mirror: bool,
+    /// With `-np` > 1: decode rows of each sequence read the whole cache
+    /// themselves (the exact-score decode attention) instead of sharing the
+    /// read of a common prefix.
+    #[arg(long)]
+    no_shared_attention: bool,
     /// (-ngl) ignored.
     #[arg(long = "n-gpu-layers", alias = "gpu-layers", hide = true)]
     n_gpu_layers: Option<String>,
@@ -226,7 +231,7 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     if args.parallel > 1 && args.backend != "cpu" {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[bonsai_gpu::nv::NvOptions::default().device] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
-        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route, mirror: !args.no_mirror });
+        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention });
     }
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),

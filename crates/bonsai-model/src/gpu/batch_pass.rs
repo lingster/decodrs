@@ -11,7 +11,7 @@
 //! | attention | `attention_paged(decode)` per row | `attention_paged(prefill)` |
 
 use bonsai_api::Logits;
-use bonsai_gpu::{AttnArgs, Backend, GdnArgs, NormKind, PagedKv, View};
+use bonsai_gpu::{AttnArgs, Backend, GdnArgs, NormKind, PagedKv, SeqKv, View, ATTN_CHUNK_KEYS};
 
 use super::batch::{Batch, BatchEntry};
 use super::{DevResult, GpuModel, Mixer};
@@ -26,6 +26,27 @@ struct Seg {
     table: View,
     /// pool offsets of the pages holding positions `p0 .. p0 + n`
     pages: Vec<usize>,
+}
+
+/// Runs of decode entries (sorted by first page) that share prefix pages:
+/// `(first row, rows, shared positions)`. The shared positions are whole
+/// pages below every member's position, cut to whole attention chunks.
+fn share_groups(dec: &[&BatchEntry<'_>], pr: usize) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut r0 = 0;
+    while r0 < dec.len() {
+        let mut len = 1;
+        while r0 + len < dec.len() && dec[r0 + len].pages[0] == dec[r0].pages[0] {
+            len += 1;
+        }
+        let g = &dec[r0..r0 + len];
+        let full = g.iter().map(|e| e.pos / pr).min().unwrap();
+        let common = (0..full).take_while(|p| g.iter().all(|e| e.pages[*p] == g[0].pages[*p])).count();
+        let shared = if len > 1 { common * pr / ATTN_CHUNK_KEYS * ATTN_CHUNK_KEYS } else { 0 };
+        out.push((r0, len, shared));
+        r0 += len;
+    }
+    out
 }
 
 impl<B: Backend> GpuModel<B> {
@@ -54,8 +75,13 @@ impl<B: Backend> GpuModel<B> {
         if n_rows == 0 {
             return Ok(Vec::new());
         }
-        // rows: decode entries first
-        let order = (0..entries.len()).filter(|i| entries[*i].decode).chain((0..entries.len()).filter(|i| !entries[*i].decode));
+        // rows: decode entries first, sequences that share their first page side by side
+        let mut dec: Vec<usize> = (0..entries.len()).filter(|i| entries[*i].decode).collect();
+        if b.shared_attention {
+            dec.sort_by_key(|i| entries[*i].pages[0]);
+        }
+        let groups = if b.shared_attention { share_groups(&dec.iter().map(|i| &entries[*i]).collect::<Vec<_>>(), pr) } else { Vec::new() };
+        let order = dec.into_iter().chain((0..entries.len()).filter(|i| !entries[*i].decode));
         let (mut segs, mut tokens, mut pos) = (Vec::new(), Vec::with_capacity(n_rows), Vec::with_capacity(n_rows));
         let mut row_of = vec![0usize; entries.len()];
         for i in order {
@@ -70,7 +96,7 @@ impl<B: Backend> GpuModel<B> {
         }
         let want: Vec<usize> = entries.iter().enumerate().filter(|(_, e)| e.logits.is_some()).map(|(i, e)| row_of[i] + e.tokens.len() - 1).collect();
         let mut prof = b.prof.take();
-        let r = self.batch_forward(b, &segs, &tokens, &pos, &want, &mut prof);
+        let r = self.batch_forward(b, &segs, &groups, &tokens, &pos, &want, &mut prof);
         b.prof = prof;
         r.map_err(|e| e.to_string())?;
         // ---- read back
@@ -100,7 +126,7 @@ impl<B: Backend> GpuModel<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn batch_forward(&mut self, b: &Batch, segs: &[Seg], tokens: &[u32], pos: &[u32], want: &[usize], prof: &mut Option<std::collections::BTreeMap<&'static str, f64>>) -> DevResult<()> {
+    fn batch_forward(&mut self, b: &Batch, segs: &[Seg], groups: &[(usize, usize, usize)], tokens: &[u32], pos: &[u32], want: &[usize], prof: &mut Option<std::collections::BTreeMap<&'static str, f64>>) -> DevResult<()> {
         let GpuModel { be, hp, layers, embd, host_embd, gguf, embd_fold, rope, out_norm, output, .. } = self;
         let n = tokens.len();
         let (e, n_ff, eps) = (hp.n_embd, hp.n_ff, hp.f_norm_rms_eps);
@@ -241,7 +267,14 @@ tick!("norm + fold");
                         }
                     }
 tick!("key/value append");
-                    for s in segs {
+                    // decode rows that share prefix pages read them once
+                    for (r0, len, shared) in groups {
+                        let seqs: Vec<SeqKv> = segs[*r0..r0 + len].iter().map(|s| SeqKv { table: s.table, n_kv: s.p0 + 1 }).collect();
+                        let pg = PagedKv { table: seqs[0].table, pool: b.pool.into(), k_off, v_off, page_rows: pr };
+                        let args = AttnArgs { q: qn.add_f32(r0 * attn_w), k_cache: b.pool.into(), v_cache: b.pool.into(), out: ao.add_f32(r0 * attn_w), n_tok: *len, n_kv: 0, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
+                        be.attention_shared(&args, &pg, &seqs, *shared)?;
+                    }
+                    for s in &segs[if groups.is_empty() { 0 } else { n_dec }..] {
                         let pg = PagedKv { table: s.table, pool: b.pool.into(), k_off, v_off, page_rows: pr };
                         let args = AttnArgs { q: qn.add_f32(s.r0 * attn_w), k_cache: b.pool.into(), v_cache: b.pool.into(), out: ao.add_f32(s.r0 * attn_w), n_tok: s.n, n_kv: s.p0 + s.n, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
                         be.attention_paged(&args, &pg, s.decode)?;

@@ -3,7 +3,7 @@
 //! prefill kernels with one page-table look-up per block of keys).
 
 use super::{Arg, NvBackend};
-use crate::{attention_paged_gather, AttnArgs, Error, PagedKv, Result};
+use crate::{attention_paged_gather, AttnArgs, Error, PagedKv, Result, SeqKv, ATTN_CHUNK_KEYS};
 
 impl NvBackend {
     pub(crate) fn attention_paged_impl(&mut self, a: &AttnArgs, pg: &PagedKv, decode: bool) -> Result<()> {
@@ -99,6 +99,92 @@ impl NvBackend {
             smem,
             &[Arg::Ptr(pq), Arg::Ptr(pk), Arg::Ptr(pv), Arg::Ptr(po), Arg::U32(nt as u32), Arg::U32(a.n_kv as u32), Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale), Arg::Ptr(ptbl), Arg::U32(shift)],
         )?;
+        Ok(true)
+    }
+
+    /// `Backend::attention_shared` on the tensor cores (`attn_mma_pg` in
+    /// chunk mode, `attn_merge_ns`). `Ok(false)`: not a shape it takes.
+    pub(crate) fn attention_shared_impl(&mut self, a: &AttnArgs, pg: &PagedKv, seqs: &[SeqKv], shared_keys: usize) -> Result<bool> {
+        const QBYTES: usize = 49152;
+        const ENTRY: usize = 16896;
+        const NRING: usize = 3;
+        const NCOP: usize = 4;
+        const REC: usize = (256 + 2) * 4;
+        let (nh, nkv, hd, n) = (a.n_head, a.n_head_kv, a.hd, seqs.len());
+        if n == 0 {
+            return Ok(true);
+        }
+        let smem = (QBYTES + NRING * ENTRY + 16) as u32;
+        if hd != 256 || nkv == 0 || nh % nkv != 0 || self.attn_ungrouped || smem > self.info.max_smem_optin || !pg.page_rows.is_power_of_two() || pg.page_rows < 16 {
+            return Ok(false);
+        }
+        if shared_keys % ATTN_CHUNK_KEYS != 0 || seqs.iter().any(|s| s.n_kv == 0 || s.n_kv <= shared_keys && shared_keys > 0) {
+            return Err(Error::Shape("attention_shared: shared_keys is a multiple of the chunk and below every n_kv".into()));
+        }
+        let pool = self.ptr(pg.pool, 0)?;
+        let (pk, pv) = (pool + pg.k_off as u64, pool + pg.v_off as u64);
+        if pk % 16 != 0 || pv % 16 != 0 {
+            return Ok(false);
+        }
+        let shift = pg.page_rows.trailing_zeros();
+        let w = nh * hd;
+        let pq = self.ptr_f32(a.q, n * w)?;
+        let po = self.ptr_f32(a.out, n * w)?;
+        let chunks = |n_kv: usize| n_kv.div_ceil(ATTN_CHUNK_KEYS);
+        let ns = seqs.iter().map(|s| chunks(s.n_kv)).max().unwrap();
+        let part = self.scratch("attn_chunk_part", n * nh * ns * REC)?;
+        let pp = self.ptr(part.into(), n * nh * ns * REC)?;
+        if !self.attn_mma_ck_smem_set {
+            self.set_max_smem("attn_mma_ck", smem)?;
+            self.attn_mma_ck_smem_set = true;
+        }
+        let cb = (ATTN_CHUNK_KEYS / 16) as u32;
+        let g = nh / nkv;
+        // (queries, records, tokens, n_kv, first chunk, chunks, flat, table)
+        let launch = |be: &mut Self, q: u64, rec: u64, ntok: usize, n_kv: usize, c0: usize, nch: usize, flat: bool, tbl: u64| -> Result<()> {
+            let rows = ntok * g;
+            // 224 registers per thread: eight warps (four compute, four copiers) launch, nine do not
+            let warps = rows.div_ceil(16).clamp(1, 4);
+            let tiles = rows.div_ceil(16 * warps);
+            be.launch(
+                "attn_mma_ck",
+                ((tiles * nch) as u32, nkv as u32),
+                32 * (warps + NCOP) as u32,
+                smem,
+                &[
+                    Arg::Ptr(q),
+                    Arg::Ptr(pk),
+                    Arg::Ptr(pv),
+                    Arg::Ptr(rec),
+                    Arg::U32(ntok as u32),
+                    Arg::U32(n_kv as u32),
+                    Arg::U32(nh as u32),
+                    Arg::U32(nkv as u32),
+                    Arg::F32(a.scale),
+                    Arg::Ptr(tbl),
+                    Arg::U32(shift),
+                    Arg::U32(cb),
+                    Arg::U32(nch as u32),
+                    Arg::U32(c0 as u32),
+                    Arg::U32(ns as u32),
+                    Arg::U32(flat as u32),
+                ],
+            )
+        };
+        let tbl = |be: &Self, s: &SeqKv| be.ptr(s.table, s.n_kv.div_ceil(pg.page_rows) * 8);
+        // the shared chunks, once for every row
+        let sc = if n > 1 { shared_keys / ATTN_CHUNK_KEYS } else { 0 };
+        if sc > 0 {
+            let t0 = tbl(self, &seqs[0])?;
+            launch(self, pq, pp, n, sc * ATTN_CHUNK_KEYS, 0, sc, true, t0)?;
+        }
+        // every sequence's own chunks, then its merge
+        for (i, s) in seqs.iter().enumerate() {
+            let (q, rec, out) = (pq + (i * w * 4) as u64, pp + (i * nh * ns * REC) as u64, po + (i * w * 4) as u64);
+            let t = tbl(self, s)?;
+            launch(self, q, rec, 1, s.n_kv, sc, chunks(s.n_kv) - sc, false, t)?;
+            self.launch("attn_merge_ns", (nh as u32, 1), 256, 0, &[Arg::Ptr(rec), Arg::Ptr(out), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(chunks(s.n_kv) as u32), Arg::U32(ns as u32)])?;
+        }
         Ok(true)
     }
 }

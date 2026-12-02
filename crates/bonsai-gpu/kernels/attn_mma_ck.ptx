@@ -1,0 +1,12 @@
+// attn_mma_ck: attn_mma (kernels/attn_mma.inc) in chunk mode over a paged
+// cache: partial softmax records per chunk of keys, for attention that
+// reads a shared prefix once for the decode rows of several sequences.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def PAGED 1
+#def CHUNK 1
+#include "attn_mma.inc"

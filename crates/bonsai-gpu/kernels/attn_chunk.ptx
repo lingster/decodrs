@@ -1,0 +1,78 @@
+// attn_merge_ns: attn_merge (kernels/attn.ptx) with the record stride apart
+// from the record count, for the chunked attention of multi-sequence
+// serving: a pass lays every row's records out with one stride (the most
+// chunks any row has) and a row merges its own first p_nsplit of them.
+//   M = max_s m_s; e_s = exp(m_s - M)
+//   out[t, head, i] = sum_s acc_s[i] e_s / sum_s l_s e_s      (s in order)
+// grid (head, token), 256 threads, head dim <= 256.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.visible .entry attn_merge_ns(
+    .param .u64 p_part, .param .u64 p_out,
+    .param .u32 p_nhead, .param .u32 p_hd, .param .u32 p_nsplit, .param .u32 p_stride)
+{
+    .reg .pred %p;
+    .reg .b32 %me, %hd, %nh, %ns, %t, %i;
+    .reg .b64 %a, %b, %off, %step;
+    .reg .f32 %mx, %f, %e, %num, %den;
+
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %nh, [p_nhead];
+    ld.param.u32 %ns, [p_nsplit];
+    mov.u32 %me, %tid.x;
+    setp.ge.u32 %p, %me, %hd;
+    @%p bra L_done;
+    mov.u32 %t, %ctaid.y;
+    mov.u32 %i, %ctaid.x;
+    mad.lo.u32 %t, %t, %nh, %i;      // t*n_head + head
+    mul.lo.u32 %i, %t, %hd;
+    add.u32 %i, %i, %me;
+    mul.wide.u32 %off, %i, 4;
+    ld.param.u64 %b, [p_out];
+    add.u64 %b, %b, %off;
+    ld.param.u32 %i, [p_stride];
+    mul.lo.u32 %t, %t, %i;
+    add.u32 %i, %hd, 2;
+    mul.wide.u32 %step, %i, 4;       // record size in bytes
+    mul.lo.u32 %t, %t, %i;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;            // first record
+
+    mov.f32 %mx, 0fFF800000;
+    mov.u64 %off, %a;
+    mov.u32 %i, 0;
+L_max:
+    ld.global.f32 %f, [%off];
+    max.f32 %mx, %mx, %f;
+    add.u64 %off, %off, %step;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %ns;
+    @%p bra L_max;
+
+    mov.f32 %num, 0f00000000;
+    mov.f32 %den, 0f00000000;
+    mov.u32 %i, 0;
+L_sum:
+    ld.global.f32 %f, [%a];
+    sub.f32 %e, %f, %mx;
+    #EXP %e, %e
+    ld.global.f32 %f, [%a + 4];
+    fma.rn.f32 %den, %f, %e, %den;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %off, %off, %a;
+    ld.global.f32 %f, [%off + 8];
+    fma.rn.f32 %num, %f, %e, %num;
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %ns;
+    @%p bra L_sum;
+    div.rn.f32 %num, %num, %den;
+    st.global.f32 [%b], %num;
+L_done:
+    ret;
+}

@@ -94,11 +94,11 @@ fn scheduler_on_the_cpu_backend_equals_requests_alone_and_the_single_stream_sess
     let load = |n_ctx: usize| GpuModel::load_with(&file.0, CpuBackend::new(), GpuOptions { chunk: 8, mtp: false, rope_ctx: 128, ..GpuOptions::new(n_ctx) }).unwrap();
     let mk = || {
         let mut m = load(8);
-        let probe = m.batch_new(BatchOptions { n_ctx: 128, page_rows: 16, max_rows: 24, max_seqs: 6, budget_bytes: 1 << 30 }).unwrap();
+        let probe = m.batch_new(BatchOptions { n_ctx: 128, page_rows: 16, max_rows: 24, max_seqs: 6, budget_bytes: 1 << 30, shared_attention: false }).unwrap();
         let lay = probe.layout();
         m.batch_free(probe);
         // room for about three sequences and a few checkpoints: admission and eviction get exercised
-        GpuBatch::new(m, BatchOptions { n_ctx: 128, page_rows: 16, max_rows: 24, max_seqs: 6, budget_bytes: 7 * lay.state_bytes + 30 * lay.page_bytes }).unwrap()
+        GpuBatch::new(m, BatchOptions { n_ctx: 128, page_rows: 16, max_rows: 24, max_seqs: 6, budget_bytes: 7 * lay.state_bytes + 30 * lay.page_bytes, shared_attention: false }).unwrap()
     };
     let eog = 0u32;
     let cfg = SchedConfig { prefill_chunk: 8, row_cap: 24, mixed_row_cap: 12, max_live: 6, snapshot_interval: 32, tail_window: 8, min_finish_save: 4, branch_min_gain: 8, decode_reserve: 16, check_invariants: true, ..Default::default() };
@@ -130,16 +130,19 @@ fn scheduler_on_the_device_equals_requests_alone() {
         eprintln!("no NVIDIA device: skipped");
         return;
     }
+    for shared in [false, true] {
     let mk = || {
-        let m = GpuModel::load_with(&path, bonsai_gpu::nv::NvBackend::new().unwrap(), GpuOptions { mtp: false, rope_ctx: 2048, ..GpuOptions::new(16) }).unwrap();
-        GpuBatch::new(m, BatchOptions { n_ctx: 2048, page_rows: 256, max_rows: 256, max_seqs: 8, budget_bytes: 3 << 30 }).unwrap()
+        let m = GpuModel::load_with(&path, bonsai_gpu::nv::NvBackend::new().unwrap(), GpuOptions { mtp: false, rope_ctx: 4096, ..GpuOptions::new(16) }).unwrap();
+        GpuBatch::new(m, BatchOptions { n_ctx: 4096, page_rows: 256, max_rows: 256, max_seqs: 8, budget_bytes: 4 << 30, shared_attention: shared }).unwrap()
     };
     let g = bonsai_gguf::GgufFile::open(std::path::Path::new(&path)).unwrap();
     let (tok, _) = bonsai_engine::tokenizer_from_gguf(&g).unwrap();
     let eog = tok.eog_ids()[0];
     let cfg = SchedConfig { check_invariants: true, ..Default::default() };
     let mut rng = Xs::new(77);
-    let reqs = workload(&mut rng, 60_000, 8, 700, 1100, 24);
-    let got = check(&mk, &cfg, eog, &reqs, "device");
+    // the shared prefix spans more than two attention chunks
+    let reqs = workload(&mut rng, 60_000, 8, 2300, 2900, 24);
+    let got = check(&mk, &cfg, eog, &reqs, if shared { "device, shared attention" } else { "device" });
     assert!(got.iter().any(|(t, _)| t.len() > 4));
+    }
 }

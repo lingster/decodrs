@@ -593,6 +593,19 @@ impl Backend for NvBackend {
         self.attention_paged_impl(a, pg, decode)
     }
 
+    fn attention_shared(&mut self, a: &AttnArgs, pg: &crate::PagedKv, seqs: &[crate::SeqKv], shared_keys: usize) -> Result<()> {
+        self.enter()?;
+        if self.attention_shared_impl(a, pg, seqs, shared_keys)? {
+            return Ok(());
+        }
+        let w = a.n_head * a.hd;
+        for (i, s) in seqs.iter().enumerate() {
+            let one = AttnArgs { q: a.q.add_f32(i * w), out: a.out.add_f32(i * w), n_tok: 1, n_kv: s.n_kv, ..*a };
+            self.attention_paged_impl(&one, &crate::PagedKv { table: s.table, ..*pg }, false)?;
+        }
+        Ok(())
+    }
+
     fn attn_prep(&mut self, a: &crate::AttnPrep) -> Result<()> {
         self.attn_prep_impl(a)
     }

@@ -235,6 +235,17 @@ pub struct PagedKv {
     pub page_rows: usize,
 }
 
+/// Keys per chunk of [`Backend::attention_shared`]: four pages of 256.
+pub const ATTN_CHUNK_KEYS: usize = 1024;
+
+/// One sequence of [`Backend::attention_shared`]: its page table and length.
+#[derive(Clone, Copy, Debug)]
+pub struct SeqKv {
+    pub table: View,
+    /// valid cache rows, the row of the query included
+    pub n_kv: usize,
+}
+
 /// [`Backend::attention_paged`] without a kernel of its own: copies the
 /// sequence's pages into a contiguous scratch cache and runs the ordinary
 /// kernels on it (correct on any backend, slow at depth).
@@ -748,6 +759,29 @@ pub trait Backend {
     /// Bit-identical to the same kernels over a contiguous cache.
     fn attention_paged(&mut self, a: &AttnArgs, pg: &PagedKv, decode: bool) -> Result<()> {
         attention_paged_gather(self, a, pg, decode)
+    }
+
+    /// Attention for one decode row of each of `seqs.len()` sequences whose
+    /// caches share their first `shared_keys` positions (the same pages in
+    /// every table): row `i` of `a.q` / `a.out` belongs to `seqs[i]`
+    /// (`a.n_tok`, `a.n_kv` and `pg.table` are ignored). The shared keys
+    /// and values are read once for all rows.
+    ///
+    /// The arithmetic is the backend's own, fixed per backend: on the
+    /// NVIDIA backend the key range is cut into chunks of
+    /// [`ATTN_CHUNK_KEYS`], each chunk's partial softmax is computed on the
+    /// tensor cores and the chunks are merged in order. **Row `i` depends
+    /// on `seqs[i]` only**: the same call with that sequence alone and
+    /// `shared_keys = 0` gives the same bits. `shared_keys` is a multiple
+    /// of [`ATTN_CHUNK_KEYS`] and below every sequence's `n_kv`.
+    fn attention_shared(&mut self, a: &AttnArgs, pg: &PagedKv, seqs: &[SeqKv], shared_keys: usize) -> Result<()> {
+        let _ = shared_keys;
+        let w = a.n_head * a.hd;
+        for (i, s) in seqs.iter().enumerate() {
+            let one = AttnArgs { q: a.q.add_f32(i * w), out: a.out.add_f32(i * w), n_tok: 1, n_kv: s.n_kv, ..*a };
+            self.attention_paged(&one, &PagedKv { table: s.table, ..*pg }, false)?;
+        }
+        Ok(())
     }
 
     /// A superset of the `k` best of the `n` f32 at `x`, as unordered

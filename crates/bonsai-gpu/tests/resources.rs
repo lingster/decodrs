@@ -63,6 +63,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // an SM up to 292 registers each, i.e. always.
     ("attn_mma", 255, 0),
     ("attn_mma_pg", 255, 0),
+    ("attn_mma_ck", 255, 0),
+    ("attn_merge_ns", 42, 0),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),

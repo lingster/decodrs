@@ -52,4 +52,5 @@
 #include "common.inc"
 
 #def PAGED 0
+#def CHUNK 0
 #include "attn_mma.inc"

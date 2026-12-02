@@ -77,9 +77,9 @@ impl Host {
     }
 }
 
-fn batch<B: Backend>(m: &mut GpuModel<B>, max_seqs: usize) -> Batch {
+fn batch<B: Backend>(m: &mut GpuModel<B>, max_seqs: usize, shared: bool) -> Batch {
     // a page of the tiny model is small: the unit is a state piece
-    let o = BatchOptions { n_ctx: 96, page_rows: PR, max_rows: 48, max_seqs, budget_bytes: 0 };
+    let o = BatchOptions { n_ctx: 96, page_rows: PR, max_rows: 48, max_seqs, budget_bytes: 0, shared_attention: shared };
     let probe = m.batch_new(BatchOptions { budget_bytes: 1 << 30, ..o.clone() }).unwrap();
     let lay = probe.layout();
     m.batch_free(probe);
@@ -87,8 +87,8 @@ fn batch<B: Backend>(m: &mut GpuModel<B>, max_seqs: usize) -> Batch {
 }
 
 /// `prompt` in pieces of `chunk`, then `gen` one token per pass: the logits of every pass.
-fn alone<B: Backend>(m: &mut GpuModel<B>, prompt: &[u32], chunk: usize, gen: &[u32]) -> Vec<Vec<u32>> {
-    let mut b = batch(m, 1);
+fn alone<B: Backend>(m: &mut GpuModel<B>, prompt: &[u32], chunk: usize, gen: &[u32], shared: bool) -> Vec<Vec<u32>> {
+    let mut b = batch(m, 1, shared);
     let mut h = Host::new();
     h.open(m, &mut b, 0);
     let mut out = Vec::new();
@@ -102,7 +102,7 @@ fn alone<B: Backend>(m: &mut GpuModel<B>, prompt: &[u32], chunk: usize, gen: &[u
     out
 }
 
-fn mixed<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str) {
+fn mixed<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str, shared: bool) {
     for (path, kind) in [(ternary_model(301), "plain"), (ternary_model_folded(302), "folded")] {
         let file = TempModel(path);
         let mut m = GpuModel::load_with(&file.0, mk(), GpuOptions { chunk: 8, mtp: false, rope_ctx: 96, ..GpuOptions::new(8) }).unwrap();
@@ -112,11 +112,11 @@ fn mixed<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str) {
         let gens = [tokens(30, 21), tokens(30, 22), tokens(30, 23)];
         // a fourth forks from sequence 1 after its prompt and 4 generated tokens (27 positions: mid page)
         let gen3 = tokens(20, 24);
-        let want: Vec<Vec<Vec<u32>>> = (0..3).map(|i| alone(&mut m, &prompts[i], CH, &gens[i])).collect();
+        let want: Vec<Vec<Vec<u32>>> = (0..3).map(|i| alone(&mut m, &prompts[i], CH, &gens[i], shared)).collect();
         let fork_gen: Vec<u32> = gens[1][..4].iter().chain(&gen3).copied().collect();
-        let want3 = alone(&mut m, &prompts[1], CH, &fork_gen);
+        let want3 = alone(&mut m, &prompts[1], CH, &fork_gen, shared);
 
-        let mut b = batch(&mut m, 4);
+        let mut b = batch(&mut m, 4, shared);
         let mut h = Host::new();
         // staggered: sequence i arrives at step 2 * i; each prefills, then decodes
         let n_pre: Vec<usize> = prompts.iter().map(|p| p.len().div_ceil(CH)).collect();
@@ -174,7 +174,8 @@ fn mixed<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str) {
 
 #[test]
 fn batch_rows_equal_sequences_alone_cpu() {
-    mixed(&CpuBackend::new, "cpu");
+    mixed(&CpuBackend::new, "cpu", false);
+    mixed(&CpuBackend::new, "cpu, shared attention", true);
 }
 
 #[test]
@@ -183,7 +184,8 @@ fn batch_rows_equal_sequences_alone_nv() {
         eprintln!("no NVIDIA device: skipped");
         return;
     }
-    mixed(&|| NvBackend::new().unwrap(), "nv");
+    mixed(&|| NvBackend::new().unwrap(), "nv", false);
+    mixed(&|| NvBackend::new().unwrap(), "nv, shared attention", true);
 }
 
 /// On the CPU backend (one arithmetic) a prompt cut differently gives the same bits.
@@ -192,9 +194,9 @@ fn batch_prompt_chunking_does_not_matter_cpu() {
     let file = TempModel(ternary_model(303));
     let mut m = GpuModel::load_with(&file.0, CpuBackend::new(), GpuOptions { chunk: 8, mtp: false, rope_ctx: 96, ..GpuOptions::new(8) }).unwrap();
     let (p, g) = (tokens(41, 31), tokens(6, 32));
-    let a = alone(&mut m, &p, 41, &g);
+    let a = alone(&mut m, &p, 41, &g, false);
     for chunk in [1usize, 4, 17] {
-        let c = alone(&mut m, &p, chunk, &g);
+        let c = alone(&mut m, &p, chunk, &g, false);
         assert_eq!(c[c.len() - 7..], a[a.len() - 7..], "chunks of {chunk}");
     }
 }

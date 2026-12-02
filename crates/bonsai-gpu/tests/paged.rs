@@ -182,3 +182,90 @@ fn paged_decode_attention_back_to_back() {
         assert_eq!(bits(&t2), bits(&a2), "{nh}/{nkv}/{hd}: contiguous back to back");
     }
 }
+
+/// `attention_shared`: rows of sequences sharing a prefix equal the same
+/// rows alone, bit for bit, and agree with the reference attention.
+#[test]
+fn shared_attention_equals_sequences_alone_bitwise() {
+    use bonsai_gpu::{SeqKv, ATTN_CHUNK_KEYS};
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    let (nh, nkv, hd, pr) = (24usize, 4usize, 256usize, 256usize);
+    let (row, w) = (nkv * hd * 2, nh * hd);
+    let mut rng = Rng(0xc0ffee);
+    // (shared positions, private lengths): one chunk shared; three chunks and a ragged tail; nothing shared
+    for (shared, lens) in [(1024usize, vec![1usize, 300, 1024, 1500]), (3 * 1024 + 256, vec![17, 1, 2049, 700, 5, 90, 1300]), (0, vec![40, 2000]), (2048, vec![3]), (1024, (1..=16).map(|i| 37 * i).collect())] {
+        let n = lens.len();
+        let n_max = shared + lens.iter().max().unwrap();
+        // one page layout for all: [K block][V block]
+        let (k_off, v_off) = (0usize, pr * row);
+        let page_bytes = 2 * pr * row;
+        let sp = shared / pr; // shared pages (whole)
+        let own_pages: Vec<usize> = lens.iter().map(|l| (shared + l).div_ceil(pr) - sp).collect();
+        let total_pages = sp + own_pages.iter().sum::<usize>();
+        let pool = nv.alloc(total_pages * page_bytes).unwrap();
+        nv.upload(pool.into(), &vec![0x7eu8; total_pages * page_bytes]).unwrap();
+        let fill = |nv: &mut bonsai_gpu::nv::NvBackend, rng: &mut Rng, page: usize, rows: usize| -> (Vec<f32>, Vec<f32>) {
+            let (k, v) = (rng.normals(rows * nkv * hd, 1.0), rng.normals(rows * nkv * hd, 2.0));
+            let (kb, vb) = (nv.alloc_f32(&k).unwrap(), nv.alloc_f32(&v).unwrap());
+            nv.store_f16(kb.into(), pool.at(page * page_bytes + k_off), rows * nkv * hd).unwrap();
+            nv.store_f16(vb.into(), pool.at(page * page_bytes + v_off), rows * nkv * hd).unwrap();
+            (k, v)
+        };
+        // shared pages sit at the end of the pool, private ones scattered before them
+        let (mut ks, mut vs): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+        for p in 0..sp {
+            let (k, v) = fill(&mut nv, &mut rng, total_pages - 1 - p, pr);
+            ks.extend(k);
+            vs.extend(v);
+        }
+        let mut next = 0usize;
+        let mut tables = Vec::new();
+        let mut flat: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+        for (i, l) in lens.iter().enumerate() {
+            let mut raw: Vec<u8> = (0..sp).flat_map(|p| (((total_pages - 1 - p) * page_bytes) as u64).to_le_bytes()).collect();
+            let (mut k, mut v) = (ks.clone(), vs.clone());
+            let mut left = shared + l - sp * pr;
+            for _ in 0..own_pages[i] {
+                let rows = left.min(pr);
+                let (kk, vv) = fill(&mut nv, &mut rng, next, rows);
+                k.extend(kk);
+                v.extend(vv);
+                raw.extend(((next * page_bytes) as u64).to_le_bytes());
+                next += 1;
+                left -= rows;
+            }
+            let t = nv.alloc(raw.len().max(16)).unwrap();
+            nv.upload(t.into(), &raw).unwrap();
+            tables.push(SeqKv { table: t.into(), n_kv: shared + l });
+            flat.push((k, v));
+        }
+        let shared_keys = shared / ATTN_CHUNK_KEYS * ATTN_CHUNK_KEYS;
+        let qh = rng.normals(n * w, 3.0);
+        let q = nv.alloc_f32(&qh).unwrap();
+        let (together, alone) = (nv.alloc(n * w * 4).unwrap(), nv.alloc(n * w * 4).unwrap());
+        let pg = PagedKv { table: tables[0].table, pool: pool.into(), k_off, v_off, page_rows: pr };
+        let a = AttnArgs { q: q.into(), k_cache: pool.into(), v_cache: pool.into(), out: together.into(), n_tok: n, n_kv: n_max, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
+        nv.attention_shared(&a, &pg, &tables, shared_keys).unwrap();
+        for i in 0..n {
+            let one = AttnArgs { q: View { buf: q, off: i * w * 4 }, out: View { buf: alone, off: i * w * 4 }, ..a };
+            nv.attention_shared(&one, &pg, &tables[i..i + 1], 0).unwrap();
+        }
+        let (t, al) = (nv.download_f32(together.into(), n * w).unwrap(), nv.download_f32(alone.into(), n * w).unwrap());
+        assert!(t.iter().all(|x| x.is_finite()) && t.iter().any(|x| *x != 0.0));
+        for i in 0..n {
+            assert_eq!(bits(&t[i * w..(i + 1) * w]), bits(&al[i * w..(i + 1) * w]), "shared {shared}: sequence {i} ({} keys) of {n}", shared + lens[i]);
+        }
+        // against the reference on contiguous caches
+        for i in 0..n {
+            let n_kv = shared + lens[i];
+            let (kb, vb) = (cpu.alloc_f32(&flat[i].0).unwrap(), cpu.alloc_f32(&flat[i].1).unwrap());
+            let (kc, vc) = (cpu.alloc(n_kv * row).unwrap(), cpu.alloc(n_kv * row).unwrap());
+            cpu.store_f16(kb.into(), kc.into(), n_kv * nkv * hd).unwrap();
+            cpu.store_f16(vb.into(), vc.into(), n_kv * nkv * hd).unwrap();
+            let (cq, co) = (cpu.alloc_f32(&qh[i * w..(i + 1) * w]).unwrap(), cpu.alloc(w * 4).unwrap());
+            cpu.attention(&AttnArgs { q: cq.into(), k_cache: kc.into(), v_cache: vc.into(), out: co.into(), n_tok: 1, n_kv, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() }).unwrap();
+            let want = cpu.download_f32(co.into(), w).unwrap();
+            common::assert_close(&format!("shared {shared}: sequence {i} against the reference"), &t[i * w..(i + 1) * w], &want, 0.0, 6.4e-3);
+        }
+    }
+}

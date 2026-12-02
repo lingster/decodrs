@@ -8,4 +8,5 @@
 #include "common.inc"
 
 #def PAGED 1
+#def CHUNK 0
 #include "attn_mma.inc"

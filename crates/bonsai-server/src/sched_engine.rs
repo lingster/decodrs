@@ -31,6 +31,8 @@ pub struct SchedArgs<'a> {
     pub route: Route,
     /// warm an idle card with a long prompt another card is evaluating
     pub mirror: bool,
+    /// decode rows read shared prefix pages once per pass (`BatchOptions::shared_attention`)
+    pub shared_attention: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +85,7 @@ fn replica(a: &SchedArgs, device: i32) -> Result<Arc<dyn Engine>, String> {
     // arena (about 0.4 MiB per row), logits, kernel scratch, and what must stay free
     let keep = 300 * MIB + max_rows * MIB / 2 + 256 * MIB;
     let budget = free.checked_sub(keep).ok_or("not enough device memory for a sequence pool")?;
-    let opts = BatchOptions { n_ctx: a.n_ctx, page_rows: 256, max_rows, max_seqs: a.parallel, budget_bytes: budget };
+    let opts = BatchOptions { n_ctx: a.n_ctx, page_rows: 256, max_rows, max_seqs: a.parallel, budget_bytes: budget, shared_attention: a.shared_attention };
     let fwd = GpuBatch::new(model, opts)?;
     let lay = fwd.batch().layout();
     eprintln!(

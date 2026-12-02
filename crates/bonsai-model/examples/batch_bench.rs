@@ -2,7 +2,7 @@
 //! sequence, then decode with R sequences forked from a shared prefix.
 //!
 //! ```text
-//! cargo run --release -p bonsai-model --example batch_bench -- MODEL.gguf [--prefix 15000] [--rs 1,2,4,6,8,16] [--steps 40] [--k 40] [--profile]
+//! cargo run --release -p bonsai-model --example batch_bench -- MODEL.gguf [--prefix 15000] [--rs 1,2,4,6,8,16] [--steps 40] [--k 40] [--profile] [--shared]
 //! ```
 
 use std::time::Instant;
@@ -19,17 +19,18 @@ fn main() {
     let steps: usize = val("--steps").and_then(|s| s.parse().ok()).unwrap_or(40);
     let k: usize = val("--k").and_then(|s| s.parse().ok()).unwrap_or(40);
     let profile = args.iter().any(|a| a == "--profile");
+    let shared = args.iter().any(|a| a == "--shared");
     let r_max = *rs.iter().max().unwrap();
     const PR: usize = 256;
     let n_ctx = (prefix + 2 * PR + steps * (rs.len() + 2)).next_multiple_of(PR);
 
     let mut m = GpuModel::load_with(&path, NvBackend::new().expect("NVIDIA backend"), GpuOptions { mtp: false, rope_ctx: n_ctx, ..GpuOptions::new(16) }).expect("load model");
     let pages_per_seq = n_ctx / PR;
-    let probe = m.batch_new(BatchOptions { n_ctx, page_rows: PR, max_rows: 256, max_seqs: r_max + 1, budget_bytes: 1 << 30 }).unwrap();
+    let probe = m.batch_new(BatchOptions { n_ctx, page_rows: PR, max_rows: 256, max_seqs: r_max + 1, budget_bytes: 1 << 30, shared_attention: false }).unwrap();
     let lay = probe.layout();
     m.batch_free(probe);
     let budget = (r_max + 2) * lay.state_bytes + (pages_per_seq + (r_max + 1) * (2 + steps * (rs.len() + 2) / PR)) * lay.page_bytes;
-    let mut b = m.batch_new(BatchOptions { n_ctx, page_rows: PR, max_rows: 256, max_seqs: r_max + 1, budget_bytes: budget }).expect("batch");
+    let mut b = m.batch_new(BatchOptions { n_ctx, page_rows: PR, max_rows: 256, max_seqs: r_max + 1, budget_bytes: budget, shared_attention: shared }).expect("batch");
     println!("page {} MiB ({} positions), state slot {} MiB, pool {} MiB", lay.page_bytes >> 20, PR, lay.state_bytes >> 20, b.layout().budget_bytes >> 20);
 
     let tok = |i: usize| 1000 + ((i as u64).wrapping_mul(0x9e3779b97f4a7c15) >> 40) as u32 % 50000;
@@ -47,7 +48,7 @@ fn main() {
     println!("prefill: {prefix} tokens in {dt:.2} s = {:.0} tok/s (256 rows per pass)", prefix as f64 / dt);
 
     // ---- decode: R sequences forked from the prefix
-    println!("\n  R    ms/pass   sum tok/s   per stream   (context {prefix}, top-{k} read back)");
+    println!("\n  R    ms/pass   sum tok/s   per stream   (context {prefix}, top-{k} read back{})", if shared { ", shared attention" } else { "" });
     let mut next_page = 10_000u32;
     for (round, r) in rs.iter().enumerate() {
         let mut seqs: Vec<(u32, Vec<u32>, usize)> = Vec::new();
@@ -63,7 +64,7 @@ fn main() {
             }
             seqs.push((seq, pages, prefix));
         }
-        let mut run = |m: &mut GpuModel<NvBackend>, b: &mut bonsai_model::Batch, seqs: &mut Vec<(u32, Vec<u32>, usize)>, n: usize, np: &mut u32| {
+        let run = |m: &mut GpuModel<NvBackend>, b: &mut bonsai_model::Batch, seqs: &mut Vec<(u32, Vec<u32>, usize)>, n: usize, np: &mut u32| {
             for s in 0..n {
                 let toks: Vec<[u32; 1]> = seqs.iter().enumerate().map(|(i, _)| [tok(7 * s + 13 * i + 5)]).collect();
                 for q in seqs.iter_mut() {

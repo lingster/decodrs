@@ -43,6 +43,11 @@ pub struct BatchOptions {
     pub max_seqs: usize,
     /// bytes for pages and state slots together
     pub budget_bytes: usize,
+    /// Decode rows take `Backend::attention_shared`: sequences that share
+    /// prefix pages read them once per pass instead of once each. It is a
+    /// different attention arithmetic for decode rows (chunked, on the
+    /// tensor cores), so it is a property of the server, like the regime.
+    pub shared_attention: bool,
 }
 
 /// What a [`Batch`] costs and holds (the numbers of `BatchCaps`).
@@ -100,6 +105,7 @@ pub struct Batch {
     pub(super) arena: Buf,
     pub(super) logits: Buf,
     pub(super) logit_rows: usize,
+    pub(super) shared_attention: bool,
     /// seconds per op of the passes since `set_profiling(true)`
     pub(super) prof: Option<std::collections::BTreeMap<&'static str, f64>>,
 }
@@ -234,6 +240,7 @@ impl<B: Backend> GpuModel<B> {
             arena,
             logits,
             logit_rows,
+            shared_attention: o.shared_attention,
             prof: None,
         })
     }

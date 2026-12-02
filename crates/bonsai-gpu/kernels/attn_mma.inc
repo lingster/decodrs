@@ -8,6 +8,24 @@
 
 .extern .shared .align 16 .b8 am_sm[];
 
+#if CHUNK
+// attn_mma_ck: chunk mode over a paged cache. The key range is cut into
+// chunks of p_cb blocks; grid.x = tile * p_nch + chunk, the CTA runs chunk
+// p_c0 + chunk from a fresh softmax state and writes, per row, the record
+// attn_merge reads (max, row sum, 256 accumulators) at
+// p_part[(token * n_head + head) * p_ns + chunk]. p_flat: every token sees
+// all p_nkv keys (the queries of several sequences over keys they share).
+// A row's record depends on its query and the chunk's keys only.
+.visible .entry attn_mma_ck(
+    .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_part,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
+    .param .f32 p_scale, .param .u64 p_tbl, .param .u32 p_shift,
+    .param .u32 p_cb, .param .u32 p_nch, .param .u32 p_c0, .param .u32 p_ns, .param .u32 p_flat)
+{
+    .reg .pred %flat;
+    .reg .b32 %pg, %pshift, %pmask, %kb0, %cix;
+    .reg .b64 %pb, %kcp, %vcp, %hA, %hB;
+#else
 #if PAGED
 // p_kc / p_vc: byte offsets of this layer's K and V blocks inside a page;
 // p_tbl: the sequence's page table; a page holds 1 << p_shift positions.
@@ -24,6 +42,7 @@
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
     .param .f32 p_scale)
 {
+#endif
 #endif
     .reg .pred %p, %q, %okA, %okB, %lead0;
     .reg .b32 %me, %T, %lane, %warp, %nw, %g, %t, %base, %ntok, %nkv, %nh, %nkvh, %G, %kvh;
@@ -54,6 +73,15 @@
     mov.u32 %kvh, %ctaid.y;
     mul.lo.u32 %rows, %ntok, %G;     // query rows of one KV head
     mov.u32 %R0, %ctaid.x;
+#if CHUNK
+    ld.param.u32 %e, [p_flat];
+    setp.ne.u32 %flat, %e, 0;
+    ld.param.u32 %x, [p_nch];
+    rem.u32 %cix, %R0, %x;
+    div.u32 %R0, %R0, %x;
+    ld.param.u32 %e, [p_c0];
+    add.u32 %cix, %cix, %e;          // the chunk this CTA runs
+#endif
     mul.lo.u32 %R0, %R0, %nw;
     shl.b32 %R0, %R0, 4;
     // blocks of 16 keys this CTA needs: up to the position of its last row
@@ -63,9 +91,20 @@
     add.u32 %x, %x, -1;
     div.u32 %x, %x, %G;              // token of the last row
     sub.u32 %z, %nkv, %ntok;
+#if CHUNK
+    @%flat mov.u32 %x, 0;
+    add.u32 %e, %nkv, -1;
+    selp.b32 %z, %e, %z, %flat;      // flat: every token at position n_kv - 1
+#endif
     add.u32 %x, %x, %z;
     add.u32 %x, %x, 16;              // pos + 1 + 15
     shr.u32 %nblk, %x, 4;
+#if CHUNK
+    ld.param.u32 %e, [p_cb];
+    mul.lo.u32 %kb0, %cix, %e;       // the chunk's blocks [kb0, min(kb0 + cb, nblk))
+    add.u32 %e, %e, %kb0;
+    min.u32 %nblk, %nblk, %e;
+#endif
     setp.lt.u32 %p, %me, 4;
     shl.b32 %x, %me, 2;
     add.u32 %x, %x, %ready;
@@ -83,6 +122,9 @@
     add.u32 %u, %rows, -1;
     min.u32 %e, %x, %u;
     div.u32 %e, %e, %G;
+#if CHUNK
+    @%flat mov.u32 %e, 0;
+#endif
     add.u32 %pmin, %e, %z;           // smallest position in the warp
 #rep i 0 2
 #if i == 0
@@ -101,18 +143,40 @@
     mul.wide.u32 %off, %e, 1024;     // * hd * 4
     mul.wide.u32 %a, %t, 8;
     add.u64 %off, %off, %a;          // + 2t elements
+#if CHUNK
+    @%flat mov.u32 %key, 0;
+    // the accumulators go to this row's record of this chunk
+    ld.param.u32 %r, [p_ns];
+    mad.lo.u32 %r, %e, %r, %cix;
+#endif
 #if i == 0
     add.u32 %posA, %key, %z;
     ld.param.u64 %qA, [p_q];
     add.u64 %qA, %qA, %off;
+#if CHUNK
+    mul.wide.u32 %off, %r, 1032;     // (256 + 2) * 4
+    ld.param.u64 %hA, [p_part];
+    add.u64 %hA, %hA, %off;
+    add.u64 %oA, %hA, %a;
+    add.u64 %oA, %oA, 8;
+#else
     ld.param.u64 %oA, [p_out];
     add.u64 %oA, %oA, %off;
+#endif
 #else
     add.u32 %posB, %key, %z;
     ld.param.u64 %qB, [p_q];
     add.u64 %qB, %qB, %off;
+#if CHUNK
+    mul.wide.u32 %off, %r, 1032;
+    ld.param.u64 %hB, [p_part];
+    add.u64 %hB, %hB, %off;
+    add.u64 %oB, %hB, %a;
+    add.u64 %oB, %oB, 8;
+#else
     ld.param.u64 %oB, [p_out];
     add.u64 %oB, %oB, %off;
+#endif
 #endif
 #endrep
 
@@ -151,7 +215,11 @@
     shl.b32 %rdkoff, %lane, 3;       // lane slot of a fragment
     add.u32 %rdvoff, %rdkoff, $(KBYTES);
 
+#if CHUNK
+    mov.u32 %kb, %kb0;
+#else
     mov.u32 %kb, 0;
+#endif
 L_block:
     // Only lane 0 reads the counters: 32 lanes loading one address are
     // served one lane per cycle (a shared-memory pass moves at most one
@@ -308,13 +376,26 @@ L_arr$(ri):
     mov.b32 %ft, %r;
     add.f32 %lB, %lB, %ft;
 #endrep
+#if CHUNK
+    // the record: header, then the accumulators as they are
+    setp.eq.u32 %p, %t, 0;
+    and.pred %q, %p, %okB;
+    and.pred %p, %p, %okA;
+    @%p st.global.f32 [%hA], %MA;
+    @%p st.global.f32 [%hA + 4], %lA;
+    @%q st.global.f32 [%hB], %MB;
+    @%q st.global.f32 [%hB + 4], %lB;
+#else
     rcp.rn.f32 %lA, %lA;
     rcp.rn.f32 %lB, %lB;
+#endif
 #rep nf 0 32
+#if CHUNK == 0
     mul.f32 %o$(4*nf), %o$(4*nf), %lA;
     mul.f32 %o$(4*nf+1), %o$(4*nf+1), %lA;
     mul.f32 %o$(4*nf+2), %o$(4*nf+2), %lB;
     mul.f32 %o$(4*nf+3), %o$(4*nf+3), %lB;
+#endif
     @%okA st.global.f32 [%oA + $(32 * nf)], %o$(4*nf);
     @%okA st.global.f32 [%oA + $(32 * nf + 4)], %o$(4*nf+1);
     @%okB st.global.f32 [%oB + $(32 * nf)], %o$(4*nf+2);
@@ -337,10 +418,18 @@ L_copier:
     ld.param.u64 %vcb, [p_vc];
     add.u64 %vcb, %vcb, %off;
     add.u32 %u, %nkv, -1;
+#if CHUNK
+    mov.u32 %kb, %kb0;
+L_cblock:
+    rem.u32 %e, %kb, $(NRING);
+    sub.u32 %x, %kb, %kb0;
+    setp.lt.u32 %p, %x, $(NRING);
+#else
     mov.u32 %kb, 0;
 L_cblock:
     rem.u32 %e, %kb, $(NRING);
     setp.lt.u32 %p, %kb, $(NRING);
+#endif
     @%p bra L_cfree;
 #rep ri 0 NRING
     setp.eq.u32 %p, %e, $(ri);
