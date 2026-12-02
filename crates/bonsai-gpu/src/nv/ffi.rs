@@ -127,6 +127,7 @@ cuda_api! {
     memset_d8_async = "cuMemsetD8Async": fn(CUdeviceptr, u8, usize, CUstream);
     memcpy_peer = "cuMemcpyPeer": fn(CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, usize);
     memcpy_peer_async = "cuMemcpyPeerAsync": fn(CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, usize, CUstream);
+    ctx_enable_peer_access = "cuCtxEnablePeerAccess": fn(CUcontext, c_uint);
     event_create = "cuEventCreate": fn(*mut CUevent, c_uint);
     event_record = "cuEventRecord": fn(CUevent, CUstream);
     event_destroy = "cuEventDestroy_v2": fn(CUevent);

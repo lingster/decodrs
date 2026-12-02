@@ -132,6 +132,13 @@ impl Backend for Nv2Backend {
         Ok(())
     }
 
+    fn fetch(&mut self, v: View, bytes: usize) -> Result<()> {
+        match self.hint {
+            Some(d) if bytes > 0 => self.rd(d, v, bytes).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
     fn load_ptq1_0(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<PtqMat> {
         let d = self.place;
         if self.opts.replicate {

@@ -17,11 +17,14 @@ pub(crate) struct Stage {
     /// events of this context, reused after [`NvBackend::reset_events`]
     pub events: Vec<CUevent>,
     events_used: usize,
+    /// a stream of its own for copies from the other device, so that they
+    /// order against the default stream only through events
+    pub side: CUstream,
 }
 
 impl Default for Stage {
     fn default() -> Self {
-        Stage { ptr: std::ptr::null_mut(), used: 0, events: Vec::new(), events_used: 0 }
+        Stage { ptr: std::ptr::null_mut(), used: 0, events: Vec::new(), events_used: 0, side: std::ptr::null_mut() }
     }
 }
 
@@ -68,17 +71,29 @@ impl NvBackend {
         Ok(())
     }
 
-    /// An event that fires when everything queued on this device so far has
-    /// run. Valid until [`reset_events`](Self::reset_events).
-    pub(crate) fn record_event(&mut self) -> Result<CUevent> {
+    /// Let this context address the memory of `peer` directly, so copies
+    /// between the two go device to device. `false` when the driver refuses
+    /// (copies then go through the host, as before).
+    pub(crate) fn enable_peer(&mut self, peer: CUcontext) -> Result<bool> {
         self.enter()?;
+        Ok(unsafe { (self.cu.ctx_enable_peer_access)(peer, 0) } == CUDA_SUCCESS)
+    }
+
+    fn next_event(&mut self) -> Result<CUevent> {
         if self.stage.events_used == self.stage.events.len() {
             let mut e = std::ptr::null_mut();
             cu!(self, (self.cu.event_create)(&mut e, 0));
             self.stage.events.push(e);
         }
-        let e = self.stage.events[self.stage.events_used];
         self.stage.events_used += 1;
+        Ok(self.stage.events[self.stage.events_used - 1])
+    }
+
+    /// An event that fires when everything queued on this device so far has
+    /// run. Valid until [`reset_events`](Self::reset_events).
+    pub(crate) fn record_event(&mut self) -> Result<CUevent> {
+        self.enter()?;
+        let e = self.next_event()?;
         cu!(self, (self.cu.event_record)(e, std::ptr::null_mut()));
         Ok(e)
     }
@@ -103,10 +118,25 @@ impl NvBackend {
     }
 
     /// Queue a copy of `bytes` from `src` in context `src_ctx` to `dst` on
-    /// this device, behind the ops already issued here.
-    pub(crate) fn copy_from_peer(&mut self, dst: u64, src: u64, src_ctx: CUcontext, bytes: usize) -> Result<()> {
+    /// this device, to run once every event of `after` has fired. Returns
+    /// the event that fires when the copy is done. The copy runs on a side
+    /// stream: a peer copy on the default stream holds up the source
+    /// device's default stream until it has run.
+    pub(crate) fn copy_from_peer(&mut self, dst: u64, src: u64, src_ctx: CUcontext, bytes: usize, after: &[CUevent]) -> Result<CUevent> {
         self.enter()?;
-        cu!(self, (self.cu.memcpy_peer_async)(dst, self.ctx, src, src_ctx, bytes, std::ptr::null_mut()));
-        Ok(())
+        if self.stage.side.is_null() {
+            let mut st = std::ptr::null_mut();
+            // 1 = CU_STREAM_NON_BLOCKING: no implicit ordering with the default stream
+            cu!(self, (self.cu.stream_create)(&mut st, 1));
+            self.stage.side = st;
+        }
+        let side = self.stage.side;
+        for &e in after {
+            cu!(self, (self.cu.stream_wait_event)(side, e, 0));
+        }
+        cu!(self, (self.cu.memcpy_peer_async)(dst, self.ctx, src, src_ctx, bytes, side));
+        let done = self.next_event()?;
+        cu!(self, (self.cu.event_record)(done, side));
+        Ok(done)
     }
 }

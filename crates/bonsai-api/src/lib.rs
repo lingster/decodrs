@@ -17,11 +17,14 @@ pub struct GenParams {
     /// pass where the draft is right (see [`Forward::draft`]). Never changes
     /// which tokens are generated, only how fast.
     pub draft: bool,
+    /// Most tokens to draft per pass; the model's own limit
+    /// ([`Forward::max_drafts`]) applies as well.
+    pub draft_max: usize,
 }
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { max_tokens: 4096, temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, seed: None, cache_prompt: true, draft: true }
+        Self { max_tokens: 4096, temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, seed: None, cache_prompt: true, draft: true, draft_max: 8 }
     }
 }
 
@@ -43,7 +46,7 @@ pub struct GenStats {
     pub prompt_ms: f64,
     pub completion_tokens: usize,
     pub completion_ms: f64,
-    /// Tokens drafted and evaluated speculatively (one per draft pass).
+    /// Tokens drafted and evaluated speculatively.
     pub draft_tokens: usize,
     /// Drafted tokens that turned out to be the sampled token.
     pub draft_accepted: usize,

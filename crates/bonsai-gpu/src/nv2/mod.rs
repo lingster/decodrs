@@ -79,6 +79,8 @@ pub struct Nv2Stats {
     /// device -> device copies and their bytes
     pub peer_copies: u64,
     pub peer_bytes: u64,
+    /// host time spent issuing them, in nanoseconds
+    pub peer_host_ns: u64,
 }
 
 /// A buffer as the model sees it.
@@ -159,8 +161,14 @@ impl Nv2Backend {
 
     pub fn with_options(opts: Nv2Options) -> Result<Nv2Backend> {
         let open = |device: i32| NvBackend::with_options(NvOptions { device, ..opts.nv.clone() });
-        let a = open(opts.devices[0])?;
-        let b = open(opts.devices[1])?;
+        let mut a = open(opts.devices[0])?;
+        let mut b = open(opts.devices[1])?;
+        if !std::env::var("BONSAI_NV2_NO_P2P").is_ok_and(|v| v == "1") {
+            let direct = a.enable_peer(b.raw_ctx())? & b.enable_peer(a.raw_ctx())?;
+            if std::env::var("BONSAI_NV2_TRACE").is_ok_and(|v| v == "1") {
+                eprintln!("nv2: direct device-to-device copies: {direct}");
+            }
+        }
         if !(0.0..=1.0).contains(&opts.split) {
             return Err(Error::Shape(format!("nv2: split {} is not a fraction", opts.split)));
         }

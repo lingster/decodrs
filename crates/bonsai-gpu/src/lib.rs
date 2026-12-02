@@ -288,6 +288,16 @@ pub trait Backend {
         Ok(())
     }
 
+    /// Bring `bytes` at `v` to the replica set with
+    /// [`on_replica`](Backend::on_replica) ahead of the op that will read
+    /// them there. Only a matter of when a cross-device copy is queued:
+    /// issued before the other replica is given more work, it does not wait
+    /// for that work. A no-op for single-device backends.
+    fn fetch(&mut self, v: View, bytes: usize) -> Result<()> {
+        let _ = (v, bytes);
+        Ok(())
+    }
+
     /// Take a PTQ1_0 matrix exactly as stored in the GGUF: `rows` rows of
     /// `cols/128` 28-byte blocks (`data.len() == rows*cols/128*28`).
     fn load_ptq1_0(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<PtqMat>;

@@ -231,21 +231,26 @@ impl Nv2Backend {
         if self.nv[0].events_used().max(self.nv[1].events_used()) >= 4096 {
             self.drain()?;
         }
+        let t0 = std::time::Instant::now();
         // the destination may itself be read by a copy the other way
         self.settle(to, b, lo, hi)?;
         let written = self.nv[from].record_event()?;
         let ps = self.nv[from].ptr(src.at(lo), hi - lo)?;
         let pd = self.nv[to].ptr(dst.at(lo), hi - lo)?;
         let cs = self.nv[from].raw_ctx();
-        self.nv[to].wait_event(written)?;
-        self.nv[to].copy_from_peer(pd, ps, cs, hi - lo)?;
-        let copied = self.nv[to].record_event()?;
+        // after the source wrote the range and the destination's queue so
+        // far (which may read or write it) has run; the destination's later
+        // ops wait for the copy
+        let here = self.nv[to].record_event()?;
+        let copied = self.nv[to].copy_from_peer(pd, ps, cs, hi - lo, &[here, written])?;
+        self.nv[to].wait_event(copied)?;
         self.busy.push((from, b.0, lo, hi, copied as usize));
         if self.trace {
             eprintln!("nv2 queued peer copy buf {} [{}, +{}) {} -> {}", b.0, lo, hi - lo, from, to);
         }
         self.stats.peer_copies += 1;
         self.stats.peer_bytes += (hi - lo) as u64;
+        self.stats.peer_host_ns += t0.elapsed().as_nanos() as u64;
         Ok(())
     }
 

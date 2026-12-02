@@ -88,6 +88,8 @@ pub(super) struct Wide {
     pass_p0: Option<usize>,
     /// row of `hfin` holding the hidden state of position `n_past - 1`
     h_row: usize,
+    /// the replica half A runs on
+    lead: usize,
 }
 
 impl Wide {
@@ -145,6 +147,7 @@ impl Wide {
             pending: Vec::new(),
             pass_p0: None,
             h_row: 0,
+            lead: 0,
         })
     }
 
@@ -277,10 +280,15 @@ impl<B: Backend> GpuModel<B> {
         let n_half = [tokens.len().min(2), tokens.len().saturating_sub(2)];
         let mut r = Run { be, prof: None, trace: None, n: 0 };
         let cols = |hi: usize| Cols { n: n_half[hi], c0: 2 * hi, p0, lag: w.lag, base: w.base };
+        // half A runs on the replica that verified the last accepted token:
+        // it holds every row written so far, so only half B fetches
+        let lead = w.lead;
+        let kv_w = hp.n_embd_kv();
+        let since = w.pass_p0.unwrap_or(0);
         macro_rules! on {
             ($hi:expr) => {
                 if two {
-                    r.be.on_replica(Some($hi))?;
+                    r.be.on_replica(Some(lead ^ $hi))?;
                 }
                 r.n = n_half[$hi];
             };
@@ -303,7 +311,23 @@ impl<B: Backend> GpuModel<B> {
                     continue;
                 }
                 on!(hi);
-                half_layer(&mut r, hp, layer, ig, &w.half[hi], &cols(hi), w, states[hi], *rope)?;
+                if two && hi == 1 {
+                    // what half A just wrote for this layer, and whatever of
+                    // the last pass this replica has not seen: one copy each
+                    match &layer.mixer {
+                        Mixer::Gdn(_) => {
+                            let (q, g) = w.ring(ig, w.base);
+                            r.be.fetch(q, (w.lag + 2) * w.conv_dim * 4)?;
+                            r.be.fetch(g, (w.lag + 2) * w.gate_w * 4)?;
+                        }
+                        Mixer::Attn(a) => {
+                            let (row, n) = (since * kv_w * 2, (p0 + 2 - since) * kv_w * 2);
+                            r.be.fetch(View { buf: a.k_cache.buf, off: a.k_cache.off + row }, n)?;
+                            r.be.fetch(View { buf: a.v_cache.buf, off: a.v_cache.off + row }, n)?;
+                        }
+                    }
+                }
+                half_layer(&mut r, hp, layer, ig, &w.half[hi], &cols(hi), w, states[lead ^ hi], *rope)?;
             }
             ig += matches!(layer.mixer, Mixer::Gdn(_)) as usize;
         }
@@ -496,6 +520,11 @@ impl<B: Backend> GpuModel<B> {
         toks.extend_from_slice(drafts);
         let run = |m: &mut Self| -> DevResult<()> {
             m.wide_ring_room()?;
+            let w = m.wide.as_mut().unwrap();
+            if w.lag >= 2 {
+                // the other replica verified the last accepted token
+                w.lead ^= 1;
+            }
             m.forward_wide(&toks)
         };
         if let Err(e) = run(self) {

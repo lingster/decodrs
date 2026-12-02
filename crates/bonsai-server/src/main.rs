@@ -130,11 +130,24 @@ fn want_draft(args: &Args) -> (bool, Vec<String>) {
         match v.parse::<usize>() {
             Ok(0) => on = false,
             Ok(1) => {}
-            Ok(n) => notes.push(format!("--spec-draft-n-max {n}: one token is drafted per step")),
+            Ok(_) if draft_width(args) > 1 => {}
+            Ok(n) => notes.push(format!("--spec-draft-n-max {n}: one token is drafted per step (more need --backend gpu2)")),
             Err(_) => notes.push(format!("--spec-draft-n-max {v}: not a number, ignored")),
         }
     }
     (on, notes)
+}
+
+/// Tokens drafted per pass: more than one only on two devices, where the
+/// second verifies the extra ones (`--backend gpu2 --spec-draft-n-max 2..`;
+/// the weights are then loaded on both cards).
+fn draft_width(args: &Args) -> usize {
+    let n = args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+    if args.backend == "gpu2" && !args.no_draft {
+        n.clamp(1, 3)
+    } else {
+        n.min(1)
+    }
 }
 
 /// Map llama-server's multi-letter single-dash flags to long options clap
@@ -167,14 +180,14 @@ fn normalize_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
 // To target another GPU, construct `GpuModel` with a different `bonsai_gpu::Backend`.
 // Everything else (tokenizer, prompt cache, sampler) is backend-independent.
 // ============================================================================
-fn gpu_forward<B>(path: &str, n_ctx: usize, draft: bool, open: impl Fn() -> bonsai_gpu::Result<B>) -> Result<Box<dyn Forward>, String>
+fn gpu_forward<B>(path: &str, n_ctx: usize, draft: bool, wide: bool, open: impl Fn() -> bonsai_gpu::Result<B>) -> Result<Box<dyn Forward>, String>
 where
     B: bonsai_gpu::Backend + Send + 'static,
 {
     use bonsai_model::{GpuModel, GpuOptions, ModelError};
     let load = |mtp: bool| {
         let be = open().map_err(|e| ModelError::Device(e.to_string()))?;
-        GpuModel::load_with(path, be, GpuOptions { mtp, ..GpuOptions::new(n_ctx) })
+        GpuModel::load_with(path, be, GpuOptions { mtp, wide: wide && mtp, ..GpuOptions::new(n_ctx) })
     };
     let model = match load(draft) {
         Ok(m) => m,
@@ -187,7 +200,7 @@ where
         Err(e) => return Err(e.to_string()),
     };
     if model.has_draft_head() {
-        eprintln!("srv    load_model: MTP draft head loaded: speculative decoding 'draft-mtp', 1 drafted token per step");
+        eprintln!("srv    load_model: MTP draft head loaded: speculative decoding 'draft-mtp', up to {} drafted token(s) per step", model.wide_drafts().max(1));
     } else if draft {
         eprintln!("srv    load_model: the model has no MTP draft head; decoding without drafts");
     }
@@ -201,8 +214,14 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
         // two NVIDIA devices, the layers split between them (see bonsai_gpu::nv2)
-        "gpu2" => gpu_forward(path, args.ctx, want_draft(args).0, bonsai_gpu::nv2::Nv2Backend::new)?,
-        _ => gpu_forward(path, args.ctx, want_draft(args).0, bonsai_gpu::nv::NvBackend::new)?,
+        "gpu2" => {
+            use bonsai_gpu::nv2::{Nv2Backend, Nv2Options};
+            let wide = draft_width(args) > 1 && want_draft(args).0;
+            // several drafts per pass need the weights on both cards
+            let open = move || Nv2Backend::with_options(Nv2Options { replicate: wide || Nv2Options::default().replicate, ..Default::default() });
+            gpu_forward(path, args.ctx, want_draft(args).0, wide, open)?
+        }
+        _ => gpu_forward(path, args.ctx, want_draft(args).0, false, bonsai_gpu::nv::NvBackend::new)?,
     };
     let cache = CacheConfig {
         max_snapshots: args.snapshots,
@@ -229,6 +248,7 @@ fn default_params(args: &Args) -> GenParams {
         p.min_p = m;
     }
     p.draft = want_draft(args).0;
+    p.draft_max = draft_width(args);
     p
 }
 

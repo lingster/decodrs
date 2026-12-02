@@ -543,8 +543,8 @@ impl Session {
         let mut rng = Rng::new(params.seed.unwrap_or_else(Rng::entropy_seed));
         let mut n_gen = 0usize;
         // Draft-and-verify: after each sampled token ask the forward pass for
-        // a guess of the next one and evaluate both in one pass. The token
-        // sampled from the logits after the first decides: if it is the
+        // guesses of the next ones and evaluate them all in one pass. The
+        // token sampled from the logits before a guess decides: if it is the
         // guess, the logits after the guess are already there. Every position
         // is still sampled exactly once, in order, from the same logits as in
         // one-token decoding, so the output (and the RNG stream) is the same.
@@ -569,19 +569,21 @@ impl Session {
             if n_gen >= params.max_tokens || self.seq.len() >= n_ctx {
                 break StopReason::Length;
             }
-            // a drafted token needs a context position of its own
-            let draft = if params.draft && self.seq.len() + 2 <= n_ctx {
-                match self.fwd.draft(tok) {
+            // every drafted token needs a context position of its own
+            let room = n_ctx.saturating_sub(self.seq.len() + 1);
+            let want = if params.draft { self.fwd.max_drafts().min(params.draft_max).min(room) } else { 0 };
+            let drafts = if want == 0 {
+                Vec::new()
+            } else {
+                match self.fwd.draft_n(tok, want) {
                     Ok(d) => d,
                     Err(e) => {
                         self.invalidate();
                         return Err(format!("draft failed: {e}"));
                     }
                 }
-            } else {
-                None
             };
-            let Some(guess) = draft else {
+            if drafts.is_empty() {
                 match self.fwd.eval_k(&[tok], top) {
                     Ok(l) => logits = l,
                     Err(e) => {
@@ -591,9 +593,9 @@ impl Session {
                 }
                 self.seq.push(tok);
                 continue;
-            };
-            n_draft += 1;
-            match self.fwd.eval_draft_k(tok, guess, top) {
+            }
+            n_draft += drafts.len();
+            match self.fwd.eval_drafts_k(tok, &drafts, top) {
                 Ok(l) => logits = l,
                 Err(e) => {
                     self.invalidate();
@@ -601,40 +603,47 @@ impl Session {
                 }
             }
             self.seq.push(tok);
-            let next = self.sampler.sample_logits(&logits, &sp, &mut rng);
-            if next != guess {
-                self.fwd.reject_draft();
-                sampled = Some(next);
-                continue;
-            }
-            // The guess was right. Before committing it, `next` goes through
-            // exactly the checks of the top of the loop: a token that would
-            // not have been evaluated there is not committed here either.
-            let stop = if is_eog(next) {
-                Some(StopReason::Eos)
-            } else {
-                n_gen += 1;
-                if !on_token(next) {
-                    Some(StopReason::Cancelled)
-                } else if n_gen >= params.max_tokens || self.seq.len() >= n_ctx {
-                    Some(StopReason::Length)
-                } else {
-                    None
+            // Each guess in turn: the token sampled from the logits before it
+            // decides. A right guess goes through exactly the checks of the
+            // top of the loop before it is committed: a token that would not
+            // have been evaluated there is not committed here either.
+            let mut stop = None;
+            for &guess in &drafts {
+                let next = self.sampler.sample_logits(&logits, &sp, &mut rng);
+                if next != guess {
+                    self.fwd.reject_draft();
+                    sampled = Some(next);
+                    break;
                 }
-            };
+                stop = if is_eog(next) {
+                    Some(StopReason::Eos)
+                } else {
+                    n_gen += 1;
+                    if !on_token(next) {
+                        Some(StopReason::Cancelled)
+                    } else if n_gen >= params.max_tokens || self.seq.len() >= n_ctx {
+                        Some(StopReason::Length)
+                    } else {
+                        None
+                    }
+                };
+                if stop.is_some() {
+                    self.fwd.reject_draft();
+                    break;
+                }
+                match self.fwd.accept_draft_k(top) {
+                    Ok(l) => logits = l,
+                    Err(e) => {
+                        self.invalidate();
+                        return Err(format!("eval failed: {e}"));
+                    }
+                }
+                n_accepted += 1;
+                self.seq.push(next);
+            }
             if let Some(reason) = stop {
-                self.fwd.reject_draft();
                 break reason;
             }
-            match self.fwd.accept_draft_k(top) {
-                Ok(l) => logits = l,
-                Err(e) => {
-                    self.invalidate();
-                    return Err(format!("eval failed: {e}"));
-                }
-            }
-            n_accepted += 1;
-            self.seq.push(next);
         };
         debug_assert_eq!(self.seq.len(), self.fwd.n_past());
         let stats = GenStats {
