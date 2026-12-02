@@ -139,9 +139,9 @@ fn fx_geometry_sweep_bitwise() {
     for n in [1usize, 3, 8, 9, 16] {
         let x = activations(&mut rng, n, cols);
         let want = fx::reference(&wq, rows, cols, &x, n, None);
-        for warps in [1usize, 2, 3, 5, 8, 11, 16, 24, 32] {
-            nv.set_fx_tune(FxTune { warps, ..Default::default() });
-            same(&format!("warps={warps} n={n}"), &run(&mut nv, &wq, rows, cols, &x, n, &[rows], None), &want);
+        for (warps, ksplit, chunk) in [(1usize, 1usize, 0usize), (2, 1, 3), (3, 0, 0), (5, 6, 0), (5, 6, 7), (8, 4, 1), (11, 2, 5), (16, 2, 0), (1, 32, 0), (1, 12, 4), (24, 1, 0), (32, 1, 0)] {
+            nv.set_fx_tune(FxTune { warps, ksplit, chunk, ..Default::default() });
+            same(&format!("tiles/CTA={warps} ks={ksplit} chunk={chunk} n={n}"), &run(&mut nv, &wq, rows, cols, &x, n, &[rows], None), &want);
         }
     }
     nv.set_fx_tune(FxTune::default());

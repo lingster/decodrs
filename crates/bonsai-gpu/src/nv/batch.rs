@@ -46,8 +46,12 @@ pub struct FxTune {
     /// `ptq_s4`: every compute warp loads its own weights (no weight bytes
     /// through the copiers), whatever the layout
     pub no_wshared: bool,
-    /// small-row kernel: compute warps per CTA (0 = automatic)
+    /// small-row kernel: tiles (16 rows) per CTA (0 = automatic)
     pub warps: usize,
+    /// small-row kernel: warps per tile (0 = automatic)
+    pub ksplit: usize,
+    /// small-row kernel: most blocks per staged chunk (0 = as many as fit)
+    pub chunk: usize,
     /// small-row kernel: 1 = zero block stride (every k-block reads the
     /// first one's rows: the weights come from cache)
     pub probe: u32,

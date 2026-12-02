@@ -12,38 +12,52 @@
 // uses (tests/fx.rs).
 //
 // Why ptq_s4 has a floor of ~1500-2500 SM-cycles per k-block whatever the
-// token count: every k-block of a CTA goes through its two-entry ring, i.e.
-// through one or two DRAM round trips of the copier warps, a barrier wake-up
-// and a counter hand-off, and its 80 registers and 53 KiB of ring leave room
-// for one CTA of at most 24 warps per SM. A 256-token block hides that
-// behind 64 mma per warp; a 4-token block has nothing to hide it behind.
+// token count: every k-block of a CTA goes through its two-entry ring (one
+// or two DRAM round trips of the copier warps, a barrier wake-up, a counter
+// hand-off), a warp's blocks are strictly sequential, and its 80 registers
+// and 53 KiB of ring leave room for one CTA of at most 24 warps per SM. A
+// 256-token block hides all that behind 64 mma per warp; a 4-token block
+// has nothing to hide it behind.
 //
 // What a small pass needs instead (one fragment = 8 tokens = 8 mma per
-// block and 16 rows):
-//   - No ring, no copiers, no barrier, no counters: a warp is self-contained.
+// block and 16 rows; measured: an ordinary instruction costs a quadrant
+// cycle and an mma 16, so a warp's block is ~245 + 8 * 16 quadrant cycles,
+// half of it the trit decode):
+//   - No ring, no copiers, no counters.
 //   - Weights: the warp's 16 rows of a block are 448 contiguous bytes
 //     (block-major layout): ONE 128-bit global load per lane (28 lanes),
-//     requested FX_U blocks ahead so the DRAM latency hides behind the
-//     arithmetic in between, and passed to the lanes that decode them through a
-//     448-byte warp-private staging area in shared memory (no other warp
-//     reads it, so no synchronisation).
+//     requested a block ahead, and passed to the lanes that decode them
+//     through a 448-byte warp-private staging area in shared memory (no
+//     other warp reads it, so no synchronisation).
 //   - Activation planes: a block's record is 2 KiB per fragment and the
 //     same for every warp. Read from global memory in front of each mma
 //     (cache hits) it costs ~150 cycles of latency per load, nine per block:
 //     the first version of this kernel had the same floor as ptq_s4. So the
 //     CTA stages the records of as many blocks as fit its shared memory at
-//     once (all 40 of a 5120-wide matrix): two barriers per chunk, not per
-//     block. p_chb blocks per chunk, a multiple of FX_U.
+//     once (p_chb blocks, all 40 of a 5120-wide matrix): two barriers per
+//     chunk, not per block.
 //   - Two integer accumulators per fragment (columns 0..63 and 64..127 of
 //     the block), summed at the end: the sum is exact, and a dependent mma
 //     chain is 4 long instead of 8.
-//   - 4 f32 accumulators per fragment instead of 32.
+//   - K split. A matrix with few rows and many blocks (ffn_down: 320 tiles
+//     of 16 rows, 136 blocks) gives an SM five warps, each walking 136
+//     blocks one after the other at ~950 cycles a block: latency bound,
+//     three times slower than the exact kernel. Only the f32 accumulation
+//     has to be in block order; the integer products need not. So p_ks
+//     warps share a tile: warp s computes blocks s, s + ks, ... of a chunk
+//     and leaves float(I) and d * s per block in shared memory; after the
+//     chunk's barrier the tile's first warp runs the fma chain over the
+//     chunk in order (two loads and four fma per block). With p_ks = 1 the
+//     products go straight into the accumulators as before.
 //
 // Layout precondition (checked by the planner, which otherwise runs
 // ptq_s4_p4): block-major weights, rows % 4 == 0, 16-byte aligned base.
 //
-// grid.x = row tile (16 * ntid/32 rows); block = 32 * W threads;
-// dynamic shared memory = W * 448 (tiles) + p_chb * NF * 2080 (records).
+// grid.x = row tile group (16 * ntid/32/ks rows); block = 32 * wt * ks
+// threads (wt tiles, ks warps each: warp = tile * ks + s).
+// Dynamic shared memory: warps * 448 (tiles) | if ks > 1: wt * chb * NF *
+// 1024 (products: per tile and block, per lane 4 x float(I) and 4 x d*s) |
+// chb * NF * 2080 (plane records).
 .version 8.0
 .target sm_86
 .address_size 64
@@ -51,13 +65,6 @@
 #include "common.inc"
 
 .extern .shared .align 16 .b8 fx_sm[];
-
-// tiles in flight per warp: the loop is unrolled FX_U times, each copy with
-// its own four tile registers, and a copy requests the tile it will stage
-// FX_U blocks later. (ptxas sinks a load towards its first use: with one
-// register set the request lands at the end of the block before the one
-// that needs it and the DRAM latency is paid on every block.)
-#def FX_U 2
 
 // the staged words of one row: [%x] = row + 6t, [%z] = row
 #macro FXLOADS W0, W1, W2, X
@@ -132,20 +139,28 @@
 #endif
 #endmacro
 
-// int -> f32 accumulate of fragment F (ptq_s4's S4ACC on the summed halves)
-#macro FXACC F
+
+// the fma chain of the previous chunk (%nprev blocks) by the tile's first
+// warp, from the products the tile's warps left in shared memory
+#macro FXCHAIN NF
+    and.pred %p, %split, %own;
+    @!%p bra L_nc$(UID);
+    mov.u32 %x, %sl0;
+    mov.u32 %e, 0;
+L_ch$(UID):
+    setp.ge.u32 %p, %e, %nprev;
+    @%p bra L_nc$(UID);
+#rep f 0 NF
+    ld.shared.v4.f32 {%fv0, %fv1, %fv2, %fv3}, [%x + $(1024 * f)];
+    ld.shared.v4.f32 {%m0, %m1, %m2, %m3}, [%x + $(1024 * f + 16)];
 #rep v 0 4
-    add.s32 %i$(8*F+v), %i$(8*F+v), %i$(8*F+4+v);
+    fma.rn.f32 %c$(4*f+v), %fv$(v), %m$(v), %c$(4*f+v);
 #endrep
-    ld.shared.v2.f32 {%s0, %s1}, [%sc + $(32 * F)];
-    mul.f32 %m0, %d0, %s0;
-    mul.f32 %m1, %d0, %s1;
-    mul.f32 %m2, %d1, %s0;
-    mul.f32 %m3, %d1, %s1;
-#rep v 0 4
-    cvt.rn.f32.s32 %fv, %i$(8*F+v);
-    fma.rn.f32 %c$(4*F+v), %fv, %m$(v), %c$(4*F+v);
 #endrep
+    add.u32 %x, %x, $(NF * 1024);
+    add.u32 %e, %e, 1;
+    bra L_ch$(UID);
+L_nc$(UID):
 #endmacro
 
 #macro PTQ_FX NAME, NF
@@ -154,38 +169,44 @@
     .param .u64 p_w, .param .u64 p_b,
     .param .u64 p_y0, .param .u64 p_y1, .param .u64 p_y2, .param .u64 p_add,
     .param .u32 p_rows, .param .u32 p_bpr, .param .u64 p_blk_stride,
-    .param .u32 p_ntok, .param .u32 p_r0, .param .u32 p_r1, .param .u32 p_chb)
+    .param .u32 p_ntok, .param .u32 p_r0, .param .u32 p_r1, .param .u32 p_chb, .param .u32 p_ks)
 {
-    .reg .pred %p, %q, %hasadd, %more, %wl, %pl, %ok<2>, %cv<2>;
-    .reg .b32 %chb, %cend, %rd, %sc, %rd0, %sc0, %bsm, %T, %cp<8>;
-    .reg .b64 %cb, %t16;
+    .reg .pred %p, %q, %hasadd, %wl, %pl, %ok<2>, %cv<2>, %split, %own;
     .reg .b32 %lr<2>, %sr<2>;
     .reg .b64 %yb<2>;
-    .reg .b32 %me, %lane, %g, %t, %rows, %ntok, %k, %kend, %nw, %warp;
+    .reg .b32 %me, %lane, %g, %t, %rows, %ntok, %k, %kend, %nw, %warp, %ks, %tile, %sw, %wt;
     .reg .b32 %rowa, %rowb, %x, %z, %e, %u, %s, %pw3, %zr, %row0;
     .reg .b32 %stp, %xa, %xb, %xa6, %xb6;
+    .reg .b32 %chb, %cend, %k0, %nprev, %rd, %sc, %sl, %rd0, %sc0, %sl0, %bsm, %T, %recs, %cp<8>;
     .reg .b32 %wa<3>, %xwa, %wb<3>, %xwb, %v<3>, %e<4>;
-    .reg .b32 %tl<$(4 * FX_U)>;
+    .reg .b32 %tl<4>;
     .reg .b16 %h16;
     .reg .b32 %ra<4>, %rb<4>, %b0, %b1;
     .reg .b32 %i<$(8 * NF)>;
-    .reg .b64 %tp, %bst, %a, %off, %addb, %bpf;
-    .reg .f32 %c<$(4 * NF)>, %d<2>, %s<2>, %m<4>, %fv;
+    .reg .b64 %tp, %bst, %a, %off, %addb, %cb, %t16;
+    .reg .f32 %c<$(4 * NF)>, %d<2>, %s<2>, %m<4>, %fv<4>, %fa;
 
     ld.param.u32 %rows, [p_rows];
     ld.param.u32 %ntok, [p_ntok];
     ld.param.u32 %kend, [p_bpr];
+    ld.param.u32 %ks, [p_ks];
+    ld.param.u32 %chb, [p_chb];
+    setp.gt.u32 %split, %ks, 1;
     mov.u32 %me, %tid.x;
     and.b32 %lane, %me, 31;
     shr.u32 %warp, %me, 5;
-    mov.u32 %nw, %ntid.x;
-    shr.u32 %nw, %nw, 5;
+    mov.u32 %T, %ntid.x;
+    shr.u32 %nw, %T, 5;
+    div.u32 %tile, %warp, %ks;
+    rem.u32 %sw, %warp, %ks;         // this warp's blocks: sw, sw + ks, ...
+    div.u32 %wt, %nw, %ks;           // tiles per CTA
+    setp.eq.u32 %own, %sw, 0;        // the warp that holds the tile's accumulators
     shr.u32 %g, %lane, 2;
     and.b32 %t, %lane, 3;
     mov.u32 %zr, 0;
     mov.u32 %row0, %ctaid.x;
-    mad.lo.u32 %row0, %row0, %nw, %warp;
-    shl.b32 %row0, %row0, 4;         // first row of the warp
+    mad.lo.u32 %row0, %row0, %wt, %tile;
+    shl.b32 %row0, %row0, 4;         // first row of the tile
     add.u32 %rowa, %row0, %g;
     add.u32 %rowb, %rowa, 8;
     mov.u32 %pw3, 1;                 // 3^t
@@ -196,8 +217,8 @@
     setp.ge.u32 %p, %t, 3;
     @%p mov.u32 %pw3, 27;
 
-    // the lane's 16 bytes of the warp's tile: bytes row0*28 + 16*lane of a
-    // block, for lanes 0..27 while they hold rows of the matrix
+    // the lane's 16 bytes of the tile: bytes row0*28 + 16*lane of a block,
+    // for lanes 0..27 while they hold rows of the matrix
     shl.b32 %x, %lane, 4;
     mad.lo.u32 %x, %row0, 28, %x;
     mul.lo.u32 %z, %rows, 28;
@@ -208,6 +229,11 @@
     ld.param.u64 %tp, [p_w];
     add.u64 %tp, %tp, %off;
     ld.param.u64 %bst, [p_blk_stride];
+    cvt.u64.u32 %off, %sw;
+    mul.lo.u64 %off, %off, %bst;
+    add.u64 %tp, %tp, %off;          // the warp's first block
+    cvt.u64.u32 %off, %ks;
+    mul.lo.u64 %bst, %bst, %off;     // from one of its blocks to the next
     // staging area of the warp: lane's store at + 16*lane; rows g, g+8
     mov.u32 %x, fx_sm;
     mad.lo.u32 %x, %warp, 448, %x;
@@ -218,12 +244,19 @@
     mul.lo.u32 %z, %t, 6;
     add.u32 %xa6, %xa, %z;
     add.u32 %xb6, %xb, %z;
-    // plane records: staged per chunk of p_chb blocks after the tile areas;
-    // a block's B fragments at + 8*lane, its scales after the planes
-    ld.param.u32 %chb, [p_chb];
-    mov.u32 %T, %ntid.x;
+    // products of the tile (ks > 1): block kk of the chunk at + kk * NF*1024,
+    // the lane's eight values at + 32*lane
     mov.u32 %bsm, fx_sm;
     mad.lo.u32 %bsm, %nw, 448, %bsm;
+    mul.lo.u32 %x, %tile, %chb;
+    mad.lo.u32 %sl0, %x, $(NF * 1024), %bsm;
+    shl.b32 %x, %lane, 5;
+    add.u32 %sl0, %sl0, %x;
+    mul.lo.u32 %x, %wt, %chb;
+    mul.lo.u32 %x, %x, $(NF * 1024);
+    @%split add.u32 %bsm, %bsm, %x;
+    // plane records of the chunk: a block's B fragments at + 8*lane, its
+    // scales after the planes
     shl.b32 %x, %lane, 3;
     add.u32 %rd0, %bsm, %x;
     shl.b32 %x, %t, 3;
@@ -231,26 +264,25 @@
     add.u32 %sc0, %sc0, $(NF * 2 * 4 * 256);
     ld.param.u64 %cb, [p_b];
     mul.wide.u32 %t16, %T, 16;
+    mul.lo.u32 %recs, %ks, $(FXREC);
 #rep i 0 $(4 * NF)
     mov.f32 %c$(i), 0f00000000;
 #endrep
-#rep u 0 FX_U
-    setp.gt.u32 %p, %kend, $(u);
-    and.pred %p, %p, %wl;
-    mul.lo.u64 %off, %bst, $(u);
-    add.u64 %a, %tp, %off;
-    @%p ld.global.nc.v4.u32 {%tl$(4*u), %tl$(4*u+1), %tl$(4*u+2), %tl$(4*u+3)}, [%a];
-#endrep
-    mul.lo.u64 %bpf, %bst, $(FX_U - 1);
-    mov.u32 %k, 0;
+    mov.u32 %k, %sw;                 // the warp's next block
+    setp.lt.u32 %pl, %k, %kend;
+    and.pred %pl, %pl, %wl;
+    @%pl ld.global.nc.v4.u32 {%tl0, %tl1, %tl2, %tl3}, [%tp];
+    mov.u32 %k0, 0;
+    mov.u32 %nprev, 0;
+
 L_chunk$(UID):
-    // ---- stage the plane records of blocks k .. k + chb - 1: thread i moves
+    // ---- stage the plane records of blocks k0 .. cend - 1: thread i moves
     // the 16-byte units i, i + T, ...; two loads are issued before their
     // stores (more would cost registers the K loop does not need)
     bar.sync 0;
-    add.u32 %cend, %k, %chb;
+    add.u32 %cend, %k0, %chb;
     min.u32 %cend, %cend, %kend;
-    sub.u32 %u, %cend, %k;
+    sub.u32 %u, %cend, %k0;
     mul.lo.u32 %u, %u, $(FXREC / 16);
     mul.wide.u32 %off, %me, 16;
     add.u64 %a, %cb, %off;
@@ -273,24 +305,26 @@ L_copy$(UID):
 #endrep
     bra L_copy$(UID);
 L_copied$(UID):
-    bar.sync 0;
-    sub.u32 %x, %cend, %k;
+    sub.u32 %x, %cend, %k0;
     mul.wide.u32 %off, %x, $(FXREC);
     add.u64 %cb, %cb, %off;
-    mov.u32 %rd, %rd0;
-    mov.u32 %sc, %sc0;
+    // the previous chunk's products are complete (first barrier): chain them
+    #FXCHAIN $(NF)
+    bar.sync 0;
+    sub.u32 %x, %k, %k0;             // the warp's first block of this chunk
+    mad.lo.u32 %rd, %x, $(FXREC), %rd0;
+    mad.lo.u32 %sc, %x, $(FXREC), %sc0;
+    mad.lo.u32 %sl, %x, $(NF * 1024), %sl0;
 L_kloop$(UID):
-#rep U 0 FX_U
-    // ---- block k: stage the tile, request the one FX_U blocks on
-    @%wl st.shared.v4.u32 [%stp], {%tl$(4*U), %tl$(4*U+1), %tl$(4*U+2), %tl$(4*U+3)};
-    add.u32 %k, %k, 1;
-    setp.lt.u32 %more, %k, %cend;
-    add.u32 %x, %k, $(FX_U - 1);
-    setp.lt.u32 %pl, %x, %kend;
+    setp.ge.u32 %p, %k, %cend;
+    @%p bra L_cdone$(UID);
+    // ---- block k: stage the tile, request the warp's next one
+    @%wl st.shared.v4.u32 [%stp], {%tl0, %tl1, %tl2, %tl3};
+    add.u32 %k, %k, %ks;
+    setp.lt.u32 %pl, %k, %kend;
     and.pred %pl, %pl, %wl;
     add.u64 %tp, %tp, %bst;
-    add.u64 %a, %tp, %bpf;
-    @%pl ld.global.nc.v4.u32 {%tl$(4*U), %tl$(4*U+1), %tl$(4*U+2), %tl$(4*U+3)}, [%a];
+    @%pl ld.global.nc.v4.u32 {%tl0, %tl1, %tl2, %tl3}, [%tp];
     mov.u32 %x, %xa6;
     mov.u32 %z, %xa;
     #FXLOADS %wa0, %wa1, %wa2, %xwa
@@ -313,17 +347,39 @@ L_kloop$(UID):
 #endrep
 #endif
 #endrep
+    // ---- int -> f32 (ptq_s4's S4ACC on the summed halves): into the
+    // accumulators, or left for the tile's first warp
 #rep f 0 NF
-    #FXACC $(f)
+#rep v 0 4
+    add.s32 %i$(8*f+v), %i$(8*f+v), %i$(8*f+4+v);
 #endrep
-    add.u32 %rd, %rd, $(FXREC);
-    add.u32 %sc, %sc, $(FXREC);
-    @!%more bra L_kdone$(NAME);
+    ld.shared.v2.f32 {%s0, %s1}, [%sc + $(32 * f)];
+    mul.f32 %m0, %d0, %s0;
+    mul.f32 %m1, %d0, %s1;
+    mul.f32 %m2, %d1, %s0;
+    mul.f32 %m3, %d1, %s1;
+#rep v 0 4
+    cvt.rn.f32.s32 %fv$(v), %i$(8*f+v);
+    fma.rn.f32 %fa, %fv$(v), %m$(v), %c$(4*f+v);
+    @!%split mov.f32 %c$(4*f+v), %fa;
 #endrep
+    @%split st.shared.v4.f32 [%sl + $(1024 * f)], {%fv0, %fv1, %fv2, %fv3};
+    @%split st.shared.v4.f32 [%sl + $(1024 * f + 16)], {%m0, %m1, %m2, %m3};
+#endrep
+    add.u32 %rd, %rd, %recs;
+    add.u32 %sc, %sc, %recs;
+    mad.lo.u32 %sl, %ks, $(NF * 1024), %sl;
     bra L_kloop$(UID);
-L_kdone$(NAME):
-    setp.lt.u32 %p, %k, %kend;
+L_cdone$(UID):
+    sub.u32 %nprev, %cend, %k0;
+    mov.u32 %k0, %cend;
+    setp.lt.u32 %p, %k0, %kend;
     @%p bra L_chunk$(UID);
+    // ---- the last chunk's products
+    @!%split bra L_store$(UID);
+    bar.sync 0;
+    #FXCHAIN $(NF)
+L_store$(UID):
 
     // ---- store: c0 (rowa, tok 2t), c1 (rowa, 2t+1), c2 (rowb, 2t), c3 (rowb, 2t+1)
     // per fragment; segments and the residual addend as in ptq_s4
@@ -353,6 +409,7 @@ L_kdone$(NAME):
     selp.b32 %lr$(i), %u, %lr$(i), %p;
     selp.b32 %sr$(i), %x, %sr$(i), %p;
     setp.lt.u32 %ok$(i), %u, %rows;
+    and.pred %ok$(i), %ok$(i), %own;
 #endrep
     shl.b32 %t, %t, 1;
 #rep f 0 NF
@@ -364,8 +421,8 @@ L_kdone$(NAME):
     mul.wide.u32 %off, %e, 4;
     and.pred %q, %p, %hasadd;
     add.u64 %a, %addb, %off;
-    @%q ld.global.f32 %fv, [%a];
-    @%q add.f32 %c$(4 * f + i), %c$(4 * f + i), %fv;
+    @%q ld.global.f32 %fa, [%a];
+    @%q add.f32 %c$(4 * f + i), %c$(4 * f + i), %fa;
     add.u64 %a, %yb$(i / 2), %off;
     @%p st.global.f32 [%a], %c$(4 * f + i);
 #endrep

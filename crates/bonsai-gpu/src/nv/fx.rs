@@ -17,8 +17,6 @@ use crate::{Backend, Result};
 
 /// Most rows one launch of the small-row kernel takes (two fragments).
 pub const FX_ROWS_MAX: usize = 16;
-/// `FX_U` of the kernel: plane-record chunks are a multiple of it.
-const FX_U: usize = 2;
 
 impl NvBackend {
     /// Whether the small-row kernel serves this call (else `ptq_s4_p4`,
@@ -32,17 +30,29 @@ impl NvBackend {
             && pw % 16 == 0
     }
 
-    /// Compute warps (16 matrix rows each) per CTA of the small-row kernel.
+    /// Geometry of the small-row kernel: `(tiles per CTA, warps per tile)`.
+    ///
     /// A CTA stages the plane records in its shared memory, so one is
-    /// resident per SM: as many warps as spread the matrix over the SMs in
-    /// one wave, up to the 32 a CTA can hold.
-    pub fn plan_fx(&self, rows: usize, n_tok: usize) -> usize {
-        if self.fx_tune.warps != 0 {
-            return self.fx_tune.warps;
-        }
+    /// resident per SM and it should be as full as it can be (32 warps, 25
+    /// with two fragments):
+    /// the tiles (16 matrix rows each) are spread over the SMs in as few
+    /// equal waves as possible, and what is left of the 32 warps splits
+    /// each tile's blocks between several warps (`ks`, see the kernel).
+    pub fn plan_fx(&self, rows: usize, bpr: usize, nfrag: usize) -> (usize, usize) {
         // register budgets of tests/resources.rs: 64 (one fragment), 80 (two)
-        let wmax = if n_tok <= 8 { 32 } else { 25 };
-        rows.div_ceil(16).div_ceil(self.info.sm_count as usize).clamp(1, wmax)
+        let wmax: usize = if nfrag == 1 { 32 } else { 25 };
+        let sms = self.info.sm_count as usize;
+        let tiles = rows.div_ceil(16);
+        let waves = tiles.div_ceil(sms * wmax);
+        let mut wt = tiles.div_ceil(sms * waves).clamp(1, wmax);
+        if self.fx_tune.warps != 0 {
+            wt = self.fx_tune.warps.min(wmax);
+        }
+        let mut ks = (wmax / wt).clamp(1, bpr);
+        if self.fx_tune.ksplit != 0 {
+            ks = self.fx_tune.ksplit.clamp(1, wmax / wt);
+        }
+        (wt, ks)
     }
 
     /// `act_s4_p4` + `ptq_fx_f{1,2}`. Arguments as prepared by
@@ -71,20 +81,26 @@ impl NvBackend {
         if self.fx_tune.skip == 2 {
             return Ok(());
         }
-        let warps = self.plan_fx(rows, n_tok).clamp(1, if nfrag == 1 { 32 } else { 25 });
+        let (wt, ks) = self.plan_fx(rows, bpr, nfrag);
+        let warps = wt * ks;
         let (name, bit) = if nfrag == 1 { ("ptq_fx_f1", 1) } else { ("ptq_fx_f2", 2) };
         let blk_stride = if self.fx_tune.probe == 1 { 0 } else { blk_stride };
-        // shared memory: the warps' tile areas, then as many blocks' records as fit
+        // shared memory: the warps' tile areas, then per block of a chunk the
+        // tiles' products (ks > 1) and the plane record: as many blocks as fit
         let limit = (self.info.max_smem_optin as usize).min(99 * 1024);
-        let chb = (((limit - warps * 448) / rec) / FX_U * FX_U).min(bpr.next_multiple_of(FX_U)).max(FX_U);
-        let smem = (warps * 448 + chb * rec) as u32;
+        let per_block = rec + if ks > 1 { wt * nfrag * 1024 } else { 0 };
+        let mut chb = ((limit - warps * 448) / per_block).clamp(1, bpr);
+        if self.fx_tune.chunk != 0 {
+            chb = chb.min(self.fx_tune.chunk);
+        }
+        let smem = (warps * 448 + chb * per_block) as u32;
         if self.fx_smem_set & bit == 0 {
             self.set_max_smem(name, limit as u32)?;
             self.fx_smem_set |= bit;
         }
         self.launch(
             name,
-            (rows.div_ceil(16 * warps) as u32, 1),
+            (rows.div_ceil(16 * wt) as u32, 1),
             32 * warps as u32,
             smem,
             &[
@@ -101,6 +117,7 @@ impl NvBackend {
                 Arg::U32(seg.0 as u32),
                 Arg::U32(seg.1 as u32),
                 Arg::U32(chb as u32),
+                Arg::U32(ks as u32),
             ],
         )
     }

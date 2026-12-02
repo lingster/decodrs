@@ -856,9 +856,11 @@ fn main() {
     if has("fx") {
         // bench -- fx [--only SUBSTR] [--rs 1,2,4,8,16] [--modes exact,old,new] [--warps W] [--json F]
         let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,2,4,8,16".into()).split(',').map(|s| s.parse().expect("row count")).collect();
-        if let Some(w) = val("--warps").and_then(|s| s.parse().ok()) {
-            nv.set_fx_tune(bonsai_gpu::nv::batch::FxTune { warps: w, ..Default::default() });
-        }
+        let warps = val("--warps").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let probe = val("--probe").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ksplit = val("--ks").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let chunk = val("--chunk").and_then(|s| s.parse().ok()).unwrap_or(0);
+        nv.set_fx_tune(bonsai_gpu::nv::batch::FxTune { warps, probe, ksplit, chunk, ..Default::default() });
         serving_fx::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, &val("--modes").unwrap_or_else(|| "exact,old,new".into()));
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
