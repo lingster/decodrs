@@ -344,11 +344,11 @@ struct Snapshot {
 pub struct Profile {
     /// `(op name, calls, seconds)` in first-use order.
     pub ops: Vec<(&'static str, u64, f64)>,
-    last: Option<Instant>,
+    pub(crate) last: Option<Instant>,
 }
 
 impl Profile {
-    fn add(&mut self, name: &'static str) {
+    pub(crate) fn add(&mut self, name: &'static str) {
         let now = Instant::now();
         let dt = self.last.map(|l| (now - l).as_secs_f64()).unwrap_or(0.0);
         match self.ops.iter_mut().find(|o| o.0 == name) {
