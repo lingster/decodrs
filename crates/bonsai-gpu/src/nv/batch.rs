@@ -174,9 +174,10 @@ impl NvBackend {
         // 16 query rows per compute warp; as many warps per CTA (<= 6) as
         // keep one CTA on every SM. The windowed entry (`window != 0`, its
         // caller passes one only where it hides keys) needs 222 registers a
-        // thread, which an SM has for 9 warps: at most 5 + NCOP.
+        // thread: at most 4 + NCOP warps (a launch of 5 + NCOP, 288 threads
+        // x 224, is refused on the 3080 although it is below 65536).
         let rows = nt * (nh / nkv);
-        let wmax = if window != 0 { 5 } else { 6 };
+        let wmax = if window != 0 { 4 } else { 6 };
         let warps = if self.attn_tune_warps != 0 { self.attn_tune_warps.min(wmax) } else { (rows * nkv).div_ceil(16 * self.info.sm_count as usize).clamp(1, wmax) };
         let tiles = rows.div_ceil(16 * warps);
         let mut args = vec![Arg::Ptr(pq), Arg::Ptr(pk), Arg::Ptr(pv), Arg::Ptr(po), Arg::U32(nt as u32), Arg::U32(a.n_kv as u32), Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale)];
@@ -184,6 +185,60 @@ impl NvBackend {
             args.push(Arg::U32(window.min(u32::MAX as usize) as u32));
         }
         self.launch(if window != 0 { "attn_mma_win" } else { "attn_mma" }, (tiles as u32, nkv as u32), 32 * (warps + NCOP) as u32, smem, &args)?;
+        Ok(true)
+    }
+
+    /// Tensor-core attention for head dim 512 (`kernels/attn_mma512.ptx`:
+    /// two warps share 16 query rows, half the head dim each), with or
+    /// without a sliding window (`window == 0`: none). Gemma's full layers:
+    /// 16 query heads on one KV head, so a CTA lays every K/V block out once
+    /// for all 16 heads of its tokens. Returns `Ok(false)` when the shape is
+    /// not one it handles.
+    pub(crate) fn attention_mma512(&mut self, a: &AttnArgs, window: usize) -> Result<bool> {
+        // Q fragments of 4 warps + 3 half-block ring slots + 4 counters + partial-score exchange
+        const SMEM: u32 = 32768 + 3 * 16896 + 16 + 8192;
+        const NCOP: usize = 4;
+        let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
+        if hd != 512 || nt < self.opts.attn_mma_min_tokens || self.attn_ungrouped || SMEM > self.info.max_smem_optin {
+            return Ok(false);
+        }
+        let pq = self.ptr_f32(a.q, nt * nh * hd)?;
+        let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
+        let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
+        let po = self.ptr_f32(a.out, nt * nh * hd)?;
+        if pk % 16 != 0 || pv % 16 != 0 {
+            return Ok(false); // the copier moves 16-byte units
+        }
+        if !self.funcs.contains_key("attn_mma512") {
+            self.set_max_smem("attn_mma512", SMEM)?; // once: this also resolves the function
+        }
+        // 16 query rows per pair of compute warps. Two pairs per CTA (one
+        // CTA per SM: its 89.5 KiB of shared memory) unless one pair each
+        // already leaves SMs idle.
+        let rows = nt * (nh / nkv);
+        let pairs = match self.attn_tune_warps {
+            0 => 1 + usize::from(rows.div_ceil(16) * nkv > self.info.sm_count as usize),
+            w => (w / 2).clamp(1, 2),
+        };
+        let tiles = rows.div_ceil(16 * pairs);
+        self.launch(
+            "attn_mma512",
+            (tiles as u32, nkv as u32),
+            32 * (2 * pairs + NCOP) as u32,
+            SMEM,
+            &[
+                Arg::Ptr(pq),
+                Arg::Ptr(pk),
+                Arg::Ptr(pv),
+                Arg::Ptr(po),
+                Arg::U32(nt as u32),
+                Arg::U32(a.n_kv as u32),
+                Arg::U32(nh as u32),
+                Arg::U32(nkv as u32),
+                Arg::F32(a.scale),
+                Arg::U32(if window == 0 { u32::MAX } else { window.min(u32::MAX as usize) as u32 }),
+            ],
+        )?;
         Ok(true)
     }
 

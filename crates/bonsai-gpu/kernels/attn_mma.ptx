@@ -60,7 +60,7 @@
 //                 (exp(-inf - M) must be 0, not NaN).
 //
 // grid.x = row tile, grid.y = KV head, block = 32 * (W + NCOP), W <= 6
-// (attn_mma_win: W <= 5, it needs more than 204 registers).
+// (attn_mma_win: W <= 4, it needs more than 204 registers).
 // Dynamic shared memory: 49152 (Q) + NRING * 16896 + 16 bytes.
 .version 8.0
 .target sm_86

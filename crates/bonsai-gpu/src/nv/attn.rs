@@ -144,7 +144,9 @@ impl NvBackend {
             return Err(Error::Shape("attention: unaligned f16 cache view".into()));
         }
         let windowed = window != 0 && a.n_kv > window;
-        if self.attention_mma(a, if windowed { window } else { 0 })? {
+        // tensor cores: head dim 256 (`attn_mma`, `attn_mma_win`) and 512 (`attn_mma512`)
+        let win = if windowed { window } else { 0 };
+        if self.attention_mma(a, win)? || self.attention_mma512(a, win)? {
             return Ok(());
         }
         let pq = self.ptr_f32(a.q, nt * nh * hd)?;
