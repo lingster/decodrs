@@ -58,8 +58,8 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
 - On the RTX 3090s (branch `serving/agentic-3090`): attention through a page table (reading a
   prefix that sequences share once per pass), the GPU model behind `BatchForward`, and
   `bonsai-server -np N` on the scheduler (`--backend gpu2`: a replica per card). A lead agent and
-  six subagents on a 12.6K-token shared prefix: 76.5 s on the single-request server, about 56 s on
-  one card, about 45 s on two. Greedy output matched the single-request server token for token
+  six subagents on a 12.6K-token shared prefix: 76.5 s on the single-request server, 53 s on one
+  card, 44 s on two. Greedy output matched the single-request server token for token
   on the 16 prompts tried. No drafting in this path yet, so `-np 1` keeps the single-request
   engine. Section 10 of `docs/agentic-serving.md` has the numbers and what was not measured.
 

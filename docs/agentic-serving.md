@@ -431,7 +431,21 @@ of tool time between turns, fixed replies):
 | Scheduler, one card (`-np 8`) | 56.7 s | 1.20 / 3.46 s | 25.0 tok/s | 27,205 / 431,478 |
 | Two cards, route by prefix (all requests land on one card) | 57.1 s | 1.21 / 3.45 s | 24.8 tok/s | 27,205 / 431,478 |
 | Two cards, route by load, no mirroring | 57.2 s | 0.82 / 12.37 s | 42.9 tok/s | 42,217 / 416,466 |
-| Two cards, route by load, mirroring (the default) | 46.1 s, 46.4 s | 0.78 / 2.84 s | 39.3 tok/s | 28,947 / 429,736 |
+| Two cards, route by load, mirroring | 46.1 s, 46.4 s | 0.78 / 2.84 s | 39.3 tok/s | 28,947 / 429,736 |
+
+Those five rows were measured before shared attention, with 64 rows per mixed pass and
+routing by load alone. With what the server now does by default (shared attention, 128
+rows per mixed pass, routing by cost: prompt tokens a card does not hold plus 300 per
+request in flight on it), two runs each:
+
+| Server | Wall time | Time to first token p50 / p95 | Decode p50 per stream | Prompt tokens evaluated / cached |
+|---|---|---|---|---|
+| Scheduler, one card (`-np 8`) | 52.8 s, 53.0 s | 1.20 / 2.45 s | 28.2 tok/s | 27,205 / 431,478 |
+| Scheduler, two cards (`--backend gpu2 -np 8`) | 43.9 s, 44.2 s | 0.76 / 1.39 s | 43.6 tok/s | 26,557 / 432,126 |
+
+Rows per mixed pass on two cards, one run each: 24 rows 47.8 s, 64 rows 45.1 s, 128 rows
+44.6 s, 256 rows 44.2 s. Decode per stream in this benchmark is set by mixed passes (a
+subagent's tool result is evaluated while the others generate), not by attention.
 
 Decision: **a replica per card, routing by load, with mirroring.** Without mirroring the
 second card pays for the prefix when the burst arrives and the session is no faster than on
