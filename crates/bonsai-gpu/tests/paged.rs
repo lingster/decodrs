@@ -45,6 +45,8 @@ fn build(be: &mut dyn Backend, rng: &mut Rng, n_kv: usize, nkv: usize, hd: usize
     let n_pages = n_kv.div_ceil(page_rows);
     let slots = 2 * n_pages + 1;
     let pool = be.alloc(64 + slots * page_bytes).unwrap();
+    // everything outside the valid rows is f16 NaN: reading it must not matter
+    be.upload(pool.into(), &vec![0x7eu8; 64 + slots * page_bytes]).unwrap();
     // pages in a scrambled order, never adjacent
     let mut order: Vec<usize> = (0..n_pages).map(|i| (i * 7 + 3) % n_pages).collect();
     if n_pages % 7 == 0 {
@@ -142,4 +144,41 @@ fn paged_attention_gather_matches_contiguous() {
     cpu.attention(&a).unwrap();
     cpu.attention_paged(&AttnArgs { out: o1.into(), ..a }, &c.pg, false).unwrap();
     assert_eq!(bits(&cpu.download_f32(o1.into(), n_tok * nh * hd).unwrap()), bits(&cpu.download_f32(o0.into(), n_tok * nh * hd).unwrap()));
+}
+
+/// Launches of several sequences queued back to back do not disturb each other.
+#[test]
+fn paged_decode_attention_back_to_back() {
+    let Some((_, mut nv)) = backends() else { return };
+    let mut rng = Rng(0x77aa);
+    for (nh, nkv, hd, page_rows, kvs) in [(4usize, 2usize, 64usize, 16usize, [8usize, 4, 40]), (24, 4, 256, 256, [8, 300, 700]), (4, 2, 64, 16, [1, 2, 3])] {
+        let w = nh * hd;
+        let caches: Vec<Caches> = kvs.iter().map(|n| build(&mut nv, &mut rng, *n, nkv, hd, page_rows)).collect();
+        let q = nv.alloc_f32(&rng.normals(3 * w, 3.0)).unwrap();
+        let (alone, together) = (nv.alloc(3 * w * 4).unwrap(), nv.alloc(3 * w * 4).unwrap());
+        let args = |i: usize, out: bonsai_gpu::Buf| AttnArgs { q: View { buf: q, off: i * w * 4 }, k_cache: caches[i].k, v_cache: caches[i].v, out: View { buf: out, off: i * w * 4 }, n_tok: 1, n_kv: kvs[i], n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
+        for i in 0..3 {
+            nv.attention_paged(&args(i, alone), &caches[i].pg, true).unwrap();
+            nv.sync().unwrap();
+        }
+        for i in 0..3 {
+            nv.attention_paged(&args(i, together), &caches[i].pg, true).unwrap();
+        }
+        let (a, t) = (nv.download_f32(alone.into(), 3 * w).unwrap(), nv.download_f32(together.into(), 3 * w).unwrap());
+        for i in 0..3 {
+            assert_eq!(bits(&t[i * w..(i + 1) * w]), bits(&a[i * w..(i + 1) * w]), "{nh}/{nkv}/{hd}: sequence {i} of three back to back");
+        }
+        // the contiguous kernel, the same way
+        let (alone, together) = (nv.alloc(3 * w * 4).unwrap(), nv.alloc(3 * w * 4).unwrap());
+        for i in 0..3 {
+            nv.attention_pair(&args(i, alone)).unwrap();
+            nv.sync().unwrap();
+        }
+        for i in 0..3 {
+            nv.attention_pair(&args(i, together)).unwrap();
+        }
+        let (a2, t2) = (nv.download_f32(alone.into(), 3 * w).unwrap(), nv.download_f32(together.into(), 3 * w).unwrap());
+        assert_eq!(bits(&a2), bits(&a), "{nh}/{nkv}/{hd}: contiguous = paged");
+        assert_eq!(bits(&t2), bits(&a2), "{nh}/{nkv}/{hd}: contiguous back to back");
+    }
 }

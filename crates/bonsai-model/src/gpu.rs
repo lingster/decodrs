@@ -92,6 +92,8 @@ use bonsai_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat, View}
 use crate::cpu::TraceItem;
 use crate::hparams::{Hparams, ModelError};
 
+pub mod batch;
+mod batch_pass;
 mod draft;
 // multi-sequence serving: the batched decode pass experiment
 pub mod multi;
@@ -128,11 +130,14 @@ pub struct GpuOptions {
     /// Allocate the buffers of the wide pass (up to three chained drafts per
     /// pass, see `gpu/wide.rs`). Pays off on a backend with two replicas.
     pub wide: bool,
+    /// Positions of the RoPE table when more than `n_ctx` (multi-sequence
+    /// serving keeps its own caches and needs only the table).
+    pub rope_ctx: usize,
 }
 
 impl GpuOptions {
     pub fn new(n_ctx: usize) -> Self {
-        GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB, mtp: true, wide: false }
+        GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB, mtp: true, wide: false, rope_ctx: 0 }
     }
 }
 
@@ -395,8 +400,9 @@ pub struct GpuModel<B: Backend> {
     layers: Vec<Layer>,
     out_norm: View,
     output: Stack,
-    /// `[n_ctx][n_rot/2][2]` cos/sin
+    /// `[rope_ctx][n_rot/2][2]` cos/sin
     rope: Buf,
+    rope_ctx: usize,
     // state
     state: Buf,
     slots: Slots,
@@ -614,8 +620,9 @@ impl<B: Backend> GpuModel<B> {
         };
 
         // ---- RoPE table for every position (same arithmetic as ops::rope_table)
-        let mut cs = Vec::with_capacity(opts.n_ctx * hp.n_rot);
-        for p in 0..opts.n_ctx {
+        let rope_ctx = opts.n_ctx.max(opts.rope_ctx);
+        let mut cs = Vec::with_capacity(rope_ctx * hp.n_rot);
+        for p in 0..rope_ctx {
             for (c, s) in crate::ops::rope_table(p, hp.n_rot, hp.rope_freq_base) {
                 cs.push(c);
                 cs.push(s);
@@ -812,6 +819,7 @@ impl<B: Backend> GpuModel<B> {
             out_norm: pv(out_norm),
             output,
             rope,
+            rope_ctx,
             state,
             slots,
             n_past: 0,

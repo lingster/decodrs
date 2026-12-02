@@ -179,6 +179,10 @@ version = "0.1.0"
 dependencies = [
  "bonsai-api",
  "bonsai-engine",
+ "bonsai-gguf",
+ "bonsai-gpu",
+ "bonsai-model",
+ "bonsai-tok",
 ]
 
 [[package]]

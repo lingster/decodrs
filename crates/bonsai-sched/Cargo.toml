@@ -9,3 +9,10 @@ license.workspace = true
 bonsai-api = { path = "../bonsai-api" }
 # the sampler (Sampler, Rng, SamplingParams) and, in tests, `Session` as the single-sequence reference
 bonsai-engine = { path = "../bonsai-engine" }
+# the device adapter (`gpu`)
+bonsai-model = { path = "../bonsai-model" }
+bonsai-gpu = { path = "../bonsai-gpu" }
+
+[dev-dependencies]
+bonsai-gguf = { path = "../bonsai-gguf" }
+bonsai-tok = { path = "../bonsai-tok" }
