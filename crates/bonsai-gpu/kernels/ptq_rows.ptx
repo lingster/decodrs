@@ -28,28 +28,34 @@
 // Shared memory, per group g of four columns (GSZ = 14976 bytes):
 //     A, column q of the group, at g*GSZ + q*2808 + m*108 + hi*4   (27 words)
 //     B, all four columns,      at g*GSZ + 11232 + m*144 + lo*16   (9 x 16 bytes)
-// What this layout is for (measured on ffn_up+gate, us per group of four
-// columns; the kernel is bound by shared-memory traffic, not by DRAM and
-// not by the adds):
-//   * A and B both four columns to a 16-byte entry, two 128-bit loads: 163.
-//     An A table then spans 108 words, up to 4 addresses per bank, and a
-//     128-bit load of distinct addresses is four passes anyway.
-//   * A and B both one word per entry and column, eight conflict-free
-//     32-bit loads: 175. Four such loads cost 14, the next four 71.
+// What this layout is for. The kernel is bound by shared-memory lookups,
+// not by DRAM and not by the adds; measured on ffn_up+gate (39 MB), us per
+// call for 16 columns:
+//   * A and B both four columns to a 16-byte entry (two 128-bit loads per
+//     byte and group): 636. An A table then spans 108 words, up to 4
+//     addresses per bank, and the conflicts cost as much as the rest.
+//   * A and B both one word per entry and column (eight conflict-free
+//     32-bit loads): about 700. Four such loads per byte are cheap, eight
+//     are not.
 //   * A as four conflict-free word loads (27 consecutive words lie in 27
-//     banks), B as one 128-bit load (9 entries, so most lanes share an
-//     address): this layout.
+//     banks), B as one 128-bit load (9 entries: most lanes share an
+//     address): 536, and 514 with the offsets shared by two groups. This
+//     layout.
+//   * A as two 64-bit loads of two-column entries (2 addresses per bank):
+//     592. B as two conflict-free 64-bit loads: 543.
 //
 // Work split: grid.x = k-chunk (kc k-blocks), grid.y = row chunk (ntid
 // rows); a thread owns ONE matrix row and keeps its NC partial sums in
-// registers. Registers decide how many warps an SM holds, and this kernel is
-// bound by arithmetic, not by DRAM: the four columns of a group are finished
-// before the next group starts (4 block sums and 8 lookups live instead of
-// NC and 2 NC), and the walk over a row's bytes is a real loop over its
-// words so that ptxas cannot hoist 26 index pairs into registers.
+// registers. Registers decide how many warps an SM holds (the kernel
+// saturates an SM from about 16), so the columns are taken at most eight at
+// a time: one walk over the row's 26 bytes computes each byte's two lookup
+// offsets once and serves up to eight columns (8 block sums and 16 lookups
+// live instead of NC and 2 NC). The walk is a real loop over the row's
+// words: fully unrolled, ptxas hoists the 52 offsets into registers
+// (72-96 registers and no faster).
 // Per k-block: barrier (every lookup of the previous block is done), stage
 // A/B (78 jobs per group), barrier, request the NEXT block's row (its DRAM
-// latency hides behind this block's arithmetic), then the groups.
+// latency hides behind this block's arithmetic), then the column walks.
 //
 //   x:    column c at p_x + c * p_xstride (bytes)
 //   part: column c at p_part + c * p_pstride (bytes), [kchunk][row] each

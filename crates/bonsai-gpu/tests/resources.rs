@@ -104,14 +104,15 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("rope", 42, 0),
     // --- multi-sequence serving ---
     // exact multi-row mat-vec, one entry per column count (shared memory is
-    // dynamic, 14.6 KiB per four columns, so 6 down to 1 CTAs per SM): a
-    // matrix row's NC partial sums, up to 8 block sums and 16 lookups per
-    // thread. The kernel is compute bound and saturates an SM from 16 warps;
-    // <= 64 registers keep every CTA size up to 1024 threads launchable (the
-    // plan uses 512: 3 CTAs per SM need <= 42, 2 need <= 64)
-    ("ptq_rows3", 64, 0),
-    ("ptq_rows4", 64, 0),
-    ("ptq_rows5", 64, 0),
+    // dynamic, 14.6 KiB per four columns): a matrix row's NC partial sums,
+    // up to 8 block sums and 16 lookups per thread. The plan uses 512-thread
+    // CTAs and the kernel saturates an SM from about 16 warps. Up to 5
+    // columns: 3 CTAs per SM (<= 42 regs). From 6: two CTAs per SM (8
+    // columns, 29 KiB each) or one (44-59 KiB) need <= 64, which also keeps
+    // a 1024-thread CTA launchable.
+    ("ptq_rows3", 42, 0),
+    ("ptq_rows4", 42, 0),
+    ("ptq_rows5", 42, 0),
     ("ptq_rows6", 64, 0),
     ("ptq_rows7", 64, 0),
     ("ptq_rows8", 64, 0),
