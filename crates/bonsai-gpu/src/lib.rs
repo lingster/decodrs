@@ -768,9 +768,10 @@ pub trait Backend {
     /// and values are read once for all rows.
     ///
     /// The arithmetic is the backend's own, fixed per backend: on the
-    /// NVIDIA backend the key range is cut into chunks of
-    /// [`ATTN_CHUNK_KEYS`], each chunk's partial softmax is computed on the
-    /// tensor cores and the chunks are merged in order. **Row `i` depends
+    /// NVIDIA backend a sequence of at most [`ATTN_CHUNK_KEYS`] keys takes
+    /// the decode kernel; a longer one has its key range cut into chunks of
+    /// [`ATTN_CHUNK_KEYS`], each chunk's partial softmax computed on the
+    /// tensor cores and the chunks merged in order. **Row `i` depends
     /// on `seqs[i]` only**: the same call with that sequence alone and
     /// `shared_keys = 0` gives the same bits. `shared_keys` is a multiple
     /// of [`ATTN_CHUNK_KEYS`] and below every sequence's `n_kv`.

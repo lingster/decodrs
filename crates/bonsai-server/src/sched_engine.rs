@@ -33,15 +33,22 @@ pub struct SchedArgs<'a> {
     pub mirror: bool,
     /// decode rows read shared prefix pages once per pass (`BatchOptions::shared_attention`)
     pub shared_attention: bool,
+    /// rows per pass while some sequence decodes (`SchedConfig::mixed_row_cap`)
+    pub mixed_rows: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     /// the card holding the longest prefix of the prompt, then the less busy
     Affinity,
-    /// the less busy card, then the one holding the longer prefix
+    /// the card where the request costs least: prompt tokens it does not
+    /// hold, plus [`BUSY_TOKENS`] for every request in flight on it
     Balance,
 }
+
+/// What a request already in flight on a card costs a newcomer, in prompt
+/// tokens it would have to evaluate elsewhere (about a third of a second).
+const BUSY_TOKENS: usize = 300;
 
 struct Tok {
     tok: bonsai_tok::Tokenizer,
@@ -99,7 +106,7 @@ fn replica(a: &SchedArgs, device: i32) -> Result<Arc<dyn Engine>, String> {
         lay.max_rows
     );
     let v = vocab(a.path)?;
-    let cfg = SchedConfig { max_live: a.parallel, snapshot_interval: a.snapshot_interval, boundary: v.tok.eog_ids().to_vec(), ..SchedConfig::default() };
+    let cfg = SchedConfig { mixed_row_cap: a.mixed_rows, max_live: a.parallel, snapshot_interval: a.snapshot_interval, boundary: v.tok.eog_ids().to_vec(), ..SchedConfig::default() };
     Ok(Arc::new(SchedEngine::new(Box::new(fwd), v, cfg)))
 }
 
@@ -162,7 +169,7 @@ impl Router {
             match self.route {
                 // coarse: a few hundred tokens of prefix do not outweigh a free card
                 Route::Affinity => (usize::MAX - shared / 1024, busy, i),
-                Route::Balance => (busy, usize::MAX - shared, i),
+                Route::Balance => (prompt.len() - shared + BUSY_TOKENS * busy, busy, i),
             }
         };
         (0..self.cards.len()).min_by_key(|i| key(*i)).unwrap()

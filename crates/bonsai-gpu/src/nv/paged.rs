@@ -180,6 +180,12 @@ impl NvBackend {
         }
         // every sequence's own chunks, then its merge
         for (i, s) in seqs.iter().enumerate() {
+            if s.n_kv <= ATTN_CHUNK_KEYS {
+                // a single chunk is never shared: the decode kernel serves it faster
+                let one = AttnArgs { q: a.q.add_f32(i * w), out: a.out.add_f32(i * w), n_tok: 1, n_kv: s.n_kv, ..*a };
+                self.attention_paged_impl(&one, &PagedKv { table: s.table, ..*pg }, true)?;
+                continue;
+            }
             let (q, rec, out) = (pq + (i * w * 4) as u64, pp + (i * nh * ns * REC) as u64, po + (i * w * 4) as u64);
             let t = tbl(self, s)?;
             launch(self, q, rec, 1, s.n_kv, sc, chunks(s.n_kv) - sc, false, t)?;

@@ -103,6 +103,10 @@ struct Args {
     /// read of a common prefix.
     #[arg(long)]
     no_shared_attention: bool,
+    /// With `-np` > 1: rows per pass while some sequence is generating.
+    /// More rows: prompts are evaluated faster, generating sequences step slower.
+    #[arg(long, default_value_t = 128)]
+    mixed_rows: usize,
     /// (-ngl) ignored.
     #[arg(long = "n-gpu-layers", alias = "gpu-layers", hide = true)]
     n_gpu_layers: Option<String>,
@@ -231,7 +235,7 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     if args.parallel > 1 && args.backend != "cpu" {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[bonsai_gpu::nv::NvOptions::default().device] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
-        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention });
+        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows });
     }
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
