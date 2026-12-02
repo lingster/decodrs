@@ -762,9 +762,11 @@ fn bench_gemma_glue(nv: &mut NvBackend, rep: &mut Report) {
     }
     // attention: (name, n_head_kv, hd, window, cache depths)
     for (kind, nkv, hd, window) in [("swa 16/8/256 window 1024", 8usize, 256usize, 1024usize), ("full 16/1/512", 1, 512, 0)] {
-        let name = |n_kv: usize| format!("gemma/attention {} n_kv={}", kind, n_kv);
+        // "decode" (one query) and "batch" (a 256-token chunk) are separate
+        // entries so that the tuning loop can match one of them
+        let name = |n_tok: usize, n_kv: usize| format!("gemma/attention {} {} n_kv={}", kind, if n_tok == 1 { "decode" } else { "batch" }, n_kv);
         let depths = [1024usize, 2048, 8192];
-        if !depths.iter().any(|d| rep.wants(&name(*d))) {
+        if !depths.iter().any(|d| rep.wants(&name(1, *d)) || rep.wants(&name(NB, *d))) {
             continue;
         }
         let max_kv = 8192usize;
@@ -779,7 +781,7 @@ fn bench_gemma_glue(nv: &mut NvBackend, rep: &mut Report) {
         for n_kv in depths {
             for (n_tok, reps) in [(1usize, 100usize), (NB, 3)] {
                 let a = AttnArgs { q: q.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok, n_kv, n_head: 16, n_head_kv: nkv, hd, scale: 1.0 };
-                t(rep, nv, &name(n_kv), n_tok, reps, &mut |nv| nv.attention_window(&a, window).unwrap());
+                t(rep, nv, &name(n_tok, n_kv), n_tok, reps, &mut |nv| nv.attention_window(&a, window).unwrap());
             }
         }
         for buf in [kv, kc, vc, q, out] {

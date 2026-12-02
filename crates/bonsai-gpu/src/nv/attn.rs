@@ -6,6 +6,13 @@ use crate::{AttnArgs, Error, GdnArgs, Result};
 /// unrolled for (`GMAX` in `kernels/attn.ptx`); wider groups use `attention`.
 const ATTN_GMAX: usize = 6;
 
+/// `attention_g512` (`kernels/attn_g512.ptx`): most query heads per KV head,
+/// its dynamic shared memory (q[16][512] | partial[16][16][33] | p | f, f32)
+/// and the fewest keys a key split is given.
+const ATTN_G512_GMAX: usize = 16;
+const ATTN_G512_SMEM: u32 = 67648;
+const ATTN_G512_MIN_KEYS: usize = 16;
+
 impl NvBackend {
     /// Bench / test only: force the one-CTA-per-head `attention` kernel even
     /// where `attention_g` applies.
@@ -95,22 +102,27 @@ impl NvBackend {
         self.attention_core(a, 0)
     }
 
-    /// `Backend::attention_window`. A window that hides nothing is plain
-    /// attention. The one or two queries of a decode pass run as plain
+    /// `Backend::attention_window`. The one or two queries of a decode pass
+    /// (a window that hides nothing is plain attention there) run as plain
     /// attention on a cache view that starts at the query's first visible
     /// key (through the decode kernel `attention_g2` where it applies), so a
     /// windowed decode step costs what an unwindowed one over `window` keys
-    /// costs; batches pass the window to the per-query kernels, which start
-    /// each query's key range at its own first visible key.
+    /// costs; batches pass the window to the tensor-core kernels (a tile
+    /// starts at its first row's first visible key) or, exact, to the
+    /// per-query kernels, which start each query's key range at its own.
     pub(crate) fn attention_window_impl(&mut self, a: &AttnArgs, window: usize) -> Result<()> {
-        if window == 0 || a.n_kv <= window {
-            return self.attention_impl(a);
-        }
         if a.n_kv < a.n_tok {
             return Err(Error::Shape("attention_window: n_kv < n_tok".into()));
         }
+        if window == 0 {
+            return self.attention_impl(a);
+        }
         if a.n_tok > 2 {
+            // batches, also while the window hides nothing (see `attention_core`)
             return self.attention_core(a, window);
+        }
+        if a.n_kv <= window {
+            return self.attention_impl(a);
         }
         let w = a.n_head * a.hd;
         let row = a.n_head_kv * a.hd * 2;
@@ -144,8 +156,13 @@ impl NvBackend {
             return Err(Error::Shape("attention: unaligned f16 cache view".into()));
         }
         let windowed = window != 0 && a.n_kv > window;
-        // the tensor-core kernel has no lower bound on the key range
-        if !windowed && self.attention_mma(a)? {
+        // Tensor cores: head dim 256 (`attn_mma`, `attn_mma_win`) and 512
+        // (`attn_mma512`). A caller's window is passed on even while it
+        // hides nothing (`n_kv <= window`): `attn_mma_win` is then the same
+        // arithmetic, bit for bit, as `attn_mma`, in a faster instruction
+        // schedule (ptxas loads a block's V fragments ahead of their mma
+        // there). Plain `attention` (`window == 0`) keeps `attn_mma`.
+        if self.attention_mma(a, window)? || self.attention_mma512(a, window)? {
             return Ok(());
         }
         let pq = self.ptr_f32(a.q, nt * nh * hd)?;
@@ -159,15 +176,27 @@ impl NvBackend {
         // keys per split (each split costs a merge record per head).
         // A query sees at most `window` keys.
         let n_keys = if windowed { window } else { a.n_kv };
-        let (kernel, units, nsplit, klen, block) = if hd > 256 {
-            // head dims up to 512: one 512-thread CTA per (query, head, split),
+        let (kernel, units, nsplit, klen, block, smem) = if hd > 256 && nh / nkv <= ATTN_G512_GMAX && !self.attn_ungrouped {
+            // head dims up to 512, up to 16 query heads per KV head (Gemma's
+            // full layers: 16 on one): one 512-thread CTA per (query, KV
+            // head, split) loads every K/V row once for all of the KV
+            // head's query heads; one resident per SM (its shared memory),
+            // chunks of 16 keys
+            if !self.funcs.contains_key("attention_g512") {
+                self.set_max_smem("attention_g512", ATTN_G512_SMEM)?; // once: this also resolves the function
+            }
+            let want = (self.info.sm_count as usize).div_ceil(nkv * nt);
+            let nsplit = want.clamp(1, (n_keys / ATTN_G512_MIN_KEYS).max(1));
+            ("attention_g512", nkv, nsplit, n_keys.div_ceil(nsplit).div_ceil(16) * 16, 512, ATTN_G512_SMEM)
+        } else if hd > 256 {
+            // wider groups: one 512-thread CTA per (query, head, split),
             // 3 resident per SM, chunks of 16 keys
             let want = (3 * self.info.sm_count as usize).div_ceil(nh * nt);
             let nsplit = want.clamp(1, (n_keys / 64).max(1));
-            ("attention_h512", nh, nsplit, n_keys.div_ceil(nsplit).div_ceil(16) * 16, 512)
+            ("attention_h512", nh, nsplit, n_keys.div_ceil(nsplit).div_ceil(16) * 16, 512, 0)
         } else {
             let (kernel, units, nsplit, klen) = self.attn_geometry(nt, n_keys, nh, nkv);
-            (kernel, units, nsplit, klen, 256)
+            (kernel, units, nsplit, klen, 256, 0)
         };
         let rec = hd + 2;
         let part = self.scratch("attn_part", nt * nh * nsplit * rec * 4)?;
@@ -176,7 +205,7 @@ impl NvBackend {
             kernel,
             ((units * nsplit) as u32, nt as u32),
             block,
-            0,
+            smem,
             &[
                 Arg::Ptr(pq),
                 Arg::Ptr(pk),
