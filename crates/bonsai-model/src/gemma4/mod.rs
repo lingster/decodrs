@@ -185,6 +185,27 @@
 //! tightly than that; compare it with this pass instead (it has no
 //! rounding noise), checkpoint by checkpoint, with relative tolerances.
 //!
+//! **Open: a long-context bifurcation.** On the `t3000` greedy fixture,
+//! at 3007 tokens (prompt + 6 generated), both reference backends predict
+//! token 19896 with a 12-nat margin, while this exact-f32 pass gives
+//! nearly flat logits (top logit 0.55, most saturated at -30). With
+//! `set_act_q8(Some(256))` + `set_kv_f16(true)` this pass predicts 19896
+//! at log-prob -2e-5, like the reference; f16 cache alone does not, and
+//! 8-bit activation rounding alone does, at block 256 (ggml-CPU's Q8_K) and
+//! at block 32 (CUDA's q8_1) alike (margins 11.7 / 12.4 vs the oracle's
+//! 11.9). Three different roundings agreeing with each other and with the
+//! reference, against exact f32, points at a systematic effect of
+//! rounding small activations (values below `amax/254` of their block
+//! become 0), not at random chaos.
+//! A per-layer trace of the last token shows no overflow and no
+//! non-finite value: exact and rounded agree to <1 % through layer 21,
+//! part gradually from layer 22 (`kqv_out` ~5 %), jump at layer 26
+//! (`ffn_geglu`), and end in different regimes by layer 30. So this
+//! looks like a genuine sensitivity of the model at that point, not a
+//! masking/RoPE error (those are verified locally at 1501 tokens), but
+//! it is not proven which side is "right": the only references both round.
+//! A device decode path in exact f32 will inherit it.
+//!
 //! [`Gemma4Model::set_act_q8`] (a diagnostic) rounds mat-mul inputs like
 //! the reference CPU backend; [`Gemma4Model::set_kv_f16`] rounds the cache
 //! like the reference's default f16 cache (an effect ~100x smaller).
