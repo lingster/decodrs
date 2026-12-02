@@ -105,6 +105,7 @@ pub mod cubin;
 pub mod ffi;
 mod attn;
 mod batch;
+mod gemma_fused;
 pub mod kquant;
 pub mod linear;
 mod ops;

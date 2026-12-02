@@ -627,4 +627,25 @@ impl Backend for NvBackend {
         let args = [Arg::Ptr(self.ptr_f32(x, n)?), Arg::Ptr(self.ptr_f32(y, n)?), Arg::U32(n as u32), Arg::F32(s)];
         self.launch_1d("scale_f32", n, 256, &args)
     }
+
+    // ---- fused glue ops (gemma4): one launch each, see `nv/gemma_fused.rs`
+    fn norm_add_norm(&mut self, t: View, post: View, x: View, s: f32, next: Option<(View, View)>, n_tok: usize, dim: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.norm_add_norm_impl(t, post, x, s, next, n_tok, dim, eps)
+    }
+
+    fn attn_prep(&mut self, a: &crate::AttnPrepArgs) -> Result<()> {
+        self.enter()?;
+        self.attn_prep_impl(a)
+    }
+
+    fn geglu_rows(&mut self, gu: View, y: View, n_tok: usize, dim: usize) -> Result<()> {
+        self.enter()?;
+        self.geglu_rows_impl(gu, y, n_tok, dim)
+    }
+
+    fn round_q8(&mut self, x: View, n: usize, block: usize) -> Result<()> {
+        self.enter()?;
+        self.round_q8_impl(x, n, block)
+    }
 }

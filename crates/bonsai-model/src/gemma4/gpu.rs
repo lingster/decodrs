@@ -404,6 +404,8 @@ pub struct Gemma4Gpu<B: Backend> {
     /// `reset` or `restore`.
     poisoned: bool,
     prof: Option<Profile>,
+    /// checkpoint names a trace reports (`None`: all)
+    trace_names: Option<Vec<&'static str>>,
     chunk_capacity: usize,
     /// compactions of the sliding-window cache so far
     compactions: u64,
@@ -679,6 +681,7 @@ impl<B: Backend> Gemma4Gpu<B> {
             next_snapshot: 1,
             poisoned: false,
             prof: None,
+            trace_names: None,
             compactions: 0,
             scratch: Vec::new(),
         })
@@ -764,7 +767,17 @@ impl<B: Backend> Gemma4Gpu<B> {
         }
     }
 
-    /// Bytes per row of the sliding-window cache positions `[lo, hi)` of all layers.
+    /// [`eval_traced`](Self::eval_traced) reporting only the checkpoints
+    /// named in `names` (each skipped checkpoint is a download saved; the
+    /// primitive op sequence runs either way).
+    pub fn eval_traced_only(&mut self, tokens: &[u32], names: &[&'static str], trace: &mut dyn FnMut(Gemma4Trace<'_>)) -> Result<Vec<f32>, String> {
+        self.trace_names = Some(names.to_vec());
+        let r = self.eval_traced(tokens, trace);
+        self.trace_names = None;
+        r
+    }
+
+    /// Bytes of `rows` rows of the sliding-window cache over all layers.
     fn swa_bytes(&self, rows: usize) -> usize {
         rows * self.plan.swa_row
     }
@@ -927,12 +940,12 @@ impl<B: Backend> Gemma4Gpu<B> {
     /// Queues everything; with `want_logits` the last token's (uncapped)
     /// logits end up in `slots.logits`.
     fn forward(&mut self, tokens: &[u32], want_logits: bool, trace: Option<&mut (dyn FnMut(Gemma4Trace<'_>) + '_)>) -> DevResult<()> {
-        let Gemma4Gpu { be, hp, layers, slots: s, prof, embd, output, out_norm, n_past, rope_swa, rope_full, scratch, swa_base, opts, .. } = self;
+        let Gemma4Gpu { be, hp, layers, slots: s, prof, embd, output, out_norm, n_past, rope_swa, rope_full, scratch, swa_base, opts, trace_names, .. } = self;
         let n = tokens.len();
         let p0 = *n_past;
         let e = hp.n_embd;
         let eps = hp.f_norm_rms_eps;
-        let mut r = Run { be, prof: prof.as_mut(), trace, n };
+        let mut r = Run { be, prof: prof.as_mut(), trace, names: trace_names.as_deref(), n };
         if let Some(p) = r.prof.as_deref_mut() {
             r.be.sync()?;
             p.last = Some(Instant::now());
@@ -1054,6 +1067,7 @@ struct Run<'a, 't, B: Backend> {
     be: &'a mut B,
     prof: Option<&'a mut Profile>,
     trace: Option<&'a mut (dyn FnMut(Gemma4Trace<'_>) + 't)>,
+    names: Option<&'a [&'static str]>,
     n: usize,
 }
 
@@ -1069,6 +1083,9 @@ impl<B: Backend> Run<'_, '_, B> {
 
     /// Hand `[n][width]` at `v` to the trace sink, if any.
     fn emit(&mut self, layer: Option<usize>, name: &'static str, v: View, width: usize) -> DevResult<()> {
+        if self.names.is_some_and(|ns| !ns.contains(&name)) {
+            return Ok(());
+        }
         if let Some(tr) = self.trace.as_deref_mut() {
             let data = self.be.download_f32(v, self.n * width)?;
             tr(Gemma4Trace { layer, name, n_tokens: self.n, data: &data });

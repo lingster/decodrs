@@ -129,6 +129,12 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("embed_kq", 42, 0),
     ("gelu_mul", 42, 0),
     ("scale_f32", 42, 0),
+    // fused gemma4 glue (gemma_fused.ptx): launch-bound kernels of one small
+    // CTA per row / head; 42 regs keeps any block size at full occupancy
+    ("g4_tail", 42, 256),
+    ("g4_attn_prep", 42, 0),
+    ("g4_geglu_rows", 42, 0),
+    ("g4_round_q8", 42, 0),
     // attention for head dims up to 512: 512-thread CTAs, 3 per SM (full
     // occupancy) need <= 42 regs
     ("attention_h512", 42, 2112),
