@@ -11,7 +11,9 @@
 //!
 //! Options: `--n-ctx N` (default 8704), `--chunk N` tokens per prefill pass
 //! (default 256), `--exact` (never use the f16 tensor-core kernels),
-//! `--unfused` (primitive ops instead of the fused glue ops), `--gen N`
+//! `--unfused` (primitive ops instead of the fused glue ops), `--no-stack`
+//! (`ffn_gate` and `ffn_up` as two matrices), `--act-q8 BLOCK` (the
+//! reference's 8-bit activation rounding, block 32 or 256), `--gen N`
 //! tokens generated per benchmark section (default 200), `--sizes A,B,C`
 //! prompt lengths (default 92,2076,8220), `--prompt FILE` (a JSON array of
 //! token ids to cut the prompts from; default: `$GEMMA_FIXTURES/logprobs.json`'s
@@ -40,6 +42,8 @@ struct Args {
     chunk: usize,
     exact: bool,
     unfused: bool,
+    no_stack: bool,
+    act_q8: Option<usize>,
     profile: bool,
     plan: bool,
     tokens: Vec<u32>,
@@ -59,6 +63,8 @@ fn parse_args() -> Args {
         chunk: 256,
         exact: false,
         unfused: false,
+        no_stack: false,
+        act_q8: None,
         profile: false,
         plan: false,
         tokens: Vec::new(),
@@ -79,6 +85,8 @@ fn parse_args() -> Args {
             "--gen" => a.gen = num(it.next(), "--gen"),
             "--exact" => a.exact = true,
             "--unfused" => a.unfused = true,
+            "--no-stack" => a.no_stack = true,
+            "--act-q8" => a.act_q8 = Some(num(it.next(), "--act-q8")),
             "--profile" => a.profile = true,
             "--plan" => a.plan = true,
             "--stepwise" => a.stepwise = true,
@@ -91,7 +99,7 @@ fn parse_args() -> Args {
         }
     }
     if a.path.is_empty() {
-        eprintln!("usage: gemma_gpu_eval MODEL.gguf [--n-ctx N] [--chunk N] [--exact] [--unfused] [--profile] [--plan] [--gen N] [--sizes A,B,C] [--prompt FILE] [--json PATH] [--tokens IDS [--top N] [--stepwise]]");
+        eprintln!("usage: gemma_gpu_eval MODEL.gguf [--n-ctx N] [--chunk N] [--exact] [--unfused] [--no-stack] [--act-q8 BLOCK] [--profile] [--plan] [--gen N] [--sizes A,B,C] [--prompt FILE] [--json PATH] [--tokens IDS [--top N] [--stepwise]]");
         std::process::exit(2);
     }
     a
@@ -184,7 +192,7 @@ fn main() {
         nvo.attn_mma_min_tokens = usize::MAX;
     }
     let be = NvBackend::with_options(nvo).unwrap_or_else(|e| panic!("{e}"));
-    let opts = Gemma4GpuOptions { chunk: args.chunk, fused: !args.unfused, ..Gemma4GpuOptions::new(args.n_ctx) };
+    let opts = Gemma4GpuOptions { chunk: args.chunk, fused: !args.unfused, stack_ffn: !args.no_stack, act_q8: args.act_q8, ..Gemma4GpuOptions::new(args.n_ctx) };
     let plan = gemma4_mem_plan(&g, &hp, &opts);
     let (free, total) = be.mem_info().unwrap();
     println!("host load average {}; device memory {:.0} MiB free of {:.0} MiB", loadavg(), free as f64 / MIB, total as f64 / MIB);

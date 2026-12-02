@@ -41,9 +41,12 @@ type Item = (Option<usize>, &'static str, usize, Vec<f32>);
 /// `tol_max` bounds `max|d| / rms` and `tol_rms` bounds `rms(d) / rms` of
 /// every checkpoint, `tol_logit` the largest logit difference.
 fn check_traces<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str, sizes: &[usize], tol_max: f64, tol_rms: f64, tol_logit: f32) {
-    let file = TempModel(gemma_model(201));
-    let cpu = reference(&file);
-    for &n_tok in sizes {
+    // the default model (ffn_gate / ffn_up in different formats: two products)
+    // and one where they share a format and are loaded as one stacked matrix
+    for (stack, n_tok) in [false, true].into_iter().flat_map(|st| sizes.iter().map(move |n| (st, *n))) {
+        let what = &format!("{what}{}", if stack { " (stacked ffn)" } else { "" });
+        let file = TempModel(gemma_model_with(201, &GemmaSpec { ffn_same_type: stack, ..Default::default() }));
+        let cpu = reference(&file);
         let t = toks(n_tok, 7 + n_tok as u32);
         let mut want: Vec<Item> = Vec::new();
         let cl = cpu.eval_traced(&mut cpu.new_state(), &t, &mut |it| want.push((it.layer, it.name, it.n_tokens, it.data.to_vec())));
@@ -84,11 +87,43 @@ fn check_traces<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str, sizes: &[usiz
     }
 }
 
+/// The reference's 8-bit activation rounding, on the device (`act_q8`) and
+/// in the CPU pass (`set_act_q8`). The two realisations of the rounding
+/// noise are not the same (a 1e-7 difference in an activation flips a
+/// rounding step of 1/254 of the block maximum), so they agree only about
+/// as well as either agrees with the exact pass (observed: 0.05 against an
+/// effect of 0.08 in the logits): the test checks that the rounding is
+/// applied, has the right size, and can be switched off again. The op
+/// itself is checked exactly in `bonsai-gpu/tests/gemma_fused.rs`.
+fn check_act_q8<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str, tol: f32) {
+    let file = TempModel(gemma_model_with(207, &GemmaSpec { ffn_same_type: true, ..Default::default() }));
+    let t = toks(13, 5);
+    let exact = reference(&file).eval(&mut reference(&file).new_state(), &t);
+    for block in [32usize, 256] {
+        let mut cpu = reference(&file);
+        cpu.set_act_q8(Some(block));
+        let want = cpu.eval(&mut cpu.new_state(), &t);
+        for fused in [true, false] {
+            let mut m = Gemma4Gpu::load_with(&file.0, mk(), Gemma4GpuOptions { act_q8: Some(block), fused, ..opts(16, 16) }).unwrap();
+            let got = m.eval(&t).unwrap();
+            let (d, moved) = (max_abs_diff(&got, &want), max_abs_diff(&want, &exact));
+            eprintln!("{what} act_q8 {block} fused={fused}: max |dlogit| {d:.2e} vs the CPU pass with the same rounding; the rounding itself moves the logits by {moved:.2e}");
+            let applied = max_abs_diff(&got, &exact);
+            assert!(d < 3.0 * moved && applied > moved / 10.0 && applied < 3.0 * moved, "{what} act_q8 {block}: {d} from the CPU pass, {applied} from exact (rounding effect {moved})");
+            // switched off again: the exact pass
+            m.set_act_q8(None);
+            m.reset();
+            assert!(max_abs_diff(&m.eval(&t).unwrap(), &exact) < tol);
+        }
+    }
+    assert!(Gemma4Gpu::load_with(&file.0, mk(), Gemma4GpuOptions { act_q8: Some(48), ..opts(16, 16) }).is_err());
+}
+
 /// One batch, token by token, internal passes and uneven calls agree with
 /// the reference, with pass boundaries inside and across the 5-token
 /// window and a sliding-window cache (8 rows) that is compacted many times.
 fn check_stepwise<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str, tol: f32) {
-    let file = TempModel(gemma_model(203));
+    let file = TempModel(gemma_model_with(203, &GemmaSpec { ffn_same_type: true, ..Default::default() }));
     let cpu = reference(&file);
     let t = toks(23, 31);
     let want = cpu.eval(&mut cpu.new_state(), &t);
@@ -297,6 +332,11 @@ fn cpu_backend_snapshot_restore_reset() {
 }
 
 #[test]
+fn cpu_backend_act_q8() {
+    check_act_q8(&CpuBackend::new, "cpu backend", 2e-2);
+}
+
+#[test]
 fn cpu_backend_top_k() {
     check_top_k(&CpuBackend::new, "cpu backend");
 }
@@ -369,6 +409,7 @@ fn nv_backend_exact_linears() {
     check_stepwise(&*mk, "nv backend (exact)", EXACT.2);
     check_snapshots(&*mk, "nv backend (exact)", EXACT.2);
     check_top_k(&*mk, "nv backend (exact)");
+    check_act_q8(&*mk, "nv backend (exact)", 2e-2);
 }
 
 /// Default regime switch: the 40-token pass rounds every linear's weights

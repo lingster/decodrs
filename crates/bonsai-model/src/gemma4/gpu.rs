@@ -90,7 +90,7 @@ use std::time::Instant;
 use bonsai_api::{Forward, Logits, SnapshotId};
 use bonsai_gguf::{ggml_type, GgufFile, TensorInfo};
 use bonsai_gpu::kq::{self, KqFormat};
-use bonsai_gpu::{AttnArgs, Backend, Buf, DType, KqMat, NormKind, View};
+use bonsai_gpu::{AttnArgs, AttnPrepArgs, Backend, Buf, DType, KqMat, NormKind, View};
 
 use super::cpu::Gemma4Trace;
 use super::hparams::Gemma4Hparams;
@@ -134,11 +134,19 @@ pub struct Gemma4GpuOptions {
     /// kernel launches, same math). `false` runs the primitive sequences
     /// the fused ops are defined as (what a trace always does).
     pub fused: bool,
+    /// Load `ffn_gate` and `ffn_up` as one row-stacked matrix where they
+    /// have the same K-quant format (one product instead of two).
+    pub stack_ffn: bool,
+    /// Round the input of every mat-mul to 8 bits per block of this many
+    /// values (`Backend::round_q8`), as the reference llama.cpp backends do
+    /// (32: its CUDA backend, 256: its CPU backend). `None` (the default)
+    /// is the exact forward pass. See the module docs, "Activation rounding".
+    pub act_q8: Option<usize>,
 }
 
 impl Gemma4GpuOptions {
     pub fn new(n_ctx: usize) -> Self {
-        Gemma4GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB, swa_rows: None, snapshot_host_bytes: 2048 * MIB, fused: true }
+        Gemma4GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB, swa_rows: None, snapshot_host_bytes: 2048 * MIB, fused: true, stack_ffn: true, act_q8: None }
     }
 }
 
@@ -204,9 +212,9 @@ impl SlotWidths {
             ff: l.map(|il| hp.n_ff[il]).max().unwrap_or(0),
         }
     }
-    /// x, h, t | q, ao | k, v | gate ++ up
+    /// x, h, t | q, ao | k, v | gate ++ up | act
     fn per_token(&self) -> usize {
-        3 * self.e + 2 * self.q + 2 * self.kv + 2 * self.ff
+        3 * self.e + 2 * self.q + 2 * self.kv + 3 * self.ff
     }
 }
 
@@ -284,6 +292,12 @@ impl Mat {
     }
 }
 
+/// `ffn_gate` and `ffn_up`: one row-stacked matrix, or two.
+enum Ffn {
+    Stacked(Mat),
+    Split(Mat, Mat),
+}
+
 struct Layer {
     swa: bool,
     hd: usize,
@@ -300,8 +314,7 @@ struct Layer {
     k_norm: View,
     post_attn_norm: View,
     ffn_norm: View,
-    gate: Mat,
-    up: Mat,
+    ffn: Ffn,
     down: Mat,
     post_ffw_norm: View,
     out_scale: f32,
@@ -322,6 +335,7 @@ struct Slots {
     v: View,
     gate: View,
     up: View,
+    act: View,
     logits: View,
 }
 
@@ -441,6 +455,20 @@ struct Loader<'a, B: Backend> {
 }
 
 impl<B: Backend> Loader<'_, B> {
+    /// `a ++ b` (both `n_in` wide, `n_out` rows) as one row-stacked K-quant
+    /// matrix; `None` when they cannot be stacked (different or dense types).
+    fn stacked(&mut self, a: &str, b: &str, n_in: usize, n_out: usize, want: bool) -> Result<Option<Mat>, ModelError> {
+        let (ta, tb) = (tensor(self.g, a)?, tensor(self.g, b)?);
+        let dims = [n_in as u64, n_out as u64];
+        if !want || ta.ggml_type != tb.ggml_type || KqFormat::from_ggml(ta.ggml_type).is_none() || ta.dims != dims || tb.dims != dims || !n_in.is_multiple_of(kq::QK) {
+            return Ok(None);
+        }
+        let bytes = [self.g.tensor_bytes(ta), self.g.tensor_bytes(tb)].concat();
+        let w = self.be.load_kquant(&bytes, ta.ggml_type, 2 * n_out, n_in).map_err(dev)?;
+        self.weights += kq::device_bytes(w.fmt, 2 * n_out, n_in);
+        Ok(Some(Mat::Kq(w)))
+    }
+
     /// Load the projection `name` (`n_in` wide, `n_out` rows).
     fn mat(&mut self, name: &str, n_in: usize, n_out: usize) -> Result<Mat, ModelError> {
         let t = tensor(self.g, name)?;
@@ -479,6 +507,12 @@ impl<B: Backend> Gemma4Gpu<B> {
         let hp = Gemma4Hparams::from_gguf(&g)?;
         if opts.n_ctx == 0 || opts.chunk == 0 {
             return unsupported("n_ctx and chunk must be at least 1".into());
+        }
+        if let Some(block) = opts.act_q8 {
+            let widths = (0..hp.n_layer).flat_map(|il| [hp.n_embd, hp.n_embd_q(il), hp.n_ff[il]]);
+            if block == 0 || !block.is_multiple_of(32) || widths.clone().any(|w| !w.is_multiple_of(block)) {
+                return unsupported(format!("act_q8 block {block}: must be a multiple of 32 dividing every mat-mul input width"));
+            }
         }
         for t in g.tensors().iter().filter(|t| is_matrix(t)) {
             if matrix_bytes(t).is_none() {
@@ -533,6 +567,7 @@ impl<B: Backend> Gemma4Gpu<B> {
             // adjacent: one stacked gate ++ up product of a single token lands here
             gate: slot(widths.ff),
             up: slot(widths.ff),
+            act: slot(widths.ff),
             logits: slot(0),
         };
 
@@ -643,8 +678,10 @@ impl<B: Backend> Gemma4Gpu<B> {
                 k_norm: pv(sm.k_norm),
                 post_attn_norm: pv(sm.post_attn_norm),
                 ffn_norm: pv(sm.ffn_norm),
-                gate: ld.mat(&n("ffn_gate"), e, n_ff)?,
-                up: ld.mat(&n("ffn_up"), e, n_ff)?,
+                ffn: match ld.stacked(&n("ffn_gate"), &n("ffn_up"), e, n_ff, opts.stack_ffn)? {
+                    Some(gu) => Ffn::Stacked(gu),
+                    None => Ffn::Split(ld.mat(&n("ffn_gate"), e, n_ff)?, ld.mat(&n("ffn_up"), e, n_ff)?),
+                },
                 down: ld.mat(&n("ffn_down"), n_ff, e)?,
                 post_ffw_norm: pv(sm.post_ffw_norm),
                 out_scale: sm.out_scale,
@@ -715,6 +752,12 @@ impl<B: Backend> Gemma4Gpu<B> {
         }
         self.opts.chunk = chunk;
         Ok(())
+    }
+    /// Switch the reference's 8-bit activation rounding on (block size) or
+    /// off (see [`Gemma4GpuOptions::act_q8`]). The block must divide every
+    /// mat-mul input width and be a multiple of 32.
+    pub fn set_act_q8(&mut self, block: Option<usize>) {
+        self.opts.act_q8 = block;
     }
     /// Switch between the fused glue ops and their primitive sequences.
     pub fn set_fused(&mut self, on: bool) {
@@ -973,47 +1016,71 @@ impl<B: Backend> Gemma4Gpu<B> {
         r.emit(None, "inp_scaled", s.x, e)?;
 
         // A trace needs the values between the primitive ops.
-        let _fused = opts.fused && r.trace.is_none();
+        let fused = opts.fused && r.trace.is_none();
+        let q8 = opts.act_q8;
+        // the reference's 8-bit rounding of a mat-mul input (off by default)
+        macro_rules! q8 {
+            ($x:expr, $width:expr) => {{
+                if let Some(block) = q8 {
+                    op!("round_q8", round_q8($x, n * $width, block));
+                }
+            }};
+        }
+        if fused {
+            // every layer finds its normed input in `h`
+            op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layers[0].attn_norm), eps));
+        }
 
         for (il, layer) in layers.iter().enumerate() {
             let l = Some(il);
             let (hd, nh, nkv) = (layer.hd, layer.nh, layer.nkv);
             let (n_q, n_kv, n_ff) = (nh * hd, nkv * hd, hp.n_ff[il]);
             let cs = if layer.swa { rope_swa.table } else { rope_full.table };
+            // this pass's rows of the cache; row 0 of a sliding-window cache is `swa_base`
+            let first = if layer.swa { *swa_base } else { 0 };
+            let row = (p0 - first) * n_kv * 2;
+            let k_dst = View { buf: layer.k_cache.buf, off: layer.k_cache.off + row };
+            let v_dst = View { buf: layer.v_cache.buf, off: layer.v_cache.off + row };
 
             // ---- attention
-            op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layer.attn_norm), eps));
+            if !fused {
+                op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layer.attn_norm), eps));
+            }
             r.emit(l, "attn_norm", s.h, e)?;
+            q8!(s.h, e);
             lin!("linear attn_q", layer.wq, s.h, s.q);
             r.emit(l, "Qcur", s.q, n_q)?;
-            op!("norm heads", norm(NormKind::Rms, s.q, hd, s.q, n * nh, hd, Some(layer.q_norm), eps));
-            r.emit(l, "Qcur_normed", s.q, n_q)?;
+            if !fused {
+                op!("norm heads", norm(NormKind::Rms, s.q, hd, s.q, n * nh, hd, Some(layer.q_norm), eps));
+                r.emit(l, "Qcur_normed", s.q, n_q)?;
+            }
             lin!("linear attn_k", layer.wk, s.h, s.k);
             r.emit(l, "Kcur", s.k, n_kv)?;
-            match &layer.wv {
-                Some(wv) => {
-                    lin!("linear attn_v", wv, s.h, s.v);
+            if let Some(wv) = &layer.wv {
+                lin!("linear attn_v", wv, s.h, s.v);
+            }
+            if fused {
+                let a = AttnPrepArgs { q: s.q, k: s.k, v: s.v, v_from_k: layer.wv.is_none(), q_norm: layer.q_norm, k_norm: layer.k_norm, cs, n_rot: layer.n_rot, k_dst, v_dst, n_tok: n, n_head: nh, n_head_kv: nkv, hd, eps };
+                op!("attn_prep", attn_prep(&a));
+            } else {
+                if layer.wv.is_some() {
                     r.emit(l, "Vcur", s.v, n_kv)?;
                     op!("norm heads", norm(NormKind::Rms, s.v, hd, s.v, n * nkv, hd, None, eps));
-                }
-                None => {
+                } else {
                     // V is the raw K projection, normed without a weight
                     r.emit(l, "Vcur", s.k, n_kv)?;
                     op!("norm heads", norm(NormKind::Rms, s.k, hd, s.v, n * nkv, hd, None, eps));
                 }
+                op!("norm heads", norm(NormKind::Rms, s.k, hd, s.k, n * nkv, hd, Some(layer.k_norm), eps));
+                r.emit(l, "Kcur_normed", s.k, n_kv)?;
+                r.emit(l, "Vcur_normed", s.v, n_kv)?;
+                op!("rope", rope(s.q, cs, n, nh, hd, layer.n_rot));
+                op!("rope", rope(s.k, cs, n, nkv, hd, layer.n_rot));
+                r.emit(l, "Qcur_pos", s.q, n_q)?;
+                r.emit(l, "Kcur_pos", s.k, n_kv)?;
+                op!("store_f16", store_f16(s.k, k_dst, n * n_kv));
+                op!("store_f16", store_f16(s.v, v_dst, n * n_kv));
             }
-            op!("norm heads", norm(NormKind::Rms, s.k, hd, s.k, n * nkv, hd, Some(layer.k_norm), eps));
-            r.emit(l, "Kcur_normed", s.k, n_kv)?;
-            r.emit(l, "Vcur_normed", s.v, n_kv)?;
-            op!("rope", rope(s.q, cs, n, nh, hd, layer.n_rot));
-            op!("rope", rope(s.k, cs, n, nkv, hd, layer.n_rot));
-            r.emit(l, "Qcur_pos", s.q, n_q)?;
-            r.emit(l, "Kcur_pos", s.k, n_kv)?;
-            // append to the cache; row 0 of a sliding-window cache is `swa_base`
-            let first = if layer.swa { *swa_base } else { 0 };
-            let row = (p0 - first) * n_kv * 2;
-            op!("store_f16", store_f16(s.k, View { buf: layer.k_cache.buf, off: layer.k_cache.off + row }, n * n_kv));
-            op!("store_f16", store_f16(s.v, View { buf: layer.v_cache.buf, off: layer.v_cache.off + row }, n * n_kv));
             let args = AttnArgs { q: s.q, k_cache: layer.k_cache, v_cache: layer.v_cache, out: s.ao, n_tok: n, n_kv: p0 - first + n, n_head: nh, n_head_kv: nkv, hd, scale: hp.f_attention_scale };
             if layer.swa {
                 op!("attention (window)", attention_window(&args, hp.n_swa));
@@ -1021,27 +1088,52 @@ impl<B: Backend> Gemma4Gpu<B> {
                 op!("attention (full)", attention(&args));
             }
             r.emit(l, "kqv_out", s.ao, n_q)?;
+            q8!(s.ao, n_q);
             lin!("linear attn_output", layer.wo, s.ao, s.t);
             r.emit(l, "attn_wo", s.t, e)?;
-            op!("norm", norm(NormKind::Rms, s.t, e, s.t, n, e, Some(layer.post_attn_norm), eps));
-            r.emit(l, "attn_post_norm", s.t, e)?;
-            op!("add", add(s.x, s.t, s.x, n * e));
-            r.emit(l, "attn_out", s.x, e)?;
+            if fused {
+                // post-norm, residual add and the FFN's input norm
+                op!("norm+add+norm", norm_add_norm(s.t, layer.post_attn_norm, s.x, 1.0, Some((layer.ffn_norm, s.h)), n, e, eps));
+            } else {
+                op!("norm", norm(NormKind::Rms, s.t, e, s.t, n, e, Some(layer.post_attn_norm), eps));
+                r.emit(l, "attn_post_norm", s.t, e)?;
+                op!("add", add(s.x, s.t, s.x, n * e));
+                r.emit(l, "attn_out", s.x, e)?;
+                op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layer.ffn_norm), eps));
+            }
+            r.emit(l, "ffn_norm", s.h, e)?;
 
             // ---- feed-forward: down(gelu(gate(h)) * up(h))
-            op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layer.ffn_norm), eps));
-            r.emit(l, "ffn_norm", s.h, e)?;
-            lin!("linear ffn_gate", layer.gate, s.h, s.gate);
-            lin!("linear ffn_up", layer.up, s.h, s.up);
-            op!("gelu_mul", gelu_mul(s.gate, s.up, s.up, n * n_ff));
-            r.emit(l, "ffn_geglu", s.up, n_ff)?;
-            lin!("linear ffn_down", layer.down, s.up, s.t);
+            q8!(s.h, e);
+            let act = match &layer.ffn {
+                Ffn::Stacked(gu) => {
+                    // one product [n][gate | up] into the adjacent gate and up slots
+                    lin!("linear ffn_gate+up", gu, s.h, s.gate);
+                    op!("geglu", geglu_rows(s.gate, s.act, n, n_ff));
+                    s.act
+                }
+                Ffn::Split(gate, up) => {
+                    lin!("linear ffn_gate", gate, s.h, s.gate);
+                    lin!("linear ffn_up", up, s.h, s.up);
+                    op!("gelu_mul", gelu_mul(s.gate, s.up, s.up, n * n_ff));
+                    s.up
+                }
+            };
+            r.emit(l, "ffn_geglu", act, n_ff)?;
+            q8!(act, n_ff);
+            lin!("linear ffn_down", layer.down, act, s.t);
             r.emit(l, "ffn_out", s.t, e)?;
-            op!("norm", norm(NormKind::Rms, s.t, e, s.t, n, e, Some(layer.post_ffw_norm), eps));
-            r.emit(l, "ffn_post_norm", s.t, e)?;
-            // residual, then the whole stream is scaled
-            op!("add", add(s.x, s.t, s.x, n * e));
-            op!("scale", scale(s.x, s.x, n * e, layer.out_scale));
+            if fused {
+                // post-norm, residual add, layer scale and the next layer's input norm
+                let next = layers.get(il + 1).map(|nl| (nl.attn_norm, s.h));
+                op!("norm+add+norm", norm_add_norm(s.t, layer.post_ffw_norm, s.x, layer.out_scale, next, n, e, eps));
+            } else {
+                op!("norm", norm(NormKind::Rms, s.t, e, s.t, n, e, Some(layer.post_ffw_norm), eps));
+                r.emit(l, "ffn_post_norm", s.t, e)?;
+                // residual, then the whole stream is scaled
+                op!("add", add(s.x, s.t, s.x, n * e));
+                op!("scale", scale(s.x, s.x, n * e, layer.out_scale));
+            }
             r.emit(l, "l_out", s.x, e)?;
         }
 
@@ -1054,6 +1146,9 @@ impl<B: Backend> Gemma4Gpu<B> {
             let last = (n - 1) * e;
             if r.trace.is_none() {
                 op!("norm", norm(NormKind::Rms, s.x.add_f32(last), e, s.h.add_f32(last), 1, e, Some(*out_norm), eps));
+            }
+            if let Some(block) = q8 {
+                op!("round_q8", round_q8(s.h.add_f32(last), e, block));
             }
             output.apply(r.be, s.h.add_f32(last), s.logits, 1)?;
             r.tick("linear lm_head")?;
