@@ -43,6 +43,42 @@ pub struct ToolSpec {
     pub other_params: Vec<String>,
 }
 
+/// Which model output / chat format to parse. Chosen from the chat template
+/// by [`ChatFormat::detect`] (the [`crate::ChatFormatter`] does this and puts
+/// it into [`ParserConfig::format`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatFormat {
+    /// Ternary-Bonsai-2 / Qwen3.5: `<think>` + `<tool_call><function=...>` XML.
+    #[default]
+    Qwen35,
+    /// Gemma 4: `<|channel>thought ... <channel|>` reasoning and
+    /// `<|tool_call>call:NAME{k:v,...}<tool_call|>` calls with `<|"|>` strings.
+    Gemma4,
+}
+
+impl ChatFormat {
+    /// Special tokens llama-server renders as text in generated output for
+    /// this format (`preserved_tokens` of the chat params): other CONTROL
+    /// tokens render as nothing. Empty = not specified here (the Qwen35 path
+    /// keeps its existing behaviour).
+    pub fn preserved_tokens(self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen35 => &[],
+            Self::Gemma4 => &["<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|turn>"],
+        }
+    }
+
+    /// Same test llama.cpp uses (`common_chat_templates_apply_jinja`): a
+    /// template containing the literal `'<|tool_call>call:'` is Gemma 4.
+    pub fn detect(template_source: &str) -> Self {
+        if template_source.contains("'<|tool_call>call:'") {
+            Self::Gemma4
+        } else {
+            Self::Qwen35
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParserConfig {
     /// The prompt ended inside an open `<think>` block.
@@ -52,6 +88,15 @@ pub struct ParserConfig {
     /// Tools were declared and tool_choice != none.
     pub parse_tool_calls: bool,
     pub tools: Vec<ToolSpec>,
+    /// Output format (default: Qwen35).
+    pub format: ChatFormat,
+    /// Gemma4 only: the generation prompt (text the prompt ends with that the
+    /// model continues from). Like llama.cpp, the Gemma 4 parser parses
+    /// `generation_prompt + output`, so a prefilled reasoning / content part
+    /// of the prompt shows up in the parsed message too.
+    pub generation_prompt: String,
+    /// Gemma4 only: at most one tool call (request `parallel_tool_calls: false`).
+    pub single_tool_call: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -127,8 +172,81 @@ const PARAM_CLOSE_NL: &str = "\n</parameter>";
 /// Streaming output parser. Feed text with [`push`](Self::push), call
 /// [`finish`](Self::finish) at the end; [`message`](Self::message) holds the
 /// accumulated result (equal to the concatenation of all deltas).
+///
+/// Dispatches on [`ParserConfig::format`]: the Qwen3.5 parser below, or the
+/// Gemma 4 one in [`crate::gemma`].
 #[derive(Debug)]
 pub struct OutputParser {
+    inner: Inner,
+}
+
+#[derive(Debug)]
+enum Inner {
+    Qwen(QwenParser),
+    Gemma(crate::gemma::GemmaParser),
+}
+
+impl OutputParser {
+    pub fn new(cfg: ParserConfig) -> Self {
+        let inner = match cfg.format {
+            ChatFormat::Qwen35 => Inner::Qwen(QwenParser::new(cfg)),
+            ChatFormat::Gemma4 => Inner::Gemma(crate::gemma::GemmaParser::new(cfg)),
+        };
+        Self { inner }
+    }
+
+    /// Use deterministic tool-call ids (`<prefix><n>`), for tests.
+    pub fn with_id_prefix(mut self, prefix: &str) -> Self {
+        let g = IdGen::Fixed(prefix.to_string(), 0);
+        match &mut self.inner {
+            Inner::Qwen(p) => p.id_gen = g,
+            Inner::Gemma(p) => p.id_gen = g,
+        }
+        self
+    }
+
+    pub fn message(&self) -> &ParsedMessage {
+        match &self.inner {
+            Inner::Qwen(p) => p.message(),
+            Inner::Gemma(p) => p.message(),
+        }
+    }
+
+    pub fn into_message(self) -> ParsedMessage {
+        match self.inner {
+            Inner::Qwen(p) => p.into_message(),
+            Inner::Gemma(p) => p.into_message(),
+        }
+    }
+
+    /// Feed generated text; returns the deltas it unlocks.
+    pub fn push(&mut self, text: &str) -> Vec<Delta> {
+        match &mut self.inner {
+            Inner::Qwen(p) => p.push(text),
+            Inner::Gemma(p) => p.push(text),
+        }
+    }
+
+    /// End of generation: flush everything that is still held back.
+    pub fn finish(&mut self) -> Vec<Delta> {
+        match &mut self.inner {
+            Inner::Qwen(p) => p.finish(),
+            Inner::Gemma(p) => p.finish(),
+        }
+    }
+
+    /// Parse a complete output in one go.
+    pub fn parse_all(cfg: ParserConfig, text: &str) -> ParsedMessage {
+        let mut p = OutputParser::new(cfg);
+        p.push(text);
+        p.finish();
+        p.into_message()
+    }
+}
+
+/// The Qwen3.5 (Ternary-Bonsai-2) output parser.
+#[derive(Debug)]
+struct QwenParser {
     cfg: ParserConfig,
     content_triggers: Vec<String>,
     state: State,
@@ -146,8 +264,8 @@ pub struct OutputParser {
     id_gen: IdGen,
 }
 
-impl OutputParser {
-    pub fn new(cfg: ParserConfig) -> Self {
+impl QwenParser {
+    fn new(cfg: ParserConfig) -> Self {
         let mut content_triggers = vec![TOOL_CALL_OPEN.to_string()];
         for t in &cfg.tools {
             content_triggers.push(format!("{FUNC_OPEN}{}>", t.name));
@@ -173,41 +291,25 @@ impl OutputParser {
         }
     }
 
-    /// Use deterministic tool-call ids (`<prefix><n>`), for tests.
-    pub fn with_id_prefix(mut self, prefix: &str) -> Self {
-        self.id_gen = IdGen::Fixed(prefix.to_string(), 0);
-        self
-    }
-
-    pub fn message(&self) -> &ParsedMessage {
+    fn message(&self) -> &ParsedMessage {
         &self.msg
     }
 
-    pub fn into_message(self) -> ParsedMessage {
+    fn into_message(self) -> ParsedMessage {
         self.msg
     }
 
-    /// Feed generated text; returns the deltas it unlocks.
-    pub fn push(&mut self, text: &str) -> Vec<Delta> {
+    fn push(&mut self, text: &str) -> Vec<Delta> {
         self.buf.push_str(text);
         let mut out = Vec::new();
         self.run(false, &mut out);
         out
     }
 
-    /// End of generation: flush everything that is still held back.
-    pub fn finish(&mut self) -> Vec<Delta> {
+    fn finish(&mut self) -> Vec<Delta> {
         let mut out = Vec::new();
         self.run(true, &mut out);
         out
-    }
-
-    /// Parse a complete output in one go.
-    pub fn parse_all(cfg: ParserConfig, text: &str) -> ParsedMessage {
-        let mut p = OutputParser::new(cfg);
-        p.push(text);
-        p.finish();
-        p.msg
     }
 
     // ---- emission helpers -------------------------------------------------
@@ -752,13 +854,13 @@ pub fn partial_suffix_len(buf: &str, triggers: &[&str]) -> usize {
 }
 
 #[derive(Debug)]
-enum IdGen {
+pub(crate) enum IdGen {
     Random(u64),
     Fixed(String, usize),
 }
 
 impl IdGen {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use std::hash::{BuildHasher, Hasher};
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u128(
@@ -770,7 +872,7 @@ impl IdGen {
         IdGen::Random(h.finish() | 1)
     }
 
-    fn next(&mut self) -> String {
+    pub(crate) fn next(&mut self) -> String {
         match self {
             IdGen::Fixed(p, n) => {
                 *n += 1;

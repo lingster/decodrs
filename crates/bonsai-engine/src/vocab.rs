@@ -1,4 +1,11 @@
 //! GGUF metadata -> [`VocabData`] / [`Tokenizer`] + chat-template strings.
+//!
+//! The tokenizer family is picked from `tokenizer.ggml.model` /
+//! `tokenizer.ggml.pre` by [`bonsai_tok::TokenizerKind::detect`]: `gpt2` +
+//! `qwen35` (Ternary-Bonsai-2) or `gemma4` (Gemma 4, no `pre` key). For
+//! Gemma 4 the tokenizer reports `add_bos() == true` (llama.cpp forces it), so
+//! callers that mirror llama-server's `add_special = true` must prepend
+//! `bos_id()` themselves; `Tokenizer::encode` never adds it.
 
 use bonsai_gguf::{GgufFile, MetaArray};
 use bonsai_tok::{Tokenizer, VocabData};
@@ -29,8 +36,9 @@ pub fn vocab_from_gguf(g: &GgufFile) -> Result<VocabData, String> {
         .meta_str_array("tokenizer.ggml.tokens")
         .ok_or("GGUF has no tokenizer.ggml.tokens string array")?;
     // Note: the GGUF reader decodes strings lossily. Byte-level BPE vocab
-    // entries are printable UTF-8 by construction, so nothing is lost for
-    // this vocab (checked against the reference /tokenize).
+    // entries are printable UTF-8 by construction, and Gemma 4's entries are
+    // valid UTF-8 (raw bytes live in <0xXX> BYTE tokens), so nothing is lost
+    // for either vocab (checked against the reference /tokenize).
     let token_types = match g.meta_array("tokenizer.ggml.token_type") {
         None => Vec::new(),
         Some(a) => a

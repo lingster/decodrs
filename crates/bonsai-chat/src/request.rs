@@ -1,14 +1,18 @@
 //! OpenAI chat request -> template context -> prompt, mirroring llama.cpp's
 //! `oaicompat_chat_params_parse` + `common_chat_templates_apply_jinja` +
-//! `common_chat_params_init_qwen3_coder` for this model family.
+//! `common_chat_params_init_qwen3_coder` (Qwen3.5 family) /
+//! `common_chat_params_init_gemma4` (Gemma 4). The family is detected from the
+//! template source ([`ChatFormat::detect`]).
 
 use serde_json::{json, Map, Value};
 
-use crate::parser::{ParserConfig, ToolSpec};
+use crate::parser::{ChatFormat, ParserConfig, ToolSpec};
 use crate::template::ChatTemplate;
 
 /// Assistant generation prefix used by the ChatML-style template.
 pub const GEN_PREFIX: &str = "<|im_start|>assistant\n";
+/// Gemma 4 model-turn opener.
+const GEMMA4_TURN: &str = "<|turn>model\n";
 
 /// A request rejected before generation; maps to HTTP 400.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +344,7 @@ fn resolves_to_string(root: &Value, s: &Value, depth: usize) -> bool {
 #[derive(Debug)]
 pub struct ChatFormatter {
     template: ChatTemplate,
+    format: ChatFormat,
     pub defaults: ChatDefaults,
     pub bos_token: String,
     pub eos_token: String,
@@ -354,6 +359,7 @@ impl ChatFormatter {
     ) -> Result<Self, String> {
         Ok(Self {
             template: ChatTemplate::new(template_source)?,
+            format: ChatFormat::detect(template_source),
             defaults,
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
@@ -364,8 +370,30 @@ impl ChatFormatter {
         &self.template
     }
 
+    /// The chat / output format of this template.
+    pub fn format(&self) -> ChatFormat {
+        self.format
+    }
+
     fn supports_thinking(&self) -> bool {
-        self.template.source().contains("<think>")
+        match self.format {
+            ChatFormat::Qwen35 => self.template.source().contains("<think>"),
+            ChatFormat::Gemma4 => true,
+        }
+    }
+
+    /// Render, then (Gemma 4) drop a leading BOS like llama.cpp does when the
+    /// vocab adds one itself (`add_bos`, forced on for gemma4): the template
+    /// starts with `{{ bos_token }}` but the prompt text must not.
+    fn render(&self, ctx: &Value) -> Result<String, ChatError> {
+        let mut out = self.template.render(ctx).map_err(ChatError)?;
+        if self.format == ChatFormat::Gemma4
+            && !self.bos_token.is_empty()
+            && out.starts_with(&self.bos_token)
+        {
+            out.drain(..self.bos_token.len());
+        }
+        Ok(out)
     }
 
     /// Apply the chat template to an OpenAI `/v1/chat/completions` body.
@@ -503,11 +531,41 @@ impl ChatFormatter {
         }
         let context = Value::Object(ctx);
 
-        let mut prompt = self.template.render(&context).map_err(ChatError)?;
+        let mut prompt = self.render(&context)?;
 
         let generation_prompt;
         let start_in_reasoning;
-        if let Some(m) = &continue_msg {
+        if self.format == ChatFormat::Gemma4 {
+            // common_chat_params_init_gemma4
+            if let Some(m) = &continue_msg {
+                let mut gp = if prompt.ends_with("<turn|>\n") {
+                    GEMMA4_TURN.to_string()
+                } else {
+                    String::new()
+                };
+                gp.push_str("<|channel>thought\n");
+                gp.push_str(&m.reasoning);
+                if continuation == Continuation::Content {
+                    gp.push_str("<channel|>");
+                    gp.push_str(&m.render_content());
+                }
+                prompt.push_str(&gp);
+                generation_prompt = gp;
+            } else if add_generation_prompt {
+                let base = self.render(&ctx_no_gen)?;
+                generation_prompt = if prompt.ends_with("<turn|>\n") {
+                    // the template did not open the model turn (content +
+                    // tool call history): llama.cpp appends it
+                    prompt.push_str(GEMMA4_TURN);
+                    GEMMA4_TURN.to_string()
+                } else {
+                    prompt[common_prefix(&base, &prompt)..].to_string()
+                };
+            } else {
+                generation_prompt = String::new();
+            }
+            start_in_reasoning = in_open_channel(&generation_prompt);
+        } else if let Some(m) = &continue_msg {
             let mut gp = GEN_PREFIX.to_string();
             if self.supports_thinking() {
                 gp.push_str("<think>\n");
@@ -524,18 +582,8 @@ impl ChatFormatter {
                 continuation == Continuation::Reasoning && self.supports_thinking();
             generation_prompt = gp;
         } else if add_generation_prompt {
-            let base = self.template.render(&ctx_no_gen).map_err(ChatError)?;
-            let common = base
-                .bytes()
-                .zip(prompt.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            // Back off to a char boundary.
-            let mut cut = common;
-            while !prompt.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            generation_prompt = prompt[cut..].to_string();
+            let base = self.render(&ctx_no_gen)?;
+            generation_prompt = prompt[common_prefix(&base, &prompt)..].to_string();
             start_in_reasoning = in_open_think(&generation_prompt);
         } else {
             generation_prompt = String::new();
@@ -552,6 +600,12 @@ impl ChatFormatter {
             } else {
                 vec![]
             },
+            format: self.format,
+            generation_prompt: match self.format {
+                ChatFormat::Gemma4 => generation_prompt.clone(),
+                ChatFormat::Qwen35 => String::new(),
+            },
+            single_tool_call: body.get("parallel_tool_calls") == Some(&Value::Bool(false)),
         };
         Ok(PreparedChat {
             prompt,
@@ -560,6 +614,24 @@ impl ChatFormatter {
             tool_choice,
             context,
         })
+    }
+}
+
+/// Byte length of the common prefix of `a` and `b`, backed off to a char
+/// boundary of `b`.
+fn common_prefix(a: &str, b: &str) -> usize {
+    let mut cut = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    while !b.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+/// True when `gen` leaves a Gemma 4 model inside an unclosed thought channel.
+fn in_open_channel(gen: &str) -> bool {
+    match gen.rfind("<|channel>") {
+        Some(i) => !gen[i..].contains("<channel|>"),
+        None => false,
     }
 }
 

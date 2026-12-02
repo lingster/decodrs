@@ -1,12 +1,22 @@
-//! Byte-level BPE tokenizer for the Qwen3.5 (`qwen35`) vocab, bit-exact with
-//! the llama.cpp fork's `llama_vocab` (tokenize / token_to_piece / EOG set).
+//! BPE tokenizers bit-exact with the llama.cpp fork's `llama_vocab`
+//! (tokenize / token_to_piece / EOG set), for two vocab kinds:
+//!
+//! * [`TokenizerKind::Qwen35`]: `tokenizer.ggml.model = gpt2`, `pre = qwen35`
+//!   (Ternary-Bonsai-2 / Qwen3.5). Byte-level (GPT-2 byte encoding) BPE.
+//! * [`TokenizerKind::Gemma4`]: `tokenizer.ggml.model = gemma4` (Gemma 4).
+//!   SPM-style BPE on raw UTF-8: spaces are escaped to `▁` (U+2581), the text
+//!   is split only into runs of `\n` / non-`\n`, an all-newline run that is a
+//!   vocab token is taken whole, everything else is merged char by char;
+//!   symbols left outside the vocab fall back to `<0xXX>` byte tokens.
+//!   Decoding un-escapes `▁` to a space; BYTE tokens yield their raw byte.
 //!
 //! Pipeline (mirrors `llama_vocab::impl::tokenize`, BPE branch):
 //! 1. special-token partitioning (`tokenizer_st_partition`): CONTROL and
 //!    USER_DEFINED tokens are cut out of the text, longest first; CONTROL ones
 //!    only when `parse_special` is true, USER_DEFINED ones always.
-//! 2. pre-tokenization of each remaining text fragment (`pretok`).
-//! 3. GPT-2 byte encoding + ranked-merge BPE per word (cached per word).
+//! 2. pre-tokenization of each remaining text fragment (`pretok`; Gemma 4:
+//!    whitespace escaping + newline split).
+//! 3. ranked-merge BPE per word (cached per word).
 
 mod dump;
 mod pretok;
@@ -20,9 +30,9 @@ use std::sync::Mutex;
 /// Tokenizer metadata, straight from GGUF `tokenizer.*` keys.
 #[derive(Clone, Debug, Default)]
 pub struct VocabData {
-    /// `tokenizer.ggml.model` (expect "gpt2")
+    /// `tokenizer.ggml.model` ("gpt2" or "gemma4")
     pub model: String,
-    /// `tokenizer.ggml.pre` (expect "qwen35")
+    /// `tokenizer.ggml.pre` ("qwen35" for gpt2; absent / "gemma4" for gemma4)
     pub pre: String,
     /// `tokenizer.ggml.tokens`
     pub tokens: Vec<Vec<u8>>,
@@ -46,7 +56,8 @@ pub struct VocabData {
     pub fim_rep_id: Option<u32>,
     /// `tokenizer.ggml.fim_sep_token_id` (auto-detected from text if absent)
     pub fim_sep_id: Option<u32>,
-    /// `tokenizer.ggml.add_bos_token` (absent => false for gpt2-type BPE)
+    /// `tokenizer.ggml.add_bos_token` (absent => false for gpt2-type BPE;
+    /// forced to true for gemma4, like llama.cpp)
     pub add_bos: bool,
 }
 
@@ -105,7 +116,42 @@ impl FxHasher {
 }
 type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
+/// Which tokenizer family a vocab belongs to (chosen from GGUF metadata).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenizerKind {
+    /// `tokenizer.ggml.model = gpt2`, `tokenizer.ggml.pre = qwen35`.
+    Qwen35,
+    /// `tokenizer.ggml.model = gemma4` (no / `gemma4` pre-tokenizer).
+    Gemma4,
+}
+
+impl TokenizerKind {
+    /// Pick the kind from `tokenizer.ggml.model` / `tokenizer.ggml.pre`.
+    pub fn detect(model: &str, pre: &str) -> Result<Self, String> {
+        match (model, pre) {
+            ("gpt2", "qwen35") => Ok(Self::Qwen35),
+            ("gpt2", other) => Err(format!(
+                "unsupported pre-tokenizer '{other}' (only qwen35 is implemented)"
+            )),
+            ("gemma4", "" | "gemma4") => Ok(Self::Gemma4),
+            ("gemma4", other) => Err(format!(
+                "unsupported pre-tokenizer '{other}' for tokenizer model gemma4"
+            )),
+            (other, _) => Err(format!(
+                "unsupported tokenizer model '{other}' (expected gpt2 or gemma4)"
+            )),
+        }
+    }
+}
+
+/// Symbol id for a character that is neither a vocab token nor a merge string
+/// (it can never take part in a merge).
+const NO_SYM: u32 = u32::MAX;
+/// `▁` (U+2581), the escaped space of SPM-style vocabs.
+const SPM_SPACE: &[u8] = "\u{2581}".as_bytes();
+
 pub struct Tokenizer {
+    kind: TokenizerKind,
     /// raw GGUF token texts
     texts: Vec<Vec<u8>>,
     attrs: Vec<u32>,
@@ -121,7 +167,11 @@ pub struct Tokenizer {
     /// sym id of the byte-encoded form of each raw byte
     byte_sym: [u32; 256],
     /// fallback token per raw byte when a final symbol is not in the vocab
+    /// (Qwen35: the byte-encoded char's token; Gemma4: the `<0xXX>` token)
     byte_fallback: Vec<Vec<u32>>,
+    /// Gemma4: interned merge strings that are not vocab tokens (needed at
+    /// encode time to look up initial char symbols); empty for Qwen35
+    extra_syms: FxMap<Vec<u8>, u32>,
     /// special tokens for partitioning, longest text first
     special_cache: Vec<u32>,
     eog: Vec<u32>,
@@ -143,18 +193,7 @@ struct Sym {
 
 impl Tokenizer {
     pub fn new(v: VocabData) -> Result<Self, String> {
-        if v.model != "gpt2" {
-            return Err(format!(
-                "unsupported tokenizer model '{}' (expected gpt2)",
-                v.model
-            ));
-        }
-        if v.pre != "qwen35" {
-            return Err(format!(
-                "unsupported pre-tokenizer '{}' (only qwen35 is implemented)",
-                v.pre
-            ));
-        }
+        let kind = TokenizerKind::detect(&v.model, &v.pre)?;
         let n = v.tokens.len();
         if n == 0 || n >= i32::MAX as usize {
             return Err("empty or oversized vocab".into());
@@ -195,8 +234,13 @@ impl Tokenizer {
         let tid = |s: &str| token_to_id.get(s.as_bytes()).copied();
         let valid = |id: Option<u32>| id.filter(|&x| (x as usize) < n);
 
-        // --- special ids: gpt2 defaults bos = eos = 11, then GGUF overrides ---
-        let default11 = if 11 < n { Some(11) } else { None };
+        // --- special ids: gpt2 defaults bos = eos = 11 (gemma4: none), then
+        // GGUF overrides ---
+        let default11 = if 11 < n && kind == TokenizerKind::Qwen35 {
+            Some(11)
+        } else {
+            None
+        };
         let bos_id = valid(v.bos_id).or(default11);
         let eos_id = valid(v.eos_id).or(default11);
         let mut eot_id = valid(v.eot_id);
@@ -415,19 +459,31 @@ impl Tokenizer {
             merges.entry((l, r)).or_insert((rank as u32, res));
         }
         let b2c = unicode::byte_to_cpt_table();
-        let mut byte_sym = [0u32; 256];
+        let mut byte_sym = [NO_SYM; 256];
         let mut byte_fallback = Vec::with_capacity(256);
-        for b in 0..256 {
-            let mut enc = Vec::new();
-            unicode::cpt_to_utf8(b2c[b], &mut enc);
-            byte_sym[b] = intern(&enc, &mut extra);
-            byte_fallback.push(
-                enc.iter()
-                    .filter_map(|&c| token_to_id.get(&[c][..]).copied())
-                    .collect(),
-            );
-        }
-        drop(extra);
+        let extra_syms = match kind {
+            TokenizerKind::Qwen35 => {
+                for b in 0..256 {
+                    let mut enc = Vec::new();
+                    unicode::cpt_to_utf8(b2c[b], &mut enc);
+                    byte_sym[b] = intern(&enc, &mut extra);
+                    byte_fallback.push(
+                        enc.iter()
+                            .filter_map(|&c| token_to_id.get(&[c][..]).copied())
+                            .collect(),
+                    );
+                }
+                FxMap::default()
+            }
+            TokenizerKind::Gemma4 => {
+                // llama.cpp builds "<0xXX>" with uppercase hex digits
+                for b in 0..256usize {
+                    let name = format!("<0x{b:02X}>");
+                    byte_fallback.push(token_to_id.get(name.as_bytes()).copied().into_iter().collect());
+                }
+                extra
+            }
+        };
 
         // --- pieces (token_to_piece, special = true) ---
         let mut c2b: FxMap<u32, u8> = FxMap::default();
@@ -442,6 +498,18 @@ impl Tokenizer {
             let t = &texts[i];
             if a & (ATTR_UNKNOWN | ATTR_CONTROL | ATTR_USER_DEFINED) != 0 {
                 piece_buf.extend_from_slice(t);
+            } else if a & ATTR_NORMAL != 0 && kind == TokenizerKind::Gemma4 {
+                // escape_whitespaces: llama_unescape_whitespace
+                let mut i = 0;
+                while i < t.len() {
+                    if t[i..].starts_with(SPM_SPACE) {
+                        piece_buf.push(b' ');
+                        i += SPM_SPACE.len();
+                    } else {
+                        piece_buf.push(t[i]);
+                        i += 1;
+                    }
+                }
             } else if a & ATTR_NORMAL != 0 {
                 // llama_decode_text
                 for c in unicode::cpts_from_utf8(t) {
@@ -460,7 +528,8 @@ impl Tokenizer {
                     }
                 }
             } else if a & ATTR_BYTE != 0 {
-                // token_to_byte for BPE: hex digits at text[3..5] ("<0xXX>")
+                // token_to_byte for BPE: hex digits at text[3..5] ("<0xXX>"),
+            // strtol semantics (invalid => 0)
                 let hex = t.get(3..5).and_then(|h| std::str::from_utf8(h).ok());
                 piece_buf.push(
                     hex.and_then(|h| u8::from_str_radix(h, 16).ok())
@@ -471,6 +540,7 @@ impl Tokenizer {
         }
 
         Ok(Tokenizer {
+            kind,
             texts,
             attrs,
             piece_buf,
@@ -480,12 +550,14 @@ impl Tokenizer {
             merges,
             byte_sym,
             byte_fallback,
+            extra_syms,
             special_cache,
             eog,
             bos_id,
             eos_id,
             eot_id,
-            add_bos: v.add_bos,
+            // llama.cpp: "override 'tokenizer.ggml.add_bos_token' to 'true' for Gemma4"
+            add_bos: v.add_bos || kind == TokenizerKind::Gemma4,
             word_cache: Mutex::new(FxMap::default()),
         })
     }
@@ -560,6 +632,9 @@ impl Tokenizer {
         cache: &mut FxMap<Vec<u8>, Vec<u32>>,
         out: &mut Vec<u32>,
     ) {
+        if self.kind == TokenizerKind::Gemma4 {
+            return self.encode_fragment_gemma4(frag, cache, out);
+        }
         // fragment boundaries are always char boundaries when special token
         // texts are valid UTF-8; decode like llama.cpp regardless.
         let (cpts, byte_offs): (Vec<u32>, Option<Vec<usize>>) = match std::str::from_utf8(frag) {
@@ -603,22 +678,58 @@ impl Tokenizer {
         }
     }
 
-    /// llm_tokenizer_bpe_session::tokenize for one word (raw bytes).
-    fn bpe_word(&self, word: &[u8], out: &mut Vec<u32>) {
+    /// Gemma 4 (`LLAMA_VOCAB_PRE_TYPE_GEMMA4`): escape spaces to `▁`, split
+    /// into runs of `\n` / non-`\n` (`unicode_regex_split_custom_newlines`),
+    /// then BPE over UTF-8 chars per run.
+    fn encode_fragment_gemma4(
+        &self,
+        frag: &[u8],
+        cache: &mut FxMap<Vec<u8>, Vec<u32>>,
+        out: &mut Vec<u32>,
+    ) {
+        // llama.cpp decodes the fragment to code points and re-encodes each
+        // word; for valid UTF-8 (always the case for &str input split at
+        // special-token texts) that is the identity.
+        let mut esc = Vec::with_capacity(frag.len() + frag.len() / 4);
+        for &b in frag {
+            if b == b' ' {
+                esc.extend_from_slice(SPM_SPACE);
+            } else {
+                esc.push(b);
+            }
+        }
+        let mut i = 0;
+        while i < esc.len() {
+            let nl = esc[i] == b'\n';
+            let mut j = i + 1;
+            while j < esc.len() && (esc[j] == b'\n') == nl {
+                j += 1;
+            }
+            let word = &esc[i..j];
+            i = j;
+            if let Some(ids) = cache.get(word) {
+                out.extend_from_slice(ids);
+                continue;
+            }
+            let before = out.len();
+            match self.token_to_id.get(word) {
+                // "fix for gemma 4": an all-newline run that is a token is kept whole
+                Some(&id) if nl => out.push(id),
+                _ => self.bpe_word_chars(word, out),
+            }
+            cache.insert(word.to_vec(), out[before..].to_vec());
+        }
+    }
+
+    /// Ranked-merge loop of `llm_tokenizer_bpe_session::tokenize` over an
+    /// initial symbol chain (`syms`, linked by prev/next); merged-away symbols
+    /// are left with `n == 0`.
+    fn merge_syms(&self, syms: &mut [Sym]) {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
-        let n = word.len();
-        let mut syms: Vec<Sym> = (0..n)
-            .map(|i| Sym {
-                start: i as u32,
-                n: 1,
-                prev: i as i32 - 1,
-                next: if i + 1 == n { -1 } else { i as i32 + 1 },
-                sym: self.byte_sym[word[i] as usize],
-            })
-            .collect();
-        // (rank, left, right, size)
-        let mut heap: BinaryHeap<Reverse<(u32, i32, i32, u32)>> = BinaryHeap::with_capacity(n);
+        // (rank, left, right, size); ties broken by left index like llama.cpp
+        let mut heap: BinaryHeap<Reverse<(u32, i32, i32, u32)>> =
+            BinaryHeap::with_capacity(syms.len());
         let push = |heap: &mut BinaryHeap<_>, syms: &[Sym], l: i32, r: i32| {
             if l < 0 || r < 0 {
                 return;
@@ -628,8 +739,8 @@ impl Tokenizer {
                 heap.push(Reverse((rank, l, r, ls.n + rs.n)));
             }
         };
-        for i in 1..n as i32 {
-            push(&mut heap, &syms, i - 1, i);
+        for i in 1..syms.len() as i32 {
+            push(&mut heap, syms, i - 1, i);
         }
         while let Some(Reverse((_rank, l, r, size))) = heap.pop() {
             let (lu, ru) = (l as usize, r as usize);
@@ -646,9 +757,14 @@ impl Tokenizer {
                 syms[nx].prev = l;
             }
             let (p, nx) = (syms[lu].prev, syms[lu].next);
-            push(&mut heap, &syms, p, l);
-            push(&mut heap, &syms, l, nx);
+            push(&mut heap, syms, p, l);
+            push(&mut heap, syms, l, nx);
         }
+    }
+
+    /// Emit the final symbols of a merged word: vocab tokens as is, anything
+    /// else byte by byte through `byte_fallback`.
+    fn emit_syms(&self, word: &[u8], syms: &[Sym], out: &mut Vec<u32>) {
         let n_vocab = self.texts.len() as u32;
         for s in syms.iter().filter(|s| s.n > 0) {
             if s.sym < n_vocab {
@@ -661,6 +777,51 @@ impl Tokenizer {
         }
     }
 
+    /// llm_tokenizer_bpe_session::tokenize for one word (raw bytes, GPT-2
+    /// byte-encoded symbols).
+    fn bpe_word(&self, word: &[u8], out: &mut Vec<u32>) {
+        let n = word.len();
+        let mut syms: Vec<Sym> = (0..n)
+            .map(|i| Sym {
+                start: i as u32,
+                n: 1,
+                prev: i as i32 - 1,
+                next: if i + 1 == n { -1 } else { i as i32 + 1 },
+                sym: self.byte_sym[word[i] as usize],
+            })
+            .collect();
+        self.merge_syms(&mut syms);
+        self.emit_syms(word, &syms, out);
+    }
+
+    /// Same for raw UTF-8 symbols (one per char, `unicode_len_utf8` of the
+    /// lead byte, clamped to the word end), as used by Gemma 4.
+    fn bpe_word_chars(&self, word: &[u8], out: &mut Vec<u32>) {
+        let mut syms: Vec<Sym> = Vec::with_capacity(word.len());
+        let mut off = 0usize;
+        while off < word.len() {
+            let len = utf8_len(word[off]).min(word.len() - off);
+            let text = &word[off..off + len];
+            let sym = self
+                .token_to_id
+                .get(text)
+                .or_else(|| self.extra_syms.get(text))
+                .copied()
+                .unwrap_or(NO_SYM);
+            let idx = syms.len() as i32;
+            syms.push(Sym {
+                start: off as u32,
+                n: len as u32,
+                prev: idx - 1,
+                next: if off + len == word.len() { -1 } else { idx + 1 },
+                sym,
+            });
+            off += len;
+        }
+        self.merge_syms(&mut syms);
+        self.emit_syms(word, &syms, out);
+    }
+
     /// Rendered piece of a token, as llama.cpp `token_to_piece(.., special=true)`
     /// (control / user-defined tokens render as their text, unused ones as "").
     pub fn token_bytes(&self, id: u32) -> &[u8] {
@@ -671,6 +832,23 @@ impl Tokenizer {
         &self.piece_buf[self.piece_off[i] as usize..self.piece_off[i + 1] as usize]
     }
 
+    /// `token_to_piece(id, special)`: with `special == false`, CONTROL and
+    /// UNKNOWN tokens render as nothing (USER_DEFINED ones still render).
+    /// llama-server streams generated tokens this way, with `special` true
+    /// only for the chat format's preserved tokens (Gemma 4: `<|channel>`,
+    /// `<channel|>`, `<|tool_call>`, `<tool_call|>`, `<|turn>`).
+    pub fn token_piece(&self, id: u32, special: bool) -> &[u8] {
+        if !special
+            && self
+                .attrs
+                .get(id as usize)
+                .is_some_and(|a| a & (ATTR_CONTROL | ATTR_UNKNOWN) != 0)
+        {
+            return &[];
+        }
+        self.token_bytes(id)
+    }
+
     /// Concatenation of `token_bytes` (what llama-server `/detokenize` returns).
     pub fn decode(&self, ids: &[u32]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -678,6 +856,31 @@ impl Tokenizer {
             out.extend_from_slice(self.token_bytes(id));
         }
         out
+    }
+
+    /// llama.cpp `llama_detokenize(.., remove_special = false,
+    /// unparse_special = true)`: the concatenated pieces, followed for Gemma 4
+    /// by the `clean_spaces` (`clean_up_tokenization_spaces`) passes.
+    ///
+    /// Note: llama-server's `/detokenize` and its generated text do NOT go
+    /// through this (they concatenate `token_to_piece`, i.e. [`decode`](Self::decode));
+    /// only `common_detokenize` callers (e.g. the prompt echo) see the cleanup.
+    pub fn detokenize(&self, ids: &[u32]) -> Vec<u8> {
+        let mut out = self.decode(ids);
+        if self.clean_spaces() {
+            clean_spaces(&mut out);
+        }
+        out
+    }
+
+    /// Whether llama.cpp's detokenizer applies `clean_spaces` for this vocab
+    /// (true for gemma4, false for qwen35).
+    pub fn clean_spaces(&self) -> bool {
+        self.kind == TokenizerKind::Gemma4
+    }
+
+    pub fn kind(&self) -> TokenizerKind {
+        self.kind
     }
 
     pub fn is_eog(&self, id: u32) -> bool {
@@ -732,6 +935,69 @@ impl Tokenizer {
 enum Frag {
     Text(usize, usize),
     Token(u32),
+}
+
+/// The three `clean_spaces` passes of `llama_vocab::impl::detokenize`,
+/// byte for byte: drop the space in " ?", " !", " .", " ,"; turn " ' " into
+/// "'"; drop the space in " 's", " 'm", " 're", " 've".
+pub fn clean_spaces(text: &mut Vec<u8>) {
+    // first pass: " ?", " !", " .", " ,"
+    let total1 = text.len();
+    let mut total = usize::from(total1 > 0);
+    for i in 1..total1 {
+        let x = text[i];
+        if text[i - 1] == b' ' && matches!(x, b'?' | b'!' | b'.' | b',') {
+            total -= 1;
+        }
+        text[total] = x;
+        total += 1;
+    }
+    text.truncate(total);
+
+    // second pass: strip a single apostrophe's surrounding spaces " ' "
+    let total2 = text.len();
+    let mut total = usize::from(total2 > 0);
+    let mut i = 1;
+    while i < total2 {
+        let x = text[i];
+        if x == b'\'' && i + 1 < total2 && text[i - 1] == b' ' && text[i + 1] == b' ' {
+            total -= 1; // remove prev space
+            i += 1;
+            text[i] = 0; // remove next space (skipped by the ++i below)
+        }
+        text[total] = x;
+        total += 1;
+        i += 1;
+    }
+    text.truncate(total);
+
+    // third pass: apostrophe contractions
+    let total3 = text.len();
+    let mut total = usize::from(total3 > 0);
+    for i in 1..total3 {
+        let x = text[i];
+        if text[i - 1] == b' ' && x == b'\'' && i + 1 < total3 {
+            let x1 = text[i + 1];
+            if x1 == b's' || x1 == b'm' {
+                total -= 1;
+            } else if x1 != b't' && x1 != b'd' && i + 2 < total3 {
+                let x2 = text[i + 2];
+                if (x1 == b'r' && x2 == b'e') || (x1 == b'v' && x2 == b'e') {
+                    total -= 1;
+                }
+            }
+        }
+        text[total] = x;
+        total += 1;
+    }
+    text.truncate(total);
+}
+
+/// `unicode_len_utf8`: sequence length from the lead byte (1 for stray
+/// continuation bytes).
+fn utf8_len(b: u8) -> usize {
+    const LOOKUP: [usize; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 3, 4];
+    LOOKUP[(b >> 4) as usize]
 }
 
 fn find(hay: &[u8], pat: &[u8]) -> Option<usize> {
@@ -805,6 +1071,22 @@ mod tests {
         assert!(!t.is_eog(7));
         assert_eq!(t.eot_id(), Some(9));
         assert_eq!(t.token_id("<think>"), Some(8));
+    }
+
+    #[test]
+    fn clean_spaces_matches_llama_detokenize() {
+        // oracle: the "prompt" echo of llama-server /completion (common_detokenize)
+        let mut t = b"<bos>Hello , world . Is it ? Yes ! I 'm here , he 's ok , we 're , they 've , don 't , I 'd , we 'll ; a ' b".to_vec();
+        clean_spaces(&mut t);
+        assert_eq!(
+            String::from_utf8(t).unwrap(),
+            "<bos>Hello, world. Is it? Yes! I'm here, he's ok, we're, they've, don 't, I 'd, we 'll ; a'b"
+        );
+        for (a, b) in [("", ""), (" ", " "), (" .", "."), ("x .", "x."), ("a ' ", "a'")] {
+            let mut t = a.as_bytes().to_vec();
+            clean_spaces(&mut t);
+            assert_eq!(t, b.as_bytes(), "{a:?}");
+        }
     }
 
     #[test]
