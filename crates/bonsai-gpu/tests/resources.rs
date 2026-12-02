@@ -142,6 +142,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // one-sequence kernels they mirror
     ("gdn_delta_rows", 64, 0),
     ("conv_silu_rows", 42, 0),
+    ("store_f16_rows", 42, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

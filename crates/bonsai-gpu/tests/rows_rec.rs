@@ -170,3 +170,37 @@ fn rows_offset_table_follows_the_pass() {
         assert_eq!(bits(&s2), bits(&s1), "sequences {seqs:?}: states");
     }
 }
+
+/// The key/value append of a pass: each row to its own destination.
+#[test]
+fn store_f16_rows_equal_one_call_per_row() {
+    let Some((mut cpu, mut nv)) = common::backends() else { return };
+    let mut rng = Rng(31);
+    let (n, n_seq) = (1024usize, 9usize);
+    let x = rng.normals(n_seq * n, 3.0);
+    let slen = 3 * n * 2 + 6;
+    let go = |be: &mut dyn Backend, seqs: &[usize], batched: bool| {
+        let bx = be.alloc_f32(&x[..seqs.len() * n]).unwrap();
+        let bd = be.alloc(n_seq * slen).unwrap();
+        be.zero(bd.into(), n_seq * slen).unwrap();
+        // sequence q appends at its own position q % 3
+        let dsts: Vec<View> = seqs.iter().map(|q| bd.at(q * slen + (q % 3) * n * 2)).collect();
+        if batched {
+            be.store_f16_rows(bx.into(), &dsts, n).unwrap();
+        } else {
+            for (r, d) in dsts.iter().enumerate() {
+                be.store_f16(bx.at_f32(r * n), *d, n).unwrap();
+            }
+        }
+        let mut out = vec![0u8; n_seq * slen];
+        be.download(bd.into(), &mut out).unwrap();
+        be.free(bx).unwrap();
+        be.free(bd).unwrap();
+        out
+    };
+    for seqs in [&[0usize][..], &[0, 1, 2, 3, 4, 5, 6, 7, 8][..], &[7, 2, 5][..], &[8, 0][..]] {
+        let one = go(&mut nv, seqs, false);
+        assert_eq!(go(&mut nv, seqs, true), one, "sequences {seqs:?}");
+        assert_eq!(go(&mut cpu, seqs, true), one, "sequences {seqs:?} vs cpu");
+    }
+}

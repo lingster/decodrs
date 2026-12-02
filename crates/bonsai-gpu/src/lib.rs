@@ -693,6 +693,16 @@ pub trait Backend {
         let _ = on;
     }
 
+    /// [`Backend::store_f16`] of `dsts.len()` rows of `n` f32 at `x`
+    /// (`[rows, n]`), row `r` to `dsts[r]`: the key/value append of a
+    /// batched pass, every row to its own sequence's cache.
+    fn store_f16_rows(&mut self, x: View, dsts: &[View], n: usize) -> Result<()> {
+        for (r, d) in dsts.iter().enumerate() {
+            self.store_f16(x.add_f32(r * n), *d, n)?;
+        }
+        Ok(())
+    }
+
     /// [`Backend::conv_silu`] for one token of each of `states.len()`
     /// unrelated rows: row `r` reads `x[r]` (`x, y: [rows, ch]`) and reads
     /// and updates `states[r]` (`[ch, ks-1]`). Row `r` is bit-identical to

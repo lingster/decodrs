@@ -610,6 +610,11 @@ impl Backend for NvBackend {
         self.opts.fixed_point = on;
     }
 
+    fn store_f16_rows(&mut self, x: View, dsts: &[View], n: usize) -> Result<()> {
+        self.enter()?;
+        self.store_f16_rows_impl(x, dsts, n)
+    }
+
     fn conv_silu_rows(&mut self, x: View, states: &[View], kernel: View, y: View, ch: usize, ks: usize) -> Result<()> {
         self.enter()?;
         self.conv_silu_rows_impl(x, states, kernel, y, ch, ks)

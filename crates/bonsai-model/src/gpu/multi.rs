@@ -51,6 +51,8 @@ pub struct MultiSeq {
     gate: View,
     logits: Buf,
     rows_cap: usize,
+    /// seconds per backend op, accumulated while profiling
+    prof: Option<std::cell::RefCell<std::collections::BTreeMap<&'static str, f64>>>,
 }
 
 impl MultiSeq {
@@ -59,6 +61,15 @@ impl MultiSeq {
     }
     pub fn n_past(&self, seq: usize) -> usize {
         self.seqs[seq].n_past
+    }
+    /// Time every backend op of the following passes (a device sync after
+    /// each: the passes are slower, the shares are right).
+    pub fn set_profiling(&mut self, on: bool) {
+        self.prof = on.then(Default::default);
+    }
+    /// `(op, seconds)` accumulated since `set_profiling(true)`.
+    pub fn profile(&self) -> Vec<(&'static str, f64)> {
+        self.prof.as_ref().map(|p| p.borrow().iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default()
     }
     /// Device bytes held (states, caches, arena, logits).
     pub fn device_bytes<B: Backend>(&self, m: &GpuModel<B>) -> usize {
@@ -115,7 +126,7 @@ impl<B: Backend> GpuModel<B> {
         let (x, h, xh) = (take(hp.n_embd), take(hp.n_embd), take(hp.n_embd));
         let a = [take(w6[0]), take(w6[1]), take(w6[2]), take(w6[3]), take(w6[4]), take(w6[5])];
         let (up, gate) = (take(hp.n_ff), take(hp.n_ff));
-        Ok(MultiSeq { seqs, n_ctx, per_seq, state, kv, arena, x, h, xh, a, up, gate, logits, rows_cap: rows })
+        Ok(MultiSeq { seqs, n_ctx, per_seq, state, kv, arena, x, h, xh, a, up, gate, logits, rows_cap: rows, prof: None })
     }
 
     pub fn multi_free(&mut self, m: MultiSeq) {
@@ -175,10 +186,30 @@ impl<B: Backend> GpuModel<B> {
         let (attn_w, kv_w, hd, nh, nkv) = (hp.n_embd_attn(), hp.n_embd_kv(), hp.n_embd_head_k, hp.n_head, hp.n_head_kv);
         let ks = hp.ssm_d_conv;
         let rope_t: View = (*rope).into();
+        // optional per-op times (`MultiSeq::set_profiling`): a sync after every op
+        let prof = m.prof.as_ref();
+        if prof.is_some() {
+            be.sync()?;
+        }
+        let mut last = std::time::Instant::now();
+        macro_rules! tick {
+            ($name:expr) => {
+                if let Some(p) = prof {
+                    be.sync()?;
+                    let now = std::time::Instant::now();
+                    *p.borrow_mut().entry($name).or_insert(0.0) += (now - last).as_secs_f64();
+                    #[allow(unused_assignments)]
+                    {
+                        last = now;
+                    }
+                }
+            };
+        }
 
         Self::embed_tokens(be, *embd, host_embd.as_ref(), gguf, e, tokens, m.x)?;
         if let Some(f) = embd_fold {
             be.hadamard(m.x, m.x, n, e, f.block, f.signs, true)?;
+            tick!("hadamard");
         }
         // norm + fold of the residual stream for a folded consumer
         macro_rules! norm_fold {
@@ -186,10 +217,12 @@ impl<B: Backend> GpuModel<B> {
                 match $fold {
                     Some(f) => {
                         be.norm_hadamard(m.x, ($need_h).then_some(m.h), m.xh, n, e, Some($w), eps, f.block, f.signs)?;
+                        tick!("norm_hadamard");
                         m.xh
                     }
                     None => {
                         be.norm(NormKind::Rms, m.x, e, m.h, n, e, Some($w), eps)?;
+                        tick!("norm");
                         m.h
                     }
                 }
@@ -202,13 +235,17 @@ impl<B: Backend> GpuModel<B> {
                     let (qkv, z, cv, go, rg, al) = (m.a[0], m.a[1], m.a[2], m.a[3], m.a[4], m.a[5]);
                     let xin = norm_fold!(layer.attn_norm, g.qkvz.fold, true);
                     be.linear_ptq1_0_split(&g.qkvz.w, xin, &[(conv_dim, qkv), (value_dim, z)], n)?;
+                    tick!("linear_ptq1_0_split");
                     // gates: row t holds [alpha | beta] (stacked) or alpha rows then beta rows
                     let (gate_stride, beta_off) = if g.alpha_beta_stacked {
                         be.linear_dense(g.alpha.w, g.alpha.dtype, 2 * nv, e, m.h, al, n)?;
+                        tick!("linear_dense");
                         (2 * nv, nv)
                     } else {
                         be.linear_dense(g.alpha.w, g.alpha.dtype, nv, e, m.h, al, n)?;
+                        tick!("linear_dense");
                         be.linear_dense(g.beta.w, g.beta.dtype, nv, e, m.h, al.add_f32(n * nv), n)?;
+                        tick!("linear_dense");
                         (nv, n * nv)
                     };
                     // sequence-dependent: each row its own state
@@ -217,8 +254,10 @@ impl<B: Backend> GpuModel<B> {
                         let conv_states: Vec<View> = seqs.iter().map(|s| m.state.at_f32(m.seqs[*s].gdn[ig].0)).collect();
                         let s_states: Vec<View> = seqs.iter().map(|s| m.state.at_f32(m.seqs[*s].gdn[ig].1)).collect();
                         be.conv_silu_rows(qkv, &conv_states, g.conv, cv, conv_dim, ks)?;
+                        tick!("conv_silu_rows");
                         let args = GdnArgs { qkv: cv, alpha: al, beta: al.add_f32(beta_off), dt_bias: g.dt_bias, a: g.a, state: s_states[0], out: go, n_tok: 1, hk: nk, hv: nv, s: d, eps };
                         be.gdn_delta_rows(&args, gate_stride, &s_states)?;
+                        tick!("gdn_delta_rows");
                     } else {
                         // [token, draft] per sequence: the state is carried as after the token only
                         for (i, s) in seqs.iter().enumerate() {
@@ -240,7 +279,9 @@ impl<B: Backend> GpuModel<B> {
                                 eps,
                             };
                             be.conv_silu_spec(None, qkv.add_f32(r0 * conv_dim), conv_state, g.conv, cv.add_f32(r0 * conv_dim), 2, conv_dim, ks, 1)?;
+                            tick!("conv_silu_spec");
                             be.gdn_delta_spec(&GdnSpecArgs { gdn: args, gate_stride, pre: None, spec: true })?;
+                            tick!("gdn_delta_spec");
                         }
                     }
                     ig += 1;
@@ -248,14 +289,18 @@ impl<B: Backend> GpuModel<B> {
                     let xin = match g.out.fold {
                         Some(f) => {
                             be.gated_fold(go, Some(z), rg, n, value_dim, f.block, f.signs, Some((g.norm, d, eps)), regroup)?;
+                            tick!("gated_fold");
                             rg
                         }
                         None => {
                             be.norm(NormKind::Rms, go, d, go, n * nv, d, Some(g.norm), eps)?;
+                            tick!("norm");
                             be.silu_mul(z, go, go, n * value_dim)?;
+                            tick!("silu_mul");
                             match regroup {
                                 Some((hd, k, rep)) => {
                                     be.regroup_heads(go, rg, n, hd, k, rep)?;
+                                    tick!("regroup_heads");
                                     rg
                                 }
                                 None => go,
@@ -263,22 +308,41 @@ impl<B: Backend> GpuModel<B> {
                         }
                     };
                     be.linear_ptq1_0_add(&g.out.w, xin, m.x, m.x, n)?;
+                    tick!("linear_ptq1_0_add");
                 }
                 Mixer::Attn(a) => {
                     let (qf, k, qn, ao, kn, v) = (m.a[0], m.a[1], m.a[2], m.a[3], m.a[4], m.a[5]);
                     let xin = norm_fold!(layer.attn_norm, a.qkv.fold, false);
                     be.linear_ptq1_0_split(&a.qkv.w, xin, &[(2 * attn_w, qf), (kv_w, k), (kv_w, v)], n)?;
+                    tick!("linear_ptq1_0_split");
                     be.norm(NormKind::Rms, qf, 2 * hd, qn, n * nh, hd, Some(a.q_norm), eps)?;
+                    tick!("norm");
                     be.norm(NormKind::Rms, k, hd, kn, n * nkv, hd, Some(a.k_norm), eps)?;
+                    tick!("norm");
                     be.rope_rows(qn, rope_t, pos, nh, hd, hp.n_rot)?;
+                    tick!("rope_rows");
                     be.rope_rows(kn, rope_t, pos, nkv, hd, hp.n_rot)?;
+                    tick!("rope_rows");
+                    if ps == 1 {
+                        // every row appends to its own sequence's cache: one launch each for K and V
+                        let kd: Vec<View> = seqs.iter().map(|s| m.kv.at(m.seqs[*s].attn[ia].0 + m.seqs[*s].n_past * kv_w * 2)).collect();
+                        let vd: Vec<View> = seqs.iter().map(|s| m.kv.at(m.seqs[*s].attn[ia].1 + m.seqs[*s].n_past * kv_w * 2)).collect();
+                        be.store_f16_rows(kn, &kd, kv_w)?;
+                        tick!("store_f16_rows");
+                        be.store_f16_rows(v, &vd, kv_w)?;
+                        tick!("store_f16_rows");
+                    }
                     for (i, s) in seqs.iter().enumerate() {
                         let (ko, vo) = m.seqs[*s].attn[ia];
                         let p0 = m.seqs[*s].n_past;
                         let r0 = i * ps;
                         let row = p0 * kv_w * 2;
-                        be.store_f16(kn.add_f32(r0 * kv_w), m.kv.at(ko + row), ps * kv_w)?;
-                        be.store_f16(v.add_f32(r0 * kv_w), m.kv.at(vo + row), ps * kv_w)?;
+                        if ps > 1 {
+                            be.store_f16(kn.add_f32(r0 * kv_w), m.kv.at(ko + row), ps * kv_w)?;
+                            tick!("store_f16");
+                            be.store_f16(v.add_f32(r0 * kv_w), m.kv.at(vo + row), ps * kv_w)?;
+                            tick!("store_f16");
+                        }
                         let args = AttnArgs {
                             q: qn.add_f32(r0 * attn_w),
                             k_cache: m.kv.at(ko),
@@ -293,37 +357,47 @@ impl<B: Backend> GpuModel<B> {
                         };
                         // the decode kernel: each query equals a one-query call at its position
                         be.attention_pair(&args)?;
+                        tick!("attention_pair");
                     }
                     ia += 1;
                     be.sigmoid_mul(qf.add_f32(hd), 2 * hd, ao, ao, n * nh, hd)?;
+                    tick!("sigmoid_mul");
                     let xin = match a.out.fold {
                         Some(f) => {
                             be.hadamard(ao, ao, n, attn_w, f.block, f.signs, false)?;
+                            tick!("hadamard");
                             ao
                         }
                         None => ao,
                     };
                     be.linear_ptq1_0_add(&a.out.w, xin, m.x, m.x, n)?;
+                    tick!("linear_ptq1_0_add");
                 }
             }
             // ---- feed-forward
             let xin = norm_fold!(layer.post_norm, layer.gate_up.fold, false);
             be.linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, m.gate), (n_ff, m.up)], n)?;
+            tick!("linear_ptq1_0_split");
             let xin = match layer.down.fold {
                 Some(f) => {
                     be.gated_fold(m.up, Some(m.gate), m.up, n, n_ff, f.block, f.signs, None, None)?;
+                    tick!("gated_fold");
                     m.up
                 }
                 None => {
                     be.silu_mul(m.gate, m.up, m.up, n * n_ff)?;
+                    tick!("silu_mul");
                     m.up
                 }
             };
             be.linear_ptq1_0_add(&layer.down.w, xin, m.x, m.x, n)?;
+            tick!("linear_ptq1_0_add");
         }
         // ---- head: every row's logits
         let xin = norm_fold!(*out_norm, output.fold, false);
-        be.linear_ptq1_0(&output.w, xin, m.logits.into(), n)
+        be.linear_ptq1_0(&output.w, xin, m.logits.into(), n)?;
+        tick!("linear_ptq1_0 (head)");
+        Ok(())
     }
 
     /// The logits of the first `n_rows` rows of the last pass, `[n_rows][n_vocab]`.

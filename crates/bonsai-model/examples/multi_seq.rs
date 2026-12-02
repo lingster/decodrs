@@ -91,6 +91,7 @@ fn main() {
     let steps: usize = val("--steps").and_then(|s| s.parse().ok()).unwrap_or(24);
     let with_draft = !args.iter().any(|a| a == "--no-draft");
     let fixed = args.iter().any(|a| a == "--fixed");
+    let profile = args.iter().any(|a| a == "--profile");
     let r_max = *rs.iter().max().unwrap();
     let n_ctx = 16 + r_max + 2 * CHECK_STEPS + 2 * steps + 8;
 
@@ -235,6 +236,17 @@ fn main() {
                 cmp.line()
             };
             println!("{:>3} {:>6} {:>10.2} {:>12.1} {:>8.2}   {}", r, if draft { "yes" } else { "no" }, pass * 1e3, tps, tps / single, note);
+            if profile && !draft {
+                // where a pass spends its time (a sync after every op)
+                m.set_profiling(true);
+                run(&mut model, &mut m, &mut toks, 4);
+                let mut p = m.profile();
+                m.set_profiling(false);
+                p.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let total: f64 = p.iter().map(|x| x.1).sum();
+                let line: Vec<String> = p.iter().map(|(k, v)| format!("{} {:.2}", k, v / 4.0 * 1e3)).collect();
+                println!("      per pass with a sync after every op, ms (total {:.2}): {}", total / 4.0 * 1e3, line.join(", "));
+            }
             model.multi_free(m);
         }
     }

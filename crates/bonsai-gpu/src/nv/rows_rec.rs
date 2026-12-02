@@ -6,27 +6,45 @@ use super::{Arg, NvBackend};
 use crate::{Backend, Error, GdnArgs, Result, View};
 
 impl NvBackend {
-    /// Device table of the rows' state offsets (bytes, from row 0's state)
-    /// and row 0's state view. The offsets are the same for every layer of a
-    /// pass (and usually for every pass), so the table is uploaded only when
-    /// they change.
-    fn rows_rel(&mut self, states: &[View]) -> Result<u64> {
-        let base = states[0];
-        if states.iter().any(|s| s.buf != base.buf) {
-            return Err(Error::Shape("rows: the sequences' states must live in one buffer".into()));
+    /// Device table of the rows' offsets (bytes, from row 0's view) into
+    /// the buffer they share. `slot` 0: recurrent states, 1: key/value
+    /// caches. The offsets are the same for every layer of a pass (and, for
+    /// sequences that advance together, for every pass), so a table is
+    /// uploaded only when they change.
+    fn rows_rel(&mut self, slot: usize, views: &[View]) -> Result<u64> {
+        const NAMES: [&str; 2] = ["rows_rel0", "rows_rel1"];
+        let base = views[0];
+        if views.iter().any(|s| s.buf != base.buf) {
+            return Err(Error::Shape("rows: the sequences' states (or caches) must live in one buffer".into()));
         }
-        let rel: Vec<u64> = states.iter().map(|s| (s.off as u64).wrapping_sub(base.off as u64)).collect();
-        let bytes = rel.len() * 8;
-        if self.rows_rel_host != rel {
+        let rel: Vec<u64> = views.iter().map(|s| (s.off as u64).wrapping_sub(base.off as u64)).collect();
+        let bytes = (rel.len() * 8).max(16 * 8);
+        if self.rows_rel_host[slot] != rel {
             // queued kernels may still read the old table
             self.sync()?;
-            let buf = self.scratch("rows_rel", bytes.max(16 * 8))?;
+            let buf = self.scratch(NAMES[slot], bytes)?;
             let raw: Vec<u8> = rel.iter().flat_map(|v| v.to_le_bytes()).collect();
             self.upload(buf.into(), &raw)?;
-            self.rows_rel_host = rel;
+            self.rows_rel_host[slot] = rel;
         }
-        let buf = self.scratch("rows_rel", bytes.max(16 * 8))?;
-        self.ptr(buf.into(), bytes)
+        let buf = self.scratch(NAMES[slot], bytes)?;
+        self.ptr(buf.into(), views.len() * 8)
+    }
+
+    pub(crate) fn store_f16_rows_impl(&mut self, x: View, dsts: &[View], n: usize) -> Result<()> {
+        let rows = dsts.len();
+        if rows == 0 || n == 0 {
+            return Ok(());
+        }
+        for d in dsts {
+            if d.off % 2 != 0 {
+                return Err(Error::Shape("store_f16_rows: unaligned destination".into()));
+            }
+            self.ptr(*d, n * 2)?;
+        }
+        let prel = self.rows_rel(1, dsts)?;
+        let args = [Arg::Ptr(self.ptr_f32(x, rows * n)?), Arg::Ptr(self.ptr(dsts[0], n * 2)?), Arg::Ptr(prel), Arg::U32(n as u32)];
+        self.launch("store_f16_rows", (n.div_ceil(256) as u32, rows as u32), 256, 0, &args)
     }
 
     pub(crate) fn conv_silu_rows_impl(&mut self, x: View, states: &[View], kernel: View, y: View, ch: usize, ks: usize) -> Result<()> {
@@ -40,7 +58,7 @@ impl NvBackend {
         for s in states {
             self.ptr_f32(*s, ch * (ks - 1))?;
         }
-        let prel = self.rows_rel(states)?;
+        let prel = self.rows_rel(0, states)?;
         let args = [
             Arg::Ptr(self.ptr_f32(x, n * ch)?),
             Arg::Ptr(self.ptr_f32(states[0], ch * (ks - 1))?),
@@ -65,7 +83,7 @@ impl NvBackend {
         for st in states {
             self.ptr_f32(*st, hv * s * s)?;
         }
-        let prel = self.rows_rel(states)?;
+        let prel = self.rows_rel(0, states)?;
         let w = 2 * hk * s + hv * s;
         let args = [
             Arg::Ptr(self.ptr_f32(a.qkv, n * w)?),

@@ -284,7 +284,7 @@ pub struct NvBackend {
     pub(crate) fx_tune: batch::FxTune,
     pub(crate) fx_smem_set: u32,
     /// state offsets of the rows of the last batched recurrent op (`rows_rec`)
-    pub(crate) rows_rel_host: Vec<u64>,
+    pub(crate) rows_rel_host: [Vec<u64>; 2],
     pub(crate) gdn_rows_rec_smem_set: bool,
 }
 
@@ -417,7 +417,7 @@ impl NvBackend {
                 rows_exact: false,
                 fx_tune: Default::default(),
                 fx_smem_set: 0,
-                rows_rel_host: Vec::new(),
+                rows_rel_host: [Vec::new(), Vec::new()],
                 gdn_rows_rec_smem_set: false,
             })
         }

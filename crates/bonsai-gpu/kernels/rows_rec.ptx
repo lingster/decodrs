@@ -3,6 +3,7 @@
 //
 //   gdn_delta_rows   grid = (value head, row)
 //   conv_silu_rows   grid = (channel chunk, row)
+//   store_f16_rows   grid = (element chunk, row): the key/value append
 //
 // Row r reads row r of the inputs ([R][..], contiguous) and the state at
 // p_state + rel[r] (p_rel: R byte offsets, u64, from row 0's state: the
@@ -377,5 +378,42 @@ LC_carry:
     setp.lt.u32 %p, %i, %ks1;
     @%p bra LC_carry;
 LC_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// store_f16_rows(x, dst, rel, n): row r: dst_r[i] = (f16) x[r, i], i < n
+// (round to nearest even), dst_r = p_y + rel[r]: every row appends to its
+// own sequence's cache. store_f16 per row.
+// ---------------------------------------------------------------------
+.visible .entry store_f16_rows(
+    .param .u64 p_x, .param .u64 p_y, .param .u64 p_rel, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %row;
+    .reg .b64 %x, %y, %off, %a;
+    .reg .f32 %fx;
+    .reg .b16 %h;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra LS_done;
+    mov.u32 %row, %ctaid.y;
+    ld.param.u64 %a, [p_rel];
+    mul.wide.u32 %off, %row, 8;
+    add.u64 %a, %a, %off;
+    ld.global.u64 %off, [%a];
+    add.u64 %y, %y, %off;
+    mad.lo.u32 %t, %row, %n, %i;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %off, %i, 2;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fx, [%x];
+    cvt.rn.f16.f32 %h, %fx;
+    st.global.b16 [%y], %h;
+LS_done:
     ret;
 }
