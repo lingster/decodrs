@@ -303,12 +303,35 @@ const CPU_MAX_DP_T1500: f64 = 0.1;
 const CPU_MAX_DLOGP: f64 = 0.6;
 
 // Device with the default rounding against the CPU pass with the same
-// rounding (block 32 on both sides). PROVISIONAL bounds (the reference's
-// own CPU-vs-GPU band), replaced by measured ones below.
-const Q8_MAX_DP: f64 = 0.35;
-const Q8_MAX_DP_T1500: f64 = 0.9;
-const Q8_MAX_DLOGP: f64 = 6.0;
-const Q8_OVERLAP: usize = 10;
+// rounding (8 bits per block of 32 on both sides), measured on the RTX 3080:
+//
+// | prompt | regime | top-1 dlogp | max dlogp (top 20) | max dp | top-20 overlap |
+// |---|---|---|---|---|---|
+// | hello (2) | exact | +0.412 | 0.433 | 0.073 | 20 |
+// | chat (22) | exact | -0.001 | 1.523 | 0.001 | 15 |
+// | t16 (17) | exact | +0.114 | 0.538 | 0.055 | 18 |
+// | t200 (201) | batch | 0.000 | 1.457 | 0.000 | 20 |
+// | t200 | exact | 0.000 | 2.113 | 0.000 | 18 |
+// | t1500 (1501) | batch | -0.207 | 0.833 | 0.078 | 18 |
+// | t1500 | batch + exact last | -0.279 | 0.802 | 0.102 | 17 (arg-max differs: the CPU pass's top two are 0.14 nats apart) |
+// | t1500 | exact | +0.100 | 0.854 | 0.108 | 16 |
+//
+// These are two realisations of the same rounding, not one computation:
+// a 1e-7 difference in an activation moves it across a rounding step of
+// 1/254 of its block's maximum somewhere, and the model amplifies that
+// (the reference's own CPU and GPU builds differ by max dp 0.30 on t16 and
+// 0.88 on t1500 for the same reason). So this comparison is as loose as
+// the reference's own band, about three times the measured values; the
+// kernels themselves are tied down by the exact comparison above and by
+// the op tests of `bonsai-gpu`.
+/// max |dp| over the CPU pass's top 20 with the rounding, prompts of at most 201 tokens.
+const Q8_MAX_DP: f64 = 0.25;
+/// The same at 1501 tokens.
+const Q8_MAX_DP_T1500: f64 = 0.35;
+/// max |dlogp| over the CPU pass's top 20 with the rounding.
+const Q8_MAX_DLOGP: f64 = 5.0;
+/// Top-20 overlap with the rounding.
+const Q8_OVERLAP: usize = 12;
 
 /// Gate (a): device versus CPU pass on contexts up to 1501 tokens, in all
 /// three regimes, with the growth of the hidden-state difference by layer.
