@@ -99,6 +99,7 @@ pub mod cubin;
 pub mod ffi;
 mod attn;
 mod batch;
+pub mod kquant;
 pub mod linear;
 mod ops;
 mod spec;
@@ -157,6 +158,13 @@ pub struct NvOptions {
     /// the two-column mat-vec (same results bit for bit, weights read once).
     /// `BONSAI_MATVEC2=0` turns it off (one launch per column).
     pub matvec2: bool,
+    /// `n_tok` at and above which `linear_kquant` switches from the exact
+    /// mat-vec (`kq*_matvec*`, up to 8 columns per pass) to the tensor-core
+    /// kernel (`kq*_mma`: weights and activations rounded to f16). The
+    /// effective threshold is the larger of this and `mma_min_tokens`, so
+    /// setting that one to `usize::MAX` ("exact") disables both.
+    /// `BONSAI_KQ_MMA_MIN_TOKENS`.
+    pub kq_mma_min_tokens: usize,
 }
 
 impl Default for NvOptions {
@@ -172,7 +180,8 @@ impl Default for NvOptions {
         let gdn_rows_min_tokens = std::env::var("BONSAI_GDN_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
         let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2 }
+        let kq_mma_min_tokens = std::env::var("BONSAI_KQ_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, kq_mma_min_tokens }
     }
 }
 
@@ -246,6 +255,7 @@ pub struct NvBackend {
     pub(crate) attn_pair_off: bool,
     /// current threshold distance below the maximum of `top_candidates`
     pub(crate) top_delta: f32,
+    pub(crate) kq_tune: kquant::KqTune,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -371,6 +381,7 @@ impl NvBackend {
                 q6_kc: 0,
                 attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,
+                kq_tune: Default::default(),
             })
         }
     }

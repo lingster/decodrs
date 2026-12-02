@@ -1,0 +1,171 @@
+//! K-quant matrices (`Q4_K`, `Q5_K`, `Q6_K`): loading, launch planning of the
+//! exact mat-vec (`kernels/kq.ptx`) and of the tensor-core batch kernel
+//! (`kernels/kq_mma.ptx`), and the embedding gather.
+
+use super::{Arg, NvBackend};
+use crate::kq::{self, KqFormat, QK};
+use crate::{Error, KqMat, Result, View};
+
+/// Launch geometry of the K-quant mat-vec for one matrix shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KqPlan {
+    /// threads per CTA: a multiple of 32, at most 256; one row per thread
+    pub threads: u32,
+    /// k-blocks (of 256 columns) per CTA, walked sequentially
+    pub kc: u32,
+}
+
+/// Optional overrides for the planner (0 = automatic); bench / tuning only.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KqTune {
+    pub threads: u32,
+    pub kc: u32,
+}
+
+fn kernel_matvec(fmt: KqFormat, nt: usize) -> &'static str {
+    match (fmt, nt) {
+        (KqFormat::Q4K, 1) => "kq4_matvec1",
+        (KqFormat::Q4K, 2) => "kq4_matvec2",
+        (KqFormat::Q4K, _) => "kq4_matvec8",
+        (KqFormat::Q5K, 1) => "kq5_matvec1",
+        (KqFormat::Q5K, 2) => "kq5_matvec2",
+        (KqFormat::Q5K, _) => "kq5_matvec8",
+        (KqFormat::Q6K, 1) => "kq6_matvec1",
+        (KqFormat::Q6K, 2) => "kq6_matvec2",
+        (KqFormat::Q6K, _) => "kq6_matvec8",
+    }
+}
+
+impl NvBackend {
+    /// Override the K-quant mat-vec geometry (bench / tuning only).
+    pub fn set_kq_tune(&mut self, t: KqTune) {
+        self.kq_tune = t;
+    }
+
+    /// Launch geometry of the mat-vec for a `rows x (256*nb)` matrix.
+    pub fn plan_kq(&self, fmt: KqFormat, rows: usize, nb: usize) -> KqPlan {
+        let _ = fmt;
+        let tune = self.kq_tune;
+        let threads = if tune.threads != 0 { tune.threads.clamp(32, 256) / 32 * 32 } else { 256 };
+        let kc = if tune.kc != 0 {
+            tune.kc as usize
+        } else {
+            // about three CTAs per SM
+            let n_rcta = rows.div_ceil(threads as usize);
+            let target = self.info.sm_count as usize * 3;
+            (n_rcta * nb + target / 2) / target
+        };
+        KqPlan { threads, kc: kc.clamp(1, nb) as u32 }
+    }
+
+    pub(crate) fn load_kquant_impl(&mut self, data: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Result<KqMat> {
+        let fmt = KqFormat::from_ggml(ggml_type).ok_or_else(|| Error::Shape(format!("ggml type {} is not a K-quant format", ggml_type)))?;
+        if cols % QK != 0 || rows == 0 || cols == 0 || data.len() != kq::mat_bytes(fmt, rows, cols) {
+            return Err(Error::Shape(format!("{} {}x{}: {} bytes", fmt.name(), rows, cols, data.len())));
+        }
+        let dev = kq::to_device(fmt, data, rows, cols);
+        let buf = self.alloc_weights(dev.len() * 4)?;
+        self.upload_impl(buf.into(), crate::host::u32_bytes(&dev))?;
+        Ok(KqMat { buf, fmt, rows, cols })
+    }
+
+    /// `(pointer, bytes between blocks of a row chunk, bytes between row chunks)`
+    fn kq_geometry(&self, w: &KqMat) -> Result<(u64, u64, u64)> {
+        if w.cols % QK != 0 || w.rows == 0 || w.cols == 0 {
+            return Err(Error::Shape("K-quant matrix: cols must be a positive multiple of 256".into()));
+        }
+        let pw = self.ptr(w.buf.into(), kq::device_bytes(w.fmt, w.rows, w.cols))?;
+        let cell = (w.fmt.words() * 128) as u64;
+        Ok((pw, w.rows.div_ceil(32) as u64 * cell, cell))
+    }
+
+    pub(crate) fn linear_kquant_impl(&mut self, w: &KqMat, x: View, y: View, n_tok: usize) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let (rows, cols) = (w.rows, w.cols);
+        let (pw, bstride, rcstride) = self.kq_geometry(w)?;
+        let px = self.ptr_f32(x, n_tok * cols)?;
+        let py = self.ptr_f32(y, n_tok * rows)?;
+        if x.buf == y.buf && x.off < y.off + n_tok * rows * 4 && y.off < x.off + n_tok * cols * 4 {
+            return Err(Error::Shape("linear_kquant: x and y overlap".into()));
+        }
+        let nb = cols / QK;
+        let nrc = rows.div_ceil(32);
+        let plan = self.plan_kq(w.fmt, rows, nb);
+        let kc = plan.kc as usize;
+        let n_kc = nb.div_ceil(kc);
+        let grid_y = nrc.div_ceil(plan.threads as usize / 32) as u32;
+        // partial sums [column (<= 8)][k-chunk][row]; with one k-chunk the
+        // mat-vec writes y itself and there is no reduce launch
+        let pstride = n_kc * rows * 4;
+        let pp = if n_kc > 1 {
+            let part = self.scratch("ptq_part", 8 * pstride)?;
+            self.ptr(part.into(), 8 * pstride)?
+        } else {
+            0
+        };
+        let mut t = 0;
+        while t < n_tok {
+            let nt = match n_tok - t {
+                r if r >= 8 => 8usize,
+                r if r >= 2 => 2,
+                _ => 1,
+            };
+            let yt = py + (t * rows * 4) as u64;
+            self.launch(
+                kernel_matvec(w.fmt, nt),
+                (n_kc as u32, grid_y),
+                plan.threads,
+                (2 * 264 * nt * 4) as u32,
+                &[
+                    Arg::Ptr(pw),
+                    Arg::Ptr(px + (t * cols * 4) as u64),
+                    Arg::Ptr(if n_kc > 1 { pp } else { yt }),
+                    Arg::U32(rows as u32),
+                    Arg::U32(nb as u32),
+                    Arg::U32(nrc as u32),
+                    Arg::U32(kc as u32),
+                    Arg::Ptr((cols * 4) as u64),
+                    Arg::Ptr(if n_kc > 1 { pstride as u64 } else { (rows * 4) as u64 }),
+                    Arg::Ptr(bstride),
+                    Arg::Ptr(rcstride),
+                ],
+            )?;
+            if n_kc > 1 {
+                self.launch(
+                    "ptq_reduce_n",
+                    (rows.div_ceil(256) as u32, nt as u32),
+                    256,
+                    0,
+                    &[Arg::Ptr(pp), Arg::Ptr(yt), Arg::Ptr(yt), Arg::Ptr(yt), Arg::U32(rows as u32), Arg::U32(n_kc as u32), Arg::U32(rows as u32), Arg::U32(rows as u32), Arg::Ptr(0), Arg::Ptr(pstride as u64)],
+                )?;
+            }
+            t += nt;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn embed_kquant_impl(&mut self, table: &KqMat, ids: &[u32], y: View) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if let Some(bad) = ids.iter().find(|i| **i as usize >= table.rows) {
+            return Err(Error::Shape(format!("embed_kquant: id {} >= {} rows", bad, table.rows)));
+        }
+        let (pw, bstride, rcstride) = self.kq_geometry(table)?;
+        let py = self.ptr_f32(y, ids.len() * table.cols)?;
+        let idb = self.scratch("embed_ids", ids.len() * 4)?;
+        self.upload_impl(idb.into(), crate::host::u32_bytes(ids))?;
+        let pi = self.ptr(idb.into(), ids.len() * 4)?;
+        let nb = table.cols / QK;
+        // one thread per weight: a CTA is one block of one token
+        self.launch(
+            "embed_kq",
+            (nb as u32, ids.len() as u32),
+            256,
+            0,
+            &[Arg::Ptr(pw), Arg::Ptr(pi), Arg::Ptr(py), Arg::U32(table.fmt.digit()), Arg::U32(nb as u32), Arg::Ptr(bstride), Arg::Ptr(rcstride)],
+        )
+    }
+}

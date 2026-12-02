@@ -5,7 +5,7 @@ use std::ffi::c_void;
 
 use super::{cu, Arg, NvBackend, PtqLayout};
 use crate::ptq::{self, BLOCK_BYTES, QK};
-use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, GdnSpecArgs, NormKind, PtqMat, Q6Mat, Result, View};
+use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, GdnSpecArgs, KqMat, NormKind, PtqMat, Q6Mat, Result, View};
 
 fn shape(msg: impl Into<String>) -> Error {
     Error::Shape(msg.into())
@@ -592,5 +592,34 @@ impl Backend for NvBackend {
             Some(v) => Ok(v),
             None => crate::host::top_candidates(&self.download_f32(x, n)?, k),
         }
+    }
+
+    // ------------------------------------------------ K-quant, gemma4 glue
+
+    fn load_kquant(&mut self, data: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Result<KqMat> {
+        self.enter()?;
+        self.load_kquant_impl(data, ggml_type, rows, cols)
+    }
+
+    fn linear_kquant(&mut self, w: &KqMat, x: View, y: View, n_tok: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_kquant_impl(w, x, y, n_tok)
+    }
+
+    fn embed_kquant(&mut self, table: &KqMat, ids: &[u32], y: View) -> Result<()> {
+        self.enter()?;
+        self.embed_kquant_impl(table, ids, y)
+    }
+
+    fn gelu_mul(&mut self, gate: View, x: View, y: View, n: usize) -> Result<()> {
+        self.enter()?;
+        let args = [Arg::Ptr(self.ptr_f32(gate, n)?), Arg::Ptr(self.ptr_f32(x, n)?), Arg::Ptr(self.ptr_f32(y, n)?), Arg::U32(n as u32)];
+        self.launch_1d("gelu_mul", n, 256, &args)
+    }
+
+    fn scale(&mut self, x: View, y: View, n: usize, s: f32) -> Result<()> {
+        self.enter()?;
+        let args = [Arg::Ptr(self.ptr_f32(x, n)?), Arg::Ptr(self.ptr_f32(y, n)?), Arg::U32(n as u32), Arg::F32(s)];
+        self.launch_1d("scale_f32", n, 256, &args)
     }
 }

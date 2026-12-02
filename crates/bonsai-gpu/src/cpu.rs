@@ -7,7 +7,8 @@
 
 use crate::host::{bf16_to_f32, f16_to_f32, f32_bytes, f32_to_f16, fwht};
 use crate::ptq::{self, BLOCK_BYTES, QK};
-use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, NormKind, PtqMat, Q6Mat, Result, View};
+use crate::kq::{self, KqFormat};
+use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, KqMat, NormKind, PtqMat, Q6Mat, Result, View};
 
 /// Plain-Rust backend. Buffers are host `Vec<u8>`s.
 #[derive(Default)]
@@ -472,5 +473,63 @@ impl Backend for CpuBackend {
             r0 += rows;
         }
         Ok(())
+    }
+
+    // A K-quant matrix stays packed on the host as well: the buffer holds the
+    // on-disk bytes and rows are dequantised as they are used.
+    fn load_kquant(&mut self, data: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Result<KqMat> {
+        let fmt = KqFormat::from_ggml(ggml_type).ok_or_else(|| Error::Shape(format!("ggml type {} is not a K-quant format", ggml_type)))?;
+        if cols % kq::QK != 0 || rows == 0 || cols == 0 || data.len() != kq::mat_bytes(fmt, rows, cols) {
+            return Err(Error::Shape(format!("{} {}x{}: {} bytes", fmt.name(), rows, cols, data.len())));
+        }
+        let buf = self.alloc(data.len())?;
+        self.upload(buf.into(), data)?;
+        Ok(KqMat { buf, fmt, rows, cols })
+    }
+
+    fn linear_kquant(&mut self, w: &KqMat, x: View, y: View, n_tok: usize) -> Result<()> {
+        let xs = self.rd(x, n_tok * w.cols)?;
+        let row_bytes = kq::mat_bytes(w.fmt, 1, w.cols);
+        let wb = self.bytes(w.buf.into(), w.rows * row_bytes)?;
+        let mut out = vec![0f32; n_tok * w.rows];
+        let mut wrow = vec![0f32; w.cols];
+        for r in 0..w.rows {
+            kq::dequantize(w.fmt, &wb[r * row_bytes..(r + 1) * row_bytes], &mut wrow);
+            for t in 0..n_tok {
+                let xr = &xs[t * w.cols..(t + 1) * w.cols];
+                let mut acc = 0f64;
+                for c in 0..w.cols {
+                    acc += wrow[c] as f64 * xr[c] as f64;
+                }
+                out[t * w.rows + r] = acc as f32;
+            }
+        }
+        self.wr(y, &out)
+    }
+
+    fn embed_kquant(&mut self, table: &KqMat, ids: &[u32], y: View) -> Result<()> {
+        let row_bytes = kq::mat_bytes(table.fmt, 1, table.cols);
+        let mut out = vec![0f32; ids.len() * table.cols];
+        for (t, id) in ids.iter().enumerate() {
+            if *id as usize >= table.rows {
+                return Err(Error::Shape(format!("embed_kquant: id {} >= {} rows", id, table.rows)));
+            }
+            let b = self.bytes(table.buf.at(*id as usize * row_bytes), row_bytes)?;
+            kq::dequantize(table.fmt, b, &mut out[t * table.cols..(t + 1) * table.cols]);
+        }
+        self.wr(y, &out)
+    }
+
+    fn gelu_mul(&mut self, gate: View, x: View, y: View, n: usize) -> Result<()> {
+        let g = self.rd(gate, n)?;
+        let xv = self.rd(x, n)?;
+        let out: Vec<f32> = g.iter().zip(&xv).map(|(g, x)| crate::host::gelu(*g) * x).collect();
+        self.wr(y, &out)
+    }
+
+    fn scale(&mut self, x: View, y: View, n: usize, s: f32) -> Result<()> {
+        let v = self.rd(x, n)?;
+        let out: Vec<f32> = v.iter().map(|a| a * s).collect();
+        self.wr(y, &out)
     }
 }
