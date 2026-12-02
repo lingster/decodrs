@@ -898,6 +898,44 @@ fn kq_i8_sweep(filter: &str, n_toks: &[usize]) {
     }
 }
 
+/// `linear_kquant_q8` (block 32) by batch size, for the kinds whose name
+/// contains `filter`: `round_q8` + the exact mat-vec, `round_q8` + the f16
+/// tensor-core kernel, and the integer kernel (us per call, and us per token
+/// of the integer kernel: where `kq_i8_min_tokens` should sit and what a
+/// larger chunk buys).
+fn kq_i8_cross(filter: &str) {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false, only: Vec::new() };
+    let mut rng = Rng(123);
+    println!("{:<34} {:>6} {:>12} {:>12} {:>12} {:>10}   (us per call)", "matrix", "n_tok", "q8+exact", "q8+f16", "integer", "us/token");
+    for &(kind, fmt, rows, cols, _) in GEMMA_MATS {
+        let name = format!("kq{}/{}", fmt.digit(), kind);
+        if !name.contains(filter) || rows > 100000 {
+            continue;
+        }
+        let data = kq::random_matrix(&mut rng, fmt, rows, cols);
+        let w = nv.load_kquant(&data, fmt.ggml_type(), rows, cols).unwrap();
+        let x = rand_buf(&mut nv, &mut rng, 512 * cols, 1.0);
+        let y = nv.alloc(512 * rows * 4).unwrap();
+        for n_tok in [1usize, 2, 4, 8, 12, 16, 24, 32, 48, 64, 92, 128, 192, 256, 384, 512] {
+            let mut t = [0f64; 3];
+            for (i, (i8_min, mma_min)) in [(usize::MAX, usize::MAX), (usize::MAX, 1), (1, 1)].into_iter().enumerate() {
+                if i == 0 && n_tok > 64 {
+                    continue; // the exact path on large batches is slow and not a candidate
+                }
+                nv.options_mut().mma_min_tokens = 1;
+                nv.options_mut().kq_mma_min_tokens = mma_min;
+                nv.options_mut().kq_i8_min_tokens = i8_min;
+                t[i] = rep.time(&mut nv, if n_tok <= 64 { 20 } else { 5 }, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), n_tok, 32).unwrap());
+            }
+            println!("{:<34} {:>6} {:>12.1} {:>12.1} {:>12.1} {:>10.3}", name, n_tok, t[0] * 1e6, t[1] * 1e6, t[2] * 1e6, t[2] * 1e6 / n_tok as f64);
+        }
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
 /// Exact mat-vec path vs tensor-core kernel by batch size (where
 /// `kq_mma_min_tokens` should sit), for the kinds whose name contains `filter`.
 fn kq_cross(filter: &str) {
@@ -1204,6 +1242,10 @@ fn main() {
     }
     if has("kqcross") {
         kq_cross(args.iter().skip_while(|a| *a != "kqcross").nth(1).map(|s| s.as_str()).unwrap_or(""));
+        return;
+    }
+    if has("kqi8cross") {
+        kq_i8_cross(args.iter().skip_while(|a| *a != "kqi8cross").nth(1).map(|s| s.as_str()).unwrap_or(""));
         return;
     }
     if has("kqi8") {

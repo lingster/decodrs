@@ -590,6 +590,7 @@ fn i8_batch_gemma_shapes() {
 fn q8_linear_below_threshold_and_other_blocks() {
     let Some((mut cpu, mut nv)) = backends() else { return };
     exact(&mut nv);
+    nv.options_mut().kq_i8_min_tokens = usize::MAX;
     let mut rng = Rng(41);
     for fmt in KqFormat::ALL {
         let (rows, cols) = (300usize, 768usize);

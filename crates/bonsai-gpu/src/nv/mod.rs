@@ -29,6 +29,7 @@
 //! | `gdn_delta`, `n_tok >= gdn_rows_min_tokens`, head dim 128 | `gdn_prep` + `gdn_rows` | one warp per state row, the row in registers; q/k normalised and gates computed once per token |
 //! | `linear_kquant`, `n_tok < max(kq_mma_min_tokens, mma_min_tokens)` | `kq{4,5,6}_matvec{1,2,8}` (+ `ptq_reduce_n`) | Q4_K / Q5_K / Q6_K, exact f32: one row per thread on a word-transposed copy of the on-disk blocks (`kq.rs`), codes turned into floats without an int -> float convert, 1, 2 or 8 columns per pass; no reduce launch when one CTA covers all k-blocks |
 //! | `linear_kquant`, batches | `xh_prepare` + `kq{4,5,6}_mma` | tensor cores (`mma.sync m16n8k16`), weights dequantised to f16 straight into the A fragments, f16 activations: ~2.9e-4 of `sqrt(sum (w x)^2)` rms per output |
+//! | `linear_kquant_q8`, block 32, `n_tok >= kq_i8_min_tokens` | `kq8_act` + `kq{4,5,6}_i8` | the reference's mat-mul: activations rounded to 8 bits per block of 32 (codes, scales and code sums in a record per token tile and 256-column block), weight codes x activation codes on the integer tensor cores (`mma.sync m16n8k32`, one per 16 rows x 8 tokens x 32-column sub-block, Q6_K two), scales applied per sub-block in f32; copier warps feed a two-entry shared-memory ring and decode the row scales. Exact integer dot products: a few 1e-7 of `sum |w x|` from f32 rounding (the minimum term of Q4_K / Q5_K through one f16 mma per block, see `kernels/kq_i8.ptx`). Otherwise: `round_q8`, then `linear_kquant` |
 //! | `embed_kquant` | `embed_kq` | gather from the same device copy, bit-identical to the dequantiser |
 //! | `gelu_mul`, `scale` | `gelu_mul`, `scale_f32` (`glue_g.ptx`) | one thread per element |
 //! | `attention`, head dim 257..512 | `attention_g512` (or `attention_h512`) + `attn_merge` | exact f32, 512 threads and chunks of 16 keys; `attention_g512` serves the (up to 16) query heads of one KV head from one CTA, so K/V rows are read once per KV head (Gemma's full layers: 16 heads on one KV head; the decode pass at depth is bound by those reads); `attention_h512`, one CTA per head, for wider groups |
@@ -178,7 +179,11 @@ pub struct NvOptions {
     /// `n_tok` at and above which `linear_kquant_q8` with block 32 runs on
     /// the integer tensor cores (`kq8_act` + `kq*_i8`: weight codes times
     /// 8-bit activation codes, exact). Below it: `round_q8`, then
-    /// `linear_kquant`. `BONSAI_KQ_I8_MIN_TOKENS`.
+    /// `linear_kquant`. Measured (`bench kqi8cross`): the integer kernel
+    /// costs about what two passes of the exact mat-vec do, so it wins from
+    /// 3 tokens on the 15360-row matrices, ties the 8-column mat-vec at
+    /// exactly 8 tokens on the small ones and wins everywhere from 9.
+    /// `BONSAI_KQ_I8_MIN_TOKENS`.
     pub kq_i8_min_tokens: usize,
 }
 
@@ -196,7 +201,7 @@ impl Default for NvOptions {
         let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
         let kq_mma_min_tokens = std::env::var("BONSAI_KQ_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
-        let kq_i8_min_tokens = std::env::var("BONSAI_KQ_I8_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
+        let kq_i8_min_tokens = std::env::var("BONSAI_KQ_I8_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(9);
         NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, kq_mma_min_tokens, kq_i8_min_tokens }
     }
 }
