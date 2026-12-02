@@ -92,6 +92,9 @@ impl NvBackend {
         }
         let nb = cols / QK;
         let nrc = rows.div_ceil(32);
+        if n_tok >= self.opts.kq_mma_min_tokens.max(self.opts.mma_min_tokens) {
+            return self.linear_kq_mma(w.fmt, pw, px, py, rows, nb, bstride, rcstride, n_tok);
+        }
         let plan = self.plan_kq(w.fmt, rows, nb);
         let kc = plan.kc as usize;
         let n_kc = nb.div_ceil(kc);
@@ -144,6 +147,33 @@ impl NvBackend {
             t += nt;
         }
         Ok(())
+    }
+
+    /// Tensor-core path: activations to saturated f16 (`xh_prepare`), then
+    /// `kq*_mma` over a (row tile) x (token tile) grid.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_kq_mma(&mut self, fmt: KqFormat, pw: u64, px: u64, py: u64, rows: usize, nb: usize, bstride: u64, rcstride: u64, n_tok: usize) -> Result<()> {
+        let k = nb * QK;
+        let xh = self.scratch("ptq_xh", n_tok * k * 2)?;
+        let pxh = self.ptr(xh.into(), n_tok * k * 2)?;
+        self.launch_1d("xh_prepare", n_tok * k, 256, &[Arg::Ptr(px), Arg::Ptr(pxh), Arg::U32((n_tok * k) as u32)])?;
+        // 8 tokens per B fragment, up to 8 fragments (64 tokens) per CTA
+        let nfrag = n_tok.div_ceil(8).min(8);
+        let tok_tiles = n_tok.div_ceil(8 * nfrag);
+        let threads = 256u32; // 8 warps = 128 rows per CTA
+        let row_tiles = rows.div_ceil(threads as usize / 2);
+        let kernel = match fmt {
+            KqFormat::Q4K => "kq4_mma",
+            KqFormat::Q5K => "kq5_mma",
+            KqFormat::Q6K => "kq6_mma",
+        };
+        self.launch(
+            kernel,
+            (row_tiles as u32, tok_tiles as u32),
+            threads,
+            0,
+            &[Arg::Ptr(pw), Arg::Ptr(pxh), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(nb as u32), Arg::U32(n_tok as u32), Arg::U32(nfrag as u32), Arg::Ptr(bstride), Arg::Ptr(rcstride)],
+        )
     }
 
     pub(crate) fn embed_kquant_impl(&mut self, table: &KqMat, ids: &[u32], y: View) -> Result<()> {

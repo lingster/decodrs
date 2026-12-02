@@ -621,7 +621,8 @@ pub trait Backend {
     /// `x` up to summation order and the distribution of the multiplication
     /// over a sub-block (an error of a few 1e-6 of `sum |w x|`); at and above
     /// it the NVIDIA backend rounds both the weights and the activations to
-    /// f16 for the tensor cores (see `nv`), ~2e-4 relative noise per output.
+    /// f16 for the tensor cores (see `nv`): an error of about 3e-4 of
+    /// `sqrt(sum (w x)^2)` per output (rms).
     fn linear_kquant(&mut self, w: &KqMat, x: View, y: View, n_tok: usize) -> Result<()> {
         let _ = (w, x, y, n_tok);
         Err(Error::Unavailable(format!("{}: K-quant matrices are not implemented", self.name())))

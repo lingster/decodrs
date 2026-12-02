@@ -119,6 +119,12 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("kq4_matvec8", 64, 0),
     ("kq5_matvec8", 64, 0),
     ("kq6_matvec8", 64, 0),
+    // K-quant tensor-core batch kernel: 256-thread CTAs with a 32 KiB tile;
+    // two per SM (16 warps keep the tensor cores busy: 8 independent
+    // accumulator sets per warp) need <= 127 regs and <= 48 KiB shared each
+    ("kq4_mma", 127, 32768),
+    ("kq5_mma", 127, 32768),
+    ("kq6_mma", 127, 32768),
     ("embed_kq", 42, 0),
     ("gelu_mul", 42, 0),
     ("scale_f32", 42, 0),

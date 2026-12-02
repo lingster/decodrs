@@ -180,7 +180,7 @@ impl Default for NvOptions {
         let gdn_rows_min_tokens = std::env::var("BONSAI_GDN_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
         let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
-        let kq_mma_min_tokens = std::env::var("BONSAI_KQ_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+        let kq_mma_min_tokens = std::env::var("BONSAI_KQ_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
         NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, kq_mma_min_tokens }
     }
 }

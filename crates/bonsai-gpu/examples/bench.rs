@@ -11,6 +11,7 @@
 //! cargo run --release -p bonsai-gpu --example bench -- attn              # attention kernels vs cache depth
 //! cargo run --release -p bonsai-gpu --example bench -- --only kq4_matvec # only entries whose name contains the text
 //! cargo run --release -p bonsai-gpu --example bench -- kqsweep [SUBSTR]  # K-quant mat-vec geometry sweep
+//! cargo run --release -p bonsai-gpu --example bench -- kqcross [SUBSTR]  # K-quant exact vs tensor-core path by batch size
 //! ```
 //!
 //! `--only SUBSTR` (repeatable; an entry runs if it matches any) skips every
@@ -571,7 +572,6 @@ const LAYER_TAGS: &[&str] = &[
     "linear_dense/", "conv_silu/", "gdn_delta/", "attention/n_kv", "embed_ptq1_0/",
 ];
 const DRAFT_TAGS: &[&str] = &["ptq_matvec2/", "q6_matvec/", "attention_pair/", "conv_silu_spec/", "gdn_delta_spec/", "top_candidates/", "argmax/"];
-const GEMMA_TAGS: &[&str] = &["kq4_", "kq5_", "kq6_", "gemma/"];
 
 /// The card's measured sequential read rate (`bench -- ceiling`), GB/s.
 const DRAM_GBS: f64 = 673.0;
@@ -670,9 +670,82 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
     bench_gemma_glue(nv, rep);
 }
 
-/// The other ops of a Gemma 4 layer at its sizes.
+/// The other ops of a Gemma 4 layer at its sizes: embedding gather, GELU
+/// gate, scale, the norms, RoPE, and attention at both geometries
+/// (sliding-window layers: 16 heads, 8 KV heads of dim 256, window 1024;
+/// full layers: 16 heads, 1 KV head of dim 512), decode and a 256-token batch.
 fn bench_gemma_glue(nv: &mut NvBackend, rep: &mut Report) {
-    let _ = (&nv, &rep);
+    const E: usize = 3840;
+    const FF: usize = 15360;
+    let mut rng = Rng(321);
+    let mut first = true;
+    let mut t = |rep: &mut Report, nv: &mut NvBackend, name: &str, n: usize, reps: usize, f: &mut dyn FnMut(&mut NvBackend)| {
+        if !rep.wants(name) {
+            return;
+        }
+        if first {
+            println!("\nGemma 4 glue ops and attention:");
+            first = false;
+        }
+        let s = rep.time(nv, reps, |nv| f(nv));
+        rep.add(name, n, s);
+        println!("  {:<52} n_tok={:<4} {:>10.1} us", name, n, s * 1e6);
+    };
+    // elementwise and norms
+    let a = rand_buf(nv, &mut rng, NB * FF, 1.0);
+    let b = rand_buf(nv, &mut rng, NB * FF, 1.0);
+    let wn = rand_buf(nv, &mut rng, E, 1.0);
+    let cs = rand_buf(nv, &mut rng, NB * 512, 1.0);
+    for (n, r) in [(1usize, 300usize), (NB, 10)] {
+        t(rep, nv, "gemma/gelu_mul 15360", n, r, &mut |nv| nv.gelu_mul(a.into(), b.into(), b.into(), n * FF).unwrap());
+        t(rep, nv, "gemma/scale 3840", n, r, &mut |nv| nv.scale(a.into(), b.into(), n * E, 0.5).unwrap());
+        t(rep, nv, "gemma/add 3840", n, r, &mut |nv| nv.add(a.into(), b.into(), b.into(), n * E).unwrap());
+        t(rep, nv, "gemma/rms norm 3840", n, r, &mut |nv| nv.norm(NormKind::Rms, a.into(), E, b.into(), n, E, Some(wn.into()), 1e-6).unwrap());
+        t(rep, nv, "gemma/rms norm q 16x256", n, r, &mut |nv| nv.norm(NormKind::Rms, a.into(), 256, b.into(), n * 16, 256, Some(wn.into()), 1e-6).unwrap());
+        t(rep, nv, "gemma/rms norm q 16x512", n, r, &mut |nv| nv.norm(NormKind::Rms, a.into(), 512, b.into(), n * 16, 512, Some(wn.into()), 1e-6).unwrap());
+        t(rep, nv, "gemma/rms norm v 8x256 no weight", n, r, &mut |nv| nv.norm(NormKind::Rms, a.into(), 256, b.into(), n * 8, 256, None, 1e-6).unwrap());
+        t(rep, nv, "gemma/rope q 16x256", n, r, &mut |nv| nv.rope(b.into(), cs.into(), n, 16, 256, 256).unwrap());
+        t(rep, nv, "gemma/rope q 16x512", n, r, &mut |nv| nv.rope(b.into(), cs.into(), n, 16, 512, 512).unwrap());
+        t(rep, nv, "gemma/store_f16 k 8x256", n, r, &mut |nv| nv.store_f16(a.into(), b.into(), n * 2048).unwrap());
+    }
+    // embedding gather from a table of 4096 rows (the row count does not matter)
+    if rep.wants("kq6_embed/3840") {
+        let data = kq::random_matrix(&mut rng, kq::KqFormat::Q6K, 4096, E);
+        let w = nv.load_kquant(&data, 14, 4096, E).unwrap();
+        let ids: Vec<u32> = (0..NB as u32).map(|i| (i * 2654435761u32) % 4096).collect();
+        t(rep, nv, "kq6_embed/3840", 1, 100, &mut |nv| nv.embed_kquant(&w, &ids[..1], b.into()).unwrap());
+        t(rep, nv, "kq6_embed/3840", NB, 10, &mut |nv| nv.embed_kquant(&w, &ids, b.into()).unwrap());
+        nv.free(w.buf).unwrap();
+    }
+    for buf in [a, b, wn, cs] {
+        nv.free(buf).unwrap();
+    }
+    // attention: (name, n_head_kv, hd, window, cache depths)
+    for (kind, nkv, hd, window) in [("swa 16/8/256 window 1024", 8usize, 256usize, 1024usize), ("full 16/1/512", 1, 512, 0)] {
+        let name = |n_kv: usize| format!("gemma/attention {} n_kv={}", kind, n_kv);
+        let depths = [1024usize, 2048, 8192];
+        if !depths.iter().any(|d| rep.wants(&name(*d))) {
+            continue;
+        }
+        let max_kv = 8192usize;
+        let row = nkv * hd;
+        let kv = rand_buf(nv, &mut rng, max_kv * row, 3.0 / (hd as f32).sqrt());
+        let kc = nv.alloc(max_kv * row * 2).unwrap();
+        let vc = nv.alloc(max_kv * row * 2).unwrap();
+        nv.store_f16(kv.into(), kc.into(), max_kv * row).unwrap();
+        nv.store_f16(kv.into(), vc.into(), max_kv * row).unwrap();
+        let q = rand_buf(nv, &mut rng, NB * 16 * hd, 1.0);
+        let out = nv.alloc(NB * 16 * hd * 4).unwrap();
+        for n_kv in depths {
+            for (n_tok, reps) in [(1usize, 100usize), (NB, 3)] {
+                let a = AttnArgs { q: q.into(), k_cache: kc.into(), v_cache: vc.into(), out: out.into(), n_tok, n_kv, n_head: 16, n_head_kv: nkv, hd, scale: 1.0 };
+                t(rep, nv, &name(n_kv), n_tok, reps, &mut |nv| nv.attention_window(&a, window).unwrap());
+            }
+        }
+        for buf in [kv, kc, vc, q, out] {
+            nv.free(buf).unwrap();
+        }
+    }
 }
 
 /// Geometry sweep of the K-quant mat-vec over threads per CTA and k-blocks
@@ -712,6 +785,37 @@ fn kq_sweep(filter: &str) {
         }
         nv.set_kq_tune(KqTune::default());
         println!("  best {:.1} us = {:.0} GB/s with {:?}", best.0 * 1e6, bytes / best.0 / 1e9, best.1);
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
+/// Exact mat-vec path vs tensor-core kernel by batch size (where
+/// `kq_mma_min_tokens` should sit), for the kinds whose name contains `filter`.
+fn kq_cross(filter: &str) {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false, only: Vec::new() };
+    let mut rng = Rng(123);
+    println!("{:<34} {:>6} {:>12} {:>12}   (us per call)", "matrix", "n_tok", "exact", "tensor core");
+    for &(kind, fmt, rows, cols, _) in GEMMA_MATS {
+        let name = format!("kq{}/{}", fmt.digit(), kind);
+        if !name.contains(filter) || rows > 100000 {
+            continue;
+        }
+        let data = kq::random_matrix(&mut rng, fmt, rows, cols);
+        let w = nv.load_kquant(&data, fmt.ggml_type(), rows, cols).unwrap();
+        let x = rand_buf(&mut nv, &mut rng, 64 * cols, 1.0);
+        let y = nv.alloc(64 * rows * 4).unwrap();
+        for n_tok in [1usize, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64] {
+            let mut t = [0f64; 2];
+            for (i, on) in [false, true].into_iter().enumerate() {
+                nv.options_mut().mma_min_tokens = 1;
+                nv.options_mut().kq_mma_min_tokens = if on { 1 } else { usize::MAX };
+                t[i] = rep.time(&mut nv, 30, |nv| nv.linear_kquant(&w, x.into(), y.into(), n_tok).unwrap());
+            }
+            println!("{:<34} {:>6} {:>12.1} {:>12.1}", name, n_tok, t[0] * 1e6, t[1] * 1e6);
+        }
         for b in [w.buf, x, y] {
             nv.free(b).unwrap();
         }
@@ -991,6 +1095,10 @@ fn main() {
         ceiling();
         return;
     }
+    if has("kqcross") {
+        kq_cross(args.iter().skip_while(|a| *a != "kqcross").nth(1).map(|s| s.as_str()).unwrap_or(""));
+        return;
+    }
     if has("kqsweep") {
         kq_sweep(args.iter().skip_while(|a| *a != "kqsweep").nth(1).map(|s| s.as_str()).unwrap_or(""));
         return;
@@ -1035,9 +1143,8 @@ fn main() {
     if rep.section(DRAFT_TAGS) {
         bench_draft(&mut nv, &mut rep);
     }
-    if rep.section(GEMMA_TAGS) {
-        bench_gemma(&mut nv, &mut rep);
-    }
+    // every entry of the Gemma section is filtered on its own
+    bench_gemma(&mut nv, &mut rep);
     if !rep.only.is_empty() {
         let keep: Vec<bool> = rep.recs.iter().map(|r| rep.wants(&r.name)).collect();
         let mut k = keep.iter();
@@ -1050,7 +1157,9 @@ fn main() {
     }
     if let Some(path) = val("--baseline") {
         let tol = val("--tolerance").and_then(|s| s.parse().ok()).unwrap_or(0.25);
-        if compare(&read_json(&path), &rep.recs, tol) > 0 {
+        // with --only, the gate covers the baseline entries that were asked for
+        let base: Vec<Rec> = read_json(&path).into_iter().filter(|r| rep.wants(&r.name)).collect();
+        if compare(&base, &rep.recs, tol) > 0 {
             std::process::exit(2);
         }
     }

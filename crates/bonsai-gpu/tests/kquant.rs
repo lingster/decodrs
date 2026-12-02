@@ -276,3 +276,103 @@ fn real_gemma_tensors() {
     }
     let _ = &mut cpu;
 }
+
+// ------------------------------------------------- tensor-core batch path
+
+/// rms over (a sample of) outputs of sqrt(sum_c (w x)^2): what the f16
+/// rounding errors of the batch kernel are relative to.
+fn rss_scale(fmt: KqFormat, wq: &[u8], rows: usize, cols: usize, x: &[f32], n_tok: usize) -> f32 {
+    let mut w = vec![0f32; cols];
+    let rb = kq::mat_bytes(fmt, 1, cols);
+    let (mut acc, mut n) = (0f64, 0usize);
+    for r in (0..rows).step_by((rows / 48).max(1)) {
+        kq::dequantize(fmt, &wq[r * rb..(r + 1) * rb], &mut w);
+        for t in (0..n_tok).step_by((n_tok / 4).max(1)) {
+            acc += w.iter().zip(&x[t * cols..(t + 1) * cols]).map(|(a, b)| (*a as f64 * *b as f64).powi(2)).sum::<f64>();
+            n += 1;
+        }
+    }
+    (acc / n as f64).sqrt() as f32
+}
+
+/// The batch kernel rounds every weight (computed in f32) and every
+/// activation to f16 (11 significant bits): an absolute error uniform in
+/// +-2^-11 of the value's power of two, i.e. a relative error of at most
+/// 2^-11 and 2^-11/sqrt(3) * sqrt(E[1/m^2]) = 2.0e-4 rms over mantissas m,
+/// independent between the terms of a row. An output is then off by
+/// sigma = sqrt(2) * 2.0e-4 * R = 2.9e-4 * R, R = sqrt(sum (w x)^2).
+/// Required: rms error below 1.3 sigma over at least 1024 outputs (below
+/// 1.8 sigma over 64: with n outputs the rms itself scatters by
+/// sigma/sqrt(2n), and the few distinct codes of a short row do not round
+/// uniformly), every output within 12 sigma.
+fn check_f16(what: &str, want: &[f32], got: &[f32], r: f32) {
+    let sigma = 2.9e-4 * r;
+    let err: Vec<f32> = want.iter().zip(got).map(|(a, b)| a - b).collect();
+    let e = rms(&err);
+    let lim = if want.len() >= 1024 { 1.3 } else { 1.8 };
+    assert!(want.len() < 64 || e < lim * sigma, "{what}: rms error {e:.3e} vs sigma {sigma:.3e}");
+    assert!(want.len() < 2048 || e > 0.3 * sigma, "{what}: rms error {e:.3e} is implausibly small for f16 operands (sigma {sigma:.3e}): is this the tensor-core path?");
+    assert_close(what, got, want, 0.0, 12.0 * sigma);
+}
+
+fn mma(nv: &mut NvBackend, on: bool) {
+    nv.options_mut().mma_min_tokens = if on { 1 } else { 4 };
+    nv.options_mut().kq_mma_min_tokens = if on { 1 } else { usize::MAX };
+}
+
+#[test]
+fn tensor_core_batch_matches_cpu() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    let mut rng = Rng(61);
+    for fmt in KqFormat::ALL {
+        for (rows, cols) in [(1usize, 256usize), (3, 512), (17, 256), (33, 768), (129, 512), (300, 1280), (2048, 3840)] {
+            for n_tok in [1usize, 2, 7, 8, 9, 63, 64, 65, 256] {
+                if rows * cols * n_tok > 300_000_000 {
+                    continue; // the scalar oracle's patience
+                }
+                let wq = kq::random_matrix(&mut rng, fmt, rows, cols);
+                let x: Vec<f32> = rng.normals(n_tok * cols, 1.5).iter().map(|v| v + 0.4).collect();
+                let c = linear(&mut cpu, fmt, &wq, rows, cols, &x, n_tok);
+                mma(&mut nv, true);
+                let g = linear(&mut nv, fmt, &wq, rows, cols, &x, n_tok);
+                mma(&mut nv, false);
+                check_f16(&format!("mma {:?} {}x{} n_tok={}", fmt, rows, cols, n_tok), &c, &g, rss_scale(fmt, &wq, rows, cols, &x, n_tok));
+            }
+        }
+    }
+}
+
+/// Every Gemma matrix kind at 256 tokens (and 7): the tensor-core kernel
+/// against the exact mat-vec path, which the tests above tie to the oracle.
+#[test]
+fn tensor_core_batch_gemma_shapes() {
+    let Some((_, mut nv)) = backends() else { return };
+    let mut rng = Rng(62);
+    for (name, fmt, rows, cols) in GEMMA {
+        for n_tok in [7usize, 256] {
+            let wq = kq::random_matrix(&mut rng, *fmt, *rows, *cols);
+            let x = rng.normals(n_tok * cols, 1.0);
+            mma(&mut nv, false);
+            let e = linear(&mut nv, *fmt, &wq, *rows, *cols, &x, n_tok);
+            mma(&mut nv, true);
+            let g = linear(&mut nv, *fmt, &wq, *rows, *cols, &x, n_tok);
+            mma(&mut nv, false);
+            check_f16(&format!("mma {} {:?} {}x{} n_tok={}", name, fmt, rows, cols, n_tok), &e, &g, rss_scale(*fmt, &wq, *rows, *cols, &x, n_tok));
+        }
+    }
+}
+
+/// Saturation: an activation beyond the f16 range is clamped, not turned
+/// into inf (which would poison every output of its token).
+#[test]
+fn tensor_core_batch_saturates_activations() {
+    let Some((_, mut nv)) = backends() else { return };
+    let mut rng = Rng(63);
+    let (fmt, rows, cols, n_tok) = (KqFormat::Q4K, 64usize, 256usize, 8usize);
+    let wq = kq::random_matrix(&mut rng, fmt, rows, cols);
+    let mut x = rng.normals(n_tok * cols, 1.0);
+    x[3 * cols + 5] = 1.0e9;
+    mma(&mut nv, true);
+    let g = linear(&mut nv, fmt, &wq, rows, cols, &x, n_tok);
+    assert!(g.iter().all(|v| v.is_finite()));
+}
