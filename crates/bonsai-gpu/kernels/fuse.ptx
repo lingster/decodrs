@@ -1,0 +1,252 @@
+// Decode-pass glue fused across what used to be launch boundaries: the gate
+// after attention with its fold, and the reduce launch of the feed-forward
+// gate+up product with the gated fold that consumes it. Each kernel performs, per
+// element, exactly the instructions of the kernels it replaces, in their
+// order, so its results equal theirs bit for bit (tests/fuse.rs).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.shared .align 16 .b8 sf_sm[4096];
+.shared .align 16 .b8 rg_sm[4096];
+
+// One butterfly pass of the in-shared-memory FWHT for thread %me (pair
+// (j, j+h), j = (me / h) * 2h + (me % h)); uses %t, %j, %a, %b, %c, %d.
+#macro BUTTERFLY base
+    add.u32 %t, %h, -1;
+    and.b32 %j, %me, %t;
+    xor.b32 %t, %me, %j;
+    shl.b32 %t, %t, 1;
+    add.u32 %j, %j, %t;
+    shl.b32 %j, %j, 2;
+    add.u32 %j, %j, $(base);
+    shl.b32 %t, %h, 2;
+    add.u32 %t, %t, %j;
+    ld.shared.f32 %c, [%j];
+    ld.shared.f32 %d, [%t];
+    add.f32 %a, %c, %d;
+    sub.f32 %b, %c, %d;
+    st.shared.f32 [%j], %a;
+    st.shared.f32 [%t], %b;
+#endmacro
+
+// ---------------------------------------------------------------------
+// sigmoid_fold(x, gate, y, s, width, block, norm, hd, gs):
+// `sigmoid_mul` followed by `hadamard` (signs first) in one launch.
+//   element i = tok*width + e, head group = i / hd, r = i % hd:
+//   v = x[i] / (1 + exp(-gate[group*gs + r]));  y_blk = H (s o v_blk) * norm
+//   grid.x = block within the row, grid.y = token; ntid = block/2.
+// y may be x.
+// ---------------------------------------------------------------------
+.visible .entry sigmoid_fold(
+    .param .u64 p_x, .param .u64 p_g, .param .u64 p_y, .param .u64 p_s,
+    .param .u32 p_width, .param .u32 p_block, .param .f32 p_norm,
+    .param .u32 p_hd, .param .u32 p_gs)
+{
+    .reg .pred %p, %hass;
+    .reg .b32 %me, %T, %blk, %h, %j, %t, %r, %base, %e0, %e1, %i0, %i1, %hd, %gs;
+    .reg .b64 %x, %g, %y, %s, %off, %hoff;
+    .reg .f32 %a, %b, %c, %d, %ga, %gb, %fa, %fb, %s0, %s1, %norm;
+
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %g, [p_g];
+    ld.param.u64 %y, [p_y];
+    ld.param.u64 %s, [p_s];
+    ld.param.u32 %blk, [p_block];
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %gs, [p_gs];
+    setp.ne.u64 %hass, %s, 0;
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %base, sf_sm;
+
+    // element within the row, global element index
+    mov.u32 %t, %ctaid.x;
+    mad.lo.u32 %t, %t, %blk, %me;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %s, %s, %off;
+    ld.param.u32 %j, [p_width];
+    mov.u32 %h, %ctaid.y;
+    mad.lo.u32 %i0, %h, %j, %t;
+    add.u32 %i1, %i0, %T;
+    mul.wide.u32 %off, %i0, 4;
+    add.u64 %x, %x, %off;
+    add.u64 %y, %y, %off;
+    mul.wide.u32 %hoff, %T, 4;
+
+    ld.global.f32 %a, [%x];
+    add.u64 %x, %x, %hoff;
+    ld.global.f32 %b, [%x];
+    div.u32 %t, %i0, %hd;
+    rem.u32 %r, %i0, %hd;
+    mad.lo.u32 %t, %t, %gs, %r;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %off, %off, %g;
+    ld.global.f32 %ga, [%off];
+    div.u32 %t, %i1, %hd;
+    rem.u32 %r, %i1, %hd;
+    mad.lo.u32 %t, %t, %gs, %r;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %off, %off, %g;
+    ld.global.f32 %gb, [%off];
+    mov.f32 %s0, 0f3F800000;
+    mov.f32 %s1, 0f3F800000;
+    @%hass ld.global.f32 %s0, [%s];
+    add.u64 %s, %s, %hoff;
+    @%hass ld.global.f32 %s1, [%s];
+
+    #EXPNEG %fa, %ga
+    add.f32 %fa, %fa, $(f32 1.0);
+    div.rn.f32 %a, %a, %fa;
+    #EXPNEG %fb, %gb
+    add.f32 %fb, %fb, $(f32 1.0);
+    div.rn.f32 %b, %b, %fb;
+    mul.f32 %a, %a, %s0;
+    mul.f32 %b, %b, %s1;
+    shl.b32 %e0, %me, 2;
+    add.u32 %e0, %e0, %base;
+    shl.b32 %e1, %T, 2;
+    add.u32 %e1, %e1, %e0;
+    st.shared.f32 [%e0], %a;
+    st.shared.f32 [%e1], %b;
+    bar.sync 0;
+
+    mov.u32 %h, 1;
+L_stage:
+    #BUTTERFLY %base
+    bar.sync 0;
+    shl.b32 %h, %h, 1;
+    setp.lt.u32 %p, %h, %blk;
+    @%p bra L_stage;
+
+    ld.param.f32 %norm, [p_norm];
+    ld.shared.f32 %a, [%e0];
+    ld.shared.f32 %b, [%e1];
+    mul.f32 %a, %a, %norm;
+    mul.f32 %b, %b, %norm;
+    st.global.f32 [%y], %a;
+    add.u64 %y, %y, %hoff;
+    st.global.f32 [%y], %b;
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// reduce_gated_fold(part, y, s, width, block, norm, n, pstride):
+// the reduce launch of a stacked [gate ; x] product (2*width rows, no
+// addend) followed by `gated_fold` without head norm or regroup.
+//   gate[t][e] = sum_c part_t[c*2*width + e]
+//   x[t][e]    = sum_c part_t[c*2*width + width + e]
+//   v = gate / (1 + exp(-gate)) * x * s[e];   y_blk = H (v_blk) * norm
+//   grid.x = block within the row, grid.y = token; ntid = block/2.
+// ---------------------------------------------------------------------
+.visible .entry reduce_gated_fold(
+    .param .u64 p_part, .param .u64 p_y, .param .u64 p_s,
+    .param .u32 p_width, .param .u32 p_block, .param .f32 p_norm,
+    .param .u32 p_n, .param .u64 p_pstride)
+{
+    .reg .pred %p, %hass;
+    .reg .b32 %me, %half, %width, %blk, %h, %j, %t, %base, %e0, %e1, %d0, %n, %cc;
+    .reg .b64 %y, %s, %off, %hoff, %step, %pga, %pgb, %pxa, %pxb;
+    .reg .f32 %a, %b, %c, %d, %f, %ga, %gb, %sa, %sb, %norm, %l0, %l1, %l2, %l3;
+
+    ld.param.u64 %pga, [p_part];
+    ld.param.u64 %y, [p_y];
+    ld.param.u64 %s, [p_s];
+    ld.param.u32 %width, [p_width];
+    ld.param.u32 %blk, [p_block];
+    ld.param.u32 %n, [p_n];
+    setp.ne.u64 %hass, %s, 0;
+    mov.u32 %me, %tid.x;
+    mov.u32 %half, %ntid.x;
+    mov.u32 %base, rg_sm;
+    mov.u32 %t, %ctaid.x;
+    mad.lo.u32 %d0, %t, %blk, %me;
+    mul.wide.u32 %hoff, %half, 4;
+
+    // partial sums of the token: gate rows, then x rows
+    mov.u32 %t, %ctaid.y;
+    ld.param.u64 %step, [p_pstride];
+    cvt.u64.u32 %off, %t;
+    mul.lo.u64 %step, %step, %off;
+    add.u64 %pga, %pga, %step;
+    mul.wide.u32 %off, %d0, 4;
+    add.u64 %pga, %pga, %off;
+    add.u64 %pgb, %pga, %hoff;
+    mul.wide.u32 %step, %width, 4;
+    add.u64 %pxa, %pga, %step;
+    add.u64 %pxb, %pgb, %step;
+    add.u64 %step, %step, %step;     // 2*width rows per chunk
+
+    // output row, signs
+    mul.lo.u32 %t, %t, %width;
+    add.u32 %t, %t, %d0;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %y, %y, %off;
+    mov.f32 %sa, 0f3F800000;
+    mov.f32 %sb, 0f3F800000;
+    mul.wide.u32 %off, %d0, 4;
+    add.u64 %s, %s, %off;
+    @%hass ld.global.f32 %sa, [%s];
+    add.u64 %s, %s, %hoff;
+    @%hass ld.global.f32 %sb, [%s];
+
+    mov.f32 %a, 0f00000000;
+    mov.f32 %b, 0f00000000;
+    mov.f32 %ga, 0f00000000;
+    mov.f32 %gb, 0f00000000;
+    mov.u32 %cc, 0;
+L_red:
+    ld.global.f32 %l0, [%pga];
+    ld.global.f32 %l1, [%pgb];
+    ld.global.f32 %l2, [%pxa];
+    ld.global.f32 %l3, [%pxb];
+    add.f32 %ga, %ga, %l0;
+    add.f32 %gb, %gb, %l1;
+    add.f32 %a, %a, %l2;
+    add.f32 %b, %b, %l3;
+    add.u64 %pga, %pga, %step;
+    add.u64 %pgb, %pgb, %step;
+    add.u64 %pxa, %pxa, %step;
+    add.u64 %pxb, %pxb, %step;
+    add.u32 %cc, %cc, 1;
+    setp.lt.u32 %p, %cc, %n;
+    @%p bra L_red;
+
+    #EXPNEG %f, %ga
+    add.f32 %f, %f, $(f32 1.0);
+    div.rn.f32 %ga, %ga, %f;
+    mul.f32 %a, %ga, %a;
+    #EXPNEG %f, %gb
+    add.f32 %f, %f, $(f32 1.0);
+    div.rn.f32 %gb, %gb, %f;
+    mul.f32 %b, %gb, %b;
+    mul.f32 %a, %a, %sa;
+    mul.f32 %b, %b, %sb;
+    shl.b32 %e0, %me, 2;
+    add.u32 %e0, %e0, %base;
+    shl.b32 %e1, %half, 2;
+    add.u32 %e1, %e1, %e0;
+    st.shared.f32 [%e0], %a;
+    st.shared.f32 [%e1], %b;
+    bar.sync 0;
+
+    mov.u32 %h, 1;
+L_stage:
+    #BUTTERFLY %base
+    bar.sync 0;
+    shl.b32 %h, %h, 1;
+    setp.lt.u32 %p, %h, %blk;
+    @%p bra L_stage;
+
+    ld.param.f32 %norm, [p_norm];
+    ld.shared.f32 %a, [%e0];
+    ld.shared.f32 %b, [%e1];
+    mul.f32 %a, %a, %norm;
+    mul.f32 %b, %b, %norm;
+    st.global.f32 [%y], %a;
+    add.u64 %y, %y, %hoff;
+    st.global.f32 [%y], %b;
+    ret;
+}

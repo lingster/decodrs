@@ -103,6 +103,11 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("regroup_heads", 42, 0),
     ("rope", 42, 0),
     ("attn_prep", 42, 0),
+    // fused decode glue: a fold block in shared memory, or the dense role's
+    // 32 warp sums
+    ("sigmoid_fold", 42, 4096),
+    ("reduce_gated_fold", 42, 4096),
+    ("gdn_in", 42, 128),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),
