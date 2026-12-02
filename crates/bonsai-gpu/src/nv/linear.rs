@@ -215,13 +215,15 @@ impl NvBackend {
         let r1 = if outs.len() >= 2 { seg[0] + seg[1] } else { rows };
         let r0 = if outs.len() == 1 { rows } else { r0 };
         let (row_stride, blk_stride) = self.ptq_strides(w)?;
+        // multi-sequence serving: `linear_ptq1_0_rows` keeps every row exact
+        let exact = self.rows_exact || n_tok < self.opts.mma_min_tokens;
         let (row_stride, blk_stride) = match self.mv_tune.skip {
-            3 if n_tok < self.opts.mma_min_tokens => (0, 0),
+            3 if exact => (0, 0),
             // 4: every k-block reads the first one's rows (random bytes, cache resident)
-            4 if n_tok < self.opts.mma_min_tokens && blk_stride > row_stride => (row_stride, 0),
+            4 if exact && blk_stride > row_stride => (row_stride, 0),
             _ => (row_stride, blk_stride),
         };
-        if n_tok >= self.opts.mma_min_tokens {
+        if !exact {
             if self.opts.act_planes != 0 {
                 return self.linear_s4(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok, pa);
             }
@@ -234,6 +236,11 @@ impl NvBackend {
             let pt = self.ptr(tmp.into(), n * 4)?;
             self.linear_mma(pw, px, [pt; 3], (r0, r1), rows, bpr, row_stride, blk_stride, n_tok)?;
             return self.launch_1d("add_f32", n, 256, &[Arg::Ptr(pa), Arg::Ptr(pt), Arg::Ptr(py[0]), Arg::U32(n as u32)]);
+        }
+        // multi-sequence serving: three or more exact rows share one pass
+        // over the weights (bit-identical per row to the kernels below)
+        if n_tok >= self.opts.rows_min_tokens && !matches!(self.mv_tune.skip, 1 | 2) {
+            return self.linear_rows(pw, px, py, [r0, r1 - r0, rows - r1], rows, bpr, row_stride, blk_stride, n_tok, pa);
         }
         let plan = self.plan_matvec(rows, bpr);
         let n_kc = bpr.div_ceil(plan.kc as usize);

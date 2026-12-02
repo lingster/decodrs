@@ -102,6 +102,9 @@ mod batch;
 pub mod linear;
 mod ops;
 mod spec;
+// multi-sequence serving
+pub mod rows;
+mod rows_glue;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -157,6 +160,12 @@ pub struct NvOptions {
     /// the two-column mat-vec (same results bit for bit, weights read once).
     /// `BONSAI_MATVEC2=0` turns it off (one launch per column).
     pub matvec2: bool,
+    // ---- multi-sequence serving -------------------------------------------
+    /// `n_tok` at and above which the exact regime (`n_tok <
+    /// mma_min_tokens`) evaluates all its rows in one pass over the weights
+    /// with the multi-row kernel (`ptq_rows*`, bit-identical per row to the
+    /// one- and two-column kernels). `BONSAI_ROWS_MIN_TOKENS`.
+    pub rows_min_tokens: usize,
 }
 
 impl Default for NvOptions {
@@ -172,7 +181,9 @@ impl Default for NvOptions {
         let gdn_rows_min_tokens = std::env::var("BONSAI_GDN_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
         let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2 }
+        // multi-sequence serving
+        let rows_min_tokens = std::env::var("BONSAI_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens }
     }
 }
 
@@ -246,6 +257,11 @@ pub struct NvBackend {
     pub(crate) attn_pair_off: bool,
     /// current threshold distance below the maximum of `top_candidates`
     pub(crate) top_delta: f32,
+    // ---- multi-sequence serving
+    pub(crate) rows_tune: linear::MatvecTune,
+    pub(crate) rows_smem_set: u32,
+    /// set while `linear_ptq1_0_rows` runs: every row takes the exact path
+    pub(crate) rows_exact: bool,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -371,6 +387,10 @@ impl NvBackend {
                 q6_kc: 0,
                 attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,
+                // multi-sequence serving
+                rows_tune: Default::default(),
+                rows_smem_set: 0,
+                rows_exact: false,
             })
         }
     }

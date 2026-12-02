@@ -1,0 +1,290 @@
+// Multi-sequence serving: the small per-row ops of a batched decode pass.
+// A pass holds one row per sequence, so "token t" below is row t of the
+// pass, with its own position and its own logits.
+//
+//   rope_rows          RoPE with a position per row (rows of a pass are not
+//                      consecutive positions of one sequence)
+//   argmax_rows_part / argmax_rows_final
+//                      arg-max of every row of logits in two launches
+//   select_ge_rows     top-k candidates of every row in one launch
+//
+// Per row each does exactly what rope / argmax_part + argmax_final /
+// select_ge (elem.ptx, q6.ptx) do for one row.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// ---------------------------------------------------------------------
+// rope_rows(x, table, pos, n_tok, n_head, hd, n_rot): in place, one thread
+// per pair, pair index space [n_tok][n_head][n_rot/2]; row t rotates by the
+// table row of position pos[t]:
+//   (c, s) = table[pos[t], i, 0..2]      (table: [n_pos][n_rot/2][2] f32)
+//   x[i] = x0*c - x1*s ; x[i + n_rot/2] = x0*s + x1*c
+// The arithmetic is rope's, so a row equals a one-row rope call bit for bit.
+// ---------------------------------------------------------------------
+.visible .entry rope_rows(
+    .param .u64 p_x, .param .u64 p_table, .param .u64 p_pos, .param .u32 p_ntok,
+    .param .u32 p_nhead, .param .u32 p_hd, .param .u32 p_nrot)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %nh, %hd, %half, %tok, %pi, %e, %pos;
+    .reg .b64 %x, %cs, %off, %x1, %pp;
+    .reg .f32 %f0, %f1, %fc, %fs, %o0, %o1;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %cs, [p_table];
+    ld.param.u64 %pp, [p_pos];
+    ld.param.u32 %n, [p_ntok];
+    ld.param.u32 %nh, [p_nhead];
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %half, [p_nrot];
+    shr.u32 %half, %half, 1;
+    #GIDX %i, %t
+    mul.lo.u32 %n, %n, %nh;
+    mul.lo.u32 %n, %n, %half;
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    rem.u32 %pi, %i, %half;          // pair index
+    div.u32 %e, %i, %half;           // tok*n_head + head
+    div.u32 %tok, %e, %nh;
+    mul.wide.u32 %off, %tok, 4;
+    add.u64 %pp, %pp, %off;
+    ld.global.u32 %pos, [%pp];
+    mul.wide.u32 %off, %pos, %half;  // table pair index of (pos, 0)
+    cvt.u64.u32 %x1, %pi;
+    add.u64 %off, %off, %x1;
+    shl.b64 %off, %off, 3;
+    add.u64 %cs, %cs, %off;
+    mad.lo.u32 %t, %e, %hd, %pi;     // element index of x0
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %off, %half, 4;
+    add.u64 %x1, %x, %off;
+    ld.global.v2.f32 {%fc, %fs}, [%cs];
+    ld.global.f32 %f0, [%x];
+    ld.global.f32 %f1, [%x1];
+    mul.f32 %o0, %f0, %fc;
+    mul.f32 %o1, %f0, %fs;
+    mul.f32 %f0, %f1, %fs;
+    mul.f32 %f1, %f1, %fc;
+    sub.f32 %o0, %o0, %f0;
+    add.f32 %o1, %o1, %f1;
+    st.global.f32 [%x], %o0;
+    st.global.f32 [%x1], %o1;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// argmax_rows_part(x, n, part, n_part): grid.y = row. CTA (c, row) scans
+// x[row*n + c*span ..] (span = 32 * ntid elements, 32 per thread, strided)
+// and writes its best (value, index in the row) to part[row*n_part + c];
+// ties keep the lowest index, NaN never wins.
+// argmax_rows_final(part, n_part, out): grid.x = row; reduces the row's
+// records the same way and writes { index u32, value f32 } to out[row].
+// ---------------------------------------------------------------------
+.shared .align 4 .b8 amr_sm[512];
+
+// (bv, bi) = better of (bv, bi) and (v, i): larger value, then lower index
+#macro AMR_PICK bv, bi, v, i
+    setp.gt.f32 %p, $(v), $(bv);
+    setp.eq.f32 %q, $(v), $(bv);
+    setp.lt.u32 %r, $(i), $(bi);
+    and.pred %q, %q, %r;
+    or.pred %p, %p, %q;
+    selp.f32 $(bv), $(v), $(bv), %p;
+    selp.b32 $(bi), $(i), $(bi), %p;
+#endmacro
+
+// warp-reduce (bv, bi) with shuffles, park it per warp, thread 0 finishes
+#macro AMR_FINISH
+#rep s 0 5
+    mov.b32 %t, %bv;
+    shfl.sync.bfly.b32 %t, %t, $(16 >> s), 31, 0xffffffff;
+    mov.b32 %ov, %t;
+    shfl.sync.bfly.b32 %oi, %bi, $(16 >> s), 31, 0xffffffff;
+    #AMR_PICK %bv, %bi, %ov, %oi
+#endrep
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 3;
+    mov.u32 %u, amr_sm;
+    add.u32 %t, %t, %u;
+    st.shared.f32 [%t], %bv;
+    st.shared.u32 [%t + 4], %bi;
+    bar.sync 0;
+    setp.ne.u32 %p, %me, 0;
+    @%p bra L_done;
+    shr.u32 %nw, %T, 5;
+    mov.u32 %c, 1;
+    setp.ge.u32 %p, %c, %nw;
+    @%p bra L_red;
+L_ws:
+    add.u32 %u, %u, 8;
+    ld.shared.f32 %ov, [%u];
+    ld.shared.u32 %oi, [%u + 4];
+    #AMR_PICK %bv, %bi, %ov, %oi
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %nw;
+    @%p bra L_ws;
+L_red:
+#endmacro
+
+.visible .entry argmax_rows_part(.param .u64 p_x, .param .u32 p_n, .param .u64 p_part, .param .u32 p_npart)
+{
+    .reg .pred %p, %q, %r;
+    .reg .b32 %me, %T, %i, %n, %t, %u, %c, %nw, %bi, %oi, %j, %row;
+    .reg .b64 %a, %off, %step;
+    .reg .f32 %bv, %ov, %v;
+    ld.param.u32 %n, [p_n];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %row, %ctaid.y;
+    // first element of this thread: ctaid.x * 32 * T + me, then stride T
+    mov.u32 %i, %ctaid.x;
+    mul.lo.u32 %i, %i, %T;
+    shl.b32 %i, %i, 5;
+    add.u32 %i, %i, %me;
+    mul.wide.u32 %off, %row, %n;
+    cvt.u64.u32 %step, %i;
+    add.u64 %off, %off, %step;
+    shl.b64 %off, %off, 2;
+    ld.param.u64 %a, [p_x];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %step, %T, 4;
+    mov.f32 %bv, 0fFF800000;         // -inf
+    mov.u32 %bi, 0xffffffff;
+    mov.u32 %j, 0;
+L_scan:
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_scanned;
+    ld.global.f32 %v, [%a];
+    #AMR_PICK %bv, %bi, %v, %i
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, 32;
+    @%p bra L_scan;
+L_scanned:
+    #AMR_FINISH
+    ld.param.u32 %t, [p_npart];
+    mov.u32 %u, %ctaid.x;
+    mad.lo.u32 %t, %row, %t, %u;
+    mul.wide.u32 %off, %t, 8;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %bv;
+    st.global.u32 [%a + 4], %bi;
+L_done:
+    ret;
+}
+
+.visible .entry argmax_rows_final(.param .u64 p_part, .param .u32 p_n, .param .u64 p_out)
+{
+    .reg .pred %p, %q, %r;
+    .reg .b32 %me, %T, %i, %n, %t, %u, %c, %nw, %bi, %oi, %row;
+    .reg .b64 %a, %off, %step;
+    .reg .f32 %bv, %ov, %v;
+    ld.param.u32 %n, [p_n];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %row, %ctaid.x;
+    mov.u32 %i, %me;
+    mad.lo.u32 %t, %row, %n, %i;
+    mul.wide.u32 %off, %t, 8;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %step, %T, 8;
+    mov.f32 %bv, 0fFF800000;
+    mov.u32 %bi, 0xffffffff;
+L_scan:
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_scanned;
+    ld.global.f32 %v, [%a];
+    ld.global.u32 %oi, [%a + 4];
+    #AMR_PICK %bv, %bi, %v, %oi
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    bra L_scan;
+L_scanned:
+    #AMR_FINISH
+    mul.wide.u32 %off, %row, 8;
+    ld.param.u64 %a, [p_out];
+    add.u64 %a, %a, %off;
+    st.global.u32 [%a], %bi;
+    st.global.f32 [%a + 4], %bv;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// select_ge_rows(x, n, top, delta, out, cap, ostride): grid.y = row. Every
+// element of row `row` with
+//   x[row*n + i] >= top[row].value - delta[row]
+// (top = the records argmax_rows_final wrote, delta: one f32 per row) is
+// appended to the row's list at out + row*ostride as { index u32, value f32 },
+// in no particular order, at +8 + 8*slot for slot < cap; the list's first
+// word counts all of them (also the ones past cap). The caller zeroes the
+// counts. 32 elements per thread, 256 threads per CTA.
+// ---------------------------------------------------------------------
+.visible .entry select_ge_rows(
+    .param .u64 p_x, .param .u32 p_n, .param .u64 p_top, .param .u64 p_delta,
+    .param .u64 p_out, .param .u32 p_cap, .param .u64 p_ostride)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %me, %T, %i, %n, %j, %slot, %cap, %row;
+    .reg .b64 %a, %off, %step, %out, %b;
+    .reg .f32 %v, %thr, %f;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %cap, [p_cap];
+    mov.u32 %row, %ctaid.y;
+    ld.param.u64 %out, [p_out];
+    ld.param.u64 %off, [p_ostride];
+    cvt.u64.u32 %b, %row;
+    mul.lo.u64 %off, %off, %b;
+    add.u64 %out, %out, %off;
+    ld.param.u64 %a, [p_top];
+    mul.wide.u32 %off, %row, 8;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %thr, [%a + 4];
+    ld.param.u64 %a, [p_delta];
+    mul.wide.u32 %off, %row, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %f, [%a];
+    sub.f32 %thr, %thr, %f;
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %i, %ctaid.x;
+    mul.lo.u32 %i, %i, %T;
+    shl.b32 %i, %i, 5;
+    add.u32 %i, %i, %me;
+    mul.wide.u32 %off, %row, %n;
+    cvt.u64.u32 %step, %i;
+    add.u64 %off, %off, %step;
+    shl.b64 %off, %off, 2;
+    ld.param.u64 %a, [p_x];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %step, %T, 4;
+    mov.u32 %j, 0;
+L_scan:
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    ld.global.f32 %v, [%a];
+    setp.ge.f32 %p, %v, %thr;
+    @!%p bra L_next;
+    atom.global.add.u32 %slot, [%out], 1;
+    setp.ge.u32 %q, %slot, %cap;
+    @%q bra L_next;
+    mul.wide.u32 %off, %slot, 8;
+    add.u64 %b, %out, %off;
+    st.global.u32 [%b + 8], %i;
+    st.global.f32 [%b + 12], %v;
+L_next:
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, %T;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, 32;
+    @%p bra L_scan;
+L_done:
+    ret;
+}

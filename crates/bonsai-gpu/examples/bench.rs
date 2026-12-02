@@ -25,6 +25,10 @@ use bonsai_gpu::nv::linear::MatvecTune;
 use bonsai_gpu::nv::{NvBackend, NvOptions, PtqLayout};
 use bonsai_gpu::{ptq, AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat};
 
+// multi-sequence serving: pass time against rows per pass (`bench -- rows`)
+#[path = "serving/rows.rs"]
+mod serving_rows;
+
 const N_EMBD: usize = 5120;
 const N_FF: usize = 17408;
 const N_GDN: usize = 48;
@@ -840,6 +844,19 @@ fn main() {
     );
     println!("ptq layout: {:?}, tensor-core path from n_tok >= {}\n", nv.options().ptq_layout, nv.options().mma_min_tokens);
     let mut rep = Report { recs: Vec::new(), quick: has("--quick") };
+    // ---- multi-sequence serving: `bench -- rows [--only SUBSTR] [--json F]`
+    // times only the rows-per-pass entries whose name contains SUBSTR
+    if has("rowsweep") {
+        serving_rows::sweep_rows(&mut nv, &rep, val("--only").as_deref());
+        return;
+    }
+    if has("rows") {
+        serving_rows::bench_rows(&mut nv, &mut rep, val("--only").as_deref());
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
     bench_linears(&mut nv, &mut rep);
     let (decode_s, prefill_tps) = bench_layers(&mut nv, &mut rep);
     bench_draft(&mut nv, &mut rep);
