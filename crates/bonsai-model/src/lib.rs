@@ -262,6 +262,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod cpu;
+pub mod gemma4;
 pub mod gpu;
 pub mod hparams;
 pub mod mtp;
@@ -269,5 +270,5 @@ pub mod ops;
 
 pub use cpu::{CpuModel, CpuState, LayerState, Numerics, TraceItem};
 pub use gpu::{mem_plan, mem_plan_with, GpuModel, GpuOptions, LoadReport, MemPlan, Profile};
-pub use hparams::{Hadamard, Hparams, ModelError};
+pub use hparams::{Hadamard, Hparams, ModelError, ModelHparams};
 pub use mtp::{CpuMtp, MtpState};

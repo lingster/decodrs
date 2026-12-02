@@ -386,6 +386,182 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + tail
 }
 
+/// GELU, tanh approximation (ggml's `ggml_gelu` / the CUDA `op_gelu`):
+/// `0.5 x (1 + tanh(sqrt(2/pi) x (1 + 0.044715 x^2)))`, in f32.
+#[inline]
+pub fn gelu_tanh(x: f32) -> f32 {
+    const GELU_COEF_A: f32 = 0.044715;
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + GELU_COEF_A * x * x)).tanh())
+}
+
+/// Weight rows decoded to f32 together by one task of [`dequant_matmul`].
+const DQ_ROWS: usize = 16;
+
+/// Dot products of a 4-row x 4-token tile: `y[i][j] = <w[i], x[j]>`.
+/// 16 accumulators of 8 lanes, which LLVM keeps in vector registers.
+#[inline(always)]
+fn tile4x4(w: [&[f32]; 4], x: [&[f32]; 4]) -> [[f32; 4]; 4] {
+    let mut acc = [[[0.0f32; 8]; 4]; 4];
+    let n = w[0].len();
+    let mut k = 0;
+    while k + 8 <= n {
+        let wv: [&[f32; 8]; 4] = std::array::from_fn(|i| w[i][k..k + 8].try_into().unwrap());
+        let xv: [&[f32; 8]; 4] = std::array::from_fn(|j| x[j][k..k + 8].try_into().unwrap());
+        for i in 0..4 {
+            for j in 0..4 {
+                for l in 0..8 {
+                    acc[i][j][l] += wv[i][l] * xv[j][l];
+                }
+            }
+        }
+        k += 8;
+    }
+    let mut y = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            let tail: f32 = (k..n).map(|q| w[i][q] * x[j][q]).sum();
+            y[i][j] = acc[i][j].iter().sum::<f32>() + tail;
+        }
+    }
+    y
+}
+
+/// `y[r][t] = <wf[r], x[t]>` for a block of decoded rows; `y` is `[rows][n_tok]`.
+#[inline(always)]
+fn rows_times_tokens_impl(wf: &[f32], n_in: usize, x: &[f32], n_tok: usize, y: &mut [f32]) {
+    let n_rows = wf.len() / n_in;
+    let row = |r: usize| &wf[r * n_in..(r + 1) * n_in];
+    let tok = |t: usize| &x[t * n_in..(t + 1) * n_in];
+    let mut t = 0;
+    while t + 4 <= n_tok {
+        let xs = [tok(t), tok(t + 1), tok(t + 2), tok(t + 3)];
+        let mut r = 0;
+        while r + 4 <= n_rows {
+            let out = tile4x4([row(r), row(r + 1), row(r + 2), row(r + 3)], xs);
+            for (i, o) in out.iter().enumerate() {
+                y[(r + i) * n_tok + t..(r + i) * n_tok + t + 4].copy_from_slice(o);
+            }
+            r += 4;
+        }
+        for r in r..n_rows {
+            for j in 0..4 {
+                y[r * n_tok + t + j] = dot(row(r), xs[j]);
+            }
+        }
+        t += 4;
+    }
+    for t in t..n_tok {
+        for r in 0..n_rows {
+            y[r * n_tok + t] = dot(row(r), tok(t));
+        }
+    }
+}
+
+/// AVX2/FMA version of [`tile4x4`]: the same sums, 16 `__m256` accumulators.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn tile4x4_avx2(w: [&[f32]; 4], x: [&[f32]; 4]) -> [[f32; 4]; 4] {
+    use std::arch::x86_64::*;
+    let n = w[0].len();
+    let mut acc = [[_mm256_setzero_ps(); 4]; 4];
+    let mut k = 0;
+    while k + 8 <= n {
+        // SAFETY: k + 8 <= n and every slice has length n.
+        let wv: [__m256; 4] =
+            std::array::from_fn(|i| unsafe { _mm256_loadu_ps(w[i].as_ptr().add(k)) });
+        let xv: [__m256; 4] =
+            std::array::from_fn(|j| unsafe { _mm256_loadu_ps(x[j].as_ptr().add(k)) });
+        for i in 0..4 {
+            for j in 0..4 {
+                acc[i][j] = _mm256_fmadd_ps(wv[i], xv[j], acc[i][j]);
+            }
+        }
+        k += 8;
+    }
+    let mut y = [[0.0f32; 4]; 4];
+    for i in 0..4 {
+        for j in 0..4 {
+            let mut lanes = [0.0f32; 8];
+            _mm256_storeu_ps(lanes.as_mut_ptr(), acc[i][j]);
+            let tail: f32 = (k..n).map(|q| w[i][q] * x[j][q]).sum();
+            y[i][j] = lanes.iter().sum::<f32>() + tail;
+        }
+    }
+    y
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rows_times_tokens_avx2(wf: &[f32], n_in: usize, x: &[f32], n_tok: usize, y: &mut [f32]) {
+    let n_rows = wf.len() / n_in;
+    let row = |r: usize| &wf[r * n_in..(r + 1) * n_in];
+    let tok = |t: usize| &x[t * n_in..(t + 1) * n_in];
+    let mut t = 0;
+    while t + 4 <= n_tok {
+        let xs = [tok(t), tok(t + 1), tok(t + 2), tok(t + 3)];
+        let mut r = 0;
+        while r + 4 <= n_rows {
+            // SAFETY: the caller checked avx2 and fma.
+            let out = unsafe { tile4x4_avx2([row(r), row(r + 1), row(r + 2), row(r + 3)], xs) };
+            for (i, o) in out.iter().enumerate() {
+                y[(r + i) * n_tok + t..(r + i) * n_tok + t + 4].copy_from_slice(o);
+            }
+            r += 4;
+        }
+        for r in r..n_rows {
+            for j in 0..4 {
+                y[r * n_tok + t + j] = dot(row(r), xs[j]);
+            }
+        }
+        t += 4;
+    }
+    for t in t..n_tok {
+        for r in 0..n_rows {
+            y[r * n_tok + t] = dot(row(r), tok(t));
+        }
+    }
+}
+
+/// Mat-mul with a weight kept in its on-disk (quantised) format: every task
+/// decodes up to 16 rows to f32 with `decode` and multiplies them with every
+/// token, so each row is decoded once per call and no f32 copy of the whole
+/// matrix is ever made.
+///
+/// * `w`: raw tensor bytes, `n_out` rows of `row_bytes` each.
+/// * `decode(bytes, out)`: decodes whole rows (`bytes.len() / row_bytes`
+///   rows into `out`, `n_in` floats each), e.g. `quant::dequantize_q4_k`.
+/// * `x`: `[n_tok][n_in]`; returns `[n_tok][n_out]`.
+pub fn dequant_matmul(
+    w: &[u8],
+    row_bytes: usize,
+    n_in: usize,
+    n_out: usize,
+    x: &[f32],
+    n_tok: usize,
+    decode: &(dyn Fn(&[u8], &mut [f32]) + Sync),
+) -> Vec<f32> {
+    assert_eq!(w.len(), row_bytes * n_out);
+    assert_eq!(x.len(), n_in * n_tok);
+    let avx2 = have_avx2();
+    let mut yt = vec![0.0f32; n_out * n_tok];
+    yt.par_chunks_mut(n_tok * DQ_ROWS)
+        .zip(w.par_chunks(row_bytes * DQ_ROWS))
+        .for_each(|(y, wrows)| {
+            let mut wf = vec![0.0f32; wrows.len() / row_bytes * n_in];
+            decode(wrows, &mut wf);
+            #[cfg(target_arch = "x86_64")]
+            if avx2 {
+                // SAFETY: avx2 and fma were detected at runtime.
+                unsafe { rows_times_tokens_avx2(&wf, n_in, x, n_tok, y) };
+                return;
+            }
+            let _ = avx2;
+            rows_times_tokens_impl(&wf, n_in, x, n_tok, y)
+        });
+    transpose(yt, n_out, n_tok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +685,35 @@ mod tests {
         assert_eq!(a.d[0], 1.0);
         assert_eq!(a.d[1], 0.0);
         assert!(a.q[32..].iter().all(|&q| q == 0));
+    }
+
+    #[test]
+    fn dequant_matmul_matches_dense() {
+        // f32 "rows" decoded by a trivial decoder; odd sizes exercise every tail
+        for (n_in, n_out, n_tok) in [(24, 37, 1), (40, 5, 6), (16, 33, 9)] {
+            let mut st = 17u32;
+            let wd: Vec<f32> = (0..n_in * n_out).map(|_| rand_f32(&mut st)).collect();
+            let x: Vec<f32> = (0..n_in * n_tok).map(|_| rand_f32(&mut st)).collect();
+            let bytes: Vec<u8> = wd.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let decode = |b: &[u8], out: &mut [f32]| {
+                for (o, c) in out.iter_mut().zip(b.chunks_exact(4)) {
+                    *o = f32::from_le_bytes(c.try_into().unwrap());
+                }
+            };
+            let y = dequant_matmul(&bytes, n_in * 4, n_in, n_out, &x, n_tok, &decode);
+            let want = dense_matmul(&wd, n_in, n_out, &x, n_tok);
+            for (a, b) in y.iter().zip(&want) {
+                assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn gelu_values() {
+        assert_eq!(gelu_tanh(0.0), 0.0);
+        // reference values of the tanh approximation
+        assert!((gelu_tanh(1.0) - 0.841_192).abs() < 1e-6);
+        assert!((gelu_tanh(-2.0) + 0.045_402_3).abs() < 1e-6);
     }
 
     #[test]

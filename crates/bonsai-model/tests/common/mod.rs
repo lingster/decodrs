@@ -1,9 +1,10 @@
 //! Tiny random `qwen35` GGUFs built on disk, shared by the model-free tests
 //! (`synthetic.rs` for the CPU reference, `gpu_synthetic.rs` for the device
-//! forward pass).
+//! forward pass). Gemma 4 models: [`gemma`].
 #![allow(dead_code)]
 
 pub mod fixtures;
+pub mod gemma;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -65,6 +66,7 @@ pub enum Kv {
     Str(String),
     StrArr(Vec<String>),
     I32Arr(Vec<i32>),
+    BoolArr(Vec<bool>),
 }
 
 pub struct Tensor {
@@ -162,6 +164,12 @@ impl Builder {
                     b.extend_from_slice(&5u32.to_le_bytes());
                     b.extend_from_slice(&(x.len() as u64).to_le_bytes());
                     x.iter().for_each(|v| b.extend_from_slice(&v.to_le_bytes()));
+                }
+                Kv::BoolArr(x) => {
+                    b.extend_from_slice(&9u32.to_le_bytes());
+                    b.extend_from_slice(&7u32.to_le_bytes());
+                    b.extend_from_slice(&(x.len() as u64).to_le_bytes());
+                    x.iter().for_each(|&v| b.push(v as u8));
                 }
             }
         }

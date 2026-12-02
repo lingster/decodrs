@@ -3,7 +3,7 @@ name = "bonsai-model"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
-description = "Hparams and a plain-Rust CPU reference forward pass for qwen35 (Ternary-Bonsai-2-27B)"
+description = "Hparams and plain-Rust CPU reference forward passes for qwen35 (Ternary-Bonsai-2-27B) and gemma4 (Gemma 4 12B)"
 
 [dependencies]
 bonsai-api = { path = "../bonsai-api" }
@@ -13,3 +13,4 @@ rayon = "1"
 
 [dev-dependencies]
 bonsai-tok = { path = "../bonsai-tok" }
+serde_json = "1"
