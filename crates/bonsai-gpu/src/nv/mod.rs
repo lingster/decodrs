@@ -102,6 +102,8 @@ mod batch;
 pub mod linear;
 mod ops;
 mod spec;
+mod stage;
+mod tuned;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -246,6 +248,8 @@ pub struct NvBackend {
     pub(crate) attn_pair_off: bool,
     /// current threshold distance below the maximum of `top_candidates`
     pub(crate) top_delta: f32,
+    /// pinned staging ring of `upload_staged` (multi-device backend only)
+    pub(crate) stage: stage::Stage,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -371,6 +375,7 @@ impl NvBackend {
                 q6_kc: 0,
                 attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,
+                stage: Default::default(),
             })
         }
     }
@@ -595,6 +600,9 @@ impl Drop for NvBackend {
             }
             for p in self.pools.iter().filter(|p| p.ptr != 0) {
                 (self.cu.mem_free)(p.ptr);
+            }
+            if !self.stage.ptr.is_null() {
+                (self.cu.mem_free_host)(self.stage.ptr);
             }
             for m in &self.modules {
                 (self.cu.module_unload)(*m);

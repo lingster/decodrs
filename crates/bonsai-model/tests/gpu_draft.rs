@@ -17,6 +17,7 @@ mod common;
 use bonsai_api::Logits;
 use bonsai_gpu::cpu::CpuBackend;
 use bonsai_gpu::nv::NvBackend;
+use bonsai_gpu::nv2::{Nv2Backend, Nv2Options};
 use bonsai_gpu::Backend;
 use bonsai_model::{mtp::argmax, CpuModel, CpuMtp, GpuModel, GpuOptions, MtpState};
 use common::{Builder, Kv, Rng, TempModel, Tensor};
@@ -336,17 +337,73 @@ fn drafted_passes_equal_one_token_passes_bitwise() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => drafted_equals_plain(&CpuBackend::new, what),
         Be::Nv => drafted_equals_plain(&|| NvBackend::new().unwrap(), what),
+        Be::Nv2 => drafted_equals_plain(&|| Nv2Backend::new().unwrap(), what),
     });
 }
 
 enum Be {
     Cpu,
     Nv,
+    /// two NVIDIA devices, the layers split between them
+    Nv2,
 }
 fn each_backend_typed(f: &mut dyn FnMut(&str, Be)) {
     f("cpu backend", Be::Cpu);
     if NvBackend::try_new().is_some() {
         f("nv backend", Be::Nv);
+    }
+    if Nv2Backend::try_new().is_some() {
+        f("nv2 backend", Be::Nv2);
+    }
+}
+
+/// The two-device backend runs the single-device kernels, so wherever the
+/// layers are split it must give the single-device logits and drafts bit for
+/// bit: prefill over several chunks, draft passes accepted and rejected.
+#[test]
+fn two_device_backend_equals_one_device_bitwise() {
+    if Nv2Backend::try_new().is_none() {
+        return;
+    }
+    let file = model(33);
+    let mut one = load(&file, NvBackend::new().unwrap(), 64);
+    for split in [0.0f32, 0.3, 0.5, 0.7, 1.0] {
+        let what = format!("nv2 split {split}");
+        let mut two = load(&file, Nv2Backend::with_options(Nv2Options { split, ..Default::default() }).unwrap(), 64);
+        let prefix = toks(19, 70); // three chunks of 8
+        let seq = toks(24, 71);
+        let want = plain_logits(&mut one, &prefix, &seq);
+        two.reset();
+        assert_eq!(bits(&Go::eval(&mut two, &prefix)), bits(&{
+            Go::reset(&mut one);
+            Go::eval(&mut one, &prefix)
+        }), "{what}: prefill");
+        let mut i = 0;
+        while i + 1 < seq.len() {
+            // the head's own guess after the same history
+            if i % 5 == 0 {
+                assert_eq!(Go::draft_logits(&mut two, seq[i]).map(|d| (d.0, bits(&d.1))), Go::draft_logits(&mut one, seq[i]).map(|d| (d.0, bits(&d.1))), "{what}: draft at {i}");
+            }
+            let l = Go::eval(&mut one, &[seq[i]]);
+            assert_eq!(bits(&l), bits(&want[i]));
+            if i % 3 == 2 {
+                let l = Go::eval_draft(&mut two, seq[i], (seq[i + 1] + 1) % VOCAB as u32);
+                assert_eq!(bits(&l), bits(&want[i]), "{what}: rejected draft pass at {i}");
+                Go::reject(&mut two);
+                i += 1;
+            } else {
+                let l = Go::eval_draft(&mut two, seq[i], seq[i + 1]);
+                assert_eq!(bits(&l), bits(&want[i]), "{what}: accepted draft pass at {i}");
+                assert_eq!(bits(&Go::accept(&mut two)), bits(&want[i + 1]), "{what}: accepted draft at {}", i + 1);
+                let l = Go::eval(&mut one, &[seq[i + 1]]);
+                assert_eq!(bits(&l), bits(&want[i + 1]));
+                i += 2;
+            }
+        }
+        if split > 0.0 && split < 1.0 {
+            let st = two.backend_mut().take_stats();
+            assert!(st.peer_copies > 0, "{what}: the pass must cross devices");
+        }
     }
 }
 
@@ -414,6 +471,7 @@ fn snapshot_restore_reset_and_prefill_around_drafts() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => state_at_rest(&CpuBackend::new, what),
         Be::Nv => state_at_rest(&|| NvBackend::new().unwrap(), what),
+        Be::Nv2 => state_at_rest(&|| Nv2Backend::new().unwrap(), what),
     });
 }
 
@@ -439,6 +497,7 @@ fn decode_pass_equals_general_pass_bitwise() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => decode_vs_general(&CpuBackend::new, what),
         Be::Nv => decode_vs_general(&|| NvBackend::new().unwrap(), what),
+        Be::Nv2 => decode_vs_general(&|| Nv2Backend::new().unwrap(), what),
     });
 }
 
@@ -511,6 +570,7 @@ fn draft_head_matches_cpu_reference() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => head_vs_reference(&CpuBackend::new, what, 2e-2),
         Be::Nv => head_vs_reference(&|| NvBackend::new().unwrap(), what, 3e-2),
+        Be::Nv2 => head_vs_reference(&|| Nv2Backend::new().unwrap(), what, 3e-2),
     });
 }
 
@@ -567,6 +627,7 @@ fn context_limit_snapshots_and_headless_model() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => limits_and_snapshots(&CpuBackend::new, what),
         Be::Nv => limits_and_snapshots(&|| NvBackend::new().unwrap(), what),
+        Be::Nv2 => limits_and_snapshots(&|| Nv2Backend::new().unwrap(), what),
     });
 }
 

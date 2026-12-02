@@ -35,6 +35,13 @@ slow CPU reference; `--mock` runs without a model.
   Decode with it, 200 tokens after prompts of 83 / 2066 / 8210 tokens: 93 / 92 / 89 tok/s greedy
   (original fork with `--spec-draft-n-max 1`: 91 / 89 / 86).
 
+## RTX 3090s (2026-12-02)
+
+- One 3090 uses its own measured launch geometries: decode 101 / 100 / 97 tok/s with drafting.
+- Two 3090s: `--backend gpu2` splits the layers between the cards. Prefill of long prompts runs at
+  about 2,300 tok/s (1.8x one card); decode is the same as on one card.
+- Details, the comparison table and what was not measured: `docs/dual-3090.md`.
+
 See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
 For a learner's reference to every PTX kernel and the decode and prefill flows, open
 `docs/ptx-kernels/bonsai-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).

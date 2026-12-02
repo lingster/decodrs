@@ -796,12 +796,130 @@ fn attn_pair() {
     }
 }
 
+/// Joint geometry sweep for retuning on a new card: for each model shape the
+/// k-chunking (shared by both mat-vec kernels, it fixes the summation order)
+/// with the best two-column time, then the best one-column threads / rows
+/// per thread at that k-chunking. Prints table rows for `nv/tuned.rs`.
+fn sweep3() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: true };
+    const STACKS: &[(&str, usize, usize)] = &[
+        ("ffn gate+up", 34816, 5120),
+        ("ffn_down", 5120, 17408),
+        ("gdn qkv+gate", 16384, 5120),
+        ("ssm_out/attn_out", 5120, 6144),
+        ("attn q+k+v", 14336, 5120),
+        ("ffn_up alone", 17408, 5120),
+        ("lm_head", 248320, 5120),
+    ];
+    println!("== joint mat-vec sweep on {} ({} SMs) ==", nv.info().name, nv.info().sm_count);
+    for &(name, rows, cols) in STACKS {
+        let (w, _) = rand_mat(&mut nv, rows, cols);
+        let mut rng = Rng(5);
+        let x = rand_buf(&mut nv, &mut rng, 2 * cols, 1.0);
+        let y = nv.alloc(2 * rows * 4).unwrap();
+        let big = rows > 100000;
+        let reps = if big { 20 } else { 100 };
+        let kcs: &[u32] = if big { &[10, 15, 20, 30, 40] } else { &[1, 2, 3, 4, 6, 8] };
+        let mut all = Vec::new();
+        for &kc in kcs {
+            nv.set_matvec_tune(MatvecTune { threads: 256, nj: 8, kc, skip: 0 });
+            for threads in [256u32, 512] {
+                for nj in 5u32..=16 {
+                    nv.set_matvec2_tune(MatvecTune { threads, nj, kc: 0, skip: 0 });
+                    let s = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap());
+                    all.push((s, kc, threads, nj));
+                }
+            }
+        }
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // confirm the five best with full-length timing
+        let full = Report { recs: Vec::new(), quick: false };
+        let mut top: Vec<_> = all[..5]
+            .iter()
+            .map(|&(_, kc, threads, nj)| {
+                nv.set_matvec_tune(MatvecTune { threads: 256, nj: 8, kc, skip: 0 });
+                nv.set_matvec2_tune(MatvecTune { threads, nj, kc: 0, skip: 0 });
+                (full.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 2).unwrap()), kc, threads, nj)
+            })
+            .collect();
+        top.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (s2, kc, t2, nj2) = top[0];
+        let mut one = Vec::new();
+        for threads in [256u32, 512, 768] {
+            for nj in 2u32..=8 {
+                nv.set_matvec_tune(MatvecTune { threads, nj, kc, skip: 0 });
+                one.push((full.time(&mut nv, reps / 2, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), 1).unwrap()), threads, nj));
+            }
+        }
+        one.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (s1, t1, nj1) = one[0];
+        println!(
+            "{:<18} (({}, {})): kc {}  two-col {}x{} {:.1} us  one-col {}x{} {:.1} us   runners-up 2col: {:?}",
+            name, rows, cols / 128, kc, t2, nj2, s2 * 1e6, t1, nj1, s1 * 1e6,
+            top[1..].iter().map(|t| format!("kc{} {}x{} {:.1}", t.1, t.2, t.3, t.0 * 1e6)).collect::<Vec<_>>()
+        );
+        nv.set_matvec_tune(MatvecTune::default());
+        nv.set_matvec2_tune(MatvecTune::default());
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
+/// What a cross-device hand-off costs: a chain `y = A x; x = B y` with A
+/// and B on the same card and on different cards (two hand-offs per
+/// iteration: `rows` f32 one way, `cols` f32 back).
+fn peer() {
+    use bonsai_gpu::nv2::{Nv2Backend, Nv2Options};
+    println!("== cross-device hand-off (us per iteration of y = A x; x = B y, one column) ==");
+    for &(rows, cols) in &[(5120usize, 5120usize), (34816, 5120)] {
+        let mut us = [0f64; 2];
+        for (i, split) in [1.0f32, 0.5].into_iter().enumerate() {
+            let mut nv = Nv2Backend::with_options(Nv2Options { split, ..Default::default() }).expect("two NVIDIA devices");
+            let mat = |nv: &mut Nv2Backend, part: usize, r: usize, c: usize| {
+                let mut rng = Rng(11 + part as u64);
+                let data: Vec<u8> = (0..bonsai_gpu::ptq::mat_bytes(r, c)).map(|k| if k % 28 < 26 { (rng.next_u64() % 243) as u8 } else { [0u8, 0x20][k % 28 - 26] }).collect();
+                nv.place_hint(part, 2).unwrap();
+                nv.load_ptq1_0(&data, r, c).unwrap()
+            };
+            let a = mat(&mut nv, 0, rows, cols);
+            let b = mat(&mut nv, 1, cols, rows);
+            let x = nv.alloc_f32(&vec![0.001f32; cols]).unwrap();
+            let y = nv.alloc(rows * 4).unwrap();
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                let t = Instant::now();
+                for _ in 0..200 {
+                    nv.linear_ptq1_0(&a, x.into(), y.into(), 1).unwrap();
+                    nv.linear_ptq1_0(&b, y.into(), x.into(), 1).unwrap();
+                }
+                nv.sync().unwrap();
+                best = best.min(t.elapsed().as_secs_f64() / 200.0);
+            }
+            us[i] = best * 1e6;
+        }
+        println!(
+            "{rows} x {cols}: one card {:.1} us, two cards {:.1} us -> {:.1} us per hand-off ({} and {} KiB)",
+            us[0], us[1], (us[1] - us[0]) / 2.0, rows * 4 / 1024, cols * 4 / 1024
+        );
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |f: &str| args.iter().any(|a| a == f);
     let val = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     if has("sweep") {
         sweep(if has("row") { PtqLayout::RowMajor } else { PtqLayout::BlockMajor });
+        return;
+    }
+    if has("peer") {
+        peer();
+        return;
+    }
+    if has("sweep3") {
+        sweep3();
         return;
     }
     if has("sweep2") {

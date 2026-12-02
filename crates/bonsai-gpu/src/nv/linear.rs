@@ -65,6 +65,11 @@ impl NvBackend {
                 return MatvecPlan { threads: *threads, nj: *nj, kc: *kc };
             }
         }
+        if tune.threads == 0 && tune.nj == 0 && tune.kc == 0 {
+            if let Some(g) = super::tuned::geometry(self.info.sm_count, rows, bpr) {
+                return MatvecPlan { threads: g.one.0, nj: g.one.1, kc: g.kc };
+            }
+        }
         let threads = if tune.threads != 0 { tune.threads } else { 256 };
         let t = threads as usize;
         // rows per thread: as many as possible (amortises the table build over
@@ -127,6 +132,11 @@ impl NvBackend {
         if tune.threads == 0 && tune.nj == 0 && self.info.sm_count == 68 {
             if let Some((_, (threads, nj))) = TUNED.iter().find(|t| t.0 == (rows, bpr)) {
                 return MatvecPlan { threads: *threads, nj: *nj, kc };
+            }
+        }
+        if tune.threads == 0 && tune.nj == 0 {
+            if let Some(g) = super::tuned::geometry(self.info.sm_count, rows, bpr) {
+                return MatvecPlan { threads: g.two.0, nj: g.two.1, kc };
             }
         }
         let threads = if tune.threads != 0 { tune.threads } else { 512 };

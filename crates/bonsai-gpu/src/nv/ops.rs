@@ -95,6 +95,8 @@ impl Backend for NvBackend {
     fn sync(&mut self) -> Result<()> {
         self.enter()?;
         cu!(self, (self.cu.ctx_synchronize)());
+        // nothing queued reads the staging ring any more
+        self.stage.reset();
         Ok(())
     }
 

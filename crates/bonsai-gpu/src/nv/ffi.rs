@@ -124,6 +124,7 @@ cuda_api! {
     memcpy_dtoh_async = "cuMemcpyDtoHAsync_v2": fn(*mut c_void, CUdeviceptr, usize, CUstream);
     memcpy_dtod_async = "cuMemcpyDtoDAsync_v2": fn(CUdeviceptr, CUdeviceptr, usize, CUstream);
     memset_d8_async = "cuMemsetD8Async": fn(CUdeviceptr, u8, usize, CUstream);
+    memcpy_peer = "cuMemcpyPeer": fn(CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, usize);
     module_load_data = "cuModuleLoadData": fn(*mut CUmodule, *const c_void);
     module_load_data_ex = "cuModuleLoadDataEx": fn(*mut CUmodule, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     module_unload = "cuModuleUnload": fn(CUmodule);

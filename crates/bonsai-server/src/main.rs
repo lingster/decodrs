@@ -32,7 +32,7 @@ struct Args {
     #[arg(short = 'c', long = "ctx", alias = "ctx-size", default_value_t = 4096)]
     ctx: usize,
     /// Forward-pass backend.
-    #[arg(long, default_value = "gpu", value_parser = ["cpu", "gpu"])]
+    #[arg(long, default_value = "gpu", value_parser = ["cpu", "gpu", "gpu2"])]
     backend: String,
     /// Maximum number of prompt-cache snapshots (recurrent states; ~157 MB
     /// of VRAM each on the GPU backend). 0 = only reuse the live state.
@@ -41,9 +41,10 @@ struct Args {
     /// Snapshot every N absolute positions during long prefills (0 = off).
     #[arg(long, default_value_t = 4096)]
     snapshot_interval: usize,
-    /// Tokens per forward call during prompt processing.
-    #[arg(long, default_value_t = 512)]
-    prefill_chunk: usize,
+    /// Tokens per forward call during prompt processing (default 512; 4096
+    /// on `--backend gpu2`, whose two cards only overlap within one call).
+    #[arg(long)]
+    prefill_chunk: Option<usize>,
     /// Reasoning effort given to the chat template ("default" keeps the
     /// template default; this template accepts low / medium / xhigh).
     #[arg(long, default_value = "medium")]
@@ -166,11 +167,14 @@ fn normalize_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
 // To target another GPU, construct `GpuModel` with a different `bonsai_gpu::Backend`.
 // Everything else (tokenizer, prompt cache, sampler) is backend-independent.
 // ============================================================================
-fn gpu_forward(path: &str, n_ctx: usize, draft: bool) -> Result<Box<dyn Forward>, String> {
+fn gpu_forward<B>(path: &str, n_ctx: usize, draft: bool, open: impl Fn() -> bonsai_gpu::Result<B>) -> Result<Box<dyn Forward>, String>
+where
+    B: bonsai_gpu::Backend + Send + 'static,
+{
     use bonsai_model::{GpuModel, GpuOptions, ModelError};
     let load = |mtp: bool| {
-        let nv = bonsai_gpu::nv::NvBackend::new().map_err(|e| ModelError::Device(e.to_string()))?;
-        GpuModel::load_with(path, nv, GpuOptions { mtp, ..GpuOptions::new(n_ctx) })
+        let be = open().map_err(|e| ModelError::Device(e.to_string()))?;
+        GpuModel::load_with(path, be, GpuOptions { mtp, ..GpuOptions::new(n_ctx) })
     };
     let model = match load(draft) {
         Ok(m) => m,
@@ -196,12 +200,14 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     };
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
-        _ => gpu_forward(path, args.ctx, want_draft(args).0)?,
+        // two NVIDIA devices, the layers split between them (see bonsai_gpu::nv2)
+        "gpu2" => gpu_forward(path, args.ctx, want_draft(args).0, bonsai_gpu::nv2::Nv2Backend::new)?,
+        _ => gpu_forward(path, args.ctx, want_draft(args).0, bonsai_gpu::nv::NvBackend::new)?,
     };
     let cache = CacheConfig {
         max_snapshots: args.snapshots,
         snapshot_interval: args.snapshot_interval,
-        prefill_chunk: args.prefill_chunk,
+        prefill_chunk: args.prefill_chunk.unwrap_or(if args.backend == "gpu2" { 4096 } else { 512 }),
         verbose: true,
         ..CacheConfig::default()
     };

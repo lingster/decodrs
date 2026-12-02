@@ -719,6 +719,8 @@ impl<B: Backend> GpuModel<B> {
         let mut layers = Vec::with_capacity(hp.n_layer);
         let (mut ig, mut ia) = (0usize, 0usize);
         for (il, sm) in small.iter().enumerate() {
+            // a backend spanning several devices keeps a layer on one of them
+            ld.be.place_hint(il, hp.n_layer + 1).map_err(dev)?;
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             let mixer = if hp.is_recurrent(il) {
                 let base = ig * (conv_len + s_len);
@@ -764,6 +766,7 @@ impl<B: Backend> GpuModel<B> {
         }
         // llama.cpp ties the head to the embedding table when output.weight
         // is absent; that table is latent here, so refuse rather than guess.
+        ld.be.place_hint(hp.n_layer, hp.n_layer + 1).map_err(dev)?;
         let output = ld.stack(&["output.weight".to_string()], e, &[hp.n_vocab])?;
         let mut weights = ld.weights;
         let mtp = match mtp_il {

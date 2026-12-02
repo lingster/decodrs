@@ -11,6 +11,8 @@
 //!   `libcuda.so.1` only (hand-declared FFI, `dlopen`), with kernels
 //!   hand-written in PTX (`kernels/*.ptx`) and assembled to SASS at build
 //!   time. Tuned for an RTX 3080 (sm_86).
+//! * [`nv2::Nv2Backend`] runs two such devices, the model's layers split
+//!   between them (tuned on a pair of RTX 3090s).
 //!
 //! # Conventions shared by every op
 //!
@@ -28,6 +30,7 @@
 pub mod cpu;
 pub mod host;
 pub mod nv;
+pub mod nv2;
 pub mod ptq;
 pub mod q6;
 
@@ -258,6 +261,15 @@ pub trait Backend {
     /// from one allocation; freeing the matrices releases it. Optional.
     fn reserve_weights(&mut self, bytes: usize) -> Result<()> {
         let _ = bytes;
+        Ok(())
+    }
+
+    /// Hint that the weights loaded from now on belong to part `part` of
+    /// `parts` consecutive parts of the model (a layer, then the head). A
+    /// backend spanning several devices places whole parts on one device;
+    /// everyone else ignores it. Optional.
+    fn place_hint(&mut self, part: usize, parts: usize) -> Result<()> {
+        let _ = (part, parts);
         Ok(())
     }
 
