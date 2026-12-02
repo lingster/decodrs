@@ -1,0 +1,234 @@
+# Agentic serving for bonsai-rs: batched passes, a scheduler and a shared prefix cache
+
+Status: design, 2026-12-02. Target model: Ternary-Bonsai-2-27B (`qwen35`) on the RTX 3080 (10 GB).
+Nothing here is built yet. Kernel work starts only after the Gemma 4 port has merged; the
+pure-logic parts and the benchmark (phase 0) do not touch kernels and can start now.
+
+## 1. What we are optimising for
+
+A coding harness that runs subagents sends traffic with four properties:
+
+- **Shared prefixes.** Every subagent starts from the same system prompt and tool definitions
+  (10-20K tokens), then diverges.
+- **Bursts.** Several subagents ask at once, then go quiet while their tools run.
+- **Returning sessions.** A subagent comes back with its earlier conversation plus one tool result.
+- **Short outputs.** Mostly tool calls of tens to a few hundred tokens.
+
+The measure of success is the **wall time of the whole task** and tokens per second summed over
+all subagents, not single-stream speed. Single-stream speed must not get worse.
+
+Out of scope here: grammar-constrained output, eviction policy beyond the minimum needed for
+correctness, more than one GPU, and other models (section 8 says what carries over).
+
+## 2. What exists today
+
+- `ModelEngine` holds one `Session` behind a mutex. A second request waits for the first.
+- `Forward` is one sequence: `eval` appends tokens at `n_past`.
+- The key/value cache is one contiguous array per attention layer, indexed by absolute position.
+- A snapshot is a device copy of the recurrent state (156.9 MB). It shares the key/value rows
+  below its position with the live sequence and goes stale if they are overwritten.
+- `Session` already plans snapshots at the places agent traffic branches (after the system
+  prompt, at the prompt end, at the last message boundary, every 4,096 tokens) and resumes a new
+  prompt from the deepest usable one. That policy is kept; this design changes what a snapshot
+  costs and lets several sequences be live at once.
+- Kernels: decode evaluates one or two columns per weight read (the second is the drafted
+  token); prefill evaluates up to 256 tokens of one sequence per pass.
+
+## 3. The memory budget decides the design
+
+From `crates/bonsai-model/src/gpu.rs` (measured to about 1 MiB on this card):
+
+| Item | Size |
+|---|---|
+| Weights with the draft head | 5.66 GB + 0.36 GB |
+| Recurrent state, per live sequence or checkpoint | 156.9 MB |
+| Key/value cache, per token | 65.8 KB (16 layers x K and V x 1024 f16), + 4 KB for the draft head |
+| Activation arena | about 0.39 MB per row in a pass |
+
+With 9.0 GB free and 300 MiB reserved, today's largest single context is about 40,000 tokens.
+That is the whole pool: **about 40,000 tokens of cache shared by all sequences, and each live
+sequence or checkpoint costs another 2,400 tokens' worth of memory.**
+
+Consequences:
+
+1. Without sharing, six subagents with a 15K-token prefix each do not fit (90K tokens). With the
+   prefix stored once they need 15K + 6 x private tokens. **Sharing is what makes concurrency
+   possible at all on this card**, not only what makes it fast.
+2. Checkpoints are expensive. A radix tree with a checkpoint at every node is not affordable;
+   checkpoints go only where requests really branch.
+3. A smaller cache element is the next lever after this design: the original server ran this
+   model with a 4-bit cache. An 8-bit cache would double the pool. It needs attention-kernel
+   work and a quality check, so it is listed under phase 3, not assumed.
+
+## 4. Item 1: several sequences in one pass
+
+### The row model
+
+A pass evaluates `R` **rows**. A row is one token of one sequence at one position. Today a
+decode pass has 1-2 rows of one sequence and a prefill pass up to 256 rows of one sequence. The
+new pass mixes rows of different sequences.
+
+Operations fall into three classes:
+
+| Class | Operations | What changes |
+|---|---|---|
+| Row-independent | ternary linears, Hadamard, norms, gated folds, residual adds, output head | Nothing in the maths: `R` columns are `R` columns. Needs kernels that are good at `R` = 3-16, between today's two regimes |
+| Position-dependent | RoPE | Position per row instead of `base + i` |
+| Sequence-dependent | attention, the gated-delta-net update, the causal convolution | Each row reads and writes its own sequence's state. Rows of one sequence must be processed in position order |
+
+### Interface
+
+A new trait beside `Forward` (which stays, as the single-sequence view used by tests and tools):
+
+```rust
+pub struct SeqId(pub u32);
+
+pub struct RowsIn<'a> { pub seq: SeqId, pub tokens: &'a [u32], pub want_logits: bool }
+
+pub trait BatchForward: Send {
+    fn caps(&self) -> BatchCaps;                       // max rows per pass, page size, state bytes
+    fn seq_create(&mut self, from: Option<CheckpointId>) -> Result<SeqId, String>;
+    fn seq_drop(&mut self, seq: SeqId);
+    fn n_past(&self, seq: SeqId) -> usize;
+    /// One pass. Each entry appends its tokens to its sequence. Returns the logits after the
+    /// last token of every entry that asked for them. A sequence appears at most once.
+    fn eval_batch(&mut self, rows: &[RowsIn]) -> Result<Vec<(SeqId, Logits)>, String>;
+    fn checkpoint(&mut self, seq: SeqId) -> Result<CheckpointId, String>;
+    fn checkpoint_drop(&mut self, id: CheckpointId);
+}
+```
+
+Drafting stays inside the implementation: a decoding sequence may get a second, speculative row.
+Whether it does is a scheduler policy (section 5), because the draft row competes with other
+sequences' real rows once the pass is no longer limited by memory bandwidth.
+
+### The correctness rule
+
+**A sequence's output must not depend on what else is in the pass.** Otherwise results change
+with load and no test can pin them down.
+
+Today the linears switch arithmetic by row count: under 4 rows they are exact f32, from 4 rows up
+they round the input activations to 16-bit fixed point for the integer tensor cores. A decode row
+that lands in a pass of 6 would then compute differently from the same row alone. So the regime
+must be a property of the row, not of the pass: decode rows always take the exact path, prefill
+rows always take the fixed-point path, whatever the mix. That is the main constraint on the
+kernel work, and it is why an exact kernel for 3-16 columns is needed rather than reusing the
+prefill kernel at small sizes.
+
+### Kernel work (after the Gemma port)
+
+1. Exact ternary mat-vec for `R` = 3-16 columns. `ptq_matvec2` is the starting point; the Q6_K
+   draft kernels already go to eight columns.
+2. Attention that reads each row's cache through a page table (section 6).
+3. Gated-delta-net and convolution kernels taking a state pointer per sequence.
+4. RoPE with a position per row; device-side arg-max and top-k per row.
+5. A pass that mixes exact decode rows with fixed-point prefill rows of other sequences.
+
+### What to expect, and what must be measured first
+
+Decode is limited by reading the weights (about 330 of the card's 673 GB/s today), and one read
+can serve several rows, so total throughput should rise with `R` until arithmetic becomes the
+limit. Where that happens is not known. The original server on this card reached 2.4x total
+throughput at six streams. **Before any kernel is designed, measure the pass time of the existing
+kernels at `R` = 1, 2, 4, 8, 16** (the `bench` example times them at 1 and 256 rows today and
+needs the sizes in between); that curve says how much there is to win and sets the default cap on rows per pass.
+
+## 5. Item 2: the scheduler
+
+One engine thread owns the device. Requests arrive on a queue; each has a sequence, tokens still
+to prefill, and a sampler. The loop builds one pass at a time:
+
+1. **Decode rows first.** Every sequence that is generating gets its row. Short outputs dominate
+   this workload and each waiting client is a subagent that cannot proceed.
+2. **Draft rows** for decoding sequences while the pass is under the bandwidth-bound row count
+   measured in section 4; none above it.
+3. **Prefill rows** fill the rest of the pass, up to a row cap, oldest request first, in chunks.
+   When nothing is decoding, prefill takes whole 256-row passes as today.
+4. A request whose prompt extends a prefix another request is prefilling right now **waits for
+   that prefix** and then forks from it, instead of computing it twice. Bursts of subagents with
+   the same system prompt are exactly this case.
+
+Admission is by memory: a request starts only if a state slot and the pages it needs are free or
+can be evicted; otherwise it queues. Cancellation (client gone, stop string) frees the sequence's
+rows at the next pass boundary. Counters per request: queue time, cached tokens, time to first
+token, tokens per second.
+
+`Engine::generate` keeps its signature: it submits to the queue and blocks on a channel, so the
+HTTP layer does not change. The single-request case produces the same passes as today.
+
+The scheduler is pure logic over `BatchForward`. It is developed and tested against a fake
+model, with no GPU.
+
+## 6. Item 3: the shared prefix cache
+
+### Paged key/value cache
+
+The cache becomes a pool of fixed-size **pages** (256 positions; 16.8 MB across all layers). A
+sequence is a **page table** (a list of page ids), a recurrent state slot, and `n_past`.
+
+- A full page is immutable and shared by reference count.
+- A fork copies the partly filled last page (at most 16.8 MB) and shares the rest.
+- A page is freed when no sequence or checkpoint refers to it.
+
+The attention kernel reads positions through the page table. That is the one kernel change the
+prefix cache needs; everything else is host-side bookkeeping.
+
+### Checkpoints and the prefix tree
+
+The recurrent layers cannot be rewound, so a sequence can only be forked at a position where its
+recurrent state was saved. A **checkpoint** is that saved state (156.9 MB) plus a page table and
+the token prefix. The prefix tree is a radix tree over token ids whose nodes are checkpoints.
+
+- **Lookup:** the deepest checkpoint whose tokens are a prefix of the prompt. Fork from it,
+  prefill the rest.
+- **Where to checkpoint:** the existing `Session` plan (system prompt end, prompt end, last
+  message boundary, every 4,096 tokens), plus one new rule: when two live requests share a prefix
+  that has no checkpoint, the scheduler makes one at the point they diverge.
+- **A finished request** leaves its state as a checkpoint at its end, so the same subagent's next
+  turn continues from it. This replaces today's "live state".
+- **Eviction:** least recently used first among checkpoints with no live descendants; the system
+  prompt checkpoint is the last to go. Pages follow their reference counts.
+- **Budget:** state slots and pages come from one pool. The allocator trades them: each
+  checkpoint held costs 2,400 tokens of cache.
+
+For a model with no recurrent layers the state is zero bytes and a checkpoint is only a page
+table, so the same tree works with far more nodes.
+
+## 7. Plan
+
+| Phase | Work | Needs the GPU kernels? | When |
+|---|---|---|---|
+| 0 | Workload benchmark (`bench/agentbench.py`): replay a multi-subagent session against any OpenAI-compatible server | No | Now |
+| 0 | `crates/bonsai-sched`: page allocator, prefix tree, scheduler, `BatchForward`, all tested against a fake model | No | Now |
+| 0 | Baselines: today's bonsai-server and the original server with `-np N` on the workload; pass time against row count for the existing kernels | Measurement only | When the GPU is free |
+| 1 | Batched pass in `GpuModel`: exact 3-16 column linears, per-sequence state, per-row RoPE and sampling | Yes | After the Gemma port |
+| 2 | Paged attention; `GpuModel` implements `BatchForward`; the server uses the scheduler | Yes | After phase 1 |
+| 3 | Draft policy tuned on the workload; 8-bit or 4-bit cache; grammar-constrained tool calls | Partly | Later |
+
+Acceptance for phases 1-2:
+
+- Every sequence's tokens are identical to the single-stream server's at temperature 0, for any
+  mix of concurrent requests.
+- Single-stream decode and prefill no slower than today (93 / 92 / 89 tok/s decode, 850 / 1,262 /
+  1,241 tok/s prefill at 83 / 2,066 / 8,210 prompt tokens).
+- On the workload benchmark with a 15K-token shared prefix and six subagents: the task fits in
+  memory, the shared prefix is computed once, and total task time beats both baselines.
+
+## 8. Other models
+
+The scheduler, the page allocator and the tree are model-independent. A pure attention model
+(such as Gemma 4) has no recurrent state, so checkpoints are free and forking at any page
+boundary is possible; its sliding-window layers need only the last window of pages per sequence.
+The batched kernels are per weight format.
+
+## 9. Open questions
+
+1. Where does a decode pass stop being bandwidth-bound: at 4 rows, 8, 16? (Measure first.)
+2. Is exact arithmetic for all decode rows affordable at 8-16 rows, or does the rule in section 4
+   need a fixed-point decode regime that is used always, including single-stream?
+3. Page size: 256 positions matches the prefill chunk; smaller pages waste less on forks but
+   lengthen page tables.
+4. How many checkpoints does real harness traffic need? The benchmark's recorded traces answer
+   this.
+5. Should a returning session's checkpoint be dropped early when memory is short, paying a
+   re-prefill, or should new requests queue?
