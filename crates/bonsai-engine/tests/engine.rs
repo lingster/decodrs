@@ -184,3 +184,18 @@ fn concurrent_generate_calls_queue() {
         );
     }
 }
+
+/// Ternary-Bonsai-2's vocab adds no BOS, renders every token as before, and
+/// its message boundaries for the prompt cache are its EOG ids.
+#[test]
+fn qwen_vocab_adds_no_bos_and_keeps_eog_boundaries() {
+    let e = engine();
+    assert_eq!(e.add_bos_id(), None);
+    assert_eq!(e.token_bytes(IM_START), b"<|im_start|>");
+    assert_eq!(e.token_piece(IM_START, true), b"<|im_start|>");
+    // a control token renders as nothing only when asked
+    assert_eq!(e.token_piece(IM_START, false), b"");
+    assert_eq!(e.token_piece(b'a' as u32, false), b"a");
+    let tok = tiny_tokenizer();
+    assert_eq!(bonsai_engine::message_boundaries(&tok), tok.eog_ids().to_vec());
+}

@@ -85,3 +85,18 @@ pub fn tokenizer_from_gguf(g: &GgufFile) -> Result<(Tokenizer, ChatMeta), String
     };
     Ok((tok, meta))
 }
+
+/// `tokenizer.ggml.suppress_tokens` (llama.cpp gives these ids a `-inf`
+/// logit bias in every sampler chain): Gemma 4 has `<image|>` / `<audio|>`;
+/// empty when the key is absent.
+pub fn suppress_tokens(g: &GgufFile) -> Result<Vec<u32>, String> {
+    match g.meta_array("tokenizer.ggml.suppress_tokens") {
+        None => Ok(Vec::new()),
+        Some(a) => Ok(a
+            .to_i64_vec()
+            .ok_or("tokenizer.ggml.suppress_tokens is not an integer array")?
+            .into_iter()
+            .filter_map(|x| u32::try_from(x).ok())
+            .collect()),
+    }
+}
