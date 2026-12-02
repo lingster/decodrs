@@ -28,6 +28,9 @@ use bonsai_gpu::{ptq, AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat};
 // multi-sequence serving: pass time against rows per pass (`bench -- rows`)
 #[path = "serving/rows.rs"]
 mod serving_rows;
+// multi-sequence serving: the fixed-point linear at small row counts (`bench -- fxprof`, `bench -- fx`)
+#[path = "serving/fx.rs"]
+mod serving_fx;
 
 const N_EMBD: usize = 5120;
 const N_FF: usize = 17408;
@@ -846,6 +849,24 @@ fn main() {
     let mut rep = Report { recs: Vec::new(), quick: has("--quick") };
     // ---- multi-sequence serving: `bench -- rows [--only SUBSTR] [--json F]`
     // times only the rows-per-pass entries whose name contains SUBSTR
+    if has("fxprof") {
+        serving_fx::profile(&mut nv, &rep, val("--only").as_deref());
+        return;
+    }
+    if has("fx") {
+        // bench -- fx [--only SUBSTR] [--rs 1,2,4,8,16] [--modes exact,old,new] [--warps W] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,2,4,8,16".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        let warps = val("--warps").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let probe = val("--probe").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ksplit = val("--ks").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let chunk = val("--chunk").and_then(|s| s.parse().ok()).unwrap_or(0);
+        nv.set_fx_tune(bonsai_gpu::nv::batch::FxTune { warps, probe, ksplit, chunk, ..Default::default() });
+        serving_fx::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, &val("--modes").unwrap_or_else(|| "exact,old,new".into()));
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
     if has("rowsweep") {
         serving_rows::sweep_rows(&mut nv, &rep, val("--only").as_deref());
         return;

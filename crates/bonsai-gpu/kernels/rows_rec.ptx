@@ -1,0 +1,419 @@
+// Multi-sequence serving: the recurrent ops of a batched decode pass, one
+// token of each of R sequences in ONE launch, every row with its own state.
+//
+//   gdn_delta_rows   grid = (value head, row)
+//   conv_silu_rows   grid = (channel chunk, row)
+//   store_f16_rows   grid = (element chunk, row): the key/value append
+//
+// Row r reads row r of the inputs ([R][..], contiguous) and the state at
+// p_state + rel[r] (p_rel: R byte offsets, u64, from row 0's state: the
+// sequences of a pass are an arbitrary subset of the live ones, so their
+// states are not evenly spaced). Per row the instructions and their order
+// are those of the one-token gdn_delta (kernels/gdn.ptx) and conv_silu
+// (kernels/misc.ptx), so a row's result is bit-identical to a call for that
+// sequence alone (tests/rows_rec.rs): gdn_delta_rows below IS gdn_delta's
+// text with the token loop removed, the row taken from ctaid.y and the gate
+// rows p_gstride apart (the pass stores alpha and beta of a row side by
+// side).
+//
+// What it buys: one launch instead of R per op and layer, and the card's
+// SMs filled with R x 48 head CTAs instead of 48 at a time. What it cannot
+// buy: every row still reads and writes its 3.1 MB of state per layer.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.extern .shared .align 16 .b8 gdn_sm[];
+
+// issue the global loads of token `tok` into the "next" registers:
+// raw q, k of head hq, v of head h (element me), alpha and beta of head h
+#macro FETCH tok
+    mul.lo.u32 %i, $(tok), %wrow;
+    mad.lo.u32 %r, %hq, %s, %me;
+    add.u32 %r, %r, %i;
+    mul.wide.u32 %off, %r, 4;
+    ld.param.u64 %qrow, [p_qkv];
+    add.u64 %a, %qrow, %off;
+    ld.global.f32 %nqr, [%a];
+    mul.lo.u32 %r, %hk, %s;
+    mul.wide.u32 %off, %r, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %nkr, [%a];
+    shl.b32 %r, %hk, 1;
+    add.u32 %r, %r, %h;
+    mad.lo.u32 %r, %r, %s, %me;
+    add.u32 %r, %r, %i;
+    mul.wide.u32 %off, %r, 4;
+    add.u64 %a, %qrow, %off;
+    ld.global.f32 %nv, [%a];
+    mad.lo.u32 %r, $(tok), %gs, %h;
+    mul.wide.u32 %off, %r, 4;
+    ld.param.u64 %a, [p_beta];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %nbeta, [%a];
+    ld.param.u64 %a, [p_alpha];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %nalpha, [%a];
+#endmacro
+
+.visible .entry gdn_delta_rows(
+    .param .u64 p_qkv, .param .u64 p_alpha, .param .u64 p_beta,
+    .param .u64 p_dt, .param .u64 p_a, .param .u64 p_state, .param .u64 p_out,
+    .param .u64 p_rel, .param .u32 p_gstride, .param .u32 p_hk, .param .u32 p_hv, .param .u32 p_s,
+    .param .f32 p_eps, .param .f32 p_oscale)
+{
+    .reg .b32 %gs;
+    .reg .pred %p;
+    .reg .b32 %me, %s, %h, %hq, %hk, %hv, %tk, %ntok, %t, %u, %r, %i, %nw;
+    .reg .b32 %wrow;
+    .reg .f32 %nqr, %nkr, %nv, %nbeta, %nalpha, %alpha;
+    .reg .f32 %m<8>, %kk<8>, %qq<8>, %dk<4>, %dq<4>;
+    .reg .b32 %base, %pm, %pk, %pq, %pr, %row;
+    .reg .b64 %a, %off, %st, %qrow, %wbytes;
+    .reg .f32 %f, %ft, %kr, %qr, %v, %sq, %sk, %skq, %scq, %sck, %kq;
+    .reg .f32 %dt, %av, %beta, %eg, %dk, %dq, %d, %c, %o, %eps, %mji;
+
+    ld.param.u32 %s, [p_s];
+    ld.param.u32 %hk, [p_hk];
+    ld.param.u32 %hv, [p_hv];
+    ld.param.u32 %gs, [p_gstride];
+    mov.u32 %tk, %ctaid.y;           // the row: its inputs, its output, its state
+    ld.param.f32 %eps, [p_eps];
+    mov.u32 %me, %tid.x;
+    mov.u32 %h, %ctaid.x;
+    rem.u32 %hq, %h, %hk;
+    shr.u32 %nw, %s, 5;
+    mov.u32 %base, gdn_sm;
+    add.u32 %t, %s, 1;
+    mul.lo.u32 %t, %t, %s;
+    shl.b32 %t, %t, 2;
+    add.u32 %pk, %base, %t;          // raw k   [s]
+    shl.b32 %t, %s, 2;
+    add.u32 %pq, %pk, %t;            // raw q   [s]
+    add.u32 %pr, %pq, %t;            // warp partial sums [4][3]
+    add.u32 %row, %s, 1;
+    mul.lo.u32 %row, %row, %me;
+    shl.b32 %row, %row, 2;
+    add.u32 %row, %row, %base;       // &M[me][0]  (rows padded to s+1 words)
+
+    // ---- M <- state[h]: thread reads column me of every row (coalesced
+    // across the warp), 8 loads in flight at a time ---------------------------
+    mul.lo.u32 %t, %h, %s;
+    mul.lo.u32 %t, %t, %s;
+    add.u32 %t, %t, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %st, [p_state];
+    add.u64 %st, %st, %off;          // &state[h][0][me] of row 0 ...
+    ld.param.u64 %a, [p_rel];
+    mul.wide.u32 %off, %tk, 8;
+    add.u64 %a, %a, %off;
+    ld.global.u64 %off, [%a];
+    add.u64 %st, %st, %off;          // ... of this row
+    mul.wide.u32 %wbytes, %s, 4;
+    mov.u64 %a, %st;
+    shl.b32 %pm, %me, 2;
+    add.u32 %pm, %pm, %base;
+    add.u32 %u, %s, 1;
+    shl.b32 %u, %u, 2;
+#rep c 0 4
+    setp.le.u32 %p, %s, $(32 * c);
+    @%p bra L_loaded;
+#rep b 0 4
+#rep i 0 8
+    ld.global.f32 %m$(i), [%a];
+    add.u64 %a, %a, %wbytes;
+#endrep
+#rep i 0 8
+    st.shared.f32 [%pm], %m$(i);
+    add.u32 %pm, %pm, %u;
+#endrep
+#endrep
+#endrep
+L_loaded:
+
+    // per-head constants
+    ld.param.u64 %a, [p_dt];
+    mul.wide.u32 %off, %h, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %dt, [%a];
+    ld.param.u64 %a, [p_a];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %av, [%a];
+    // row width of qkv in elements: (2*hk + hv) * s
+    shl.b32 %wrow, %hk, 1;
+    add.u32 %wrow, %wrow, %hv;
+    mul.lo.u32 %wrow, %wrow, %s;
+    bar.sync 0;
+
+    #FETCH %tk
+    mov.f32 %qr, %nqr;
+    mov.f32 %kr, %nkr;
+    mov.f32 %v, %nv;
+    mov.f32 %beta, %nbeta;
+    mov.f32 %alpha, %nalpha;
+    shl.b32 %t, %me, 2;
+    add.u32 %u, %t, %pk;
+    st.shared.f32 [%u], %kr;
+    add.u32 %u, %t, %pq;
+    st.shared.f32 [%u], %qr;
+    mul.f32 %sq, %qr, %qr;
+    mul.f32 %sk, %kr, %kr;
+    mul.f32 %skq, %kr, %qr;
+    #WARPSUM %sq, %r, %ft
+    #WARPSUM %sk, %r, %ft
+    #WARPSUM %skq, %r, %ft
+    shr.u32 %t, %me, 5;
+    mul.lo.u32 %t, %t, 12;
+    add.u32 %t, %t, %pr;
+    st.shared.f32 [%t], %sq;
+    st.shared.f32 [%t + 4], %sk;
+    st.shared.f32 [%t + 8], %skq;
+    bar.sync 0;
+    mov.f32 %sq, 0f00000000;
+    mov.f32 %sk, 0f00000000;
+    mov.f32 %skq, 0f00000000;
+    mov.u32 %t, %pr;
+    mov.u32 %i, 0;
+L_ws:
+    ld.shared.f32 %f, [%t];
+    add.f32 %sq, %sq, %f;
+    ld.shared.f32 %f, [%t + 4];
+    add.f32 %sk, %sk, %f;
+    ld.shared.f32 %f, [%t + 8];
+    add.f32 %skq, %skq, %f;
+    add.u32 %t, %t, 12;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_ws;
+    sqrt.rn.f32 %sq, %sq;
+    max.f32 %sq, %sq, %eps;
+    rcp.rn.f32 %scq, %sq;
+    sqrt.rn.f32 %sk, %sk;
+    max.f32 %sk, %sk, %eps;
+    rcp.rn.f32 %sck, %sk;
+    mul.f32 %kq, %skq, %scq;
+    mul.f32 %kq, %kq, %sck;
+
+    // ---- gates: beta = sigmoid(b), g = a * softplus(alpha + dt), eg = e^g ---
+    #EXPNEG %f, %beta
+    add.f32 %f, %f, $(f32 1.0);
+    rcp.rn.f32 %beta, %f;
+    mov.f32 %f, %alpha;
+    add.f32 %f, %f, %dt;
+    #EXP %ft, %f
+    add.f32 %ft, %ft, $(f32 1.0);
+    lg2.approx.f32 %ft, %ft;
+    mul.f32 %ft, %ft, $(f32 0.6931471805599453);
+    setp.gt.f32 %p, %f, $(f32 20.0);
+    selp.f32 %f, %f, %ft, %p;
+    mul.f32 %f, %f, %av;
+    #EXP %eg, %f
+
+    // ---- pass 1: dk = <M[me,:], k>, dq = <M[me,:], q> ----------------------
+#rep i 0 4
+    mov.f32 %dk$(i), 0f00000000;
+    mov.f32 %dq$(i), 0f00000000;
+#endrep
+#rep c 0 $(128 / 8)
+    setp.le.u32 %p, %s, $(8 * c);
+    @%p bra L_p1_done;
+    // 24 shared loads first, then 16 FFMAs: a load is never consumed by the
+    // very next instruction (with 4 warps per SM there is nobody else to
+    // schedule while a warp waits on its own LDS)
+#rep i 0 8
+    ld.shared.f32 %m$(i), [%row + $(4 * (8 * c + i))];
+    ld.shared.f32 %kk$(i), [%pk + $(4 * (8 * c + i))];
+    ld.shared.f32 %qq$(i), [%pq + $(4 * (8 * c + i))];
+#endrep
+#rep i 0 8
+    fma.rn.f32 %dk$(i % 4), %m$(i), %kk$(i), %dk$(i % 4);
+    fma.rn.f32 %dq$(i % 4), %m$(i), %qq$(i), %dq$(i % 4);
+#endrep
+#endrep
+L_p1_done:
+    add.f32 %dk0, %dk0, %dk1;
+    add.f32 %dk2, %dk2, %dk3;
+    add.f32 %dk, %dk0, %dk2;
+    add.f32 %dq0, %dq0, %dq1;
+    add.f32 %dq2, %dq2, %dq3;
+    add.f32 %dq, %dq0, %dq2;
+    mul.f32 %dk, %dk, %sck;
+    mul.f32 %dq, %dq, %scq;
+    mul.f32 %f, %eg, %dk;
+    sub.f32 %d, %v, %f;
+    mul.f32 %d, %d, %beta;
+    mul.f32 %o, %eg, %dq;
+    fma.rn.f32 %o, %d, %kq, %o;
+    ld.param.f32 %f, [p_oscale];
+    mul.f32 %o, %o, %f;
+    mad.lo.u32 %t, %tk, %hv, %h;
+    mad.lo.u32 %t, %t, %s, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_out];
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %o;
+
+    // ---- pass 2: M[me,i] = eg*M[me,i] + (d*sck) * k_i ----------------------
+    mul.f32 %c, %d, %sck;
+#rep c 0 $(128 / 8)
+    setp.le.u32 %p, %s, $(8 * c);
+    @%p bra L_p2_done;
+#rep i 0 8
+    ld.shared.f32 %m$(i), [%row + $(4 * (8 * c + i))];
+    ld.shared.f32 %kk$(i), [%pk + $(4 * (8 * c + i))];
+#endrep
+#rep i 0 8
+    mul.f32 %m$(i), %m$(i), %eg;
+    fma.rn.f32 %m$(i), %c, %kk$(i), %m$(i);
+#endrep
+#rep i 0 8
+    st.shared.f32 [%row + $(4 * (8 * c + i))], %m$(i);
+#endrep
+#endrep
+L_p2_done:
+    bar.sync 0;
+
+    // ---- state[h] <- M ------------------------------------------------------
+    mul.wide.u32 %wbytes, %s, 4;
+    shl.b32 %pm, %me, 2;
+    add.u32 %pm, %pm, %base;
+    add.u32 %u, %s, 1;
+    shl.b32 %u, %u, 2;
+#rep c 0 4
+    setp.le.u32 %p, %s, $(32 * c);
+    @%p bra L_saved;
+#rep b 0 4
+#rep i 0 8
+    ld.shared.f32 %m$(i), [%pm];
+    add.u32 %pm, %pm, %u;
+#endrep
+#rep i 0 8
+    st.global.f32 [%st], %m$(i);
+    add.u64 %st, %st, %wbytes;
+#endrep
+#endrep
+#endrep
+L_saved:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// conv_silu_rows(x, state, rel, kernel, y, ch, ks): one thread per (row,
+// channel c); conv_silu for one token of each row:
+//   in_c = state_r[c, 0..ks-1] ++ x[r, c]
+//   y[r, c] = silu(sum_{i<ks} in_c[i] * kernel[c, i])   (mul, add in order)
+//   state_r[c, :] = in_c[1 .. ks]
+// ---------------------------------------------------------------------
+.visible .entry conv_silu_rows(
+    .param .u64 p_x, .param .u64 p_state, .param .u64 p_rel, .param .u64 p_kernel, .param .u64 p_y,
+    .param .u32 p_ch, .param .u32 p_ks)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %c, %t, %ch, %ks, %ks1, %i, %j, %row;
+    .reg .b64 %x, %st, %kr, %y, %off, %a;
+    .reg .f32 %sum, %v, %kv, %fe;
+
+    ld.param.u32 %ch, [p_ch];
+    ld.param.u32 %ks, [p_ks];
+    add.u32 %ks1, %ks, -1;
+    #GIDX %c, %t
+    setp.ge.u32 %p, %c, %ch;
+    @%p bra LC_done;
+    mov.u32 %row, %ctaid.y;
+    mad.lo.u32 %t, %row, %ch, %c;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %x, [p_x];
+    add.u64 %x, %x, %off;            // &x[row, c]
+    ld.param.u64 %y, [p_y];
+    add.u64 %y, %y, %off;            // &y[row, c]
+    mul.lo.u32 %t, %c, %ks1;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %st, [p_state];
+    add.u64 %st, %st, %off;
+    ld.param.u64 %a, [p_rel];
+    mul.wide.u32 %off, %row, 8;
+    add.u64 %a, %a, %off;
+    ld.global.u64 %off, [%a];
+    add.u64 %st, %st, %off;          // &state_row[c, 0]
+    mul.lo.u32 %t, %c, %ks;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %kr, [p_kernel];
+    add.u64 %kr, %kr, %off;          // &kernel[c, 0]
+
+    mov.f32 %sum, 0f00000000;
+    mov.u32 %i, 0;
+LC_tap:
+    setp.lt.u32 %q, %i, %ks1;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %st, %off;
+    @%q ld.global.f32 %v, [%a];
+    @!%q ld.global.f32 %v, [%x];
+    add.u64 %a, %kr, %off;
+    ld.global.f32 %kv, [%a];
+    mul.rn.f32 %v, %v, %kv;
+    add.rn.f32 %sum, %sum, %v;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %ks;
+    @%p bra LC_tap;
+    #EXPNEG %fe, %sum
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %sum, %sum, %fe;
+    st.global.f32 [%y], %sum;
+
+    // carry the last ks-1 inputs (ascending: reads never trail writes)
+    mov.u32 %i, 0;
+LC_carry:
+    add.u32 %j, %i, 1;
+    setp.lt.u32 %q, %j, %ks1;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %st, %off;
+    @%q ld.global.f32 %v, [%a];
+    @!%q ld.global.f32 %v, [%x];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %st, %off;
+    st.global.f32 [%a], %v;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %ks1;
+    @%p bra LC_carry;
+LC_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// store_f16_rows(x, dst, rel, n): row r: dst_r[i] = (f16) x[r, i], i < n
+// (round to nearest even), dst_r = p_y + rel[r]: every row appends to its
+// own sequence's cache. store_f16 per row.
+// ---------------------------------------------------------------------
+.visible .entry store_f16_rows(
+    .param .u64 p_x, .param .u64 p_y, .param .u64 p_rel, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %row;
+    .reg .b64 %x, %y, %off, %a;
+    .reg .f32 %fx;
+    .reg .b16 %h;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra LS_done;
+    mov.u32 %row, %ctaid.y;
+    ld.param.u64 %a, [p_rel];
+    mul.wide.u32 %off, %row, 8;
+    add.u64 %a, %a, %off;
+    ld.global.u64 %off, [%a];
+    add.u64 %y, %y, %off;
+    mad.lo.u32 %t, %row, %n, %i;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %off, %i, 2;
+    add.u64 %y, %y, %off;
+    ld.global.f32 %fx, [%x];
+    cvt.rn.f16.f32 %h, %fx;
+    st.global.b16 [%y], %h;
+LS_done:
+    ret;
+}

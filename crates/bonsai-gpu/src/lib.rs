@@ -679,6 +679,57 @@ pub trait Backend {
         let _ = on;
     }
 
+    /// Switch the backend's **fixed-point regime** (multi-sequence serving
+    /// experiment). While on, the ternary linears (`linear_ptq1_0`,
+    /// `_split`, `_add`) use the batch (prefill) arithmetic at every row
+    /// count, one row included: input activations rounded to 16-bit fixed
+    /// point per row and 128-column block. Row `t` of a call is then
+    /// bit-identical to a one-row call in this regime, whatever `n_tok` is,
+    /// so the regime may serve decode rows of many sequences in one pass.
+    /// It is a property of the server, never switched by load.
+    /// [`Backend::linear_ptq1_0_rows`] stays exact. A backend with a single
+    /// arithmetic (the CPU backend) ignores it.
+    fn set_fixed_point(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// [`Backend::store_f16`] of `dsts.len()` rows of `n` f32 at `x`
+    /// (`[rows, n]`), row `r` to `dsts[r]`: the key/value append of a
+    /// batched pass, every row to its own sequence's cache.
+    fn store_f16_rows(&mut self, x: View, dsts: &[View], n: usize) -> Result<()> {
+        for (r, d) in dsts.iter().enumerate() {
+            self.store_f16(x.add_f32(r * n), *d, n)?;
+        }
+        Ok(())
+    }
+
+    /// [`Backend::conv_silu`] for one token of each of `states.len()`
+    /// unrelated rows: row `r` reads `x[r]` (`x, y: [rows, ch]`) and reads
+    /// and updates `states[r]` (`[ch, ks-1]`). Row `r` is bit-identical to
+    /// a one-token `conv_silu` on that row and state.
+    fn conv_silu_rows(&mut self, x: View, states: &[View], kernel: View, y: View, ch: usize, ks: usize) -> Result<()> {
+        for (r, st) in states.iter().enumerate() {
+            self.conv_silu(x.add_f32(r * ch), *st, kernel, y.add_f32(r * ch), 1, ch, ks)?;
+        }
+        Ok(())
+    }
+
+    /// [`Backend::gdn_delta`] for one token of each of `states.len()`
+    /// unrelated rows. `a.qkv` and `a.out` are `[rows, ..]`; row `r`'s gates
+    /// are the `hv` values at `a.alpha + r * gate_stride` and
+    /// `a.beta + r * gate_stride` (f32 units; a pass stores a row's alpha
+    /// and beta side by side); `states[r]` is row `r`'s `[hv, s, s]` state,
+    /// updated in place. `a.state` and `a.n_tok` are ignored. Row `r` is
+    /// bit-identical to a one-token `gdn_delta` on that row and state.
+    fn gdn_delta_rows(&mut self, a: &GdnArgs, gate_stride: usize, states: &[View]) -> Result<()> {
+        let w = 2 * a.hk * a.s + a.hv * a.s;
+        for (r, st) in states.iter().enumerate() {
+            let one = GdnArgs { qkv: a.qkv.add_f32(r * w), alpha: a.alpha.add_f32(r * gate_stride), beta: a.beta.add_f32(r * gate_stride), state: *st, out: a.out.add_f32(r * a.hv * a.s), n_tok: 1, ..*a };
+            self.gdn_delta(&one)?;
+        }
+        Ok(())
+    }
+
     /// [`Backend::rope`] with a position per row: row `t` (`x: [pos.len(),
     /// n_head, hd]`) is rotated with the table row of position `pos[t]`,
     /// `table: [n_pos, n_rot/2, 2]` f32 as [`host::mrope_table`] lays it out

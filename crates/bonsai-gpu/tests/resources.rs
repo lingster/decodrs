@@ -129,6 +129,20 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("argmax_rows_part", 42, 512),
     ("argmax_rows_final", 42, 512),
     ("select_ge_rows", 42, 0),
+    // fixed-point small-row linear (shared memory is dynamic: 448 bytes per
+    // warp, the staged plane records and the K-split products, up to 99 KiB,
+    // so one CTA per SM). The registers bound the warps of that CTA: <= 64
+    // lets it have the full 32 (ffn_up+gate is then one wave of 68 CTAs).
+    // What costs registers here is register QUADS (128-bit loads and stores
+    // and the mma operands need four consecutive ones): the record copy
+    // borrows the K loop's instead of having its own.
+    ("ptq_fx_f1", 64, 0),
+    ("ptq_fx_f2", 64, 0),
+    // batched recurrent ops of a multi-sequence pass: the budgets of the
+    // one-sequence kernels they mirror
+    ("gdn_delta_rows", 64, 0),
+    ("conv_silu_rows", 42, 0),
+    ("store_f16_rows", 42, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

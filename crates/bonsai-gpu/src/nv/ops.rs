@@ -599,9 +599,39 @@ impl Backend for NvBackend {
     fn linear_ptq1_0_rows(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_rows: usize, add: Option<View>) -> Result<()> {
         self.enter()?;
         let was = std::mem::replace(&mut self.rows_exact, true);
+        let fx = std::mem::replace(&mut self.opts.fixed_point, false); // this op is the exact one by definition
         let r = self.linear_ptq1_0_impl(w, x, outs, n_rows, add);
         self.rows_exact = was;
+        self.opts.fixed_point = fx;
         r
+    }
+
+    fn set_fixed_point(&mut self, on: bool) {
+        self.opts.fixed_point = on;
+    }
+
+    fn store_f16_rows(&mut self, x: View, dsts: &[View], n: usize) -> Result<()> {
+        self.enter()?;
+        self.store_f16_rows_impl(x, dsts, n)
+    }
+
+    fn conv_silu_rows(&mut self, x: View, states: &[View], kernel: View, y: View, ch: usize, ks: usize) -> Result<()> {
+        self.enter()?;
+        self.conv_silu_rows_impl(x, states, kernel, y, ch, ks)
+    }
+
+    fn gdn_delta_rows(&mut self, a: &GdnArgs, gate_stride: usize, states: &[View]) -> Result<()> {
+        self.enter()?;
+        if self.gdn_delta_rows_impl(a, gate_stride, states)? {
+            return Ok(());
+        }
+        // a shape the batched kernel does not take: one call per row
+        let w = 2 * a.hk * a.s + a.hv * a.s;
+        for (r, st) in states.iter().enumerate() {
+            let one = GdnArgs { qkv: a.qkv.add_f32(r * w), alpha: a.alpha.add_f32(r * gate_stride), beta: a.beta.add_f32(r * gate_stride), state: *st, out: a.out.add_f32(r * a.hv * a.s), n_tok: 1, ..*a };
+            self.gdn_delta_impl(&one)?;
+        }
+        Ok(())
     }
 
     fn set_rows_exact(&mut self, on: bool) {

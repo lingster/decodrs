@@ -135,6 +135,48 @@ throughput at six streams. **Before any kernel is designed, measure the pass tim
 kernels at `R` = 1, 2, 4, 8, 16** (the `bench` example times them at 1 and 256 rows today and
 needs the sizes in between); that curve says how much there is to win and sets the default cap on rows per pass.
 
+### Measured: the exact regime saturates at two rows, a fixed-point regime does not
+
+(2026-12-02, this card, real model, branch `serving/fixed-point`; `examples/multi_seq.rs`,
+`examples/fx_quality.rs`, `bench -- fx`; host load 2-6.)
+
+The exact multi-row kernel stops being limited by memory at two rows: from the third row each row
+costs about 4.9 ms per pass in shared-memory table lookups, and the pass saturates near 165 tok/s
+summed. The fixed-point arithmetic of the prefill path costs about 0.6 ms of linears per extra
+row, but its kernel (`ptq_s4`) was built for 256-token chunks and had a floor of 22 ms per pass at
+any row count. A small-row kernel with the same arithmetic, bit for bit per row
+(`kernels/ptq_fx.ptx`), removes the floor:
+
+| Rows R | exact: ms/pass, summed tok/s | fixed point: ms/pass, summed tok/s |
+|---|---|---|
+| 1 | 13.9, 72 | 14.5, 69 |
+| 2 | 18.0, 111 | 15.9, 126 |
+| 4 | 27.9, 143 | 18.2, 220 |
+| 8 | 48.8, 164 | 23.3, 344 |
+| 12 | 71.9, 167 | 33.3, 360 |
+| 16 | 97.2, 165 | 37.4, 428 |
+
+Every row of every pass is bit-identical to the same sequence evaluated alone in the same
+regime. Single-stream decode with the draft head, which is how the server decodes, is 11 %
+FASTER in the fixed-point regime (97 / 87 / 95 / 81 tok/s exact against 109 / 97 / 106 / 91 on
+four prompts), because the `[token, draft]` pass has two rows; without drafting it is 4-5 %
+slower.
+
+Quality: over eight prompts and 2,481 greedily generated tokens the two regimes produced the
+same tokens everywhere, with the same draft acceptance; teacher-forced, the log-probability of
+the exact pass's top token moved by 1e-5 on average and 3e-4 at most. Both regimes are 1.7e-2
+(mean over the recorded top-20) from the original server's log-probabilities, which is that
+server's own 8-bit activation noise; they differ from each other by 3e-4.
+
+What a 16-row fixed-point pass is made of (41 ms with a sync after every op): ternary linears
+20.2, the gated-delta-net state 9.8 (every row reads and writes its 157 MB of state per pass: a
+bandwidth cost no kernel removes), attention 4.3 (one launch per sequence and layer, at tiny
+contexts here), the dense gate projections 2.8, norms and folds 2.5.
+
+So the rule above stays, with one change: **the regime is a property of the server, not of the
+row count.** `Backend::set_fixed_point` / `BONSAI_FIXED_POINT=1` selects it; prefill is
+unchanged in both.
+
 ## 5. Item 2: the scheduler
 
 One engine thread owns the device. Requests arrive on a queue; each has a sequence, tokens still
@@ -226,9 +268,14 @@ The batched kernels are per weight format.
 
 ## 9. Open questions
 
-1. Where does a decode pass stop being bandwidth-bound: at 4 rows, 8, 16? (Measure first.)
+1. Where does a decode pass stop being bandwidth-bound: at 4 rows, 8, 16? Answered: exact at
+   two rows; fixed point is not bandwidth-bound at any row count (section 4, "Measured").
 2. Is exact arithmetic for all decode rows affordable at 8-16 rows, or does the rule in section 4
-   need a fixed-point decode regime that is used always, including single-stream?
+   need a fixed-point decode regime that is used always, including single-stream? Answered: it
+   is not affordable (165 tok/s summed at any row count from 8), and a fixed-point regime used
+   always costs nothing measurable in quality and is faster single-stream with drafting. Open:
+   a 9..16-row pass costs 7 ms more than an 8-row one at once (second fragment), and the
+   per-sequence attention launches and the recurrent state traffic are now half of a 16-row pass.
 3. Page size: 256 positions matches the prefill chunk; smaller pages waste less on forks but
    lengthen page tables.
 4. How many checkpoints does real harness traffic need? The benchmark's recorded traces answer

@@ -27,6 +27,8 @@
 //! | `norm_hadamard`, `gated_fold`, batches with block 1024 | `norm_hadamard_b`, `gated_fold_b` | the transform in registers, one warp per block (5 + 5 butterfly stages around a transpose through shared memory), no barrier per stage |
 //! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
 //! | `gdn_delta`, `n_tok >= gdn_rows_min_tokens`, head dim 128 | `gdn_prep` + `gdn_rows` | one warp per state row, the row in registers; q/k normalised and gates computed once per token |
+//! | fixed-point linear, 1..16 rows (multi-sequence serving) | `act_s4_p4` + `ptq_fx_f1` / `ptq_fx_f2` | `ptq_s4_p4`'s arithmetic bit for bit per row, self-contained warps; see `kernels/ptq_fx.ptx`, [`fx`] |
+//! | `conv_silu_rows`, `gdn_delta_rows`, `store_f16_rows` (multi-sequence serving) | same names (`rows_rec.ptx`) | one token of each of R sequences in one launch, a state (or cache row) per row |
 //!
 //! # What instructions cost on this card
 //!
@@ -87,6 +89,13 @@
 //!   small ones 2-5 us. `norm_hadamard`, `gated_fold` and
 //!   `linear_ptq1_0_add` bring a gated-delta-net layer from 24 launches to
 //!   15 (227 -> 207 us).
+//! * **A third regime, opt-in.** With [`NvOptions::fixed_point`]
+//!   (`Backend::set_fixed_point`, `BONSAI_FIXED_POINT=1`) the ternary
+//!   linears use the fixed-point arithmetic at every row count, one row
+//!   included. A row's result then does not depend on the rows it shares a
+//!   pass with (as in the exact regime), which is what lets one pass serve
+//!   decode rows of many sequences at ~0.6 ms of linears per extra row
+//!   instead of ~4.9 (docs/agentic-serving.md, section 4).
 //! * Ops are queued on the default stream and return immediately;
 //!   `download` / `sync` wait. Internal scratch buffers (mat-vec partial
 //!   sums, f16 activations, attention partials) grow on demand and are
@@ -98,13 +107,15 @@
 pub mod cubin;
 pub mod ffi;
 mod attn;
-mod batch;
+pub mod batch;
 pub mod linear;
 mod ops;
 mod spec;
 // multi-sequence serving
 pub mod rows;
 mod rows_glue;
+pub mod fx;
+mod rows_rec;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -166,6 +177,20 @@ pub struct NvOptions {
     /// with the multi-row kernel (`ptq_rows*`, bit-identical per row to the
     /// one- and two-column kernels). `BONSAI_ROWS_MIN_TOKENS`.
     pub rows_min_tokens: usize,
+    /// The **fixed-point regime**: the ternary linears round their input
+    /// activations to 16-bit fixed point (`act_planes` nibble planes on the
+    /// integer tensor cores) at EVERY row count, one row included, instead of
+    /// only from `mma_min_tokens` rows. A row's result then never depends on
+    /// how many rows share the pass, as in the exact regime, but with the
+    /// prefill arithmetic. Off by default. `BONSAI_FIXED_POINT=1`,
+    /// [`crate::Backend::set_fixed_point`].
+    pub fixed_point: bool,
+    /// Row count up to which the fixed-point linear runs the small-row
+    /// kernel (`ptq_fx*`, bit-identical per row to `ptq_s4_p4`, see
+    /// `nv::fx`); 0 = never, at most 16 (the default). It serves the
+    /// fixed-point regime's decode rows and, in either regime, prefill
+    /// chunks of 4..16 tokens. `BONSAI_FX_MAX_ROWS`.
+    pub fx_max_rows: usize,
 }
 
 impl Default for NvOptions {
@@ -183,7 +208,9 @@ impl Default for NvOptions {
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
         // multi-sequence serving
         let rows_min_tokens = std::env::var("BONSAI_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens }
+        let fixed_point = std::env::var("BONSAI_FIXED_POINT").is_ok_and(|v| v != "0");
+        let fx_max_rows = std::env::var("BONSAI_FX_MAX_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens, fixed_point, fx_max_rows }
     }
 }
 
@@ -262,6 +289,12 @@ pub struct NvBackend {
     pub(crate) rows_smem_set: u32,
     /// set while `linear_ptq1_0_rows` runs: every row takes the exact path
     pub(crate) rows_exact: bool,
+    /// bench only (`set_fx_tune`): probes of the fixed-point linear
+    pub(crate) fx_tune: batch::FxTune,
+    pub(crate) fx_smem_set: u32,
+    /// state offsets of the rows of the last batched recurrent op (`rows_rec`)
+    pub(crate) rows_rel_host: [Vec<u64>; 2],
+    pub(crate) gdn_rows_rec_smem_set: bool,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -391,6 +424,10 @@ impl NvBackend {
                 rows_tune: Default::default(),
                 rows_smem_set: 0,
                 rows_exact: false,
+                fx_tune: Default::default(),
+                fx_smem_set: 0,
+                rows_rel_host: [Vec::new(), Vec::new()],
+                gdn_rows_rec_smem_set: false,
             })
         }
     }
