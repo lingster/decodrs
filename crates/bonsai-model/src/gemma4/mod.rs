@@ -164,12 +164,52 @@
 //! (after `layer_output_scale`); model `result_norm`, `result_output`
 //! (last token, soft-capped).
 //!
-//! # Numerics and speed
+//! [`Gemma4Model::eval_layer`] runs one layer from a given input, so one
+//! layer can be compared with another implementation without the noise
+//! accumulated before it (see "Verification").
 //!
-//! Everything is f32 with weights decoded from their packed format on use
-//! (resident memory ≈ the 7.6 GB file; no f32 copy of the weights). Mat-muls
-//! decode 16 rows at a time and multiply them with every token of the batch
-//! ([`crate::ops::dequant_matmul`]), parallel over rows with rayon.
+//! # Numerics: this model is chaotic under the reference's rounding
+//!
+//! Everything here is f32 ("exact"). Both reference backends round every
+//! mat-mul *input* to 8 bits (ggml-CPU: Q8_K, one scale per 256 values;
+//! CUDA: q8_1, one per 32), and Gemma 4's activations have outliers, so
+//! that rounding is a ~1 % relative error at the very first projection.
+//! It then grows through the layers (~5 % by layer 5, ~30 % of the hidden
+//! state by layer 23), and the final log-probabilities move by up to a few
+//! nats in the top-20 tail, sometimes enough to flip a close arg-max.
+//! Concretely, on the oracle fixtures the reference's own CPU and GPU
+//! builds differ by up to 0.76 in the top-1 log-probability on short
+//! prompts and flip the arg-max at 1501 tokens (top-1 logprob 5.8 apart).
+//! This pass is inside that band everywhere (see `tests/gemma4_reference.rs`).
+//! Do not expect a GPU implementation to match the oracle fixtures more
+//! tightly than that; compare it with this pass instead (it has no
+//! rounding noise), checkpoint by checkpoint, with relative tolerances.
+//!
+//! [`Gemma4Model::set_act_q8`] (a diagnostic) rounds mat-mul inputs like
+//! the reference CPU backend; [`Gemma4Model::set_kv_f16`] rounds the cache
+//! like the reference's default f16 cache (an effect ~100x smaller).
+//!
+//! # Verification
+//!
+//! With `set_act_q8(Some(256))`, run one layer at a time from the
+//! reference CPU backend's own layer input (llama.cpp built CPU-only,
+//! intermediate tensors dumped with a `cb_eval` callback, flash attention
+//! off, f32 cache), this pass reproduces the reference to float rounding:
+//! `Qcur`, `Kcur`, `Vcur`, their norms, RoPE and `kqv_out` to 2e-7..8e-7
+//! relative on a 22-token prompt for layers 0 (SWA), 5, 11, 23, 47 (full)
+//! and 6 (SWA); and to 2e-5..6e-5 on a 1501-token prompt for layers 5, 6
+//! and 47, with no change at the tokens beyond the 1024 window. The FFN
+//! differs at ~3e-4 only because ggml-CPU evaluates GELU from an f16 table.
+//!
+//! # Speed (16-core Ryzen, 32 threads)
+//!
+//! Weights are decoded from their packed format on use (resident memory ≈
+//! the 7.6 GB file; no f32 copy of the weights). Mat-muls decode 16 rows at
+//! a time and multiply them with every token of the batch through an
+//! AVX2/FMA 4x4 tile ([`crate::ops::dequant_matmul`], ~350 GFLOP/s),
+//! parallel over rows with rayon. One token at a time ≈ 0.5 s (decoding
+//! the 7.6 GB of weights dominates); a 22-token batch ≈ 4 s; 201 tokens
+//! ≈ 16 s; 1501 tokens ≈ 100 s.
 
 pub mod cpu;
 pub mod forward;
