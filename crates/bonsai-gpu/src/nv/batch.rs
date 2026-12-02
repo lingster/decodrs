@@ -38,7 +38,27 @@ pub fn s4_perm() -> [u8; QK] {
     perm
 }
 
+/// Bench-only probes of the fixed-point linear (multi-sequence serving).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FxTune {
+    /// 1 = skip the activation launch (`act_s4`), 2 = skip the product launch
+    pub skip: u32,
+    /// `ptq_s4`: every compute warp loads its own weights (no weight bytes
+    /// through the copiers), whatever the layout
+    pub no_wshared: bool,
+    /// small-row kernel: compute warps per CTA (0 = automatic)
+    pub warps: usize,
+    /// small-row kernel: 1 = zero block stride (every k-block reads the
+    /// first one's rows: the weights come from cache)
+    pub probe: u32,
+}
+
 impl NvBackend {
+    /// Bench only: probes of the fixed-point linear.
+    pub fn set_fx_tune(&mut self, t: FxTune) {
+        self.fx_tune = t;
+    }
+
     /// Integer tensor-core path (`act_s4_p{P}` + `ptq_s4_p{P}`): activations
     /// quantised to `4 * planes` bits per (token, 128-column block).
     /// `add != 0` (single segment): `y = add + W x`.
@@ -68,11 +88,16 @@ impl NvBackend {
         let nb = tok_tiles * bpr * rec;
         let records = self.scratch("s4_records", nb)?;
         let pb = self.ptr(records.into(), nb)?;
-        self.launch_1d(act, n_slots * bpr * 32, 256, &[Arg::Ptr(px), Arg::Ptr(pb), Arg::Ptr(pperm), Arg::U32(n_tok as u32), Arg::U32(bpr as u32), Arg::U32(nfrag as u32), Arg::U32(n_slots as u32)])?;
+        if self.fx_tune.skip != 1 {
+            self.launch_1d(act, n_slots * bpr * 32, 256, &[Arg::Ptr(px), Arg::Ptr(pb), Arg::Ptr(pperm), Arg::U32(n_tok as u32), Arg::U32(bpr as u32), Arg::U32(nfrag as u32), Arg::U32(n_slots as u32)])?;
+        }
+        if self.fx_tune.skip == 2 {
+            return Ok(());
+        }
         // The copiers also stream the weights when a CTA's rows of a block
         // are contiguous 16-byte units (block-major layout, rows % 4 == 0);
         // otherwise each compute warp loads its own.
-        let wshared = row_stride == BLOCK_BYTES as u64 && blk_stride == (rows * BLOCK_BYTES) as u64 && rows % 4 == 0 && pw % 16 == 0;
+        let wshared = row_stride == BLOCK_BYTES as u64 && blk_stride == (rows * BLOCK_BYTES) as u64 && rows % 4 == 0 && pw % 16 == 0 && !self.fx_tune.no_wshared;
         let warps = self.s4_warps(rows, tok_tiles).min(S4_WMAX);
         let row_tiles = rows.div_ceil(16 * warps);
         // ring: 2 x (plane record of 8 fragments + 448 weight bytes per warp), counters

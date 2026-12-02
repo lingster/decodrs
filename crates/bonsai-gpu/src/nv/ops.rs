@@ -599,9 +599,15 @@ impl Backend for NvBackend {
     fn linear_ptq1_0_rows(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_rows: usize, add: Option<View>) -> Result<()> {
         self.enter()?;
         let was = std::mem::replace(&mut self.rows_exact, true);
+        let fx = std::mem::replace(&mut self.opts.fixed_point, false); // this op is the exact one by definition
         let r = self.linear_ptq1_0_impl(w, x, outs, n_rows, add);
         self.rows_exact = was;
+        self.opts.fixed_point = fx;
         r
+    }
+
+    fn set_fixed_point(&mut self, on: bool) {
+        self.opts.fixed_point = on;
     }
 
     fn set_rows_exact(&mut self, on: bool) {

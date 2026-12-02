@@ -98,7 +98,7 @@
 pub mod cubin;
 pub mod ffi;
 mod attn;
-mod batch;
+pub mod batch;
 pub mod linear;
 mod ops;
 mod spec;
@@ -166,6 +166,18 @@ pub struct NvOptions {
     /// with the multi-row kernel (`ptq_rows*`, bit-identical per row to the
     /// one- and two-column kernels). `BONSAI_ROWS_MIN_TOKENS`.
     pub rows_min_tokens: usize,
+    /// The **fixed-point regime**: the ternary linears round their input
+    /// activations to 16-bit fixed point (`act_planes` nibble planes on the
+    /// integer tensor cores) at EVERY row count, one row included, instead of
+    /// only from `mma_min_tokens` rows. A row's result then never depends on
+    /// how many rows share the pass, as in the exact regime, but with the
+    /// prefill arithmetic. Off by default. `BONSAI_FIXED_POINT=1`,
+    /// [`crate::Backend::set_fixed_point`].
+    pub fixed_point: bool,
+    /// Row count up to which the fixed-point linear runs the small-row
+    /// kernel (`ptq_fx*`, bit-identical per row to `ptq_s4_p4`); 0 = never.
+    /// `BONSAI_FX_MAX_ROWS`.
+    pub fx_max_rows: usize,
 }
 
 impl Default for NvOptions {
@@ -183,7 +195,9 @@ impl Default for NvOptions {
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
         // multi-sequence serving
         let rows_min_tokens = std::env::var("BONSAI_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens }
+        let fixed_point = std::env::var("BONSAI_FIXED_POINT").is_ok_and(|v| v != "0");
+        let fx_max_rows = std::env::var("BONSAI_FX_MAX_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens, fixed_point, fx_max_rows }
     }
 }
 
@@ -262,6 +276,9 @@ pub struct NvBackend {
     pub(crate) rows_smem_set: u32,
     /// set while `linear_ptq1_0_rows` runs: every row takes the exact path
     pub(crate) rows_exact: bool,
+    /// bench only (`set_fx_tune`): probes of the fixed-point linear
+    pub(crate) fx_tune: batch::FxTune,
+    pub(crate) fx_smem_set: u32,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -391,6 +408,8 @@ impl NvBackend {
                 rows_tune: Default::default(),
                 rows_smem_set: 0,
                 rows_exact: false,
+                fx_tune: Default::default(),
+                fx_smem_set: 0,
             })
         }
     }

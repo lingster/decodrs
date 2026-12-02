@@ -216,7 +216,8 @@ impl NvBackend {
         let r0 = if outs.len() == 1 { rows } else { r0 };
         let (row_stride, blk_stride) = self.ptq_strides(w)?;
         // multi-sequence serving: `linear_ptq1_0_rows` keeps every row exact
-        let exact = self.rows_exact || n_tok < self.opts.mma_min_tokens;
+        // (the fixed-point regime, `NvOptions::fixed_point`, has no exact rows)
+        let exact = !self.opts.fixed_point && (self.rows_exact || n_tok < self.opts.mma_min_tokens);
         let (row_stride, blk_stride) = match self.mv_tune.skip {
             3 if exact => (0, 0),
             // 4: every k-block reads the first one's rows (random bytes, cache resident)

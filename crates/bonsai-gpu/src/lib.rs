@@ -679,6 +679,20 @@ pub trait Backend {
         let _ = on;
     }
 
+    /// Switch the backend's **fixed-point regime** (multi-sequence serving
+    /// experiment). While on, the ternary linears (`linear_ptq1_0`,
+    /// `_split`, `_add`) use the batch (prefill) arithmetic at every row
+    /// count, one row included: input activations rounded to 16-bit fixed
+    /// point per row and 128-column block. Row `t` of a call is then
+    /// bit-identical to a one-row call in this regime, whatever `n_tok` is,
+    /// so the regime may serve decode rows of many sequences in one pass.
+    /// It is a property of the server, never switched by load.
+    /// [`Backend::linear_ptq1_0_rows`] stays exact. A backend with a single
+    /// arithmetic (the CPU backend) ignores it.
+    fn set_fixed_point(&mut self, on: bool) {
+        let _ = on;
+    }
+
     /// [`Backend::rope`] with a position per row: row `t` (`x: [pos.len(),
     /// n_head, hd]`) is rotated with the table row of position `pos[t]`,
     /// `table: [n_pos, n_rot/2, 2]` f32 as [`host::mrope_table`] lays it out

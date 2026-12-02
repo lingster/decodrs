@@ -28,6 +28,9 @@ use bonsai_gpu::{ptq, AttnArgs, Backend, Buf, DType, GdnArgs, NormKind, PtqMat};
 // multi-sequence serving: pass time against rows per pass (`bench -- rows`)
 #[path = "serving/rows.rs"]
 mod serving_rows;
+// multi-sequence serving: the fixed-point linear at small row counts (`bench -- fxprof`, `bench -- fx`)
+#[path = "serving/fx.rs"]
+mod serving_fx;
 
 const N_EMBD: usize = 5120;
 const N_FF: usize = 17408;
@@ -846,6 +849,10 @@ fn main() {
     let mut rep = Report { recs: Vec::new(), quick: has("--quick") };
     // ---- multi-sequence serving: `bench -- rows [--only SUBSTR] [--json F]`
     // times only the rows-per-pass entries whose name contains SUBSTR
+    if has("fxprof") {
+        serving_fx::profile(&mut nv, &rep, val("--only").as_deref());
+        return;
+    }
     if has("rowsweep") {
         serving_rows::sweep_rows(&mut nv, &rep, val("--only").as_deref());
         return;
