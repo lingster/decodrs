@@ -2,7 +2,7 @@
 //! ([`crate::Backend::on_replica`], [`crate::Backend::fetch`]).
 
 use super::Nv2Backend;
-use crate::{Backend, Error, PtqMat, Result, View};
+use crate::{AttnPrep, Backend, Error, PtqMat, Result, View};
 
 impl Nv2Backend {
     pub(crate) fn reserve_impl(&mut self, bytes: usize) -> Result<()> {
@@ -50,5 +50,26 @@ impl Nv2Backend {
             self.nv[d].copy(from, to, t - s)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn attn_prep_impl(&mut self, a: &AttnPrep) -> Result<()> {
+        let d = self.pick(a.qf)?;
+        let (n, hd) = (a.n_tok, a.hd);
+        let (qw, kw) = (n * a.n_head * hd, n * a.n_head_kv * hd);
+        let b = AttnPrep {
+            q_norm: self.rd(d, a.q_norm, hd * 4)?,
+            k_norm: self.rd(d, a.k_norm, hd * 4)?,
+            cs: self.rd(d, a.cs, n * a.n_rot * 4)?,
+            qf: self.rd(d, a.qf, 2 * qw * 4)?,
+            k: self.rd(d, a.k, kw * 4)?,
+            v: self.rd(d, a.v, kw * 4)?,
+            qn: self.wr(d, a.qn, qw * 4)?,
+            kn: self.wr(d, a.kn, kw * 4)?,
+            k_row: self.wr(d, a.k_row, kw * 2)?,
+            v_row: self.wr(d, a.v_row, kw * 2)?,
+            ..*a
+        };
+        self.cur = d;
+        self.nv[d].attn_prep(&b)
     }
 }

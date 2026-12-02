@@ -257,6 +257,10 @@ impl Backend for Nv2Backend {
         self.nv[d].attention_pair(&a)
     }
 
+    fn attn_prep(&mut self, a: &crate::AttnPrep) -> Result<()> {
+        self.attn_prep_impl(a)
+    }
+
     fn conv_silu(&mut self, x: View, state: View, kernel: View, y: View, n_tok: usize, ch: usize, ks: usize) -> Result<()> {
         self.conv_silu_spec(None, x, state, kernel, y, n_tok, ch, ks, n_tok)
     }

@@ -45,7 +45,7 @@ use std::time::Instant;
 
 use bonsai_api::Logits;
 use bonsai_gguf::{ggml_type, GgufFile, TensorInfo};
-use bonsai_gpu::{AttnArgs, Backend, Buf, DType, GdnArgs, GdnSpecArgs, NormKind, Q6Mat, View};
+use bonsai_gpu::{AttnArgs, AttnPrep, Backend, Buf, DType, GdnArgs, GdnSpecArgs, NormKind, Q6Mat, View};
 
 use super::{dev, tensor, unsupported, DevResult, GpuModel, Mixer, Run};
 use crate::hparams::{Hparams, ModelError};
@@ -519,13 +519,11 @@ impl<B: Backend> GpuModel<B> {
                 Mixer::Attn(a) => {
                     let xin = r.norm_fold(d.x, d.h, d.xh, false, e, layer.attn_norm, eps, a.qkv.fold)?;
                     op!("linear attn q+k+v", linear_ptq1_0_split(&a.qkv.w, xin, &[(2 * attn_w, d.qf), (kv_w, d.k), (kv_w, d.v)], n));
-                    op!("norm heads", norm(NormKind::Rms, d.qf, 2 * hd, d.qn, n * nh, hd, Some(a.q_norm), eps));
-                    op!("norm heads", norm(NormKind::Rms, d.k, hd, d.kn, n * nkv, hd, Some(a.k_norm), eps));
-                    op!("rope", rope(d.qn, cs, n, nh, hd, hp.n_rot));
-                    op!("rope", rope(d.kn, cs, n, nkv, hd, hp.n_rot));
+                    // head norms, RoPE and the K/V append (one launch where the backend has it)
                     let row = p0 * kv_w * 2;
-                    op!("store_f16", store_f16(d.kn, View { buf: a.k_cache.buf, off: a.k_cache.off + row }, n * kv_w));
-                    op!("store_f16", store_f16(d.v, View { buf: a.v_cache.buf, off: a.v_cache.off + row }, n * kv_w));
+                    let (k_row, v_row) = (View { buf: a.k_cache.buf, off: a.k_cache.off + row }, View { buf: a.v_cache.buf, off: a.v_cache.off + row });
+                    let prep = AttnPrep { qf: d.qf, k: d.k, v: d.v, qn: d.qn, kn: d.kn, k_row, v_row, q_norm: a.q_norm, k_norm: a.k_norm, cs, n_tok: n, n_head: nh, n_head_kv: nkv, hd, n_rot: hp.n_rot, eps };
+                    op!("attn prep", attn_prep(&prep));
                     // each query over exactly the keys a one-token pass at its
                     // position sees (same key split, same bits); the pair shares
                     // one read of the cache

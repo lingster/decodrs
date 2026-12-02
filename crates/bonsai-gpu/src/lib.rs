@@ -189,6 +189,46 @@ pub struct AttnArgs {
     pub scale: f32,
 }
 
+/// Arguments of [`Backend::attn_prep`]: what lies between an attention
+/// layer's q+k+v product and its attention kernel, for `n_tok` tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct AttnPrep {
+    /// `[n_tok][n_head][2 * hd]`: per head the raw query, then its gate
+    pub qf: View,
+    /// `[n_tok][n_head_kv][hd]` raw keys and values
+    pub k: View,
+    pub v: View,
+    /// out: `[n_tok][n_head][hd]` queries, normed and rotated
+    pub qn: View,
+    /// scratch `[n_tok][n_head_kv][hd]`; contents unspecified afterwards
+    pub kn: View,
+    /// out: the tokens' rows of the K and V caches, f16
+    pub k_row: View,
+    pub v_row: View,
+    /// `[hd]` RMS norm weights of the query and key heads
+    pub q_norm: View,
+    pub k_norm: View,
+    /// RoPE table rows of the tokens' positions
+    pub cs: View,
+    pub n_tok: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub hd: usize,
+    pub n_rot: usize,
+    pub eps: f32,
+}
+
+/// [`Backend::attn_prep`] as the six ops it stands for.
+pub fn attn_prep_unfused<B: Backend + ?Sized>(be: &mut B, a: &AttnPrep) -> Result<()> {
+    let (n, hd, kv_w) = (a.n_tok, a.hd, a.n_head_kv * a.hd);
+    be.norm(NormKind::Rms, a.qf, 2 * hd, a.qn, n * a.n_head, hd, Some(a.q_norm), a.eps)?;
+    be.norm(NormKind::Rms, a.k, hd, a.kn, n * a.n_head_kv, hd, Some(a.k_norm), a.eps)?;
+    be.rope(a.qn, a.cs, n, a.n_head, hd, a.n_rot)?;
+    be.rope(a.kn, a.cs, n, a.n_head_kv, hd, a.n_rot)?;
+    be.store_f16(a.kn, a.k_row, n * kv_w)?;
+    be.store_f16(a.v, a.v_row, n * kv_w)
+}
+
 /// Arguments of [`Backend::gdn_delta_spec`].
 #[derive(Clone, Copy, Debug)]
 pub struct GdnSpecArgs {
@@ -633,6 +673,13 @@ pub trait Backend {
     fn linear_q6k(&mut self, w: &Q6Mat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>) -> Result<()> {
         let _ = (w, x, outs, n_tok, add);
         Err(Error::Unavailable(format!("{}: Q6_K matrices are not implemented", self.name())))
+    }
+
+    /// Head norms of the queries and keys, RoPE of both, and the append of
+    /// the keys and values to their caches: bit-identical to those six ops
+    /// ([`attn_prep_unfused`]), possibly in fewer launches.
+    fn attn_prep(&mut self, a: &AttnPrep) -> Result<()> {
+        attn_prep_unfused(self, a)
     }
 
     /// [`Backend::attention`] for the one or two new queries of a decode

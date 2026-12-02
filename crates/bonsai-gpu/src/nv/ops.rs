@@ -588,6 +588,10 @@ impl Backend for NvBackend {
         self.attention_pair_impl(a)
     }
 
+    fn attn_prep(&mut self, a: &crate::AttnPrep) -> Result<()> {
+        self.attn_prep_impl(a)
+    }
+
     fn top_candidates(&mut self, x: View, n: usize, k: usize) -> Result<Vec<(u32, f32)>> {
         self.enter()?;
         match self.top_candidates_impl(x, n, k)? {

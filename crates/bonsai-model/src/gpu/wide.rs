@@ -26,7 +26,7 @@
 //! [`GpuModel::leave_wide`]; every other entry point leaves it first, which
 //! folds the accepted drafts and restores the state at rest.
 
-use bonsai_gpu::{AttnArgs, Backend, Buf, GdnArgs, GdnSpecArgs, NormKind, View};
+use bonsai_gpu::{AttnArgs, AttnPrep, Backend, Buf, GdnArgs, GdnSpecArgs, NormKind, View};
 
 use super::draft::MtpScratch;
 use super::{DevResult, Layer, Mixer, Run};
@@ -234,13 +234,9 @@ pub(super) fn half_layer<B: Backend>(r: &mut Run<'_, '_, B>, hp: &Hparams, layer
             let cs = rope.at_f32(pos * hp.n_rot);
             let xin = r.norm_fold(hf.x, hf.h, hf.xh, false, e, layer.attn_norm, eps, a.qkv.fold)?;
             r.be.linear_ptq1_0_split(&a.qkv.w, xin, &[(2 * attn_w, hf.qf), (kv_w, hf.k), (kv_w, hf.v)], n)?;
-            r.be.norm(NormKind::Rms, hf.qf, 2 * hd, hf.qn, n * nh, hd, Some(a.q_norm), eps)?;
-            r.be.norm(NormKind::Rms, hf.k, hd, hf.kn, n * nkv, hd, Some(a.k_norm), eps)?;
-            r.be.rope(hf.qn, cs, n, nh, hd, hp.n_rot)?;
-            r.be.rope(hf.kn, cs, n, nkv, hd, hp.n_rot)?;
             let row = pos * kv_w * 2;
-            r.be.store_f16(hf.kn, View { buf: a.k_cache.buf, off: a.k_cache.off + row }, n * kv_w)?;
-            r.be.store_f16(hf.v, View { buf: a.v_cache.buf, off: a.v_cache.off + row }, n * kv_w)?;
+            let (k_row, v_row) = (View { buf: a.k_cache.buf, off: a.k_cache.off + row }, View { buf: a.v_cache.buf, off: a.v_cache.off + row });
+            r.be.attn_prep(&AttnPrep { qf: hf.qf, k: hf.k, v: hf.v, qn: hf.qn, kn: hf.kn, k_row, v_row, q_norm: a.q_norm, k_norm: a.k_norm, cs, n_tok: n, n_head: nh, n_head_kv: nkv, hd, n_rot: hp.n_rot, eps })?;
             let at = AttnArgs { q: hf.qn, k_cache: a.k_cache, v_cache: a.v_cache, out: hf.ao, n_tok: n, n_kv: pos + n, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
             r.be.attention_pair(&at)?;
             r.be.sigmoid_mul(hf.qf.add_f32(hd), 2 * hd, hf.ao, hf.ao, n * nh, hd)?;

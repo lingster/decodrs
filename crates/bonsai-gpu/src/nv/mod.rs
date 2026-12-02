@@ -139,6 +139,9 @@ pub struct NvOptions {
     pub mma_min_tokens: usize,
     /// Spin instead of yielding while waiting in `sync`/`download`.
     pub spin: bool,
+    /// Use the one-launch `attn_prep` kernel (`BONSAI_FUSED_PREP=0` keeps
+    /// the six launches; for measurements).
+    pub fused_attn_prep: bool,
     /// Activation precision of the batched linear: 4 (16-bit fixed point per
     /// token and 128-column block, the default) or 3 (12-bit, 4/3 faster)
     /// nibble planes on the integer tensor cores; 0 selects the older f16
@@ -174,7 +177,7 @@ impl Default for NvOptions {
         let gdn_rows_min_tokens = std::env::var("BONSAI_GDN_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
         let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2 }
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, fused_attn_prep: !std::env::var("BONSAI_FUSED_PREP").is_ok_and(|v| v == "0"), act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2 }
     }
 }
 

@@ -1,0 +1,185 @@
+// Everything between an attention layer's q+k+v product and its attention
+// kernel, in one launch.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// ---------------------------------------------------------------------
+// attn_prep(qf, k, v, qn, kc, vc, wq, wk, cs, nh, nkv, hd, nrot, eps)
+//   grid.x = group: nh query heads, then nkv key heads, then nkv value heads
+//   grid.y = token; ntid = 32 (one warp per head, hd <= 512, hd % 32 == 0,
+//   (nrot / 2) % 32 == 0)
+//
+//   query head g:  h = rms_norm(qf[tok][g][0..hd]; wq)   (qf rows are 2*hd apart)
+//                  qn[tok][g] = rope(h, cs[tok])
+//   key head g:    kc[tok][g] = f16(rope(rms_norm(k[tok][g]; wk), cs[tok]))
+//   value head g:  vc[tok][g] = f16(v[tok][g])
+//
+// Per element this is group_norm (32 threads: thread i sums the squares of
+// elements i, i+32, ..; one warp, so the sum over warps is the warp's own),
+// rope (written as the multiply and fused multiply-add the assembler makes
+// of that kernel's source) and store_f16, in that order: the same bits as
+// the six launches it replaces.
+// ---------------------------------------------------------------------
+.visible .entry attn_prep(
+    .param .u64 p_qf, .param .u64 p_k, .param .u64 p_v, .param .u64 p_qn,
+    .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_wq, .param .u64 p_wk,
+    .param .u64 p_cs, .param .u32 p_nh, .param .u32 p_nkv, .param .u32 p_hd,
+    .param .u32 p_nrot, .param .f32 p_eps)
+{
+    .reg .pred %p, %isq;
+    .reg .b32 %me, %g, %tok, %hd, %nh, %nkv, %half, %nrot, %t, %e, %r;
+    .reg .b64 %x, %y, %w, %cs, %off, %a, %b, %hoff;
+    .reg .f32 %ss, %f, %ft, %eps, %scale, %f0, %f1, %w0, %w1, %fc, %fs, %o0, %o1, %m;
+    .reg .b16 %h16;
+
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %nrot, [p_nrot];
+    ld.param.f32 %eps, [p_eps];
+    shr.u32 %half, %nrot, 1;
+    mov.u32 %me, %tid.x;
+    mov.u32 %g, %ctaid.x;
+    mov.u32 %tok, %ctaid.y;
+    add.u32 %t, %nh, %nkv;
+    setp.ge.u32 %p, %g, %t;
+    @%p bra L_v;
+    setp.lt.u32 %isq, %g, %nh;
+    @%isq bra L_q;
+
+    // key head
+    sub.u32 %g, %g, %nh;
+    mad.lo.u32 %t, %tok, %nkv, %g;
+    mul.lo.u32 %t, %t, %hd;
+    ld.param.u64 %x, [p_k];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    ld.param.u64 %y, [p_kc];
+    mul.wide.u32 %off, %t, 2;
+    add.u64 %y, %y, %off;
+    ld.param.u64 %w, [p_wk];
+    bra L_norm;
+L_q:
+    mad.lo.u32 %t, %tok, %nh, %g;
+    mul.lo.u32 %t, %t, %hd;
+    ld.param.u64 %y, [p_qn];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %y, %y, %off;
+    ld.param.u64 %x, [p_qf];
+    mul.wide.u32 %off, %t, 8;        // rows of qf are 2*hd apart
+    add.u64 %x, %x, %off;
+    ld.param.u64 %w, [p_wq];
+L_norm:
+    ld.param.u64 %cs, [p_cs];
+    mul.lo.u32 %t, %tok, %half;
+    mul.wide.u32 %off, %t, 8;
+    add.u64 %cs, %cs, %off;
+    mul.wide.u32 %hoff, %half, 4;
+
+    // sum of squares over my slice, then over the warp
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %e, %me;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %x, %off;
+L_ss:
+    ld.global.f32 %f, [%a];
+    fma.rn.f32 %ss, %f, %f, %ss;
+    add.u64 %a, %a, 128;
+    add.u32 %e, %e, 32;
+    setp.lt.u32 %p, %e, %hd;
+    @%p bra L_ss;
+    #WARPSUM %ss, %r, %ft
+    cvt.rn.f32.u32 %f, %hd;
+    div.rn.f32 %ss, %ss, %f;
+    add.rn.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %scale, %ss;
+
+    mov.u32 %e, %me;
+L_o:
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %x, %off;
+    add.u64 %b, %w, %off;
+    setp.ge.u32 %p, %e, %nrot;
+    @%p bra L_load;
+    setp.ge.u32 %p, %e, %half;
+    @%p bra L_next;                  // written with its partner
+L_load:
+    ld.global.f32 %f0, [%a];
+    ld.global.f32 %w0, [%b];
+    mul.rn.f32 %f0, %f0, %scale;
+    mul.rn.f32 %f0, %f0, %w0;
+    mov.f32 %o0, %f0;
+    setp.ge.u32 %p, %e, %nrot;
+    @%p bra L_st0;
+    // the pair (e, e + half)
+    add.u64 %a, %a, %hoff;
+    add.u64 %b, %b, %hoff;
+    ld.global.f32 %f1, [%a];
+    ld.global.f32 %w1, [%b];
+    mul.rn.f32 %f1, %f1, %scale;
+    mul.rn.f32 %f1, %f1, %w1;
+    mul.wide.u32 %off, %e, 8;
+    add.u64 %a, %cs, %off;
+    ld.global.v2.f32 {%fc, %fs}, [%a];
+    mul.rn.f32 %m, %f1, %fs;
+    neg.f32 %m, %m;
+    fma.rn.f32 %o0, %f0, %fc, %m;
+    mul.rn.f32 %m, %f1, %fc;
+    fma.rn.f32 %o1, %f0, %fs, %m;
+    add.u32 %t, %e, %half;
+    @!%isq bra L_k1;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %y, %off;
+    st.global.f32 [%a], %o1;
+    bra L_st0;
+L_k1:
+    mul.wide.u32 %off, %t, 2;
+    add.u64 %a, %y, %off;
+    cvt.rn.f16.f32 %h16, %o1;
+    st.global.b16 [%a], %h16;
+L_st0:
+    @!%isq bra L_k0;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %y, %off;
+    st.global.f32 [%a], %o0;
+    bra L_next;
+L_k0:
+    mul.wide.u32 %off, %e, 2;
+    add.u64 %a, %y, %off;
+    cvt.rn.f16.f32 %h16, %o0;
+    st.global.b16 [%a], %h16;
+L_next:
+    add.u32 %e, %e, 32;
+    setp.lt.u32 %p, %e, %hd;
+    @%p bra L_o;
+    ret;
+
+    // value head: f16 copy
+L_v:
+    sub.u32 %g, %g, %t;
+    mad.lo.u32 %t, %tok, %nkv, %g;
+    mul.lo.u32 %t, %t, %hd;
+    ld.param.u64 %x, [p_v];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    ld.param.u64 %y, [p_vc];
+    mul.wide.u32 %off, %t, 2;
+    add.u64 %y, %y, %off;
+    mov.u32 %e, %me;
+L_vl:
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %x, %off;
+    ld.global.f32 %f, [%a];
+    cvt.rn.f16.f32 %h16, %f;
+    mul.wide.u32 %off, %e, 2;
+    add.u64 %a, %y, %off;
+    st.global.b16 [%a], %h16;
+    add.u32 %e, %e, 32;
+    setp.lt.u32 %p, %e, %hd;
+    @%p bra L_vl;
+    ret;
+}

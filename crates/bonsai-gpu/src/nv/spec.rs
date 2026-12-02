@@ -2,9 +2,39 @@
 //! dense 6-bit linear (`kernels/spec.ptx`, `kernels/q6.ptx`).
 use super::{cu, Arg, NvBackend};
 use crate::q6;
-use crate::{Error, GdnSpecArgs, Q6Mat, Result, View};
+use crate::{AttnPrep, Error, GdnSpecArgs, Q6Mat, Result, View};
 
 impl NvBackend {
+    /// [`crate::Backend::attn_prep`] in one launch where the fused kernel's
+    /// shape assumptions hold (one warp per head). Cards tuned before the
+    /// kernel existed (68 SMs) keep the six launches.
+    pub(crate) fn attn_prep_impl(&mut self, a: &AttnPrep) -> Result<()> {
+        let (n, hd, half) = (a.n_tok, a.hd, a.n_rot / 2);
+        let fits = hd % 32 == 0 && hd <= 512 && half > 0 && half % 32 == 0 && a.n_rot <= hd;
+        if !fits || self.info.sm_count == 68 || n == 0 || !self.opts.fused_attn_prep {
+            return crate::attn_prep_unfused(self, a);
+        }
+        self.enter()?;
+        let (nh, nkv) = (a.n_head, a.n_head_kv);
+        let args = [
+            Arg::Ptr(self.ptr_f32(a.qf, n * nh * 2 * hd)?),
+            Arg::Ptr(self.ptr_f32(a.k, n * nkv * hd)?),
+            Arg::Ptr(self.ptr_f32(a.v, n * nkv * hd)?),
+            Arg::Ptr(self.ptr_f32(a.qn, n * nh * hd)?),
+            Arg::Ptr(self.ptr(a.k_row, n * nkv * hd * 2)?),
+            Arg::Ptr(self.ptr(a.v_row, n * nkv * hd * 2)?),
+            Arg::Ptr(self.ptr_f32(a.q_norm, hd)?),
+            Arg::Ptr(self.ptr_f32(a.k_norm, hd)?),
+            Arg::Ptr(self.ptr_f32(a.cs, n * a.n_rot)?),
+            Arg::U32(nh as u32),
+            Arg::U32(nkv as u32),
+            Arg::U32(hd as u32),
+            Arg::U32(a.n_rot as u32),
+            Arg::F32(a.eps),
+        ];
+        self.launch("attn_prep", ((nh + 2 * nkv) as u32, n as u32), 32, 0, &args)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn conv_silu_spec_impl(&mut self, pre: Option<View>, x: View, state: View, kernel: View, y: View, n_tok: usize, ch: usize, ks: usize, n_keep: usize) -> Result<()> {
         if !(2..=8).contains(&ks) {
