@@ -71,6 +71,41 @@
 //! current position survives a compaction without a copy (its rows are
 //! exactly the ones kept).
 //!
+//! Rewinding without a snapshot would also be possible (it is not in the
+//! `Forward` trait today): a `truncate(n)` is free whenever
+//! `n - (n_swa - 1) >= swa_base` (or `swa_base == 0`), i.e. back to the last
+//! compaction point: between 0 and `swa_rows - (n_swa - 1)` tokens, `chunk`
+//! (256) at most with the default rows. `swa_rows = n_swa - 1 + chunk + N`
+//! guarantees at least `N` tokens of free rewind at 328 KB per row.
+//!
+//! # Launches
+//!
+//! With primitive ops a layer is 31 kernel launches (1479 per decoded
+//! token), about 2.5 us each. [`Gemma4GpuOptions::fused`] (default) runs
+//! the glue as the backend's fused gemma4 ops, each defined by a primitive
+//! sequence that a trace still runs: `attn_prep` (three head norms, two
+//! RoPEs, two cache stores: 7 launches -> 1) and `norm_add_norm` (post-norm,
+//! residual add, layer scale, the next branch's input norm: 3-4 -> 1).
+//! [`Gemma4GpuOptions::stack_ffn`] (default) loads `ffn_gate ++ ffn_up` as
+//! one matrix where their formats agree (one product and one `geglu_rows`).
+//! Together: 18 launches per layer, 856 per token. Measured on the 12B
+//! model, decode ms per token at 92 / 2076 tokens of context: 16.45 / 16.97
+//! (primitive), 15.15 / 15.66 (fused), 14.89 / 15.41 (fused + stacked).
+//!
+//! # Activation rounding (`act_q8`)
+//!
+//! The reference llama.cpp backends round the input of every mat-mul to 8
+//! bits per block (32 values on CUDA, 256 on the CPU), and this model's
+//! output depends on it in places: at step 6 of the `t3000` greedy fixture
+//! (3007 tokens of context) the exact pass, on the device as in the CPU
+//! pass and with or without the f16 tensor-core prefill, is nearly flat
+//! (top logit 0.5, the reference's token at logit -9), while with the
+//! rounding it predicts the reference's token by 12 nats, as the reference
+//! does (`tests/gemma4_gpu_reference.rs`, `long_context_report`).
+//! [`Gemma4GpuOptions::act_q8`] / [`Gemma4Gpu::set_act_q8`] apply that
+//! rounding (`Backend::round_q8`, one more launch per distinct mat-mul
+//! input: 193 per token, about 2 % of decode speed). Off by default.
+//!
 //! # Numerics
 //!
 //! Passes of fewer than 32 tokens (the backend's K-quant batch threshold)

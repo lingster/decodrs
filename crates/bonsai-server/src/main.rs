@@ -246,10 +246,18 @@ impl Arch {
 // draft head: `draft()` keeps its default (`None`).
 // ============================================================================
 fn gemma4_gpu_forward(path: &str, n_ctx: usize) -> Result<Box<dyn Forward>, String> {
-    let _ = (path, n_ctx);
-    Err("gemma4: there is no GPU forward pass for this architecture in this build yet; \
-         run with --backend cpu (slow) instead"
-        .into())
+    use bonsai_model::gemma4::{Gemma4Gpu, Gemma4GpuOptions};
+    let nv = bonsai_gpu::nv::NvBackend::new().map_err(|e| e.to_string())?;
+    let mut opts = Gemma4GpuOptions::new(n_ctx);
+    // BONSAI_GEMMA_ACT_Q8=32|256: round mat-mul inputs to 8 bits like the
+    // reference llama.cpp backends (see `Gemma4GpuOptions::act_q8`)
+    if let Some(block) = std::env::var("BONSAI_GEMMA_ACT_Q8").ok().and_then(|s| s.parse().ok()) {
+        opts.act_q8 = Some(block);
+    }
+    let m = Gemma4Gpu::load_with(path, nv, opts).map_err(|e| e.to_string())?;
+    let r = m.load_report();
+    eprintln!("gemma4: loaded on the GPU in {:.1} s, {} MiB of device memory, n_ctx {n_ctx}", r.seconds, r.device_bytes() >> 20);
+    Ok(Box::new(m))
 }
 
 /// The forward pass for `arch` on `backend` (`cpu` | `gpu`).
