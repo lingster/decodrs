@@ -130,6 +130,16 @@
     mul.f32 %fm, %fm, %ndmin;
 #endmacro
 
+// dst = (src's bit field at `from`, masked) moved to bit `to`
+#macro KQ_FIELD dst, src, from, to, mask
+#if from < to
+    shl.b32 $(dst), $(src), $(to - from);
+#else
+    shr.u32 $(dst), $(src), $(from - to);
+#endif
+    and.b32 $(dst), $(dst), $(mask);
+#endmacro
+
 // the 64 columns of quarter qt from register set `set`
 #macro KQ_QUARTER FMT, NT, set, qt
 #if FMT == 6
@@ -163,17 +173,29 @@
 #endrep
 #rep wi 0 8
 #rep ki 0 4
-    bfe.u32 %t, $(set)$(wi), $(8 * ki + 4 * sb), 4;
-#if FMT == 5
-    bfe.u32 %u, %qh$(wi), $(8 * ki + 2 * qt + sb), 1;
-    shl.b32 %u, %u, 4;
+    // the code as a float without an int -> float convert (2.4 SM-cycles
+    // per weight went there): its bits dropped into the mantissa of 16.0
+    // (Q5_K: 32.0) give 16 + q exactly; the bias leaves with the S_j term
+#if FMT == 4
+    #KQ_FIELD %t, $(set)$(wi), $(8 * ki + 4 * sb), 19, 0x00780000
+    or.b32 %t, %t, 0x41800000;
+#else
+    #KQ_FIELD %t, $(set)$(wi), $(8 * ki + 4 * sb), 18, 0x003C0000
+    #KQ_FIELD %u, %qh$(wi), $(8 * ki + 2 * qt + sb), 22, 0x00400000
     or.b32 %t, %t, %u;
+    or.b32 %t, %t, 0x42000000;
 #endif
-    cvt.rn.f32.u32 %fq, %t;
+    mov.b32 %fq, %t;
     #KQ_MAC $(NT), $(qt * 64 + sb * 32 + wi * 4 + ki)
 #endrep
 #endrep
     #KQ_SCMIN $(2 * qt + sb)
+    // sum (q + B) x = sum q x + B S_j:  fm <- fm - B fs
+#if FMT == 4
+    fma.rn.f32 %fm, %fs, $(f32 -16.0), %fm;
+#else
+    fma.rn.f32 %fm, %fs, $(f32 -32.0), %fm;
+#endif
 #rep tt 0 NT
     fma.rn.f32 %acc$(tt), %fs, %g$(tt), %acc$(tt);
     ld.shared.f32 %x0, [%xb + $(1024 * NT + ((2 * qt + sb) * NT + tt) * 4)];

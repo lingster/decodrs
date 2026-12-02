@@ -105,11 +105,12 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // --- Gemma 4 (K-quant) ---
     // K-quant decode mat-vec, one row per thread, CTAs of up to 256 threads
     // (shared memory is dynamic: two activation buffers, 2 KiB per column).
-    // Q4_K and Q6_K at one and two columns stay at full occupancy (48 warps
-    // per SM: <= 42 regs); Q5_K also holds the block's 8 high-bit words and
-    // gets the next step (40 warps per SM: <= 51 regs)
-    ("kq4_matvec1", 42, 0),
-    ("kq4_matvec2", 42, 0),
+    // 40 warps per SM (5 CTAs of 256) need <= 51 regs. Q4_K sat at 41 (48
+    // warps) with an int -> float convert per weight; without the convert
+    // it needs 44 and is faster all the same (ledger: kq4_matvec_model),
+    // so its cliff is the next one. Q6_K still fits 42.
+    ("kq4_matvec1", 51, 0),
+    ("kq4_matvec2", 51, 0),
     ("kq5_matvec1", 51, 0),
     ("kq5_matvec2", 51, 0),
     ("kq6_matvec1", 42, 0),
