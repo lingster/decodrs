@@ -1,0 +1,617 @@
+// K-quant linear (GGUF Q4_K, Q5_K, Q6_K) for token batches (prompt
+// prefill) on the *integer* tensor cores, with the activations rounded to
+// 8 bits per block of 32 (Backend::linear_kquant_q8, block 32):
+//
+//   Y[tok, row] = sum_k W[row, k] * X'[tok, k],   X' = round_q8(X, 32)
+//
+// Both operands are small integers times a scale: an activation is an 8-bit
+// code c (|c| <= 127) times the scale xs of its (token, 32-column block); a
+// weight is a 4/5/6-bit code q times the scale of its sub-block. With
+// I = sum of q*c over the 32 columns of a sub-block j (one mma.sync
+// m16n8k32: 16 rows x 8 tokens x 32 columns of exact integer products) and
+// S = sum of c over them,
+//
+//   Q4_K / Q5_K  (w = d*sc_j*q - dmin*m_j):
+//       Y += xs[tok, j] * ((d*sc_j)[row] * I - (dmin*m_j)[row] * S[tok, j])
+//   Q6_K  (w = d*sc*(q - 32), one sc per 16 columns: two mma per sub-block,
+//       each with the other 16 columns of A zero):
+//       Y += d[row] * xs[tok, j] * (sc_lo[row] * I_lo + sc_hi[row] * I_hi)
+//
+// Everything inside the parentheses of the Q6_K form, and I and S of the
+// other, is exact integer arithmetic (|I| < 2^17, the Q6_K sum < 2^24): no
+// weight is rounded, no activation is rounded a second time. What differs
+// from "round_q8, then the f32 dot product" is the order in which the
+// scales are multiplied in and the per-sub-block sums added (f32), a few
+// 1e-7 of sum |w x'| per output (see tests/kquant.rs).
+//
+// * kq8_act rounds the activations (and writes the rounded values back to
+//   x, which is what round_q8 does) and writes, per (token tile, 256-column
+//   block), one record: the codes in B-fragment order, then per (fragment,
+//   sub-block) the scales xs and xs*S of its 8 tokens.
+// * kq{4,5,6}_i8: a CTA is W compute warps (16 rows each, 8*nfrag tokens,
+//   the whole K sweep) plus KQI_NCOP copier warps that stream the records
+//   into a two-entry ring in shared memory (the design of ptq_s4.ptx: no
+//   CTA-wide barrier inside the K sweep; a compute warp checks the copiers'
+//   "blocks ready" counters and releases a ring entry with bar.arrive).
+// * Weights: read by the compute warps from the device layout of the
+//   mat-vec (src/kq.rs: words transposed across the 32 rows of a chunk).
+//   mma.sync m16n8k32 gives lane (g, t) of a warp columns 4t..4t+3 and
+//   16+4t..16+4t+3 of rows g and g+8: in all three formats those are whole
+//   u32 words of qs (ql, qh), so an A register is one word, shifted and
+//   masked. The loads of a block are issued together, one latency per block.
+//
+// grid.x = row tile (16 * (ntid/32 - KQI_NCOP) rows), grid.y = token tile
+// (8*nfrag tokens).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def KQI_NCOP 2
+// bytes of a record per fragment: 8 sub-blocks x (256 code bytes + 64 of scales)
+#def KQI_FREC 2560
+#def KQI_ENT $(8 * KQI_FREC)
+
+// dynamic shared memory: ring (2 entries of KQI_ENT) | 8 bytes of counters
+.extern .shared .align 16 .b8 kqi_sm[];
+
+// ---------------------------------------------------------------------
+// kq8_act(x, rec, n_tok, nb, nfrag, write_back)
+// One warp per (token, 32-column sub-block); grid covers n_tok * nb * 8
+// warps. amax = max |x|; id = 127 / amax; d = amax / 127;
+// c = rint(x * id) (ties to even); x' = c * d (written back);
+// S = sum c. A block of zeros: c = 0, d = 0, x untouched.
+// Record of (tile, block kb) at rec + (tile*nb + kb) * nfrag*KQI_FREC:
+//   codes  ((f*8 + j)*256 + (g*4 + t)*8 + half*4 + i): column
+//          l = 16*half + 4*t + i of sub-block j, token 8f + g of the tile
+//   scales nfrag*2048 + (f*8 + j)*64 + (g/2)*16 + (g%2)*4: xs; + 8: xs*S
+// ---------------------------------------------------------------------
+.visible .entry kq8_act(
+    .param .u64 p_x, .param .u64 p_rec,
+    .param .u32 p_ntok, .param .u32 p_nb, .param .u32 p_nfrag, .param .u32 p_wb)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %i, %tmp, %lane, %unit, %j, %kb, %tok, %nb, %nt8, %tile, %jt, %f, %g, %e, %r, %x, %c, %s, %nfrag;
+    .reg .b64 %a, %off, %base;
+    .reg .f32 %v, %m, %ft, %id, %d, %fr, %fs;
+    #GIDX %i, %tmp
+    and.b32 %lane, %i, 31;
+    shr.u32 %unit, %i, 5;
+    and.b32 %j, %unit, 7;
+    shr.u32 %unit, %unit, 3;
+    ld.param.u32 %nb, [p_nb];
+    div.u32 %tok, %unit, %nb;
+    rem.u32 %kb, %unit, %nb;
+    ld.param.u32 %tmp, [p_ntok];
+    setp.ge.u32 %p, %tok, %tmp;
+    @%p bra L_act_done;
+    ld.param.u32 %nfrag, [p_nfrag];
+    shl.b32 %nt8, %nfrag, 3;
+    div.u32 %tile, %tok, %nt8;
+    rem.u32 %jt, %tok, %nt8;
+    shr.u32 %f, %jt, 3;
+    and.b32 %g, %jt, 7;
+    // x[(tok*nb + kb)*256 + j*32 + lane]
+    mad.lo.u32 %e, %tok, %nb, %kb;
+    shl.b32 %e, %e, 3;
+    add.u32 %e, %e, %j;
+    shl.b32 %e, %e, 5;
+    add.u32 %e, %e, %lane;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_x];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %v, [%a];
+    abs.f32 %m, %v;
+    #WARPMAX %m, %r, %ft
+    setp.gt.f32 %p, %m, 0f00000000;
+    div.rn.f32 %id, $(f32 127.0), %m;
+    div.rn.f32 %d, %m, $(f32 127.0);
+    selp.f32 %id, %id, 0f00000000, %p;
+    selp.f32 %d, %d, 0f00000000, %p;
+    mul.rn.f32 %fr, %v, %id;
+    cvt.rni.f32.f32 %fr, %fr;
+    cvt.rzi.s32.f32 %c, %fr;
+    mul.rn.f32 %fr, %fr, %d;
+    ld.param.u32 %tmp, [p_wb];
+    setp.ne.u32 %q, %tmp, 0;
+    and.pred %q, %q, %p;
+    @%q st.global.f32 [%a], %fr;
+    // S = sum of the codes over the warp
+    mov.u32 %s, %c;
+#rep ws 0 5
+    shfl.sync.bfly.b32 %r, %s, $(16 >> ws), 31, 0xffffffff;
+    add.s32 %s, %s, %r;
+#endrep
+    // record
+    mad.lo.u32 %e, %tile, %nb, %kb;
+    mul.lo.u32 %x, %nfrag, $(KQI_FREC);
+    mul.wide.u32 %base, %e, %x;
+    ld.param.u64 %a, [p_rec];
+    add.u64 %base, %base, %a;
+    shl.b32 %e, %f, 3;
+    add.u32 %e, %e, %j;              // f*8 + j
+    shl.b32 %x, %e, 8;
+    shl.b32 %r, %g, 5;
+    add.u32 %x, %x, %r;              // + g*32
+    and.b32 %r, %lane, 12;
+    shl.b32 %r, %r, 1;
+    add.u32 %x, %x, %r;              // + t*8
+    shr.u32 %r, %lane, 4;
+    shl.b32 %r, %r, 2;
+    add.u32 %x, %x, %r;              // + half*4
+    and.b32 %r, %lane, 3;
+    add.u32 %x, %x, %r;              // + i
+    cvt.u64.u32 %off, %x;
+    add.u64 %a, %base, %off;
+    st.global.u8 [%a], %c;
+    setp.eq.u32 %q, %lane, 0;
+    @!%q bra L_act_done;
+    shl.b32 %x, %nfrag, 11;
+    shl.b32 %e, %e, 6;
+    add.u32 %x, %x, %e;
+    shr.u32 %r, %g, 1;
+    shl.b32 %r, %r, 4;
+    add.u32 %x, %x, %r;
+    and.b32 %r, %g, 1;
+    shl.b32 %r, %r, 2;
+    add.u32 %x, %x, %r;
+    cvt.u64.u32 %off, %x;
+    add.u64 %a, %base, %off;
+    st.global.f32 [%a], %d;
+    cvt.rn.f32.s32 %fs, %s;
+    mul.rn.f32 %fs, %fs, %d;
+    st.global.f32 [%a + 8], %fs;
+L_act_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// Weights. %hp = header-based lane pointer of the row (cell + (r%32)*4),
+// %wp = %hp + t*128. R = a or b.
+// ---------------------------------------------------------------------
+
+// Q4_K: header words 0..3 (d, dmin, scales), qs words 4 + 8p + 4*half + t
+// Q5_K: header, qh words 4 + 4*half + t, qs words 12 + 8p + 4*half + t
+#macro KQI_LOADW45 FMT, R, P
+#rep li 0 4
+    @$(P) ld.global.u32 %g$(R)$(li), [%hp + $(li * 128)];
+#endrep
+#if FMT == 5
+    @$(P) ld.global.u32 %h$(R)0, [%wp + $(4 * 128)];
+    @$(P) ld.global.u32 %h$(R)1, [%wp + $(8 * 128)];
+#rep li 0 8
+    @$(P) ld.global.u32 %q$(R)$(li), [%wp + $((12 + 4 * li) * 128)];
+#endrep
+#else
+#rep li 0 8
+    @$(P) ld.global.u32 %q$(R)$(li), [%wp + $((4 + 4 * li) * 128)];
+#endrep
+#endif
+#endmacro
+
+// Q6_K, half block HF: ql words 16*HF + 8*(v%2) + 4*half + t (register
+// 2*(v%2) + half), qh words 32 + 8*HF + 4*half + t, scales words 48 + 2*HF
+// and 49 + 2*HF, d in word 52
+#macro KQI_LOADW6 R, HF, P
+#rep li 0 4
+    @$(P) ld.global.u32 %q$(R)$(li), [%wp + $((16 * HF + 4 * li) * 128)];
+#endrep
+#rep li 0 2
+    @$(P) ld.global.u32 %h$(R)$(li), [%wp + $((32 + 8 * HF + 4 * li) * 128)];
+    @$(P) ld.global.u32 %g$(R)$(li), [%hp + $((48 + 2 * HF + li) * 128)];
+#endrep
+#if HF == 0
+    @$(P) ld.global.u32 %g$(R)2, [%hp + $(52 * 128)];
+#endif
+#endmacro
+
+// Q4_K / Q5_K sub-block j of row R: %fs$(R) = d * sc_j, %fm$(R) = -dmin * m_j
+// (byte i of `scales` is byte i%4 of header word 1 + i/4)
+#macro KQI_SCMIN j, R
+#if j < 4
+    bfe.u32 %x, %g$(R)$(1 + j / 4), $(8 * (j % 4)), 6;
+    bfe.u32 %z, %g$(R)$(1 + (j + 4) / 4), $(8 * ((j + 4) % 4)), 6;
+#else
+    bfe.u32 %x, %g$(R)$(1 + (j + 4) / 4), $(8 * ((j + 4) % 4)), 4;
+    bfe.u32 %z, %g$(R)$(1 + (j - 4) / 4), $(8 * ((j - 4) % 4) + 6), 2;
+    shl.b32 %z, %z, 4;
+    or.b32 %x, %x, %z;
+    bfe.u32 %z, %g$(R)$(1 + (j + 4) / 4), $(8 * ((j + 4) % 4) + 4), 4;
+    bfe.u32 %e, %g$(R)$(1 + j / 4), $(8 * (j % 4) + 6), 2;
+    shl.b32 %e, %e, 4;
+    or.b32 %z, %z, %e;
+#endif
+    cvt.rn.f32.u32 %fs$(R), %x;
+    mul.f32 %fs$(R), %fs$(R), %d$(R);
+    cvt.rn.f32.u32 %fm$(R), %z;
+    mul.f32 %fm$(R), %fm$(R), %nd$(R);
+#endmacro
+
+// A register DST of Q4_K / Q5_K: codes of sub-block j = 2p + h in word QW
+// (Q5_K: bit 4 from bit j of the qh word HW)
+#macro KQI_A45 FMT, DST, QW, HW, j
+#if j % 2 == 0
+    and.b32 $(DST), $(QW), 0x0F0F0F0F;
+#else
+    shr.u32 $(DST), $(QW), 4;
+    and.b32 $(DST), $(DST), 0x0F0F0F0F;
+#endif
+#if FMT == 5
+#if j < 4
+    shl.b32 %z, $(HW), $(4 - j);
+#else
+    shr.u32 %z, $(HW), $(j - 4);
+#endif
+    and.b32 %z, %z, 0x10101010;
+    or.b32 $(DST), $(DST), %z;
+#endif
+#endmacro
+
+// A register DST of Q6_K: q - 32 as signed bytes; low nibbles in nibble v/2
+// of word QW, high 2 bits at bit 2v of the qh word HW
+#macro KQI_A6 DST, QW, HW, v
+#if v / 2 == 0
+    and.b32 $(DST), $(QW), 0x0F0F0F0F;
+#else
+    shr.u32 $(DST), $(QW), 4;
+    and.b32 $(DST), $(DST), 0x0F0F0F0F;
+#endif
+#if v < 2
+    shl.b32 %z, $(HW), $(4 - 2 * v);
+#else
+    shr.u32 %z, $(HW), $(2 * v - 4);
+#endif
+    and.b32 %z, %z, 0x30303030;
+    or.b32 $(DST), $(DST), %z;
+    // q - 32 per byte: ((q | 0x80) - 0x20) ^ 0x80
+    or.b32 $(DST), $(DST), 0x80808080;
+    sub.u32 $(DST), $(DST), 0x20202020;
+    xor.b32 $(DST), $(DST), 0x80808080;
+#endmacro
+
+#macro KQI_ENTRY name, FMT
+.visible .entry $(name)(
+    .param .u64 p_w, .param .u64 p_rec, .param .u64 p_y,
+    .param .u32 p_rows, .param .u32 p_nb, .param .u32 p_ntok, .param .u32 p_nfrag,
+    .param .u64 p_bstride, .param .u64 p_rcstride)
+{
+    .reg .pred %p, %more, %oka, %okb, %cv<8>;
+    .reg .b32 %me, %T, %lane, %g, %t, %rows, %ntok, %nfrag, %k, %kend, %tok0, %nw, %warp, %row0;
+    .reg .b32 %rowa, %rowb, %x, %z, %e, %u, %s, %zr;
+    .reg .b32 %rdbase, %rd, %sc, %scoff;
+    .reg .b32 %qa<8>, %qb<8>, %ha<2>, %hb<2>, %ga<4>, %gb<4>;
+    .reg .b32 %a<4>, %b0, %b1, %i<4>, %j<4>, %isa<2>, %isb<2>;
+    .reg .b32 %tl<32>;
+    .reg .b16 %hf;
+    .reg .b64 %wa, %wb, %hp, %wp, %toff, %off, %a, %bst, %tp, %rec;
+    .reg .f32 %c<32>, %fv, %fsa, %fma, %fsb, %fmb, %da, %nda, %db, %ndb, %s<4>, %m<4>;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %nfrag, [p_nfrag];
+    ld.param.u32 %kend, [p_nb];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    shr.u32 %nw, %T, 5;
+    add.u32 %nw, %nw, $(0 - KQI_NCOP);   // compute warps
+    shr.u32 %g, %lane, 2;
+    and.b32 %t, %lane, 3;
+    mov.u32 %zr, 0;
+    mov.u32 %row0, %ctaid.x;
+    mul.lo.u32 %row0, %row0, %nw;
+    shl.b32 %row0, %row0, 4;         // first row of the CTA
+
+    setp.lt.u32 %p, %me, $(KQI_NCOP);
+    shl.b32 %x, %me, 2;
+    mov.u32 %z, kqi_sm;
+    add.u32 %x, %x, %z;
+    @%p st.shared.u32 [%x + $(2 * KQI_ENT)], %zr;   // one "blocks ready" counter per copier
+    bar.sync 0;
+
+    // record of a (token tile, block): nfrag * KQI_FREC bytes
+    mul.lo.u32 %x, %nfrag, $(KQI_FREC);
+    cvt.u64.u32 %rec, %x;
+    mov.u32 %z, %ctaid.y;
+    mul.lo.u32 %z, %z, %kend;
+    cvt.u64.u32 %off, %z;            // tile * nb
+    ld.param.u64 %tp, [p_rec];
+    mul.lo.u64 %a, %off, %rec;
+    add.u64 %tp, %tp, %a;
+    ld.param.u64 %bst, [p_bstride];
+
+    setp.ge.u32 %p, %warp, %nw;
+    @%p bra L_copier$(UID);
+
+    // =================================================== compute warps
+    mov.u32 %tok0, %ctaid.y;
+    mul.lo.u32 %tok0, %tok0, %nfrag;
+    shl.b32 %tok0, %tok0, 3;
+    shl.b32 %x, %warp, 4;
+    add.u32 %rowa, %row0, %x;
+    add.u32 %rowa, %rowa, %g;
+    add.u32 %rowb, %rowa, 8;
+    setp.lt.u32 %oka, %rowa, %rows;
+    setp.lt.u32 %okb, %rowb, %rows;
+    // header-based lane pointers of block 0 (rows past the end read the
+    // last row): w + (r/32)*rcstride + (r%32)*4
+    add.u32 %u, %rows, -1;
+    ld.param.u64 %a, [p_rcstride];
+    min.u32 %x, %rowa, %u;
+    shr.u32 %z, %x, 5;
+    cvt.u64.u32 %off, %z;
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %wa, [p_w];
+    add.u64 %wa, %wa, %off;
+    and.b32 %z, %x, 31;
+    mul.wide.u32 %off, %z, 4;
+    add.u64 %wa, %wa, %off;
+    min.u32 %x, %rowb, %u;
+    shr.u32 %z, %x, 5;
+    cvt.u64.u32 %off, %z;
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %wb, [p_w];
+    add.u64 %wb, %wb, %off;
+    and.b32 %z, %x, 31;
+    mul.wide.u32 %off, %z, 4;
+    add.u64 %wb, %wb, %off;
+    mul.wide.u32 %toff, %t, 128;
+    // ring entry k&1: B fragments at + lane*8, scales after the codes at + t*16
+    mov.u32 %x, kqi_sm;
+    shl.b32 %z, %lane, 3;
+    add.u32 %rdbase, %x, %z;
+    shl.b32 %scoff, %nfrag, 11;
+    shl.b32 %x, %t, 4;
+    add.u32 %scoff, %scoff, %x;
+    sub.u32 %scoff, %scoff, %z;      // rd + scoff = entry + codes + 16t
+#rep i 0 32
+    mov.f32 %c$(i), 0f00000000;
+#endrep
+    // weights of block 0
+    setp.eq.u32 %more, %zr, 0;
+    mov.u64 %hp, %wa;
+    add.u64 %wp, %hp, %toff;
+#if FMT == 6
+    #KQI_LOADW6 a, 0, %more
+#else
+    #KQI_LOADW45 $(FMT), a, %more
+#endif
+    mov.u64 %hp, %wb;
+    add.u64 %wp, %hp, %toff;
+#if FMT == 6
+    #KQI_LOADW6 b, 0, %more
+#else
+    #KQI_LOADW45 $(FMT), b, %more
+#endif
+
+    mov.u32 %k, 0;
+L_kloop$(UID):
+    // ---- block k must be in the ring (it almost always is)
+L_wait$(UID):
+    mov.u32 %u, kqi_sm;
+    ld.volatile.shared.v2.u32 {%x, %z}, [%u + $(2 * KQI_ENT)];
+    min.u32 %x, %x, %z;
+    setp.le.u32 %p, %x, %k;
+    @%p bra L_wait$(UID);
+    and.b32 %x, %k, 1;
+    mad.lo.u32 %rd, %x, $(KQI_ENT), %rdbase;
+    add.u32 %sc, %rd, %scoff;
+    add.u32 %x, %k, 1;
+    setp.lt.u32 %more, %x, %kend;
+
+    // ---- block scales
+#if FMT == 6
+    cvt.u16.u32 %hf, %ga2;
+    cvt.f32.f16 %da, %hf;
+    cvt.u16.u32 %hf, %gb2;
+    cvt.f32.f16 %db, %hf;
+#else
+    cvt.u16.u32 %hf, %ga0;
+    cvt.f32.f16 %da, %hf;
+    shr.u32 %x, %ga0, 16;
+    cvt.u16.u32 %hf, %x;
+    cvt.f32.f16 %nda, %hf;
+    neg.f32 %nda, %nda;
+    cvt.u16.u32 %hf, %gb0;
+    cvt.f32.f16 %db, %hf;
+    shr.u32 %x, %gb0, 16;
+    cvt.u16.u32 %hf, %x;
+    cvt.f32.f16 %ndb, %hf;
+    neg.f32 %ndb, %ndb;
+#endif
+
+    // ---- the 8 sub-blocks of 32 columns
+#rep j 0 8
+#if FMT == 6
+#def V $(j % 4)
+#if j == 4
+    // second half of the block
+    setp.eq.u32 %p, %zr, 0;
+    mov.u64 %hp, %wa;
+    add.u64 %wp, %hp, %toff;
+    #KQI_LOADW6 a, 1, %p
+    mov.u64 %hp, %wb;
+    add.u64 %wp, %hp, %toff;
+    #KQI_LOADW6 b, 1, %p
+#endif
+    #KQI_A6 %a0, %qa$(2 * (V % 2)), %ha0, $(V)
+    #KQI_A6 %a1, %qb$(2 * (V % 2)), %hb0, $(V)
+    #KQI_A6 %a2, %qa$(2 * (V % 2) + 1), %ha1, $(V)
+    #KQI_A6 %a3, %qb$(2 * (V % 2) + 1), %hb1, $(V)
+    // scales of the two 16-column groups: bytes 2v, 2v + 1 of the half's 8
+    bfe.s32 %isa0, %ga$(V / 2), $(16 * (V % 2)), 8;
+    bfe.s32 %isa1, %ga$(V / 2), $(16 * (V % 2) + 8), 8;
+    bfe.s32 %isb0, %gb$(V / 2), $(16 * (V % 2)), 8;
+    bfe.s32 %isb1, %gb$(V / 2), $(16 * (V % 2) + 8), 8;
+#else
+    #KQI_A45 $(FMT), %a0, %qa$(2 * (j / 2)), %ha0, $(j)
+    #KQI_A45 $(FMT), %a1, %qb$(2 * (j / 2)), %hb0, $(j)
+    #KQI_A45 $(FMT), %a2, %qa$(2 * (j / 2) + 1), %ha1, $(j)
+    #KQI_A45 $(FMT), %a3, %qb$(2 * (j / 2) + 1), %hb1, $(j)
+    #KQI_SCMIN $(j), a
+    #KQI_SCMIN $(j), b
+#endif
+#rep f 0 8
+    setp.le.u32 %p, %nfrag, $(f);
+    @%p bra L_j$(j)_$(UID);
+    ld.shared.v2.u32 {%b0, %b1}, [%rd + $((f * 8 + j) * 256)];
+#if FMT == 6
+    ld.shared.v2.f32 {%s0, %s1}, [%sc + $((f * 8 + j) * 64)];
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%i0, %i1, %i2, %i3}, {%a0, %a1, %zr, %zr}, {%b0, %b1}, {%zr, %zr, %zr, %zr};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%j0, %j1, %j2, %j3}, {%zr, %zr, %a2, %a3}, {%b0, %b1}, {%zr, %zr, %zr, %zr};
+    mul.lo.s32 %i0, %i0, %isa0;
+    mul.lo.s32 %i1, %i1, %isa0;
+    mul.lo.s32 %i2, %i2, %isb0;
+    mul.lo.s32 %i3, %i3, %isb0;
+    mad.lo.s32 %i0, %j0, %isa1, %i0;
+    mad.lo.s32 %i1, %j1, %isa1, %i1;
+    mad.lo.s32 %i2, %j2, %isb1, %i2;
+    mad.lo.s32 %i3, %j3, %isb1, %i3;
+    mul.f32 %m0, %da, %s0;
+    mul.f32 %m1, %da, %s1;
+    mul.f32 %m2, %db, %s0;
+    mul.f32 %m3, %db, %s1;
+#rep v 0 4
+    cvt.rn.f32.s32 %fv, %i$(v);
+    fma.rn.f32 %c$(4*f+v), %fv, %m$(v), %c$(4*f+v);
+#endrep
+#else
+    ld.shared.v4.f32 {%s0, %s1, %s2, %s3}, [%sc + $((f * 8 + j) * 64)];
+    mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%i0, %i1, %i2, %i3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%zr, %zr, %zr, %zr};
+    mul.f32 %m0, %fsa, %s0;
+    mul.f32 %m1, %fsa, %s1;
+    mul.f32 %m2, %fsb, %s0;
+    mul.f32 %m3, %fsb, %s1;
+#rep v 0 4
+    cvt.rn.f32.s32 %fv, %i$(v);
+    fma.rn.f32 %c$(4*f+v), %fv, %m$(v), %c$(4*f+v);
+#endrep
+    fma.rn.f32 %c$(4*f), %fma, %s2, %c$(4*f);
+    fma.rn.f32 %c$(4*f+1), %fma, %s3, %c$(4*f+1);
+    fma.rn.f32 %c$(4*f+2), %fmb, %s2, %c$(4*f+2);
+    fma.rn.f32 %c$(4*f+3), %fmb, %s3, %c$(4*f+3);
+#endif
+#endrep
+L_j$(j)_$(UID):
+#endrep
+
+    // ---- issue the weight loads of block k + 1
+    add.u64 %wa, %wa, %bst;
+    add.u64 %wb, %wb, %bst;
+    mov.u64 %hp, %wa;
+    add.u64 %wp, %hp, %toff;
+#if FMT == 6
+    #KQI_LOADW6 a, 0, %more
+#else
+    #KQI_LOADW45 $(FMT), a, %more
+#endif
+    mov.u64 %hp, %wb;
+    add.u64 %wp, %hp, %toff;
+#if FMT == 6
+    #KQI_LOADW6 b, 0, %more
+#else
+    #KQI_LOADW45 $(FMT), b, %more
+#endif
+
+    // ---- done with ring entry k&1
+    and.b32 %x, %k, 1;
+    setp.eq.u32 %p, %x, 0;
+    @%p bra L_even$(UID);
+    bar.arrive 2, %T;
+    bra L_arrived$(UID);
+L_even$(UID):
+    bar.arrive 1, %T;
+L_arrived$(UID):
+    add.u32 %k, %k, 1;
+    @%more bra L_kloop$(UID);
+
+    // ---- store: c0 (rowa, tok 2t), c1 (rowa, 2t+1), c2 (rowb, 2t), c3 (rowb, 2t+1)
+    shl.b32 %t, %t, 1;
+    add.u32 %t, %t, %tok0;
+    ld.param.u64 %tp, [p_y];
+#rep f 0 8
+    setp.le.u32 %p, %nfrag, $(f);
+    @%p bra L_end$(UID);
+#rep i 0 4
+    add.u32 %e, %t, $(8 * f + (i & 1));
+    setp.lt.u32 %p, %e, %ntok;
+#if i < 2
+    and.pred %p, %p, %oka;
+    mad.lo.u32 %e, %e, %rows, %rowa;
+#else
+    and.pred %p, %p, %okb;
+    mad.lo.u32 %e, %e, %rows, %rowb;
+#endif
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %tp, %off;
+    @%p st.global.f32 [%a], %c$(4 * f + i);
+#endrep
+#endrep
+L_end$(UID):
+    ret;
+
+    // ========================================================= copiers
+    // Copier c moves the 512-byte groups q = c mod KQI_NCOP of the record;
+    // a lane moves 16 bytes of a group.
+L_copier$(UID):
+    sub.u32 %g, %warp, %nw;          // c
+    mul.lo.u32 %u, %nfrag, $(KQI_FREC / 16);   // 16-byte units in a record
+    mul.wide.u32 %a, %lane, 16;
+    add.u64 %tp, %tp, %a;
+    mov.u32 %rdbase, kqi_sm;
+    shl.b32 %z, %lane, 4;
+    add.u32 %rdbase, %rdbase, %z;
+    mov.u32 %k, 0;
+L_cloop$(UID):
+    setp.lt.u32 %p, %k, 2;
+    @%p bra L_cfree$(UID);
+    and.b32 %x, %k, 1;
+    setp.eq.u32 %p, %x, 0;
+    @%p bra L_ceven$(UID);
+    bar.sync 2, %T;
+    bra L_cfree$(UID);
+L_ceven$(UID):
+    bar.sync 1, %T;
+L_cfree$(UID):
+    and.b32 %x, %k, 1;
+    mad.lo.u32 %rd, %x, $(KQI_ENT), %rdbase;
+    // eight groups' loads are issued before their stores, so one latency
+    // covers eight loads
+    shl.b32 %e, %g, 5;
+    add.u32 %e, %e, %lane;           // unit of this lane in group c
+    mul.wide.u32 %off, %g, 512;
+    add.u64 %a, %tp, %off;
+    shl.b32 %x, %g, 9;
+    add.u32 %x, %x, %rd;
+L_crec$(UID):
+#rep j 0 8
+    add.u32 %z, %e, $(32 * KQI_NCOP * j);
+    setp.lt.u32 %cv$(j), %z, %u;
+    @%cv$(j) ld.global.v4.u32 {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)}, [%a + $(512 * KQI_NCOP * j)];
+#endrep
+#rep j 0 8
+    @%cv$(j) st.shared.v4.u32 [%x + $(512 * KQI_NCOP * j)], {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)};
+#endrep
+    add.u64 %a, %a, $(512 * KQI_NCOP * 8);
+    add.u32 %x, %x, $(512 * KQI_NCOP * 8);
+    add.u32 %e, %e, $(32 * KQI_NCOP * 8);
+    sub.u32 %z, %e, %lane;
+    setp.lt.u32 %p, %z, %u;
+    @%p bra L_crec$(UID);
+    add.u32 %k, %k, 1;
+    shl.b32 %x, %g, 2;
+    mov.u32 %z, kqi_sm;
+    add.u32 %x, %x, %z;
+    st.volatile.shared.u32 [%x + $(2 * KQI_ENT)], %k;
+    add.u64 %tp, %tp, %rec;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_cloop$(UID);
+    ret;
+}
+#endmacro
+
+#KQI_ENTRY kq4_i8, 4
+#KQI_ENTRY kq5_i8, 5
+#KQI_ENTRY kq6_i8, 6

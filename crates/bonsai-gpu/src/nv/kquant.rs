@@ -26,6 +26,23 @@ pub struct KqTune {
     pub probe: u32,
 }
 
+/// Optional overrides for the integer tensor-core batch kernel (0 =
+/// automatic); bench / tuning only.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KqI8Tune {
+    /// compute warps (16 rows each) per CTA
+    pub warps: usize,
+    /// 8-token fragments per CTA (1..=8)
+    pub nfrag: usize,
+}
+
+/// Copier warps of `kq*_i8` (`KQI_NCOP` in `kernels/kq_i8.ptx`).
+const KQI_NCOP: usize = 2;
+/// Record bytes per 8-token fragment and 256-column block (`KQI_FREC`).
+const KQI_FREC: usize = 2560;
+/// Most compute warps per CTA.
+const KQI_WMAX: usize = 16;
+
 fn kernel_matvec(fmt: KqFormat, nt: usize) -> &'static str {
     match (fmt, nt) {
         (KqFormat::Q4K, 1) => "kq4_matvec1",
@@ -178,6 +195,83 @@ impl NvBackend {
             threads,
             0,
             &[Arg::Ptr(pw), Arg::Ptr(pxh), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(nb as u32), Arg::U32(n_tok as u32), Arg::U32(nfrag as u32), Arg::Ptr(bstride), Arg::Ptr(rcstride)],
+        )
+    }
+
+    /// Override the geometry of the integer batch kernel (bench / tuning only).
+    pub fn set_kq_i8_tune(&mut self, t: KqI8Tune) {
+        self.kq_i8_tune = t;
+    }
+
+    /// Compute warps per CTA of `kq*_i8` for a matrix of `rows` rows and
+    /// `tok_tiles` token tiles: one CTA per SM (see `s4_warps`).
+    pub(crate) fn kq_i8_warps(&self, fmt: KqFormat, rows: usize, tok_tiles: usize) -> usize {
+        // the register file: (warps + copiers) * 32 threads * registers
+        let wmax = if fmt == KqFormat::Q5K { 14 } else { KQI_WMAX };
+        if self.kq_i8_tune.warps != 0 {
+            return self.kq_i8_tune.warps.min(wmax);
+        }
+        let sms = self.info.sm_count as usize;
+        let small = rows.div_ceil(16 * sms.div_ceil(tok_tiles).max(1)).max(1);
+        if small < 8 {
+            return small;
+        }
+        let mut best = (u64::MAX, 8);
+        for w in 8..=wmax {
+            let ctas = rows.div_ceil(16 * w) * tok_tiles;
+            let cost = (ctas.div_ceil(sms) * w) as u64;
+            if cost < best.0 {
+                best = (cost, w);
+            }
+        }
+        best.1
+    }
+
+    pub(crate) fn linear_kquant_q8_impl(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if block != 32 || n_tok < self.opts.kq_i8_min_tokens {
+            self.round_q8_impl(x, n_tok * w.cols, block)?;
+            return self.linear_kquant_impl(w, x, y, n_tok);
+        }
+        let (rows, cols) = (w.rows, w.cols);
+        let (pw, bstride, rcstride) = self.kq_geometry(w)?;
+        let px = self.ptr_f32(x, n_tok * cols)?;
+        let py = self.ptr_f32(y, n_tok * rows)?;
+        if x.buf == y.buf && x.off < y.off + n_tok * rows * 4 && y.off < x.off + n_tok * cols * 4 {
+            return Err(Error::Shape("linear_kquant_q8: x and y overlap".into()));
+        }
+        let nb = cols / QK;
+        // 8 tokens per B fragment, up to 8 fragments (64 tokens) per CTA
+        let max_frag = if self.kq_i8_tune.nfrag != 0 { self.kq_i8_tune.nfrag.min(8) } else { 8 };
+        let tok_tiles = n_tok.div_ceil(8 * max_frag);
+        let nfrag = n_tok.div_ceil(8 * tok_tiles);
+        let rec = tok_tiles * nb * nfrag * KQI_FREC;
+        let records = self.scratch("kq_i8_rec", rec)?;
+        let prec = self.ptr(records.into(), rec)?;
+        self.launch_1d("kq8_act", n_tok * nb * 8 * 32, 256, &[Arg::Ptr(px), Arg::Ptr(prec), Arg::U32(n_tok as u32), Arg::U32(nb as u32), Arg::U32(nfrag as u32), Arg::U32(1)])?;
+        let warps = self.kq_i8_warps(w.fmt, rows, tok_tiles);
+        let row_tiles = rows.div_ceil(16 * warps);
+        // ring: two records of 8 fragments, counters
+        let smem = (2 * 8 * KQI_FREC + 16) as u32;
+        let kernel = match w.fmt {
+            KqFormat::Q4K => "kq4_i8",
+            KqFormat::Q5K => "kq5_i8",
+            KqFormat::Q6K => "kq6_i8",
+        };
+        if !self.kq_i8_smem_set {
+            for k in ["kq4_i8", "kq5_i8", "kq6_i8"] {
+                self.set_max_smem(k, smem)?;
+            }
+            self.kq_i8_smem_set = true;
+        }
+        self.launch(
+            kernel,
+            (row_tiles as u32, tok_tiles as u32),
+            32 * (warps + KQI_NCOP) as u32,
+            smem,
+            &[Arg::Ptr(pw), Arg::Ptr(prec), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(nb as u32), Arg::U32(n_tok as u32), Arg::U32(nfrag as u32), Arg::Ptr(bstride), Arg::Ptr(rcstride)],
         )
     }
 

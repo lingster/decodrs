@@ -606,6 +606,11 @@ impl Backend for NvBackend {
         self.linear_kquant_impl(w, x, y, n_tok)
     }
 
+    fn linear_kquant_q8(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_kquant_q8_impl(w, x, y, n_tok, block)
+    }
+
     fn embed_kquant(&mut self, table: &KqMat, ids: &[u32], y: View) -> Result<()> {
         self.enter()?;
         self.embed_kquant_impl(table, ids, y)

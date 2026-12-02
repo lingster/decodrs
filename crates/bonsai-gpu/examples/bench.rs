@@ -601,15 +601,19 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
     let mut rng = Rng(123);
     let (mut tok_s, mut tok_bytes, mut batch_s, mut complete) = (0f64, 0f64, 0f64, true);
     // per format: [decode seconds, decode bytes, batch seconds, kinds measured (decode), kinds measured (batch)], weighted by the model's counts
-    let mut per = [[0f64; 5]; 3];
+    let mut per = [[0f64; 7]; 3];
     for &(kind, fmt, rows, cols, count) in GEMMA_MATS {
         let d = fmt.digit();
-        let names = [format!("kq{}_matvec/{}", d, kind), format!("kq{}_batch/{}", d, kind), format!("kq{}_exact/{}", d, kind)];
+        let names = [format!("kq{}_matvec/{}", d, kind), format!("kq{}_batch/{}", d, kind), format!("kq{}_exact/{}", d, kind), format!("kq{}_i8/{}", d, kind)];
         if !names.iter().any(|n| rep.wants(n)) {
             complete = false;
             continue;
         }
         let head = rows > 100000;
+        if head && !rep.wants(&names[0]) {
+            // only the mat-vec is measured on the head: do not build 834 MB for nothing
+            continue;
+        }
         let nb = if head { 2 } else { NB };
         let data = kq::random_matrix(&mut rng, fmt, rows, cols);
         let w = nv.load_kquant(&data, fmt.ggml_type(), rows, cols).unwrap();
@@ -646,6 +650,14 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
         } else if !head {
             complete = false;
         }
+        if !head && rep.wants(&names[3]) {
+            // the rounded path (`linear_kquant_q8`, block 32): integer tensor cores
+            let bs = rep.time(nv, 3, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), nb, 32).unwrap());
+            rep.add(&names[3], nb, bs);
+            per[d as usize - 4][5] += bs * count as f64;
+            per[d as usize - 4][6] += 1.0;
+            line += &format!("  q8 {:.3} ms {:.1} GMAC/s", bs * 1e3, (rows * cols * nb) as f64 / bs / 1e9);
+        }
         if !head && rep.wants(&names[2]) && !rep.only.is_empty() {
             // the exact path on a batch (only on request: it is slow)
             let keep = nv.options().kq_mma_min_tokens;
@@ -670,6 +682,10 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
         if per[i][3] == kinds {
             rep.add(&format!("kq{}_matvec_model/all {} matrices of the model, one token", d, fmt.name()), 1, per[i][0]);
             println!("  {}: {:.2} GB per token in {:.2} ms = {:.0} GB/s ({:.0}% of {:.0})", fmt.name(), per[i][1] / 1e9, per[i][0] * 1e3, per[i][1] / per[i][0] / 1e9, 100.0 * per[i][1] / per[i][0] / 1e9 / DRAM_GBS, DRAM_GBS);
+        }
+        if per[i][6] == nbatch {
+            rep.add(&format!("kq{}_i8_model/all {} matrices of the model but the head, rounded", d, fmt.name()), NB, per[i][5]);
+            println!("  {}: a {}-token batch through its matrices, round_q8(32) path, in {:.1} ms", fmt.name(), NB, per[i][5] * 1e3);
         }
         if per[i][4] == nbatch {
             rep.add(&format!("kq{}_batch_model/all {} matrices of the model but the head", d, fmt.name()), NB, per[i][2]);

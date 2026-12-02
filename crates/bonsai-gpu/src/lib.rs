@@ -658,6 +658,25 @@ pub trait Backend {
         Err(Error::Unavailable(format!("{}: K-quant matrices are not implemented", self.name())))
     }
 
+    /// [`Backend::round_q8`] of the input, then [`Backend::linear_kquant`]:
+    /// `x: [n_tok, cols]` is rounded in place to 8 bits per `block` values
+    /// (`cols % block == 0`) and `y[t, r] = sum_c W[r, c] * x[t, c]` of the
+    /// rounded values. This is the mat-mul of the reference llama.cpp
+    /// backends (`block` 32: its CUDA backend). That body is the definition.
+    ///
+    /// Accuracy contract: a backend may compute the product of the weight
+    /// codes and the 8-bit activation codes in integers and apply the
+    /// scales per sub-block (NVIDIA, `block == 32`, batches: `kq*_i8`). No
+    /// weight and no activation is rounded beyond `round_q8`; the result
+    /// differs from the exact dot product of the dequantised weights with
+    /// the rounded activations by f32 rounding in the order of the scales
+    /// and of the sums only: at most `2e-5 * sum_c |w x|` per output (a few
+    /// 1e-7 of it observed).
+    fn linear_kquant_q8(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
+        self.round_q8(x, n_tok * w.cols, block)?;
+        self.linear_kquant(w, x, y, n_tok)
+    }
+
     /// Token-embedding gather from a K-quant matrix whose *rows* are the
     /// vocabulary: `y[t, :] = dequant(table[ids[t], :])`, `y: [ids.len(),
     /// table.cols]`, bit-identical to the reference dequantiser. Scaling by

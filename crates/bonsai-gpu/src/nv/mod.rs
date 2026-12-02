@@ -172,6 +172,11 @@ pub struct NvOptions {
     /// setting that one to `usize::MAX` ("exact") disables both.
     /// `BONSAI_KQ_MMA_MIN_TOKENS`.
     pub kq_mma_min_tokens: usize,
+    /// `n_tok` at and above which `linear_kquant_q8` with block 32 runs on
+    /// the integer tensor cores (`kq8_act` + `kq*_i8`: weight codes times
+    /// 8-bit activation codes, exact). Below it: `round_q8`, then
+    /// `linear_kquant`. `BONSAI_KQ_I8_MIN_TOKENS`.
+    pub kq_i8_min_tokens: usize,
 }
 
 impl Default for NvOptions {
@@ -188,7 +193,8 @@ impl Default for NvOptions {
         let glue_batch_min_tokens = std::env::var("BONSAI_GLUE_BATCH_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         let matvec2 = std::env::var("BONSAI_MATVEC2").map(|v| v != "0").unwrap_or(true);
         let kq_mma_min_tokens = std::env::var("BONSAI_KQ_MMA_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, kq_mma_min_tokens }
+        let kq_i8_min_tokens = std::env::var("BONSAI_KQ_I8_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, kq_mma_min_tokens, kq_i8_min_tokens }
     }
 }
 
@@ -263,6 +269,8 @@ pub struct NvBackend {
     /// current threshold distance below the maximum of `top_candidates`
     pub(crate) top_delta: f32,
     pub(crate) kq_tune: kquant::KqTune,
+    pub(crate) kq_i8_tune: kquant::KqI8Tune,
+    pub(crate) kq_i8_smem_set: bool,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -389,6 +397,8 @@ impl NvBackend {
                 attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,
                 kq_tune: Default::default(),
+                kq_i8_tune: Default::default(),
+                kq_i8_smem_set: false,
             })
         }
     }
