@@ -26,6 +26,11 @@
 //     leaves S_j next to the block's activations.
 //   Q6_K (16 groups g of 16 weights, w = d*sc_g*(q - 32)):
 //       sum_g (d*sc_g) * (sum_i (q_i - 32) x_i)
+//   No code is converted from int to float (an I2F per weight was most of
+//   the kernel's instruction cost): the code bits are dropped into the
+//   mantissa of 16.0, 32.0 or 64.0, which gives B + q exactly, and
+//   sum (B + q) x = sum q x + B S with S the group's sum of x (for Q6_K the
+//   copying warp also leaves the sums of its two 16-column halves).
 //   Codes are integers (exact in f32), so the only differences from the
 //   dequantise-then-multiply reference are f32 summation order and, for
 //   Q4_K / Q5_K, the scale being applied to a sum instead of to each term.
@@ -149,12 +154,13 @@
 #endrep
 #rep wi 0 4
 #rep ki 0 4
-    bfe.u32 %t, $(set)$(4 * (v % 2) + wi), $(8 * ki + 4 * (v / 2)), 4;
-    bfe.u32 %u, $(set)$(8 + wi), $(8 * ki + 2 * v), 2;
-    shl.b32 %u, %u, 4;
+    // 64 + q as an f32 bit pattern (no int -> float convert): the 6 code
+    // bits dropped into the mantissa of 64.0
+    #KQ_FIELD %t, $(set)$(4 * (v % 2) + wi), $(8 * ki + 4 * (v / 2)), 17, 0x001E0000
+    #KQ_FIELD %u, $(set)$(8 + wi), $(8 * ki + 2 * v), 21, 0x00600000
     or.b32 %t, %t, %u;
-    add.s32 %t, %t, -32;
-    cvt.rn.f32.s32 %fq, %t;
+    or.b32 %t, %t, 0x42800000;
+    mov.b32 %fq, %t;
     #KQ_MAC $(NT), $((qt / 2) * 128 + v * 32 + (qt % 2) * 16 + wi * 4 + ki)
 #endrep
 #endrep
@@ -162,7 +168,10 @@
     bfe.s32 %t, %h$(((qt / 2) * 8 + (qt % 2) + 2 * v) / 4), $(8 * (((qt / 2) * 8 + (qt % 2) + 2 * v) % 4)), 8;
     cvt.rn.f32.s32 %fs, %t;
     mul.f32 %fs, %fs, %d;
+    // sum (q - 32) x = sum (64 + q) x - 96 S, S = the group's sum of x
 #rep tt 0 NT
+    ld.shared.f32 %x0, [%xb + $(1024 * NT + (((qt / 2) * 8 + (qt % 2) + 2 * v) * NT + tt) * 4)];
+    fma.rn.f32 %g$(tt), %x0, $(f32 -96.0), %g$(tt);
     fma.rn.f32 %acc$(tt), %fs, %g$(tt), %acc$(tt);
 #endrep
 #endrep
@@ -212,7 +221,7 @@
     .param .u32 p_kc, .param .u64 p_xstride, .param .u64 p_pstride,
     .param .u64 p_bstride, .param .u64 p_rcstride)
 {
-    .reg .pred %p, %valid, %lane0;
+    .reg .pred %p, %valid, %lane0, %lane16;
     .reg .b32 %me, %T, %lane, %rc, %rows, %nb, %nrc, %k, %kend, %t, %u, %e, %xb, %base, %sw, %r;
     .reg .b32 %wa<12>, %wb<12>, %h<5>, %qh<8>;
     .reg .b16 %hf;
@@ -226,6 +235,8 @@
     mov.u32 %T, %ntid.x;
     and.b32 %lane, %me, 31;
     setp.eq.u32 %lane0, %lane, 0;
+    and.b32 %t, %lane, 15;
+    setp.eq.u32 %lane16, %t, 0;
     shr.u32 %rc, %me, 5;
     shr.u32 %t, %T, 5;
     mov.u32 %u, %ctaid.y;
@@ -300,6 +311,22 @@ L_xloop:
     #WARPSUM %s, %r, %ft
     @%lane0 st.shared.f32 [%u + $(1024 * NT + tt * 4)], %s;
 #endrep
+#else
+    // this warp holds the activations of the two 16-column groups e/16 and
+    // e/16 + 1 in its lane halves: their sums (lanes 0 and 16 store)
+    shr.u32 %u, %e, 4;               // e already counts the lane
+    mul.lo.u32 %u, %u, $(NT * 4);
+    add.u32 %u, %u, %xb;
+#rep tt 0 NT
+    mov.f32 %s, %x$(tt);
+#rep hs 1 5
+    mov.b32 %r, %s;
+    shfl.sync.bfly.b32 %r, %r, $(16 >> hs), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %s, %s, %ft;
+#endrep
+    @%lane16 st.shared.f32 [%u + $(1024 * NT + tt * 4)], %s;
+#endrep
 #endif
     mul.wide.u32 %off, %T, 4;
     add.u64 %xp, %xp, %off;
@@ -332,7 +359,7 @@ L_xdone:
     #KQ_QUARTER $(FMT), $(NT), %wb, 3
 
     add.u64 %wp, %wp, %wstep;
-    xor.b32 %sw, %sw, $(264 * NT * 4);
+    xor.b32 %sw, %sw, $(272 * NT * 4);
     add.u32 %k, %k, 1;
     setp.lt.u32 %p, %k, %kend;
     @%p bra L_kloop;

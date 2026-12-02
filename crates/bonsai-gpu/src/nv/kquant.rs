@@ -125,7 +125,7 @@ impl NvBackend {
                 kernel_matvec(w.fmt, nt),
                 (n_kc as u32, grid_y),
                 plan.threads,
-                (2 * 264 * nt * 4) as u32,
+                (2 * 272 * nt * 4) as u32,
                 &[
                     Arg::Ptr(pw),
                     Arg::Ptr(px + (t * cols * 4) as u64),
