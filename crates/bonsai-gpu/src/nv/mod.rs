@@ -106,6 +106,7 @@ mod spec;
 pub mod rows;
 mod rows_glue;
 pub mod fx;
+mod rows_rec;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -176,8 +177,10 @@ pub struct NvOptions {
     /// [`crate::Backend::set_fixed_point`].
     pub fixed_point: bool,
     /// Row count up to which the fixed-point linear runs the small-row
-    /// kernel (`ptq_fx*`, bit-identical per row to `ptq_s4_p4`); 0 = never.
-    /// `BONSAI_FX_MAX_ROWS`.
+    /// kernel (`ptq_fx*`, bit-identical per row to `ptq_s4_p4`, see
+    /// `nv::fx`); 0 = never, at most 16 (the default). It serves the
+    /// fixed-point regime's decode rows and, in either regime, prefill
+    /// chunks of 4..16 tokens. `BONSAI_FX_MAX_ROWS`.
     pub fx_max_rows: usize,
 }
 
@@ -197,7 +200,7 @@ impl Default for NvOptions {
         // multi-sequence serving
         let rows_min_tokens = std::env::var("BONSAI_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
         let fixed_point = std::env::var("BONSAI_FIXED_POINT").is_ok_and(|v| v != "0");
-        let fx_max_rows = std::env::var("BONSAI_FX_MAX_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let fx_max_rows = std::env::var("BONSAI_FX_MAX_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
         NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens, fixed_point, fx_max_rows }
     }
 }
@@ -280,6 +283,9 @@ pub struct NvBackend {
     /// bench only (`set_fx_tune`): probes of the fixed-point linear
     pub(crate) fx_tune: batch::FxTune,
     pub(crate) fx_smem_set: u32,
+    /// state offsets of the rows of the last batched recurrent op (`rows_rec`)
+    pub(crate) rows_rel_host: Vec<u64>,
+    pub(crate) gdn_rows_rec_smem_set: bool,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -411,6 +417,8 @@ impl NvBackend {
                 rows_exact: false,
                 fx_tune: Default::default(),
                 fx_smem_set: 0,
+                rows_rel_host: Vec::new(),
+                gdn_rows_rec_smem_set: false,
             })
         }
     }

@@ -10,9 +10,10 @@
 //!   computed with the arithmetic of a one-row pass, so a sequence's logits
 //!   do not depend on what else is in the pass;
 //! * RoPE with a position per row (`rope_rows`);
-//! * the sequence-dependent ops (causal convolution, gated-delta-net update,
-//!   key/value append, attention) issued once per sequence with that
-//!   sequence's state views.
+//! * the recurrent ops (causal convolution, gated-delta-net update) as one
+//!   launch for all rows, each row with its own state (`conv_silu_rows`,
+//!   `gdn_delta_rows`; with draft rows: once per sequence, speculative
+//!   kernels), and key/value append and attention once per sequence.
 //!
 //! This is a test and measurement path beside `GpuModel`, not part of it:
 //! nothing in the single-sequence path calls it.
@@ -210,30 +211,34 @@ impl<B: Backend> GpuModel<B> {
                         be.linear_dense(g.beta.w, g.beta.dtype, nv, e, m.h, al.add_f32(n * nv), n)?;
                         (nv, n * nv)
                     };
-                    // sequence-dependent: one call per sequence, its own state
-                    for (i, s) in seqs.iter().enumerate() {
-                        let (co, so) = m.seqs[*s].gdn[ig];
-                        let (conv_state, s_state) = (m.state.at_f32(co), m.state.at_f32(so));
-                        let r0 = i * ps;
-                        let args = GdnArgs {
-                            qkv: cv.add_f32(r0 * conv_dim),
-                            alpha: al.add_f32(r0 * gate_stride),
-                            beta: al.add_f32(r0 * gate_stride + beta_off),
-                            dt_bias: g.dt_bias,
-                            a: g.a,
-                            state: s_state,
-                            out: go.add_f32(r0 * value_dim),
-                            n_tok: ps,
-                            hk: nk,
-                            hv: nv,
-                            s: d,
-                            eps,
-                        };
-                        if ps == 1 {
-                            be.conv_silu(qkv.add_f32(r0 * conv_dim), conv_state, g.conv, cv.add_f32(r0 * conv_dim), 1, conv_dim, ks)?;
-                            be.gdn_delta(&args)?;
-                        } else {
-                            // [token, draft]: the state is carried as after the token only
+                    // sequence-dependent: each row its own state
+                    if ps == 1 {
+                        // one launch for all rows (bit-identical per row to a call per sequence)
+                        let conv_states: Vec<View> = seqs.iter().map(|s| m.state.at_f32(m.seqs[*s].gdn[ig].0)).collect();
+                        let s_states: Vec<View> = seqs.iter().map(|s| m.state.at_f32(m.seqs[*s].gdn[ig].1)).collect();
+                        be.conv_silu_rows(qkv, &conv_states, g.conv, cv, conv_dim, ks)?;
+                        let args = GdnArgs { qkv: cv, alpha: al, beta: al.add_f32(beta_off), dt_bias: g.dt_bias, a: g.a, state: s_states[0], out: go, n_tok: 1, hk: nk, hv: nv, s: d, eps };
+                        be.gdn_delta_rows(&args, gate_stride, &s_states)?;
+                    } else {
+                        // [token, draft] per sequence: the state is carried as after the token only
+                        for (i, s) in seqs.iter().enumerate() {
+                            let (co, so) = m.seqs[*s].gdn[ig];
+                            let (conv_state, s_state) = (m.state.at_f32(co), m.state.at_f32(so));
+                            let r0 = i * ps;
+                            let args = GdnArgs {
+                                qkv: cv.add_f32(r0 * conv_dim),
+                                alpha: al.add_f32(r0 * gate_stride),
+                                beta: al.add_f32(r0 * gate_stride + beta_off),
+                                dt_bias: g.dt_bias,
+                                a: g.a,
+                                state: s_state,
+                                out: go.add_f32(r0 * value_dim),
+                                n_tok: ps,
+                                hk: nk,
+                                hv: nv,
+                                s: d,
+                                eps,
+                            };
                             be.conv_silu_spec(None, qkv.add_f32(r0 * conv_dim), conv_state, g.conv, cv.add_f32(r0 * conv_dim), 2, conv_dim, ks, 1)?;
                             be.gdn_delta_spec(&GdnSpecArgs { gdn: args, gate_stride, pre: None, spec: true })?;
                         }

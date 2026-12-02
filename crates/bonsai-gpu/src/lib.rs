@@ -693,6 +693,33 @@ pub trait Backend {
         let _ = on;
     }
 
+    /// [`Backend::conv_silu`] for one token of each of `states.len()`
+    /// unrelated rows: row `r` reads `x[r]` (`x, y: [rows, ch]`) and reads
+    /// and updates `states[r]` (`[ch, ks-1]`). Row `r` is bit-identical to
+    /// a one-token `conv_silu` on that row and state.
+    fn conv_silu_rows(&mut self, x: View, states: &[View], kernel: View, y: View, ch: usize, ks: usize) -> Result<()> {
+        for (r, st) in states.iter().enumerate() {
+            self.conv_silu(x.add_f32(r * ch), *st, kernel, y.add_f32(r * ch), 1, ch, ks)?;
+        }
+        Ok(())
+    }
+
+    /// [`Backend::gdn_delta`] for one token of each of `states.len()`
+    /// unrelated rows. `a.qkv` and `a.out` are `[rows, ..]`; row `r`'s gates
+    /// are the `hv` values at `a.alpha + r * gate_stride` and
+    /// `a.beta + r * gate_stride` (f32 units; a pass stores a row's alpha
+    /// and beta side by side); `states[r]` is row `r`'s `[hv, s, s]` state,
+    /// updated in place. `a.state` and `a.n_tok` are ignored. Row `r` is
+    /// bit-identical to a one-token `gdn_delta` on that row and state.
+    fn gdn_delta_rows(&mut self, a: &GdnArgs, gate_stride: usize, states: &[View]) -> Result<()> {
+        let w = 2 * a.hk * a.s + a.hv * a.s;
+        for (r, st) in states.iter().enumerate() {
+            let one = GdnArgs { qkv: a.qkv.add_f32(r * w), alpha: a.alpha.add_f32(r * gate_stride), beta: a.beta.add_f32(r * gate_stride), state: *st, out: a.out.add_f32(r * a.hv * a.s), n_tok: 1, ..*a };
+            self.gdn_delta(&one)?;
+        }
+        Ok(())
+    }
+
     /// [`Backend::rope`] with a position per row: row `t` (`x: [pos.len(),
     /// n_head, hd]`) is rotated with the table row of position `pos[t]`,
     /// `table: [n_pos, n_rot/2, 2]` f32 as [`host::mrope_table`] lays it out

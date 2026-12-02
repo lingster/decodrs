@@ -1,7 +1,7 @@
 //! Multi-sequence decode pass experiment (docs/agentic-serving.md section 4).
 //!
 //! ```text
-//! cargo run --release -p bonsai-model --example multi_seq -- MODEL.gguf [--rs 1,2,4,8,16] [--steps 24] [--no-draft]
+//! cargo run --release -p bonsai-model --example multi_seq -- MODEL.gguf [--rs 1,2,4,8,16] [--steps 24] [--no-draft] [--fixed]
 //! ```
 //!
 //! R independent sequences (different prompts, different lengths, so
@@ -10,6 +10,11 @@
 //! the same sequence produces alone through `GpuModel`'s single-sequence
 //! path (bit for bit), then measures tokens per second summed over the
 //! sequences, without and with a speculative draft row per sequence.
+//!
+//! `--fixed` runs everything, the single-sequence reference included, in the
+//! fixed-point regime (`Backend::set_fixed_point`): the ternary linears
+//! round their input to 16-bit fixed point at every row count, so a row is
+//! still bit-identical to the same sequence alone IN THAT REGIME.
 
 use std::time::Instant;
 
@@ -79,12 +84,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let val = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     let Some(path) = args.first().filter(|a| !a.starts_with("--")).cloned() else {
-        eprintln!("usage: multi_seq MODEL.gguf [--rs 1,2,4,8,16] [--steps 24] [--no-draft]");
+        eprintln!("usage: multi_seq MODEL.gguf [--rs 1,2,4,8,16] [--steps 24] [--no-draft] [--fixed]");
         std::process::exit(2);
     };
     let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,2,4,8,16".into()).split(',').map(|s| s.parse().expect("row count")).collect();
     let steps: usize = val("--steps").and_then(|s| s.parse().ok()).unwrap_or(24);
     let with_draft = !args.iter().any(|a| a == "--no-draft");
+    let fixed = args.iter().any(|a| a == "--fixed");
     let r_max = *rs.iter().max().unwrap();
     let n_ctx = 16 + r_max + 2 * CHECK_STEPS + 2 * steps + 8;
 
@@ -94,7 +100,11 @@ fn main() {
     opts.mtp = false;
     let mut model = GpuModel::load_with(&path, nv, opts).expect("load model");
     let n_vocab = model.hparams().n_vocab;
-    println!("model loaded; host load average {}", load_avg());
+    {
+        use bonsai_gpu::Backend;
+        model.backend_mut().set_fixed_point(fixed);
+    }
+    println!("model loaded; regime: {}; host load average {}", if fixed { "FIXED POINT (16-bit activations in every ternary linear, at every row count)" } else { "exact" }, load_avg());
 
     // ---- prompts: sequence i has 8 + i pseudo-random ordinary tokens
     let prompts: Vec<Vec<u32>> = (0..r_max)

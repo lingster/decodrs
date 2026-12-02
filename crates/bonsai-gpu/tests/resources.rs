@@ -138,6 +138,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // borrows the K loop's instead of having its own.
     ("ptq_fx_f1", 64, 0),
     ("ptq_fx_f2", 64, 0),
+    // batched recurrent ops of a multi-sequence pass: the budgets of the
+    // one-sequence kernels they mirror
+    ("gdn_delta_rows", 64, 0),
+    ("conv_silu_rows", 42, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

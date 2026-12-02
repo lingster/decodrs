@@ -610,6 +610,25 @@ impl Backend for NvBackend {
         self.opts.fixed_point = on;
     }
 
+    fn conv_silu_rows(&mut self, x: View, states: &[View], kernel: View, y: View, ch: usize, ks: usize) -> Result<()> {
+        self.enter()?;
+        self.conv_silu_rows_impl(x, states, kernel, y, ch, ks)
+    }
+
+    fn gdn_delta_rows(&mut self, a: &GdnArgs, gate_stride: usize, states: &[View]) -> Result<()> {
+        self.enter()?;
+        if self.gdn_delta_rows_impl(a, gate_stride, states)? {
+            return Ok(());
+        }
+        // a shape the batched kernel does not take: one call per row
+        let w = 2 * a.hk * a.s + a.hv * a.s;
+        for (r, st) in states.iter().enumerate() {
+            let one = GdnArgs { qkv: a.qkv.add_f32(r * w), alpha: a.alpha.add_f32(r * gate_stride), beta: a.beta.add_f32(r * gate_stride), state: *st, out: a.out.add_f32(r * a.hv * a.s), n_tok: 1, ..*a };
+            self.gdn_delta_impl(&one)?;
+        }
+        Ok(())
+    }
+
     fn set_rows_exact(&mut self, on: bool) {
         self.rows_exact = on;
     }
