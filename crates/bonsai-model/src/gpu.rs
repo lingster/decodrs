@@ -93,6 +93,8 @@ use crate::cpu::TraceItem;
 use crate::hparams::{Hparams, ModelError};
 
 mod draft;
+// multi-sequence serving: the batched decode pass experiment
+pub mod multi;
 
 type DevResult<T> = bonsai_gpu::Result<T>;
 
