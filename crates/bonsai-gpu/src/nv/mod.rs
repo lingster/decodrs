@@ -258,7 +258,7 @@ pub struct NvBackend {
     pub(crate) top_delta: f32,
     // ---- multi-sequence serving
     pub(crate) rows_tune: linear::MatvecTune,
-    pub(crate) rows_smem_set: bool,
+    pub(crate) rows_smem_set: u32,
     /// set while `linear_ptq1_0_rows` runs: every row takes the exact path
     pub(crate) rows_exact: bool,
 }
@@ -388,7 +388,7 @@ impl NvBackend {
                 top_delta: 8.0,
                 // multi-sequence serving
                 rows_tune: Default::default(),
-                rows_smem_set: false,
+                rows_smem_set: 0,
                 rows_exact: false,
             })
         }

@@ -103,13 +103,26 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("regroup_heads", 42, 0),
     ("rope", 42, 0),
     // --- multi-sequence serving ---
-    // exact multi-row mat-vec (shared memory is dynamic: 14.6 KiB per four
-    // columns): nj * NC partial sums and NC block sums in registers.
-    // PLACEHOLDER budgets, set from the tuned kernel
-    ("ptq_rows4", 255, 0),
-    ("ptq_rows8", 255, 0),
-    ("ptq_rows12", 255, 0),
-    ("ptq_rows16", 255, 0),
+    // exact multi-row mat-vec, one entry per column count (shared memory is
+    // dynamic, 14.6 KiB per four columns, so 6 down to 1 CTAs per SM): a
+    // matrix row's NC partial sums, up to 8 block sums and 16 lookups per
+    // thread. The kernel is compute bound and saturates an SM from 16 warps;
+    // <= 64 registers keep every CTA size up to 1024 threads launchable (the
+    // plan uses 512: 3 CTAs per SM need <= 42, 2 need <= 64)
+    ("ptq_rows3", 64, 0),
+    ("ptq_rows4", 64, 0),
+    ("ptq_rows5", 64, 0),
+    ("ptq_rows6", 64, 0),
+    ("ptq_rows7", 64, 0),
+    ("ptq_rows8", 64, 0),
+    ("ptq_rows9", 64, 0),
+    ("ptq_rows10", 64, 0),
+    ("ptq_rows11", 64, 0),
+    ("ptq_rows12", 64, 0),
+    ("ptq_rows13", 64, 0),
+    ("ptq_rows14", 64, 0),
+    ("ptq_rows15", 64, 0),
+    ("ptq_rows16", 64, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

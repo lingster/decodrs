@@ -53,8 +53,9 @@
 //
 //   x:    column c at p_x + c * p_xstride (bytes)
 //   part: column c at p_part + c * p_pstride (bytes), [kchunk][row] each
-//   columns >= p_ncol of the last group are computed on a copy of column
-//   p_ncol - 1 and not stored
+//   one entry per column count NC = 3..16 (ptq_rows3 .. ptq_rows16);
+//   p_ncol <= NC columns are stored (tables of columns >= p_ncol are staged
+//   from column p_ncol - 1)
 .version 8.0
 .target sm_86
 .address_size 64
@@ -84,7 +85,7 @@
 // word's first A / B table of the group): T = A + B for the group's four
 // columns, added to the block sums. hi = (27 b) >> 8,
 // lo = (9 ((27 b) & 255)) >> 8, as byte offsets of 4- and 16-byte entries.
-#macro RW_BYTE bi
+#macro RW_BYTE bi, NCP
 #if bi == 0
     and.b32 %t, %w0, 255;
 #else
@@ -102,15 +103,23 @@
     and.b32 %ob, %ob, 0xf0;
     add.u32 %oa, %oa, %ma;
     add.u32 %ob, %ob, %mb;
-#rep i 0 4
-    ld.shared.f32 %ta$(i), [%oa + $(i * RW_ACOL + bi * RW_AM)];
+#rep gg 0 $((NCP+3)/4)
+#rep i $(gg*4) $(gg*4+4)
+#if i < NCP
+    ld.shared.f32 %ta$(i), [%oa + $(gg * RW_GSZ + (i % 4) * RW_ACOL + bi * RW_AM)];
+#endif
 #endrep
-    ld.shared.v4.f32 {%tb0, %tb1, %tb2, %tb3}, [%ob + $(bi * RW_BM)];
-#rep i 0 4
+    ld.shared.v4.f32 {%tb$(gg*4), %tb$(gg*4+1), %tb$(gg*4+2), %tb$(gg*4+3)}, [%ob + $(gg * RW_GSZ + bi * RW_BM)];
+#rep i $(gg*4) $(gg*4+4)
+#if i < NCP
     add.f32 %ta$(i), %ta$(i), %tb$(i);
+#endif
 #endrep
-#rep i 0 4
+#rep i $(gg*4) $(gg*4+4)
+#if i < NCP
     add.f32 %s$(i), %s$(i), %ta$(i);
+#endif
+#endrep
 #endrep
 #endmacro
 
@@ -123,9 +132,11 @@
     mov.b32 %w6, %t;
 #endmacro
 
-// one group of four columns over the 26 bytes of the row in %w0..6
-#macro RW_GROUP g, NC
-#rep i 0 4
+// NCP (1..8) columns starting at column 4*g (a group boundary) over the 26
+// bytes of the row in %w0..6: the lookup offsets of a byte are worked out
+// once for all of them
+#macro RW_GROUP g, NCP
+#rep i 0 $(NCP)
     mov.f32 %s$(i), 0f00000000;
 #endrep
     add.u32 %ma, %base, $(g * RW_GSZ);
@@ -133,7 +144,7 @@
     mov.u32 %i, 0;
 L_word_$(UID):
 #rep bi 0 4
-    #RW_BYTE $(bi)
+    #RW_BYTE $(bi), $(NCP)
 #endrep
     #RW_ROT
     add.u32 %ma, %ma, $(4 * RW_AM);
@@ -142,13 +153,13 @@ L_word_$(UID):
     setp.lt.u32 %p, %i, 6;
     @%p bra L_word_$(UID);
     // tables 24, 25 (the qh bytes) and the block scale: the last word
-    #RW_BYTE 0
-    #RW_BYTE 1
+    #RW_BYTE 0, $(NCP)
+    #RW_BYTE 1, $(NCP)
     shr.u32 %t, %w0, 16;
     cvt.u16.u32 %h, %t;
     cvt.f32.f16 %fd, %h;
     #RW_ROT
-#rep i 0 4
+#rep i 0 $(NCP)
     fma.rn.f32 %acc$(g * 4 + i), %fd, %s$(i), %acc$(g * 4 + i);
 #endrep
 #endmacro
@@ -167,7 +178,7 @@ L_word_$(UID):
     .reg .b32 %pa, %pb, %base;
     .reg .b32 %w<7>, %v<7>;
     .reg .b64 %wrow, %xblk, %a, %off, %xs, %xe, %us;
-    .reg .f32 %acc<$(NC)>, %s<4>, %ta<4>, %tb<4>;
+    .reg .f32 %acc<$(NC)>, %s<8>, %ta<8>, %tb<8>;
     .reg .f32 %f, %fd, %cf, %x0, %x1, %x2, %x3, %x4, %c0, %c1;
     .reg .b16 %h;
 
@@ -216,7 +227,7 @@ L_kloop:
     // trit3 = c of table m for the four columns 4g..4g+3; the arithmetic
     // per column is ptq_matvec's phase 1
     mov.u32 %jid, %me;
-    setp.ge.u32 %p, %jid, $(NC / 4 * 78);
+    setp.ge.u32 %p, %jid, $((NC + 3) / 4 * 78);
     @%p bra L_staged;
 L_stage:
     div.u32 %g, %jid, 78;
@@ -288,7 +299,7 @@ L_stage:
     st.shared.f32 [%pb + $(RW_OFFB + 32 + qc * 4)], %c1;
 #endrep
     add.u32 %jid, %jid, %T;
-    setp.lt.u32 %p, %jid, $(NC / 4 * 78);
+    setp.lt.u32 %p, %jid, $((NC + 3) / 4 * 78);
     @%p bra L_stage;
 L_staged:
     bar.sync 0;
@@ -302,9 +313,12 @@ L_staged:
     @%p bra L_noload;
     #RW_LOADROW %v, %kn
 L_noload:
-#rep g 0 $(NC / 4)
-    #RW_GROUP $(g), $(NC)
+#rep g2 0 $(NC / 8)
+    #RW_GROUP $(2*g2), 8
 #endrep
+#if NC % 8 != 0
+    #RW_GROUP $(NC/8*2), $(NC%8)
+#endif
     add.u32 %k, %k, 1;
     setp.lt.u32 %p, %k, %kend;
     @%p bra L_kloop;
@@ -331,7 +345,6 @@ L_end:
 }
 #endmacro
 
-#PTQ_ROWS ptq_rows4, 4
-#PTQ_ROWS ptq_rows8, 8
-#PTQ_ROWS ptq_rows12, 12
-#PTQ_ROWS ptq_rows16, 16
+#rep nc 3 17
+#PTQ_ROWS ptq_rows$(nc), $(nc)
+#endrep

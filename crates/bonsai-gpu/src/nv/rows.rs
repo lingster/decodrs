@@ -16,14 +16,16 @@ pub const ROWS_MAX: usize = 16;
 /// Shared memory per group of four columns (4 x `RW_CSZ` in the kernel).
 const ROWS_GSZ: u32 = 14976;
 
-/// The kernel variant for `n` (1..=16) rows: (name, columns).
+/// The kernel variant for `n` (1..=16) rows: (name, columns). One entry per
+/// column count from 3, so no arithmetic is spent on columns that are not
+/// there.
 fn variant(n: usize) -> (&'static str, usize) {
-    match n {
-        0..=4 => ("ptq_rows4", 4),
-        5..=8 => ("ptq_rows8", 8),
-        9..=12 => ("ptq_rows12", 12),
-        _ => ("ptq_rows16", 16),
-    }
+    const NAMES: [&str; 14] = [
+        "ptq_rows3", "ptq_rows4", "ptq_rows5", "ptq_rows6", "ptq_rows7", "ptq_rows8", "ptq_rows9", "ptq_rows10", "ptq_rows11", "ptq_rows12", "ptq_rows13",
+        "ptq_rows14", "ptq_rows15", "ptq_rows16",
+    ];
+    let nc = n.clamp(3, ROWS_MAX);
+    (NAMES[nc - 3], nc)
 }
 
 impl NvBackend {
@@ -64,10 +66,10 @@ impl NvBackend {
             let n = (n_tok - t).min(ROWS_MAX);
             let (name, nc) = variant(n);
             let plan = self.plan_rows(rows, bpr, n);
-            let smem = (nc as u32 / 4) * ROWS_GSZ;
-            if smem > 48 * 1024 && !self.rows_smem_set {
+            let smem = nc.div_ceil(4) as u32 * ROWS_GSZ;
+            if smem > 48 * 1024 && self.rows_smem_set & (1 << nc) == 0 {
                 self.set_max_smem(name, smem)?;
-                self.rows_smem_set = true;
+                self.rows_smem_set |= 1 << nc;
             }
             self.launch(
                 name,
