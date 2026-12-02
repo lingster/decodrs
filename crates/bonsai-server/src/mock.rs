@@ -1,5 +1,7 @@
 //! `MockEngine`: a scripted [`Engine`] with char-level fake tokens, used by
-//! tests and by `bonsai-server --mock`.
+//! tests and by `bonsai-server --mock`. Optionally it has special tokens
+//! (single ids, control or user-defined like a GGUF vocab), a BOS that
+//! `add_special` prepends, and another chat template ([`MockEngine::gemma4`]).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,6 +14,28 @@ use serde_json::Value;
 pub const MOCK_EOG: u32 = 0x1F_FFFF;
 /// Ids >= this encode a single raw byte (`id - MOCK_BYTE_BASE`).
 pub const MOCK_BYTE_BASE: u32 = 0x20_0000;
+/// Special token `i` of [`MockEngine::specials`] has id `MOCK_SPECIAL_BASE + i`.
+pub const MOCK_SPECIAL_BASE: u32 = 0x30_0000;
+
+/// Gemma 4's special tokens as `(text, control)`: control tokens are only
+/// recognised with `parse_special` and render as nothing with
+/// `token_piece(.., false)`; the others (USER_DEFINED in the GGUF) always.
+pub const GEMMA4_SPECIALS: &[(&str, bool)] = &[
+    ("<bos>", true),
+    ("<eos>", true),
+    ("<|turn>", true),
+    ("<turn|>", true),
+    ("<|think|>", true),
+    ("<|tool>", true),
+    ("<tool|>", true),
+    ("<|channel>", false),
+    ("<channel|>", false),
+    ("<|tool_call>", false),
+    ("<tool_call|>", false),
+    ("<|tool_response>", false),
+    ("<tool_response|>", false),
+    ("<|\"|>", false),
+];
 
 type ScriptFn = dyn Fn(&str) -> String + Send + Sync;
 
@@ -47,6 +71,12 @@ pub struct MockEngine {
     /// Emit each output char as one token per UTF-8 byte (exercises UTF-8 assembly).
     pub byte_tokens: bool,
     template: String,
+    bos_token: String,
+    eos_token: String,
+    /// Special tokens `(text, control)`, see [`MOCK_SPECIAL_BASE`].
+    pub specials: Vec<(String, bool)>,
+    /// Prepend the `bos_token` special with `add_special`.
+    pub add_bos: bool,
     pub record: MockRecord,
     last_prompt: Mutex<Vec<u32>>,
 }
@@ -59,9 +89,36 @@ impl MockEngine {
             token_delay: Duration::ZERO,
             byte_tokens: false,
             template: bonsai_chat::BONSAI_CHAT_TEMPLATE.to_string(),
+            bos_token: bonsai_chat::BONSAI_BOS_TOKEN.into(),
+            eos_token: bonsai_chat::BONSAI_EOS_TOKEN.into(),
+            specials: Vec::new(),
+            add_bos: false,
             record: MockRecord::default(),
             last_prompt: Mutex::new(Vec::new()),
         }
+    }
+
+    /// A Gemma 4-like mock: `template` (the GGUF's chat template), `<bos>` /
+    /// `<eos>`, [`GEMMA4_SPECIALS`] and a BOS added like llama.cpp does.
+    pub fn gemma4(script: Script, template: &str) -> Self {
+        let mut m = Self::new(script);
+        m.template = template.to_string();
+        m.bos_token = "<bos>".into();
+        m.eos_token = "<eos>".into();
+        m.specials = GEMMA4_SPECIALS
+            .iter()
+            .map(|&(t, c)| (t.to_string(), c))
+            .collect();
+        m.add_bos = true;
+        m
+    }
+
+    /// Id of a special token by its text.
+    pub fn special_id(&self, text: &str) -> Option<u32> {
+        self.specials
+            .iter()
+            .position(|(t, _)| t == text)
+            .map(|i| MOCK_SPECIAL_BASE + i as u32)
     }
 
     /// Mock with the default chat behaviour used by `--mock`.
@@ -73,12 +130,17 @@ impl MockEngine {
         *self.script.lock().unwrap() = script;
     }
 
-    fn detok(tokens: &[u32]) -> String {
+    fn detok(&self, tokens: &[u32]) -> String {
         let mut bytes = Vec::new();
         for &t in tokens {
-            bytes.extend(token_to_bytes(t));
+            bytes.extend(self.token_bytes(t));
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn special(&self, t: u32) -> Option<&(String, bool)> {
+        t.checked_sub(MOCK_SPECIAL_BASE)
+            .and_then(|i| self.specials.get(i as usize))
     }
 }
 
@@ -93,12 +155,48 @@ fn token_to_bytes(t: u32) -> Vec<u8> {
 }
 
 impl Engine for MockEngine {
-    fn tokenize(&self, text: &str, _parse_special: bool) -> Vec<u32> {
-        text.chars().map(|c| c as u32).collect()
+    fn tokenize(&self, text: &str, parse_special: bool) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        'outer: while let Some(c) = rest.chars().next() {
+            // longest special token at this position
+            let best = self
+                .specials
+                .iter()
+                .enumerate()
+                .filter(|(_, (t, control))| (parse_special || !control) && rest.starts_with(t.as_str()))
+                .max_by_key(|(_, (t, _))| t.len());
+            if let Some((i, (t, _))) = best {
+                out.push(MOCK_SPECIAL_BASE + i as u32);
+                rest = &rest[t.len()..];
+                continue 'outer;
+            }
+            out.push(c as u32);
+            rest = &rest[c.len_utf8()..];
+        }
+        out
     }
 
     fn token_bytes(&self, token: u32) -> Vec<u8> {
-        token_to_bytes(token)
+        match self.special(token) {
+            Some((t, _)) => t.as_bytes().to_vec(),
+            None => token_to_bytes(token),
+        }
+    }
+
+    fn token_piece(&self, token: u32, special: bool) -> Vec<u8> {
+        match self.special(token) {
+            Some((_, true)) if !special => Vec::new(),
+            _ => self.token_bytes(token),
+        }
+    }
+
+    fn add_bos_id(&self) -> Option<u32> {
+        if self.add_bos {
+            self.special_id(&self.bos_token)
+        } else {
+            None
+        }
     }
 
     fn is_eog(&self, token: u32) -> bool {
@@ -114,11 +212,11 @@ impl Engine for MockEngine {
     }
 
     fn bos_token(&self) -> String {
-        bonsai_chat::BONSAI_BOS_TOKEN.into()
+        self.bos_token.clone()
     }
 
     fn eos_token(&self) -> String {
-        bonsai_chat::BONSAI_EOS_TOKEN.into()
+        self.eos_token.clone()
     }
 
     fn generate(
@@ -128,7 +226,7 @@ impl Engine for MockEngine {
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(GenStats, StopReason), String> {
         let t0 = Instant::now();
-        let prompt_text = Self::detok(prompt);
+        let prompt_text = self.detok(prompt);
         self.record
             .prompts
             .lock()
@@ -150,7 +248,11 @@ impl Engine for MockEngine {
             Script::Func(f) => f(&prompt_text),
         };
         let mut tokens: Vec<u32> = Vec::new();
-        for c in output.chars() {
+        for t in self.tokenize(&output, true) {
+            let Some(c) = char::from_u32(t).filter(|_| self.special(t).is_none()) else {
+                tokens.push(t); // a special token
+                continue;
+            };
             if self.byte_tokens {
                 let mut b = [0u8; 4];
                 tokens.extend(

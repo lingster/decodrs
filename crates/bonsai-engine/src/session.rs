@@ -43,6 +43,15 @@
 //! In the common opencode case the re-rendered history matches the generated
 //! tokens exactly and the next request simply continues the live state.
 //!
+//! Gemma 4 (pure attention, but its sliding-window caches keep only the last
+//! window, so it cannot truncate either) uses the same scheme with the
+//! boundaries `<turn|>` / `<tool_response|>` ([`crate::message_boundaries`]).
+//! Its template drops the reasoning from history, so with thinking on the
+//! next turn resumes from the End snapshot (the whole previous prompt); with
+//! thinking off the generation prompt's empty thought channel is not in the
+//! history and it resumes from the Tail snapshot (after the last user
+//! `<turn|>`, 7 tokens earlier). A snapshot there is a full state copy.
+//!
 //! Eviction (when `max_snapshots` is reached, or `snapshot()` fails): the
 //! victim is the least recently used snapshot of the lowest class:
 //! 0. End / Tail / Live snapshots superseded by a snapshot of a *later*

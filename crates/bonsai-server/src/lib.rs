@@ -3,8 +3,14 @@
 //! for the endpoints an OpenAI-compatible client (opencode / ai-sdk) uses.
 //!
 //! Endpoints: `GET /health`, `GET /v1/models`, `GET /props`,
-//! `POST /v1/chat/completions` (stream + non-stream), `POST /tokenize`,
-//! `POST /detokenize`, `POST /apply-template`.
+//! `POST /v1/chat/completions` (stream + non-stream), `POST /completion`
+//! (llama.cpp native; also `/completions`), `POST /v1/completions`,
+//! `POST /tokenize`, `POST /detokenize`, `POST /apply-template`.
+//!
+//! Like llama-server, prompts are tokenized with `add_special = true` (BOS
+//! prepended when the vocab adds one: Gemma 4 yes, Ternary-Bonsai-2 no) and
+//! `parse_special = true`, and a generated control token is rendered as text
+//! only if it is one of the chat format's preserved tokens (see [`TokenRender`]).
 
 // Handlers return `Response` as the error type on purpose (early returns).
 #![allow(clippy::result_large_err)]
@@ -42,6 +48,8 @@ pub struct ServerConfig {
     pub default_params: GenParams,
     /// Print llama-server style per-request timing lines to stderr.
     pub log_timings: bool,
+    /// GGUF path, reported by `/props` (`model_path`).
+    pub model_path: String,
 }
 
 impl Default for ServerConfig {
@@ -52,6 +60,7 @@ impl Default for ServerConfig {
             log_requests: false,
             default_params: GenParams::default(),
             log_timings: false,
+            model_path: String::new(),
         }
     }
 }
@@ -60,6 +69,91 @@ pub struct AppState<E: Engine + ?Sized> {
     pub engine: Arc<E>,
     pub formatter: ChatFormatter,
     pub cfg: ServerConfig,
+    /// How chat completions render generated tokens.
+    pub chat_render: TokenRender,
+}
+
+/// How generated tokens become text (llama-server's `accept_special_token`:
+/// `token_to_piece(tok, special)` with `special` true only for the request's
+/// `preserved_tokens`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenRender {
+    /// Every token as its text, control tokens included (the
+    /// Ternary-Bonsai-2 chat path, whose format specifies no preserved tokens).
+    All,
+    /// Control tokens render as nothing unless their text is listed
+    /// (Gemma 4 chat: `<|turn>`, ...; `/completion`: none).
+    Preserved(Vec<Vec<u8>>),
+}
+
+impl TokenRender {
+    /// For a chat format's `preserved_tokens()` (empty = not specified = [`All`](Self::All)).
+    pub fn for_chat(preserved: &[&str]) -> Self {
+        if preserved.is_empty() {
+            Self::All
+        } else {
+            Self::Preserved(preserved.iter().map(|t| t.as_bytes().to_vec()).collect())
+        }
+    }
+
+    /// The bytes of `token`.
+    pub fn render<E: Engine + ?Sized>(&self, engine: &E, token: u32) -> Vec<u8> {
+        let full = engine.token_bytes(token);
+        match self {
+            Self::All => full,
+            Self::Preserved(keep) if keep.contains(&full) => full,
+            Self::Preserved(_) => engine.token_piece(token, false),
+        }
+    }
+}
+
+/// llama.cpp `common_tokenize(text, add_special, parse_special)`: the BOS is
+/// prepended (even if the text already starts with one, as llama.cpp does)
+/// when `add_special` is set and the vocab adds one.
+pub fn tokenize_text<E: Engine + ?Sized>(
+    engine: &E,
+    text: &str,
+    add_special: bool,
+    parse_special: bool,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    if add_special {
+        out.extend(engine.add_bos_id());
+    }
+    out.extend(engine.tokenize(text, parse_special));
+    out
+}
+
+/// llama.cpp `tokenize_mixed`: a string, or an array of strings and token
+/// ids; only a leading string gets the BOS.
+pub fn tokenize_mixed<E: Engine + ?Sized>(
+    engine: &E,
+    v: &Value,
+    add_special: bool,
+    parse_special: bool,
+) -> Result<Vec<u32>, String> {
+    match v {
+        Value::String(s) => Ok(tokenize_text(engine, s, add_special, parse_special)),
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for (i, p) in items.iter().enumerate() {
+                match p {
+                    Value::String(s) => out.extend(tokenize_text(
+                        engine,
+                        s,
+                        add_special && i == 0,
+                        parse_special,
+                    )),
+                    _ => match p.as_u64().and_then(|x| u32::try_from(x).ok()) {
+                        Some(t) => out.push(t),
+                        None => return Err(format!("invalid token in prompt: {p}")),
+                    },
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("\"prompt\" must be a string or an array of strings and token ids".into()),
+    }
 }
 
 pub fn build_info() -> String {
@@ -80,10 +174,12 @@ pub fn router<E: Engine + ?Sized + 'static>(
         &engine.eos_token(),
         cfg.chat.clone(),
     )?;
+    let chat_render = TokenRender::for_chat(formatter.format().preserved_tokens());
     let state = Arc::new(AppState {
         engine,
         formatter,
         cfg,
+        chat_render,
     });
     Ok(Router::new()
         .route("/health", get(health))
@@ -95,6 +191,9 @@ pub fn router<E: Engine + ?Sized + 'static>(
         .route("/detokenize", post(detokenize::<E>))
         .route("/apply-template", post(apply_template::<E>))
         .route("/chat/completions", post(chat_completions::<E>))
+        .route("/completion", post(completion::<E>))
+        .route("/completions", post(completion::<E>))
+        .route("/v1/completions", post(completion_oai::<E>))
         .route("/v1/chat/completions", post(chat_completions::<E>))
         .with_state(state))
 }
@@ -182,6 +281,7 @@ async fn props<E: Engine + ?Sized + 'static>(State(st): State<Arc<AppState<E>>>)
             "default_generation_settings": {"n_ctx": st.engine.n_ctx()},
             "total_slots": 1,
             "model_alias": st.cfg.model_alias,
+            "model_path": st.cfg.model_path,
             "chat_template": st.formatter.template().source(),
             "bos_token": st.formatter.bos_token,
             "eos_token": st.formatter.eos_token,
@@ -199,11 +299,11 @@ async fn tokenize<E: Engine + ?Sized + 'static>(
         Ok(b) => b,
         Err(r) => return r,
     };
-    let content = body
-        .get("content")
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_string();
+    let content = body.get("content").cloned().unwrap_or(json!(""));
+    let add_special = body
+        .get("add_special")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let parse_special = body
         .get("parse_special")
         .and_then(|v| v.as_bool())
@@ -214,9 +314,12 @@ async fn tokenize<E: Engine + ?Sized + 'static>(
         .unwrap_or(false);
     let engine = st.engine.clone();
     let res = blocking(move || {
-        let toks = engine.tokenize(&content, parse_special);
+        let toks = match tokenize_mixed(&*engine, &content, add_special, parse_special) {
+            Ok(t) => t,
+            Err(e) => return Err(e),
+        };
         if !with_pieces {
-            return json!({"tokens": toks});
+            return Ok(json!({"tokens": toks}));
         }
         let items: Vec<Value> = toks
             .iter()
@@ -229,11 +332,12 @@ async fn tokenize<E: Engine + ?Sized + 'static>(
                 json!({"id": t, "piece": piece})
             })
             .collect();
-        json!({"tokens": items})
+        Ok(json!({"tokens": items}))
     })
     .await;
     match res {
-        Ok(v) => json_response(StatusCode::OK, &v),
+        Ok(Ok(v)) => json_response(StatusCode::OK, &v),
+        Ok(Err(e)) => error_response(StatusCode::BAD_REQUEST, &e),
         Err(r) => r,
     }
 }
@@ -367,13 +471,49 @@ pub fn request_options(body: &Value, defaults: &GenParams) -> Result<RequestOpti
 
 /// Events from the generation worker.
 enum GenEvent {
-    Deltas(Vec<Delta>),
-    Done {
-        stats: GenStats,
-        finish_reason: &'static str,
-        message: ParsedMessage,
+    /// New output. `tokens`: the generated ids since the previous event,
+    /// `n_gen`: generated so far.
+    Deltas {
+        deltas: Vec<Delta>,
+        tokens: Vec<u32>,
+        n_gen: usize,
     },
+    Done(Box<GenDone>),
     Error(String),
+}
+
+struct GenDone {
+    stats: GenStats,
+    finish_reason: &'static str,
+    /// llama.cpp `stop_type`: `eos`, `limit` or `word`.
+    stop_type: &'static str,
+    stopping_word: String,
+    message: ParsedMessage,
+    /// Every generated id (EOG excluded).
+    tokens: Vec<u32>,
+}
+
+/// What the generated text goes through.
+pub enum OutputMode {
+    /// Chat: reasoning / content / tool calls.
+    Chat(Box<OutputParser>),
+    /// Plain text (`/completion`): everything is content.
+    Raw,
+}
+
+impl OutputMode {
+    fn push(&mut self, text: &str, all: &mut String) -> Vec<Delta> {
+        match self {
+            Self::Chat(p) => p.push(text),
+            Self::Raw => {
+                if text.is_empty() {
+                    return vec![];
+                }
+                all.push_str(text);
+                vec![Delta::Content(text.to_string())]
+            }
+        }
+    }
 }
 
 static NEXT_TASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -419,31 +559,53 @@ pub fn timing_lines(task: u64, s: &GenStats) -> String {
     out
 }
 
-/// Blocking generation: tokens -> UTF-8 -> stop strings -> parser -> events.
+/// Blocking generation: tokens -> text (`render`) -> UTF-8 -> stop strings
+/// -> parser -> events.
+#[allow(clippy::too_many_arguments)]
 fn run_generation<E: Engine + ?Sized>(
     engine: &E,
     prompt_tokens: &[u32],
     params: &GenParams,
     stop: Vec<String>,
-    mut parser: OutputParser,
+    mut out: OutputMode,
+    render: &TokenRender,
     tx: &mpsc::UnboundedSender<GenEvent>,
     log_timings: bool,
 ) {
     let task = NEXT_TASK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut dec = Utf8Decoder::new();
+    let stops = stop.clone();
     let mut stopper = StopMatcher::new(stop);
     let mut hit_stop = false;
     let mut client_gone = false;
+    let raw = matches!(out, OutputMode::Raw);
+    // raw mode: the content so far / all decoded text (to name the stop word)
+    let mut content = String::new();
+    let mut decoded = String::new();
+    let mut generated: Vec<u32> = Vec::new();
+    let mut pending: Vec<u32> = Vec::new();
     let res = engine.generate(prompt_tokens, params, &mut |tok| {
-        let text = dec.push(&engine.token_bytes(tok));
+        generated.push(tok);
+        pending.push(tok);
+        let text = dec.push(&render.render(engine, tok));
         if text.is_empty() {
             return !tx.is_closed();
         }
+        if !stops.is_empty() {
+            decoded.push_str(&text);
+        }
         let (safe, stopped) = stopper.push(&text);
-        let deltas = parser.push(&safe);
-        if !deltas.is_empty() && tx.send(GenEvent::Deltas(deltas)).is_err() {
-            client_gone = true;
-            return false;
+        let deltas = out.push(&safe, &mut content);
+        if !deltas.is_empty() || (raw && stopped) {
+            let ev = GenEvent::Deltas {
+                deltas,
+                tokens: std::mem::take(&mut pending),
+                n_gen: generated.len(),
+            };
+            if tx.send(ev).is_err() {
+                client_gone = true;
+                return false;
+            }
         }
         if tx.is_closed() {
             client_gone = true;
@@ -474,19 +636,33 @@ fn run_generation<E: Engine + ?Sized>(
     let mut deltas = Vec::new();
     if !hit_stop {
         let tail = dec.finish();
+        decoded.push_str(&tail);
         let (safe, stopped) = stopper.push(&tail);
-        deltas.extend(parser.push(&safe));
+        deltas.extend(out.push(&safe, &mut content));
         if stopped {
             hit_stop = true;
         } else {
-            deltas.extend(parser.push(&stopper.finish()));
+            let rest = stopper.finish();
+            deltas.extend(out.push(&rest, &mut content));
         }
     }
-    deltas.extend(parser.finish());
+    let message = match out {
+        OutputMode::Chat(mut p) => {
+            deltas.extend(p.finish());
+            p.into_message()
+        }
+        OutputMode::Raw => ParsedMessage {
+            content,
+            ..ParsedMessage::default()
+        },
+    };
     if !deltas.is_empty() {
-        let _ = tx.send(GenEvent::Deltas(deltas));
+        let _ = tx.send(GenEvent::Deltas {
+            deltas,
+            tokens: std::mem::take(&mut pending),
+            n_gen: generated.len(),
+        });
     }
-    let message = parser.into_message();
     let finish_reason = match reason {
         StopReason::Length if !hit_stop => "length",
         _ => {
@@ -497,11 +673,32 @@ fn run_generation<E: Engine + ?Sized>(
             }
         }
     };
-    let _ = tx.send(GenEvent::Done {
+    let stop_type = if hit_stop {
+        "word"
+    } else if reason == StopReason::Length {
+        "limit"
+    } else {
+        "eos"
+    };
+    // the stop string that matched first
+    let stopping_word = if hit_stop {
+        stops
+            .iter()
+            .filter_map(|w| decoded.find(w.as_str()).map(|p| (p, w)))
+            .min_by_key(|&(p, w)| (p, std::cmp::Reverse(w.len())))
+            .map(|(_, w)| w.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let _ = tx.send(GenEvent::Done(Box::new(GenDone {
         stats,
         finish_reason,
+        stop_type,
+        stopping_word,
         message,
-    });
+        tokens: generated,
+    })));
 }
 
 fn usage_json(stats: &GenStats) -> Value {
@@ -651,35 +848,17 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
 
     let engine = st.engine.clone();
     let prompt = prepared.prompt.clone();
-    let tokens = match blocking(move || engine.tokenize(&prompt, true)).await {
+    let tokens = match blocking(move || tokenize_text(&*engine, &prompt, true, true)).await {
         Ok(t) => t,
         Err(r) => return r,
     };
-    let n_ctx = st.engine.n_ctx();
-    if tokens.len() >= n_ctx {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            &json!({"error": {
-                "code": 400,
-                "message": format!("request ({} tokens) exceeds the available context size ({} tokens), try increasing it", tokens.len(), n_ctx),
-                "type": "exceed_context_size_error",
-                "n_prompt_tokens": tokens.len(),
-                "n_ctx": n_ctx,
-            }}),
-        );
-    }
-    let mut params = opts.params.clone();
-    let room = n_ctx - tokens.len();
-    params.max_tokens = opts.max_tokens.unwrap_or(room).min(room);
+    let params = match fit_context(st.engine.n_ctx(), tokens.len(), &opts) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<GenEvent>();
-    let engine = st.engine.clone();
     let parser = OutputParser::new(prepared.parser.clone());
-    let stop = opts.stop.clone();
-    let log_timings = st.cfg.log_timings;
-    tokio::task::spawn_blocking(move || {
-        run_generation(&*engine, &tokens, &params, stop, parser, &tx, log_timings);
-    });
+    let mut rx = spawn_generation(&st, tokens, params, opts.stop.clone(), OutputMode::Chat(Box::new(parser)), st.chat_render.clone());
 
     let meta = ChunkMeta {
         id: format!("chatcmpl-{}", random_id()),
@@ -692,12 +871,14 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
         // Non-streaming: wait for the end (dropping `rx` on client disconnect cancels).
         loop {
             match rx.recv().await {
-                Some(GenEvent::Deltas(_)) => continue,
-                Some(GenEvent::Done {
-                    stats,
-                    finish_reason,
-                    message,
-                }) => {
+                Some(GenEvent::Deltas { .. }) => continue,
+                Some(GenEvent::Done(d)) => {
+                    let GenDone {
+                        stats,
+                        finish_reason,
+                        message,
+                        ..
+                    } = *d;
                     let v = json!({
                         "choices": [{"finish_reason": finish_reason, "index": 0, "message": message_json(&message)}],
                         "created": meta.created,
@@ -732,18 +913,19 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
             let mut rx = rx?;
             let ev = rx.recv().await;
             let (text, keep) = match ev {
-                Some(GenEvent::Deltas(d)) => {
+                Some(GenEvent::Deltas { deltas: d, .. }) => {
                     let s: String = deltas_to_json(&d)
                         .iter()
                         .map(|x| sse(&meta.delta_chunk(x.clone())))
                         .collect();
                     (s, true)
                 }
-                Some(GenEvent::Done {
-                    stats,
-                    finish_reason,
-                    ..
-                }) => {
+                Some(GenEvent::Done(d)) => {
+                    let GenDone {
+                        stats,
+                        finish_reason,
+                        ..
+                    } = *d;
                     let mut fin = meta
                         .chunk(json!([{"finish_reason": finish_reason, "index": 0, "delta": {}}]));
                     let mut s;
@@ -780,6 +962,293 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+/// Generation parameters for a prompt of `n_prompt` tokens, or llama-server's
+/// `exceed_context_size_error`.
+fn fit_context(n_ctx: usize, n_prompt: usize, opts: &RequestOptions) -> Result<GenParams, Response> {
+    if n_prompt >= n_ctx {
+        return Err(json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": {
+                "code": 400,
+                "message": format!("request ({n_prompt} tokens) exceeds the available context size ({n_ctx} tokens), try increasing it"),
+                "type": "exceed_context_size_error",
+                "n_prompt_tokens": n_prompt,
+                "n_ctx": n_ctx,
+            }}),
+        ));
+    }
+    let mut params = opts.params.clone();
+    let room = n_ctx - n_prompt;
+    params.max_tokens = opts.max_tokens.unwrap_or(room).min(room);
+    Ok(params)
+}
+
+/// Start [`run_generation`] on a blocking thread.
+fn spawn_generation<E: Engine + ?Sized + 'static>(
+    st: &AppState<E>,
+    tokens: Vec<u32>,
+    params: GenParams,
+    stop: Vec<String>,
+    out: OutputMode,
+    render: TokenRender,
+) -> mpsc::UnboundedReceiver<GenEvent> {
+    let (tx, rx) = mpsc::unbounded_channel::<GenEvent>();
+    let engine = st.engine.clone();
+    let log_timings = st.cfg.log_timings;
+    tokio::task::spawn_blocking(move || {
+        run_generation(&*engine, &tokens, &params, stop, out, &render, &tx, log_timings);
+    });
+    rx
+}
+
+// ---------------------------------------------------------------------------
+// text completions
+
+/// The prompt of a `/completion` or `/v1/completions` body, tokenized like
+/// llama-server (`tokenize_input_prompts(.., add_special = true, parse_special = true)`):
+/// a string, an array of token ids (used as is, no BOS) or a mixed array.
+fn completion_prompt<E: Engine + ?Sized>(engine: &E, body: &Value) -> Result<Vec<u32>, String> {
+    let mut p = body.get("prompt").ok_or("\"prompt\" is required")?;
+    if let Some(inner) = p.get("prompt_string") {
+        p = inner;
+    }
+    // an array of prompts (strings or token arrays): only one is supported
+    if let Value::Array(a) = p {
+        if a.len() > 1 && a.iter().all(|x| x.is_string() || x.is_array()) {
+            return Err("multiple prompts in one request are not supported".into());
+        }
+        if a.len() == 1 && (a[0].is_string() || a[0].is_array()) {
+            p = &a[0];
+        }
+    }
+    let toks = tokenize_mixed(engine, p, true, true)?;
+    if toks.is_empty() {
+        return Err("\"prompt\" must not be empty".into());
+    }
+    Ok(toks)
+}
+
+fn token_text<E: Engine + ?Sized>(engine: &E, toks: &[u32]) -> String {
+    let mut bytes = Vec::new();
+    for &t in toks {
+        bytes.extend(engine.token_bytes(t));
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Final fields of a native `/completion` response.
+fn completion_final<E: Engine + ?Sized>(
+    st: &AppState<E>,
+    prompt: &[u32],
+    d: &GenDone,
+    return_tokens: bool,
+) -> Value {
+    let content = &d.message.content;
+    let n_gen = d.stats.completion_tokens;
+    // the last generated token is evaluated unless the generation was cut
+    // after it (limit / stop word); an EOG token is never evaluated
+    let cached = prompt.len() + n_gen - usize::from(d.stop_type != "eos" && n_gen > 0);
+    json!({
+        "index": 0,
+        "content": content,
+        "tokens": if return_tokens { json!(d.tokens) } else { json!([]) },
+        "id_slot": 0,
+        "stop": true,
+        "model": st.cfg.model_alias,
+        "tokens_predicted": n_gen,
+        "tokens_evaluated": prompt.len(),
+        "prompt": token_text(&*st.engine, prompt),
+        "has_new_line": content.contains('\n'),
+        "truncated": false,
+        "stop_type": d.stop_type,
+        "stopping_word": d.stopping_word,
+        "tokens_cached": cached,
+        "timings": timings_json(&d.stats),
+    })
+}
+
+/// `POST /completion` (and `/completions`): llama-server's native endpoint.
+/// Generated control tokens render as nothing (no preserved tokens), as in
+/// the reference. Not supported: `n_probs`, multiple prompts, multimodal data.
+async fn completion<E: Engine + ?Sized + 'static>(
+    State(st): State<Arc<AppState<E>>>,
+    body: Bytes,
+) -> Response {
+    run_completion(st, body, false).await
+}
+
+/// `POST /v1/completions`: the OpenAI-shaped variant.
+async fn completion_oai<E: Engine + ?Sized + 'static>(
+    State(st): State<Arc<AppState<E>>>,
+    body: Bytes,
+) -> Response {
+    run_completion(st, body, true).await
+}
+
+async fn run_completion<E: Engine + ?Sized + 'static>(
+    st: Arc<AppState<E>>,
+    body: Bytes,
+    oai: bool,
+) -> Response {
+    if st.cfg.log_requests {
+        eprintln!(
+            "[bonsai-server] POST completion {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let body = match parse_body(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let opts = match request_options(&body, &st.cfg.default_params) {
+        Ok(o) => o,
+        Err(e) => return error_response(StatusCode::BAD_REQUEST, &e),
+    };
+    let return_tokens = body
+        .get("return_tokens")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let engine = st.engine.clone();
+    let b2 = body.clone();
+    let prompt = match blocking(move || completion_prompt(&*engine, &b2)).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return error_response(StatusCode::BAD_REQUEST, &e),
+        Err(r) => return r,
+    };
+    let params = match fit_context(st.engine.n_ctx(), prompt.len(), &opts) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let mut rx = spawn_generation(
+        &st,
+        prompt.clone(),
+        params,
+        opts.stop.clone(),
+        OutputMode::Raw,
+        TokenRender::Preserved(Vec::new()),
+    );
+    let id = format!("cmpl-{}", random_id());
+    let created = now_secs();
+    let model = st.cfg.model_alias.clone();
+    let oai_obj = move |choices: Value| {
+        json!({
+            "choices": choices,
+            "created": created,
+            "model": model,
+            "system_fingerprint": build_info(),
+            "object": "text_completion",
+            "id": id,
+        })
+    };
+
+    if !opts.stream {
+        loop {
+            match rx.recv().await {
+                Some(GenEvent::Deltas { .. }) => continue,
+                Some(GenEvent::Done(d)) => {
+                    let v = if oai {
+                        let mut v = oai_obj(json!([{
+                            "text": d.message.content, "index": 0, "logprobs": null,
+                            "finish_reason": d.finish_reason,
+                        }]));
+                        v["usage"] = usage_json(&d.stats);
+                        v["timings"] = timings_json(&d.stats);
+                        v
+                    } else {
+                        completion_final(&st, &prompt, &d, return_tokens)
+                    };
+                    return json_response(StatusCode::OK, &v);
+                }
+                Some(GenEvent::Error(e)) => {
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e)
+                }
+                None => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "generation ended unexpectedly",
+                    )
+                }
+            }
+        }
+    }
+
+    let include_usage = opts.include_usage;
+    let n_prompt = prompt.len();
+    let events = futures_util::stream::unfold(Some(rx), move |rx| {
+        let st = st.clone();
+        let prompt = prompt.clone();
+        let oai_obj = oai_obj.clone();
+        async move {
+            let mut rx = rx?;
+            let (text, keep) = match rx.recv().await {
+                Some(GenEvent::Deltas {
+                    deltas,
+                    tokens,
+                    n_gen,
+                }) => {
+                    let text: String = deltas
+                        .iter()
+                        .filter_map(|d| match d {
+                            Delta::Content(s) => Some(s.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    let v = if oai {
+                        oai_obj(json!([{"text": text, "index": 0, "logprobs": null, "finish_reason": null}]))
+                    } else {
+                        json!({
+                            "index": 0, "content": text, "tokens": tokens, "stop": false,
+                            "id_slot": -1, "tokens_predicted": n_gen, "tokens_evaluated": n_prompt,
+                        })
+                    };
+                    (sse(&v), true)
+                }
+                Some(GenEvent::Done(d)) => {
+                    let s = if oai {
+                        let mut fin = oai_obj(json!([{
+                            "text": "", "index": 0, "logprobs": null,
+                            "finish_reason": d.finish_reason,
+                        }]));
+                        fin["timings"] = timings_json(&d.stats);
+                        let mut s = sse(&fin);
+                        if include_usage {
+                            let mut u = oai_obj(json!([]));
+                            u["usage"] = usage_json(&d.stats);
+                            s.push_str(&sse(&u));
+                        }
+                        s.push_str("data: [DONE]\n\n");
+                        s
+                    } else {
+                        let mut v = completion_final(&st, &prompt, &d, false);
+                        v["content"] = json!("");
+                        v["id_slot"] = json!(0);
+                        sse(&v)
+                    };
+                    (s, false)
+                }
+                Some(GenEvent::Error(e)) => {
+                    let mut s = sse(&error_json(500, &e, "server_error"));
+                    if oai {
+                        s.push_str("data: [DONE]\n\n");
+                    }
+                    (s, false)
+                }
+                None => return None,
+            };
+            Some((
+                Ok::<Bytes, Infallible>(Bytes::from(text)),
+                if keep { Some(rx) } else { None },
+            ))
+        }
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(events))
         .unwrap()
 }
 

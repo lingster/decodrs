@@ -96,3 +96,25 @@ impl Forward for CpuForward {
         self.snaps.remove(&id);
     }
 }
+
+/// The CPU forward pass for the GGUF at `path`, picked by its
+/// `general.architecture`: [`CpuForward`] for `qwen35`,
+/// [`bonsai_model::gemma4::Gemma4Forward`] for `gemma4`.
+pub fn load_cpu_forward(path: impl AsRef<Path>, n_ctx: usize) -> Result<Box<dyn Forward>, String> {
+    let path = path.as_ref();
+    let g = bonsai_gguf::GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let arch = g
+        .meta_str("general.architecture")
+        .ok_or_else(|| format!("{}: no general.architecture key", path.display()))?
+        .to_string();
+    drop(g);
+    match arch.as_str() {
+        "qwen35" => Ok(Box::new(CpuForward::load(path, n_ctx)?)),
+        "gemma4" => Ok(Box::new(bonsai_model::gemma4::Gemma4Forward::load(path, n_ctx)?)),
+        other => Err(format!(
+            "{}: unsupported architecture '{other}' (supported: {})",
+            path.display(),
+            bonsai_model::ModelHparams::ARCHITECTURES.join(", ")
+        )),
+    }
+}

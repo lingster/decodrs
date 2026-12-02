@@ -149,6 +149,7 @@ dependencies = [
  "bonsai-gpu",
  "bonsai-model",
  "bonsai-tok",
+ "serde_json",
 ]
 
 [[package]]
@@ -185,6 +186,7 @@ dependencies = [
  "bonsai-api",
  "bonsai-chat",
  "bonsai-engine",
+ "bonsai-gguf",
  "bonsai-gpu",
  "bonsai-model",
  "bytes",

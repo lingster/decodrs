@@ -1,4 +1,6 @@
-//! `bonsai-server` binary: OpenAI-compatible server for Ternary-Bonsai-2-27B.
+//! `bonsai-server` binary: OpenAI-compatible server for Ternary-Bonsai-2-27B
+//! (`general.architecture = qwen35`) and Gemma 4 (`gemma4`); the forward pass
+//! is picked from the GGUF's architecture ([`make_forward`]).
 //!
 //! Accepts the llama-server flags the runbook launchers pass (`-ngl`, `-fa`,
 //! `-ctk`, `-ctv`, `--jinja`, `-np`, `--spec-*`, ...) so the same launch line
@@ -8,7 +10,7 @@ use std::sync::Arc;
 
 use bonsai_api::{Engine, Forward, GenParams};
 use bonsai_chat::ChatDefaults;
-use bonsai_engine::{CacheConfig, CpuForward, ModelEngine};
+use bonsai_engine::{load_cpu_forward, CacheConfig, ModelEngine};
 use bonsai_server::mock::MockEngine;
 use bonsai_server::{router, ServerConfig};
 use clap::Parser;
@@ -34,8 +36,12 @@ struct Args {
     /// Forward-pass backend.
     #[arg(long, default_value = "gpu", value_parser = ["cpu", "gpu"])]
     backend: String,
-    /// Maximum number of prompt-cache snapshots (recurrent states; ~157 MB
-    /// of VRAM each on the GPU backend). 0 = only reuse the live state.
+    /// CPU threads for the CPU backend (sets RAYON_NUM_THREADS; default: all cores).
+    #[arg(short = 't', long)]
+    threads: Option<usize>,
+    /// Maximum number of prompt-cache snapshots (qwen35: recurrent states,
+    /// ~157 MB of VRAM each on the GPU backend; gemma4: copies of the KV
+    /// cache, which grow with the prompt). 0 = only reuse the live state.
     #[arg(long, default_value_t = 8)]
     snapshots: usize,
     /// Snapshot every N absolute positions during long prefills (0 = off).
@@ -190,14 +196,97 @@ fn gpu_forward(path: &str, n_ctx: usize, draft: bool) -> Result<Box<dyn Forward>
     Ok(Box::new(model))
 }
 
-fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
+/// The model families this server runs, from `general.architecture`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arch {
+    /// Ternary-Bonsai-2 (Qwen3.5 hybrid; optional MTP draft head).
+    Qwen35,
+    /// Gemma 4 (pure attention, no draft head).
+    Gemma4,
+}
+
+impl Arch {
+    fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "qwen35" => Ok(Self::Qwen35),
+            "gemma4" => Ok(Self::Gemma4),
+            other => Err(format!(
+                "unsupported architecture '{other}' (supported: qwen35, gemma4)"
+            )),
+        }
+    }
+
+    fn of_file(path: &str) -> Result<Self, String> {
+        let g = bonsai_gguf::GgufFile::open(std::path::Path::new(path))
+            .map_err(|e| format!("{path}: {e}"))?;
+        let name = g
+            .meta_str("general.architecture")
+            .ok_or_else(|| format!("{path}: no general.architecture key"))?;
+        Self::parse(name)
+    }
+
+    /// Whether the forward pass can draft tokens (`--spec-type draft-mtp`).
+    fn can_draft(self) -> bool {
+        self == Self::Qwen35
+    }
+}
+
+// ============================================================================
+// INTEGRATION POINT (GPU, Gemma 4): construct the Gemma 4 GPU forward pass.
+// Replace the body with the device implementation once it is merged, e.g.
+//
+//     let nv = bonsai_gpu::nv::NvBackend::new().map_err(|e| e.to_string())?;
+//     let m = bonsai_model::gemma4::Gemma4Gpu::load_with(path, nv, options(n_ctx))
+//         .map_err(|e| e.to_string())?;
+//     Ok(Box::new(m))
+//
+// It must return a `bonsai_api::Forward` with `n_ctx()` == `n_ctx`, `n_vocab()`
+// >= the tokenizer's 262144 tokens, and snapshot/restore (the prompt cache's
+// only way back to an earlier position; see `bonsai_engine::session`). No
+// draft head: `draft()` keeps its default (`None`).
+// ============================================================================
+fn gemma4_gpu_forward(path: &str, n_ctx: usize) -> Result<Box<dyn Forward>, String> {
+    let _ = (path, n_ctx);
+    Err("gemma4: there is no GPU forward pass for this architecture in this build yet; \
+         run with --backend cpu (slow) instead"
+        .into())
+}
+
+/// The forward pass for `arch` on `backend` (`cpu` | `gpu`).
+fn make_forward(
+    arch: Arch,
+    path: &str,
+    backend: &str,
+    n_ctx: usize,
+    draft: bool,
+) -> Result<Box<dyn Forward>, String> {
+    Ok(match (arch, backend) {
+        // the CPU pass dispatches on the file's architecture itself
+        (_, "cpu") => load_cpu_forward(path, n_ctx)?,
+        (Arch::Qwen35, _) => gpu_forward(path, n_ctx, draft)?,
+        (Arch::Gemma4, _) => gemma4_gpu_forward(path, n_ctx)?,
+    })
+}
+
+fn load_engine(args: &Args) -> Result<(Arc<dyn Engine>, Arch), String> {
     let Some(path) = &args.model else {
         return Err("--model <gguf> is required (or use --mock)".into());
     };
-    let forward: Box<dyn Forward> = match args.backend.as_str() {
-        "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
-        _ => gpu_forward(path, args.ctx, want_draft(args).0)?,
-    };
+    let arch = Arch::of_file(path)?;
+    let draft = want_draft(args).0;
+    if arch == Arch::Gemma4 {
+        if draft {
+            eprintln!("srv    load_model: gemma4 has no MTP draft head; speculative decoding is off");
+        }
+        if args.snapshots > 0 {
+            eprintln!(
+                "srv    load_model: gemma4: prompt-cache snapshots ({} max) are copies of the KV cache \
+                 (they grow with the prompt; --snapshots 0 keeps only the live state)",
+                args.snapshots
+            );
+        }
+    }
+    let forward = make_forward(arch, path, &args.backend, args.ctx, draft && arch.can_draft())?;
     let cache = CacheConfig {
         max_snapshots: args.snapshots,
         snapshot_interval: args.snapshot_interval,
@@ -205,7 +294,8 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
         verbose: true,
         ..CacheConfig::default()
     };
-    Ok(Arc::new(ModelEngine::from_gguf(path, forward, cache)?))
+    let engine: Arc<dyn Engine> = Arc::new(ModelEngine::from_gguf(path, forward, cache)?);
+    Ok((engine, arch))
 }
 
 fn default_params(args: &Args) -> GenParams {
@@ -229,6 +319,10 @@ fn default_params(args: &Args) -> GenParams {
 #[tokio::main]
 async fn main() {
     let args = Args::parse_from(normalize_args(std::env::args()));
+    if let Some(n) = args.threads {
+        // read when the CPU backend's thread pool starts (first use)
+        std::env::set_var("RAYON_NUM_THREADS", n.max(1).to_string());
+    }
 
     if args.parallel > 1 {
         eprintln!(
@@ -247,6 +341,7 @@ async fn main() {
         eprintln!("srv  llama_server: warning: {note}");
     }
 
+    let mut arch = None;
     let engine: Arc<dyn Engine> = if args.mock {
         let mut m = MockEngine::chat_default();
         m.n_ctx = args.ctx;
@@ -259,7 +354,10 @@ async fn main() {
             args.backend
         );
         match load_engine(&args) {
-            Ok(e) => e,
+            Ok((e, a)) => {
+                arch = Some(a);
+                e
+            }
             Err(e) => {
                 eprintln!("error: {e}");
                 std::process::exit(1);
@@ -294,12 +392,15 @@ async fn main() {
             .unwrap_or_else(|| p.clone()),
         None => "bonsai-mock".into(),
     });
+    let mut params = default_params(&args);
+    params.draft &= arch.is_none_or(Arch::can_draft);
     let cfg = ServerConfig {
         model_alias: alias,
         chat,
         log_requests: args.log_requests,
-        default_params: default_params(&args),
+        default_params: params,
         log_timings: true,
+        model_path: args.model.clone().unwrap_or_default(),
     };
     let app = match router(engine, cfg) {
         Ok(a) => a,
@@ -369,6 +470,35 @@ mod tests {
         let a = parse("-m m.gguf -fa=off --ctx-size 1024");
         assert_eq!(a.flash_attn, Some(Some("off".into())));
         assert_eq!(a.ctx, 1024);
+    }
+
+    #[test]
+    fn architecture_dispatch() {
+        assert_eq!(Arch::parse("qwen35"), Ok(Arch::Qwen35));
+        assert_eq!(Arch::parse("gemma4"), Ok(Arch::Gemma4));
+        assert!(Arch::parse("llama").unwrap_err().contains("unsupported architecture 'llama'"));
+        assert!(Arch::Qwen35.can_draft() && !Arch::Gemma4.can_draft());
+        // no Gemma 4 GPU pass yet: a clear error, never a silent CPU fallback
+        let e = make_forward(Arch::Gemma4, "/nonexistent.gguf", "gpu", 4096, false)
+            .err()
+            .unwrap();
+        assert!(e.contains("gemma4") && e.contains("--backend cpu"), "{e}");
+        // the CPU constructors are reached (and fail on the missing file)
+        let e = make_forward(Arch::Gemma4, "/nonexistent.gguf", "cpu", 4096, false)
+            .err()
+            .unwrap();
+        assert!(e.contains("/nonexistent.gguf"), "{e}");
+        let e = make_forward(Arch::Qwen35, "/nonexistent.gguf", "cpu", 4096, false)
+            .err()
+            .unwrap();
+        assert!(e.contains("/nonexistent.gguf"), "{e}");
+        assert!(Arch::of_file("/nonexistent.gguf").is_err());
+    }
+
+    #[test]
+    fn threads_flag() {
+        assert_eq!(parse("-m m.gguf -t 8 --backend cpu").threads, Some(8));
+        assert_eq!(parse("-m m.gguf").threads, None);
     }
 
     #[test]
