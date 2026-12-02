@@ -1,0 +1,11 @@
+[package]
+name = "bonsai-sched"
+description = "Agentic serving logic: page allocator, prefix tree of checkpoints, batch scheduler over the BatchForward trait (tested against a fake model)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+bonsai-api = { path = "../bonsai-api" }
+# the sampler (Sampler, Rng, SamplingParams) and, in tests, `Session` as the single-sequence reference
+bonsai-engine = { path = "../bonsai-engine" }
