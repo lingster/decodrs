@@ -96,13 +96,17 @@ fn gemma4_special_ids() {
     }
     assert!(tok.is_control(105) && !tok.is_control(100)); // <|channel> is USER_DEFINED
     assert_eq!(tok.token_bytes(248), b"\n"); // <0x0A> BYTE token -> raw byte
-    // NORMAL tokens un-escape U+2581 to a space
+                                             // NORMAL tokens un-escape U+2581 to a space
     let id = tok.token_id("\u{2581}\u{2581}").unwrap();
     assert_eq!(tok.token_bytes(id), b"  ");
     // a CONTROL token is literal text unless parse_special
     assert_eq!(tok.encode("<|turn>", true), vec![105]);
     assert_ne!(tok.encode("<|turn>", false), vec![105]);
-    // USER_DEFINED tokens are always recognised
+    // generation-time rendering: CONTROL pieces vanish without `special`
+    assert_eq!(tok.token_piece(98, false), b""); // <|think|>
+    assert_eq!(tok.token_piece(98, true), b"<|think|>");
+    assert_eq!(tok.token_piece(100, false), b"<|channel>"); // USER_DEFINED
+                                                            // USER_DEFINED tokens are always recognised
     assert_eq!(tok.encode("<|channel>", false), vec![100]);
 }
 
@@ -119,8 +123,15 @@ fn gemma4_streaming_split_utf8() {
                 saw_split = true;
             }
         }
-        let bytes: Vec<u8> = c.ids.iter().flat_map(|&i| tok.token_bytes(i).to_vec()).collect();
+        let bytes: Vec<u8> = c
+            .ids
+            .iter()
+            .flat_map(|&i| tok.token_bytes(i).to_vec())
+            .collect();
         assert_eq!(bytes, c.text.as_bytes());
     }
-    assert!(saw_split, "fixture should contain a code point split into <0xXX> tokens");
+    assert!(
+        saw_split,
+        "fixture should contain a code point split into <0xXX> tokens"
+    );
 }

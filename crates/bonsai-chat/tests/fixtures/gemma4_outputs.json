@@ -1,0 +1,3405 @@
+{
+ "think_math": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 17*23? Answer in one short sentence."
+    }
+   ],
+   "max_tokens": 300,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nWhat is 17*23? Answer in one short sentence.<turn|>\n<|turn>model\n",
+  "raw": "<|channel>thought\nThe user wants to know the result of 17 multiplied by 23.\n17 * 23.\n    *   17 * 20 = 340\n    *   17 * 3 = 51\n    *   340 + 51 = 391\n\"Answer in one short sentence.\"\n\n    *   \"17 * 23 is 391.\"\n    *   \"The answer is 391.\"\n    *   \"17 times 23 equals 391.\"\n\n    *   \"17 * 23 is 391.\" is clear and concise.<channel|>17 * 23 is 391.",
+  "ids": [
+   100,
+   45518,
+   107,
+   818,
+   2430,
+   8150,
+   531,
+   1281,
+   506,
+   1354,
+   529,
+   236743,
+   236770,
+   236832,
+   37764,
+   684,
+   236743,
+   236778,
+   236800,
+   236761,
+   107,
+   236770,
+   236832,
+   808,
+   236743,
+   236778,
+   236800,
+   236761,
+   107,
+   140,
+   236829,
+   139,
+   236770,
+   236832,
+   808,
+   236743,
+   236778,
+   236771,
+   578,
+   236743,
+   236800,
+   236812,
+   236771,
+   107,
+   140,
+   236829,
+   139,
+   236770,
+   236832,
+   808,
+   236743,
+   236800,
+   578,
+   236743,
+   236810,
+   236770,
+   107,
+   140,
+   236829,
+   139,
+   236800,
+   236812,
+   236771,
+   900,
+   236743,
+   236810,
+   236770,
+   578,
+   236743,
+   236800,
+   236819,
+   236770,
+   107,
+   236775,
+   7925,
+   528,
+   886,
+   2822,
+   13315,
+   1781,
+   108,
+   140,
+   236829,
+   139,
+   236775,
+   236770,
+   236832,
+   808,
+   236743,
+   236778,
+   236800,
+   563,
+   236743,
+   236800,
+   236819,
+   236770,
+   1781,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   818,
+   3890,
+   563,
+   236743,
+   236800,
+   236819,
+   236770,
+   1781,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   236770,
+   236832,
+   2782,
+   236743,
+   236778,
+   236800,
+   14339,
+   236743,
+   236800,
+   236819,
+   236770,
+   1781,
+   108,
+   140,
+   236829,
+   139,
+   236775,
+   236770,
+   236832,
+   808,
+   236743,
+   236778,
+   236800,
+   563,
+   236743,
+   236800,
+   236819,
+   236770,
+   1781,
+   563,
+   3582,
+   532,
+   63510,
+   236761,
+   101,
+   236770,
+   236832,
+   808,
+   236743,
+   236778,
+   236800,
+   563,
+   236743,
+   236800,
+   236819,
+   236770,
+   236761,
+   106
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "17 * 23 is 391.",
+   "reasoning_content": "The user wants to know the result of 17 multiplied by 23.\n17 * 23.\n    *   17 * 20 = 340\n    *   17 * 3 = 51\n    *   340 + 51 = 391\n\"Answer in one short sentence.\"\n\n    *   \"17 * 23 is 391.\"\n    *   \"The answer is 391.\"\n    *   \"17 times 23 equals 391.\"\n\n    *   \"17 * 23 is 391.\" is clear and concise."
+  },
+  "finish_reason": "stop",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "reasoning_content": "The"
+   },
+   {
+    "reasoning_content": " user"
+   },
+   {
+    "reasoning_content": " wants"
+   },
+   {
+    "reasoning_content": " to"
+   },
+   {
+    "reasoning_content": " know"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " result"
+   },
+   {
+    "reasoning_content": " of"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "7"
+   },
+   {
+    "reasoning_content": " multiplied"
+   },
+   {
+    "reasoning_content": " by"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "2"
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "7"
+   },
+   {
+    "reasoning_content": " *"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "2"
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "    "
+   },
+   {
+    "reasoning_content": "*"
+   },
+   {
+    "reasoning_content": "   "
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "7"
+   },
+   {
+    "reasoning_content": " *"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "2"
+   },
+   {
+    "reasoning_content": "0"
+   },
+   {
+    "reasoning_content": " ="
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "4"
+   },
+   {
+    "reasoning_content": "0"
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "    "
+   },
+   {
+    "reasoning_content": "*"
+   },
+   {
+    "reasoning_content": "   "
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "7"
+   },
+   {
+    "reasoning_content": " *"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": " ="
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "5"
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "    "
+   },
+   {
+    "reasoning_content": "*"
+   },
+   {
+    "reasoning_content": "   "
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "4"
+   },
+   {
+    "reasoning_content": "0"
+   },
+   {
+    "reasoning_content": " +"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "5"
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": " ="
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "9"
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "\""
+   },
+   {
+    "reasoning_content": "Answer"
+   },
+   {
+    "reasoning_content": " in"
+   },
+   {
+    "reasoning_content": " one"
+   },
+   {
+    "reasoning_content": " short"
+   },
+   {
+    "reasoning_content": " sentence"
+   },
+   {
+    "reasoning_content": ".\""
+   },
+   {
+    "reasoning_content": "\n\n"
+   },
+   {
+    "reasoning_content": "    "
+   },
+   {
+    "reasoning_content": "*"
+   },
+   {
+    "reasoning_content": "   "
+   },
+   {
+    "reasoning_content": "\""
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "7"
+   },
+   {
+    "reasoning_content": " *"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "2"
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": " is"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "9"
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": ".\""
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "    "
+   },
+   {
+    "reasoning_content": "*"
+   },
+   {
+    "reasoning_content": "   "
+   },
+   {
+    "reasoning_content": "\""
+   },
+   {
+    "reasoning_content": "The"
+   },
+   {
+    "reasoning_content": " answer"
+   },
+   {
+    "reasoning_content": " is"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "9"
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": ".\""
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "    "
+   },
+   {
+    "reasoning_content": "*"
+   },
+   {
+    "reasoning_content": "   "
+   },
+   {
+    "reasoning_content": "\""
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "7"
+   },
+   {
+    "reasoning_content": " times"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "2"
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": " equals"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "9"
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": ".\""
+   },
+   {
+    "reasoning_content": "\n\n"
+   },
+   {
+    "reasoning_content": "    "
+   },
+   {
+    "reasoning_content": "*"
+   },
+   {
+    "reasoning_content": "   "
+   },
+   {
+    "reasoning_content": "\""
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "7"
+   },
+   {
+    "reasoning_content": " *"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "2"
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": " is"
+   },
+   {
+    "reasoning_content": " "
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "9"
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": ".\""
+   },
+   {
+    "reasoning_content": " is"
+   },
+   {
+    "reasoning_content": " clear"
+   },
+   {
+    "reasoning_content": " and"
+   },
+   {
+    "reasoning_content": " concise"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "content": "1"
+   },
+   {
+    "content": "7"
+   },
+   {
+    "content": " *"
+   },
+   {
+    "content": " "
+   },
+   {
+    "content": "2"
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " is"
+   },
+   {
+    "content": " "
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": "9"
+   },
+   {
+    "content": "1"
+   },
+   {
+    "content": "."
+   },
+   {}
+  ]
+ },
+ "nothink_math": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 17*23? Answer in one short sentence."
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "max_tokens": 60,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>user\nWhat is 17*23? Answer in one short sentence.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+  "raw": "17 * 23 is 391.",
+  "ids": [
+   236770,
+   236832,
+   808,
+   236743,
+   236778,
+   236800,
+   563,
+   236743,
+   236800,
+   236819,
+   236770,
+   236761,
+   106
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "17 * 23 is 391."
+  },
+  "finish_reason": "stop",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "content": "1"
+   },
+   {
+    "content": "7"
+   },
+   {
+    "content": " *"
+   },
+   {
+    "content": " "
+   },
+   {
+    "content": "2"
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " is"
+   },
+   {
+    "content": " "
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": "9"
+   },
+   {
+    "content": "1"
+   },
+   {
+    "content": "."
+   },
+   {}
+  ]
+ },
+ "tool_nothink": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "max_tokens": 60,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Get the current weather for a city.<|\"|>,parameters:{properties:{city:{type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+  "raw": "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+  "ids": [
+   48,
+   6639,
+   236787,
+   828,
+   236779,
+   19323,
+   236782,
+   13319,
+   236787,
+   52,
+   50429,
+   52,
+   236783,
+   49,
+   50
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\"}"
+     },
+     "id": "zp98CmIlpd2NwEBtixmLNEU7DCkj6a6V"
+    }
+   ]
+  },
+  "finish_reason": "tool_calls",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "id": "frOKEbqmhn1nxC48jJ4oFMMA6f1viNG2",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\"city"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\":"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "Paris"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "}"
+      }
+     }
+    ]
+   },
+   {}
+  ]
+ },
+ "tool_think": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "max_tokens": 400,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Get the current weather for a city.<|\"|>,parameters:{properties:{city:{type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n",
+  "raw": "<|channel>thought\nThe user is asking for the weather in Paris. I should use the `get_weather` tool to provide this information.\n\n1.  **Identify the tool**: `get_weather` is the appropriate tool.\n2.  **Identify the arguments**: The user specified \"Paris\", which maps to the `city` parameter. The `days` parameter is optional, and since the user didn't specify a number of days, I'll leave it out or let the tool use its default.\n3.  **Formulate the tool call**: `get_weather(city=\"Paris\")`.<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|>",
+  "ids": [
+   100,
+   45518,
+   107,
+   818,
+   2430,
+   563,
+   10980,
+   573,
+   506,
+   7606,
+   528,
+   9079,
+   236761,
+   564,
+   1374,
+   1161,
+   506,
+   2165,
+   828,
+   236779,
+   19323,
+   236929,
+   5904,
+   531,
+   2847,
+   672,
+   1938,
+   236761,
+   108,
+   236770,
+   236761,
+   138,
+   1018,
+   137938,
+   506,
+   5904,
+   66515,
+   2165,
+   828,
+   236779,
+   19323,
+   236929,
+   563,
+   506,
+   6780,
+   5904,
+   236761,
+   107,
+   236778,
+   236761,
+   138,
+   1018,
+   137938,
+   506,
+   12130,
+   66515,
+   669,
+   2430,
+   9155,
+   623,
+   50429,
+   827,
+   837,
+   13571,
+   531,
+   506,
+   2165,
+   13319,
+   236929,
+   7689,
+   236761,
+   669,
+   2165,
+   14356,
+   236929,
+   7689,
+   563,
+   19331,
+   236764,
+   532,
+   2338,
+   506,
+   2430,
+   3782,
+   236789,
+   236745,
+   20193,
+   496,
+   1548,
+   529,
+   2668,
+   236764,
+   564,
+   236789,
+   859,
+   5264,
+   625,
+   855,
+   653,
+   1531,
+   506,
+   5904,
+   1161,
+   1061,
+   3678,
+   236761,
+   107,
+   236800,
+   236761,
+   138,
+   1018,
+   3045,
+   7235,
+   506,
+   5904,
+   2246,
+   66515,
+   2165,
+   828,
+   236779,
+   19323,
+   236769,
+   13319,
+   718,
+   50429,
+   1373,
+   21233,
+   101,
+   48,
+   6639,
+   236787,
+   828,
+   236779,
+   19323,
+   236782,
+   13319,
+   236787,
+   52,
+   50429,
+   52,
+   236783,
+   49,
+   50
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "",
+   "reasoning_content": "The user is asking for the weather in Paris. I should use the `get_weather` tool to provide this information.\n\n1.  **Identify the tool**: `get_weather` is the appropriate tool.\n2.  **Identify the arguments**: The user specified \"Paris\", which maps to the `city` parameter. The `days` parameter is optional, and since the user didn't specify a number of days, I'll leave it out or let the tool use its default.\n3.  **Formulate the tool call**: `get_weather(city=\"Paris\")`.",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\"}"
+     },
+     "id": "32cJdKumhfF73aBmJ8au2jkQXMri3dc3"
+    }
+   ]
+  },
+  "finish_reason": "tool_calls",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "reasoning_content": "The"
+   },
+   {
+    "reasoning_content": " user"
+   },
+   {
+    "reasoning_content": " is"
+   },
+   {
+    "reasoning_content": " asking"
+   },
+   {
+    "reasoning_content": " for"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " weather"
+   },
+   {
+    "reasoning_content": " in"
+   },
+   {
+    "reasoning_content": " Paris"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": " I"
+   },
+   {
+    "reasoning_content": " should"
+   },
+   {
+    "reasoning_content": " use"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " `"
+   },
+   {
+    "reasoning_content": "get"
+   },
+   {
+    "reasoning_content": "_"
+   },
+   {
+    "reasoning_content": "weather"
+   },
+   {
+    "reasoning_content": "`"
+   },
+   {
+    "reasoning_content": " tool"
+   },
+   {
+    "reasoning_content": " to"
+   },
+   {
+    "reasoning_content": " provide"
+   },
+   {
+    "reasoning_content": " this"
+   },
+   {
+    "reasoning_content": " information"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "\n\n"
+   },
+   {
+    "reasoning_content": "1"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "  "
+   },
+   {
+    "reasoning_content": "**"
+   },
+   {
+    "reasoning_content": "Identify"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " tool"
+   },
+   {
+    "reasoning_content": "**:"
+   },
+   {
+    "reasoning_content": " `"
+   },
+   {
+    "reasoning_content": "get"
+   },
+   {
+    "reasoning_content": "_"
+   },
+   {
+    "reasoning_content": "weather"
+   },
+   {
+    "reasoning_content": "`"
+   },
+   {
+    "reasoning_content": " is"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " appropriate"
+   },
+   {
+    "reasoning_content": " tool"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "2"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "  "
+   },
+   {
+    "reasoning_content": "**"
+   },
+   {
+    "reasoning_content": "Identify"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " arguments"
+   },
+   {
+    "reasoning_content": "**:"
+   },
+   {
+    "reasoning_content": " The"
+   },
+   {
+    "reasoning_content": " user"
+   },
+   {
+    "reasoning_content": " specified"
+   },
+   {
+    "reasoning_content": " \""
+   },
+   {
+    "reasoning_content": "Paris"
+   },
+   {
+    "reasoning_content": "\","
+   },
+   {
+    "reasoning_content": " which"
+   },
+   {
+    "reasoning_content": " maps"
+   },
+   {
+    "reasoning_content": " to"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " `"
+   },
+   {
+    "reasoning_content": "city"
+   },
+   {
+    "reasoning_content": "`"
+   },
+   {
+    "reasoning_content": " parameter"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": " The"
+   },
+   {
+    "reasoning_content": " `"
+   },
+   {
+    "reasoning_content": "days"
+   },
+   {
+    "reasoning_content": "`"
+   },
+   {
+    "reasoning_content": " parameter"
+   },
+   {
+    "reasoning_content": " is"
+   },
+   {
+    "reasoning_content": " optional"
+   },
+   {
+    "reasoning_content": ","
+   },
+   {
+    "reasoning_content": " and"
+   },
+   {
+    "reasoning_content": " since"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " user"
+   },
+   {
+    "reasoning_content": " didn"
+   },
+   {
+    "reasoning_content": "'"
+   },
+   {
+    "reasoning_content": "t"
+   },
+   {
+    "reasoning_content": " specify"
+   },
+   {
+    "reasoning_content": " a"
+   },
+   {
+    "reasoning_content": " number"
+   },
+   {
+    "reasoning_content": " of"
+   },
+   {
+    "reasoning_content": " days"
+   },
+   {
+    "reasoning_content": ","
+   },
+   {
+    "reasoning_content": " I"
+   },
+   {
+    "reasoning_content": "'"
+   },
+   {
+    "reasoning_content": "ll"
+   },
+   {
+    "reasoning_content": " leave"
+   },
+   {
+    "reasoning_content": " it"
+   },
+   {
+    "reasoning_content": " out"
+   },
+   {
+    "reasoning_content": " or"
+   },
+   {
+    "reasoning_content": " let"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " tool"
+   },
+   {
+    "reasoning_content": " use"
+   },
+   {
+    "reasoning_content": " its"
+   },
+   {
+    "reasoning_content": " default"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "3"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "  "
+   },
+   {
+    "reasoning_content": "**"
+   },
+   {
+    "reasoning_content": "Form"
+   },
+   {
+    "reasoning_content": "ulate"
+   },
+   {
+    "reasoning_content": " the"
+   },
+   {
+    "reasoning_content": " tool"
+   },
+   {
+    "reasoning_content": " call"
+   },
+   {
+    "reasoning_content": "**:"
+   },
+   {
+    "reasoning_content": " `"
+   },
+   {
+    "reasoning_content": "get"
+   },
+   {
+    "reasoning_content": "_"
+   },
+   {
+    "reasoning_content": "weather"
+   },
+   {
+    "reasoning_content": "("
+   },
+   {
+    "reasoning_content": "city"
+   },
+   {
+    "reasoning_content": "=\""
+   },
+   {
+    "reasoning_content": "Paris"
+   },
+   {
+    "reasoning_content": "\")"
+   },
+   {
+    "reasoning_content": "`."
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "id": "yAzVsz59w2shUNXiA5nUdF16pEacgbG8",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\"city"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\":"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "Paris"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "}"
+      }
+     }
+    ]
+   },
+   {}
+  ]
+ },
+ "tool_parallel": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Get the weather in Paris and in London (call the tool for both)."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "max_tokens": 100,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Get the current weather for a city.<|\"|>,parameters:{properties:{city:{type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nGet the weather in Paris and in London (call the tool for both).<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+  "raw": "<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_call>call:get_weather{city:<|\"|>London<|\"|>}<tool_call|>",
+  "ids": [
+   48,
+   6639,
+   236787,
+   828,
+   236779,
+   19323,
+   236782,
+   13319,
+   236787,
+   52,
+   50429,
+   52,
+   236783,
+   49,
+   48,
+   6639,
+   236787,
+   828,
+   236779,
+   19323,
+   236782,
+   13319,
+   236787,
+   52,
+   27822,
+   52,
+   236783,
+   49,
+   50
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"Paris\"}"
+     },
+     "id": "vIPf07dt9cHnoEy6ksSUQxK9dmdqnwr2"
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "arguments": "{\"city\":\"London\"}"
+     },
+     "id": "LbOeNpH8ISZU8qo0ddDDY8G7K91Wl4N6"
+    }
+   ]
+  },
+  "finish_reason": "tool_calls",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "id": "JhsnYF4pC9fGvxRgbfENI80CTE7ksDKi",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\"city"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\":"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "Paris"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "}"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 1,
+      "id": "zZvE85wUlfhMJ1KQ3r62AUi5BZdfBW9g",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 1,
+      "function": {
+       "arguments": "\"city"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 1,
+      "function": {
+       "arguments": "\":"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 1,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 1,
+      "function": {
+       "arguments": "London"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 1,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 1,
+      "function": {
+       "arguments": "}"
+      }
+     }
+    ]
+   },
+   {}
+  ]
+ },
+ "tool_bash": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Use bash to list /tmp with flags -l and -a, timeout 2.5 seconds, env HOME=/root."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "description": "Run a shell command.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "command": {
+         "type": "string"
+        },
+        "timeout": {
+         "type": "number"
+        },
+        "env": {
+         "type": "object"
+        },
+        "flags": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "command"
+       ]
+      }
+     }
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "max_tokens": 120,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>system\n<|tool>declaration:bash{description:<|\"|>Run a shell command.<|\"|>,parameters:{properties:{command:{type:<|\"|>STRING<|\"|>},env:{properties:{},type:<|\"|>OBJECT<|\"|>},flags:{items:{type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},timeout:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>command<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nUse bash to list /tmp with flags -l and -a, timeout 2.5 seconds, env HOME=/root.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+  "raw": "<|tool_call>call:bash{command:<|\"|>HOME=/root ls -la /tmp --timeout=2.5\n<|\"|>}<tool_call|>",
+  "ids": [
+   48,
+   6639,
+   236787,
+   42422,
+   236782,
+   7674,
+   236787,
+   52,
+   30903,
+   67176,
+   6306,
+   60068,
+   753,
+   2149,
+   965,
+   11935,
+   2617,
+   30447,
+   236784,
+   236778,
+   236761,
+   236810,
+   107,
+   52,
+   236783,
+   49,
+   50
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "",
+   "tool_calls": [
+    {
+     "type": "function",
+     "function": {
+      "name": "bash",
+      "arguments": "{\"command\":\"HOME=/root ls -la /tmp --timeout=2.5\\n\"}"
+     },
+     "id": "WjueIaUrVSuGpsx3boEs4MOrpb8sZXmz"
+    }
+   ]
+  },
+  "finish_reason": "tool_calls",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "id": "nQu8liXCZZglztHKG0JhGhwwqUNRlwe6",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": "{"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\"command"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\":"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "HOME"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "=/"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "root"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": " ls"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": " -"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "la"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": " /"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "tmp"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": " --"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "timeout"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "="
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "2"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "."
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "5"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\\n"
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "\""
+      }
+     }
+    ]
+   },
+   {
+    "tool_calls": [
+     {
+      "index": 0,
+      "function": {
+       "arguments": "}"
+      }
+     }
+    ]
+   },
+   {}
+  ]
+ },
+ "after_tool_think": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "{\"temp\": 21, \"sky\": \"clear\"}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "max_tokens": 300,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>system\n<|think|>\n<|tool>declaration:get_weather{description:<|\"|>Get the current weather for a city.<|\"|>,parameters:{properties:{city:{type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 21, \"sky\": \"clear\"}<|\"|>}<tool_response|><|channel>thought\n",
+  "raw": "<channel|>The current weather in Paris is 21°C with clear skies.",
+  "ids": [
+   101,
+   818,
+   1873,
+   7606,
+   528,
+   9079,
+   563,
+   236743,
+   236778,
+   236770,
+   237366,
+   236780,
+   607,
+   3582,
+   55748,
+   236761,
+   106
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "The current weather in Paris is 21°C with clear skies."
+  },
+  "finish_reason": "stop",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "content": "The"
+   },
+   {
+    "content": " current"
+   },
+   {
+    "content": " weather"
+   },
+   {
+    "content": " in"
+   },
+   {
+    "content": " Paris"
+   },
+   {
+    "content": " is"
+   },
+   {
+    "content": " "
+   },
+   {
+    "content": "2"
+   },
+   {
+    "content": "1"
+   },
+   {
+    "content": "°"
+   },
+   {
+    "content": "C"
+   },
+   {
+    "content": " with"
+   },
+   {
+    "content": " clear"
+   },
+   {
+    "content": " skies"
+   },
+   {
+    "content": "."
+   },
+   {}
+  ]
+ },
+ "after_tool_nothink": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "{\"temp\": 21, \"sky\": \"clear\"}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "days": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "max_tokens": 80,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>system\n<|tool>declaration:get_weather{description:<|\"|>Get the current weather for a city.<|\"|>,parameters:{properties:{city:{type:<|\"|>STRING<|\"|>},days:{type:<|\"|>INTEGER<|\"|>}},required:[<|\"|>city<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nWeather in Paris?<turn|>\n<|turn>model\n<|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>}<tool_call|><|tool_response>response:get_weather{value:<|\"|>{\"temp\": 21, \"sky\": \"clear\"}<|\"|>}<tool_response|>",
+  "raw": "<|channel>thought\n<channel|>The current weather in Paris is 21°C with clear skies.",
+  "ids": [
+   100,
+   45518,
+   107,
+   101,
+   818,
+   1873,
+   7606,
+   528,
+   9079,
+   563,
+   236743,
+   236778,
+   236770,
+   237366,
+   236780,
+   607,
+   3582,
+   55748,
+   236761,
+   106
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "The current weather in Paris is 21°C with clear skies."
+  },
+  "finish_reason": "stop",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "content": "The"
+   },
+   {
+    "content": " current"
+   },
+   {
+    "content": " weather"
+   },
+   {
+    "content": " in"
+   },
+   {
+    "content": " Paris"
+   },
+   {
+    "content": " is"
+   },
+   {
+    "content": " "
+   },
+   {
+    "content": "2"
+   },
+   {
+    "content": "1"
+   },
+   {
+    "content": "°"
+   },
+   {
+    "content": "C"
+   },
+   {
+    "content": " with"
+   },
+   {
+    "content": " clear"
+   },
+   {
+    "content": " skies"
+   },
+   {
+    "content": "."
+   },
+   {}
+  ]
+ },
+ "fmt_none_think": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Say hi in three words."
+    }
+   ],
+   "reasoning_format": "none",
+   "max_tokens": 200,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nSay hi in three words.<turn|>\n<|turn>model\n",
+  "raw": "<|channel>thought\n*   Input: \"Say hi in three words.\"\n    *   Constraint: Exactly three words.\n    *   Content: A greeting (\"hi\").\n\n    *   \"Hello there, friend.\" (3 words)\n    *   \"Hi, how are you?\" (4 words - too many)\n    *   \"Hello, my friend.\" (3 words)\n    *   \"Hi, hello there.\" (3 words)\n    *   \"Greetings to you.\" (3 words)\n    *   \"Hi, nice meeting.\" (3 words)\n    *   \"Hello, hi there.\" (3 words)\n    *   \"Hi, hello friend.\" (3 words)\n    *   \"Hello, hi friend.\" (3 words)\n    *   \"Hi, hello, hi.\" (3 words)\n    *   \"Hello, hi, hello.\" (3 words)\n    *   \"Hi",
+  "ids": [
+   100,
+   45518,
+   107,
+   236829,
+   139,
+   4661,
+   236787,
+   623,
+   37889,
+   5631,
+   528,
+   1806,
+   4171,
+   1781,
+   107,
+   140,
+   236829,
+   139,
+   52240,
+   236787,
+   82983,
+   1806,
+   4171,
+   236761,
+   107,
+   140,
+   236829,
+   139,
+   4795,
+   236787,
+   562,
+   26227,
+   6791,
+   2202,
+   4248,
+   108,
+   140,
+   236829,
+   139,
+   236775,
+   9259,
+   993,
+   236764,
+   4389,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   10979,
+   236764,
+   1217,
+   659,
+   611,
+   7462,
+   568,
+   236812,
+   4171,
+   753,
+   2311,
+   1551,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   9259,
+   236764,
+   1041,
+   4389,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   10979,
+   236764,
+   29104,
+   993,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   125508,
+   531,
+   611,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   10979,
+   236764,
+   6290,
+   5395,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   9259,
+   236764,
+   5631,
+   993,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   10979,
+   236764,
+   29104,
+   4389,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   9259,
+   236764,
+   5631,
+   4389,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   10979,
+   236764,
+   29104,
+   236764,
+   5631,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   9259,
+   236764,
+   5631,
+   236764,
+   29104,
+   1781,
+   568,
+   236800,
+   4171,
+   236768,
+   107,
+   140,
+   236829,
+   139,
+   236775,
+   10979
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "<|channel>thought\n*   Input: \"Say hi in three words.\"\n    *   Constraint: Exactly three words.\n    *   Content: A greeting (\"hi\").\n\n    *   \"Hello there, friend.\" (3 words)\n    *   \"Hi, how are you?\" (4 words - too many)\n    *   \"Hello, my friend.\" (3 words)\n    *   \"Hi, hello there.\" (3 words)\n    *   \"Greetings to you.\" (3 words)\n    *   \"Hi, nice meeting.\" (3 words)\n    *   \"Hello, hi there.\" (3 words)\n    *   \"Hi, hello friend.\" (3 words)\n    *   \"Hello, hi friend.\" (3 words)\n    *   \"Hi, hello, hi.\" (3 words)\n    *   \"Hello, hi, hello.\" (3 words)\n    *   \"Hi"
+  },
+  "finish_reason": "length",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "content": "<|channel>thought"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "Input"
+   },
+   {
+    "content": ":"
+   },
+   {
+    "content": " \""
+   },
+   {
+    "content": "Say"
+   },
+   {
+    "content": " hi"
+   },
+   {
+    "content": " in"
+   },
+   {
+    "content": " three"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "Constraint"
+   },
+   {
+    "content": ":"
+   },
+   {
+    "content": " Exactly"
+   },
+   {
+    "content": " three"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": "."
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "Content"
+   },
+   {
+    "content": ":"
+   },
+   {
+    "content": " A"
+   },
+   {
+    "content": " greeting"
+   },
+   {
+    "content": " (\""
+   },
+   {
+    "content": "hi"
+   },
+   {
+    "content": "\")."
+   },
+   {
+    "content": "\n\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hello"
+   },
+   {
+    "content": " there"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " friend"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hi"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " how"
+   },
+   {
+    "content": " are"
+   },
+   {
+    "content": " you"
+   },
+   {
+    "content": "?\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "4"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": " -"
+   },
+   {
+    "content": " too"
+   },
+   {
+    "content": " many"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hello"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " my"
+   },
+   {
+    "content": " friend"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hi"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " hello"
+   },
+   {
+    "content": " there"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Greetings"
+   },
+   {
+    "content": " to"
+   },
+   {
+    "content": " you"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hi"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " nice"
+   },
+   {
+    "content": " meeting"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hello"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " hi"
+   },
+   {
+    "content": " there"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hi"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " hello"
+   },
+   {
+    "content": " friend"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hello"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " hi"
+   },
+   {
+    "content": " friend"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hi"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " hello"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " hi"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hello"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " hi"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " hello"
+   },
+   {
+    "content": ".\""
+   },
+   {
+    "content": " ("
+   },
+   {
+    "content": "3"
+   },
+   {
+    "content": " words"
+   },
+   {
+    "content": ")"
+   },
+   {
+    "content": "\n"
+   },
+   {
+    "content": "    "
+   },
+   {
+    "content": "*"
+   },
+   {
+    "content": "   "
+   },
+   {
+    "content": "\""
+   },
+   {
+    "content": "Hi"
+   },
+   {}
+  ]
+ },
+ "fmt_none_nothink": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Say hi in three words."
+    }
+   ],
+   "reasoning_format": "none",
+   "chat_template_kwargs": {
+    "enable_thinking": false
+   },
+   "max_tokens": 40,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>user\nSay hi in three words.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>",
+  "raw": "Hello, how are you?",
+  "ids": [
+   9259,
+   236764,
+   1217,
+   659,
+   611,
+   236881,
+   106
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "<|channel>thought\n<channel|>Hello, how are you?"
+  },
+  "finish_reason": "stop",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "content": "<|channel>thought\n<channel|>Hello"
+   },
+   {
+    "content": ","
+   },
+   {
+    "content": " how"
+   },
+   {
+    "content": " are"
+   },
+   {
+    "content": " you"
+   },
+   {
+    "content": "?"
+   },
+   {}
+  ]
+ },
+ "trunc_think": {
+  "request": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Explain photosynthesis."
+    }
+   ],
+   "max_tokens": 25,
+   "temperature": 0,
+   "seed": 1,
+   "cache_prompt": false
+  },
+  "prompt": "<|turn>system\n<|think|>\n<turn|>\n<|turn>user\nExplain photosynthesis.<turn|>\n<|turn>model\n",
+  "raw": "<|channel>thought\nPhotosynthesis.\nExplain it clearly, accurately, and comprehensively.\nGeneral audience (needs to be accessible but",
+  "ids": [
+   100,
+   45518,
+   107,
+   49660,
+   30445,
+   236761,
+   107,
+   155122,
+   625,
+   8207,
+   236764,
+   23704,
+   236764,
+   532,
+   131510,
+   236761,
+   107,
+   14947,
+   9998,
+   568,
+   91180,
+   531,
+   577,
+   15283,
+   840
+  ],
+  "message": {
+   "role": "assistant",
+   "content": "",
+   "reasoning_content": "Photosynthesis.\nExplain it clearly, accurately, and comprehensively.\nGeneral audience (needs to be accessible but"
+  },
+  "finish_reason": "length",
+  "stream_deltas": [
+   {
+    "role": "assistant",
+    "content": null
+   },
+   {
+    "reasoning_content": "Photos"
+   },
+   {
+    "reasoning_content": "ynthesis"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "Explain"
+   },
+   {
+    "reasoning_content": " it"
+   },
+   {
+    "reasoning_content": " clearly"
+   },
+   {
+    "reasoning_content": ","
+   },
+   {
+    "reasoning_content": " accurately"
+   },
+   {
+    "reasoning_content": ","
+   },
+   {
+    "reasoning_content": " and"
+   },
+   {
+    "reasoning_content": " comprehensively"
+   },
+   {
+    "reasoning_content": "."
+   },
+   {
+    "reasoning_content": "\n"
+   },
+   {
+    "reasoning_content": "General"
+   },
+   {
+    "reasoning_content": " audience"
+   },
+   {
+    "reasoning_content": " ("
+   },
+   {
+    "reasoning_content": "needs"
+   },
+   {
+    "reasoning_content": " to"
+   },
+   {
+    "reasoning_content": " be"
+   },
+   {
+    "reasoning_content": " accessible"
+   },
+   {
+    "reasoning_content": " but"
+   },
+   {}
+  ]
+ }
+}

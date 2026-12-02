@@ -832,6 +832,23 @@ impl Tokenizer {
         &self.piece_buf[self.piece_off[i] as usize..self.piece_off[i + 1] as usize]
     }
 
+    /// `token_to_piece(id, special)`: with `special == false`, CONTROL and
+    /// UNKNOWN tokens render as nothing (USER_DEFINED ones still render).
+    /// llama-server streams generated tokens this way, with `special` true
+    /// only for the chat format's preserved tokens (Gemma 4: `<|channel>`,
+    /// `<channel|>`, `<|tool_call>`, `<tool_call|>`, `<|turn>`).
+    pub fn token_piece(&self, id: u32, special: bool) -> &[u8] {
+        if !special
+            && self
+                .attrs
+                .get(id as usize)
+                .is_some_and(|a| a & (ATTR_CONTROL | ATTR_UNKNOWN) != 0)
+        {
+            return &[];
+        }
+        self.token_bytes(id)
+    }
+
     /// Concatenation of `token_bytes` (what llama-server `/detokenize` returns).
     pub fn decode(&self, ids: &[u32]) -> Vec<u8> {
         let mut out = Vec::new();

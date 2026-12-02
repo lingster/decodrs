@@ -15,11 +15,19 @@ fn gemma4_tokenize_full_fixture() {
     let json = std::fs::read_to_string(format!("{dir}/tokenize.json")).expect("tokenize.json");
     let cases = common::load_cases(&json);
     let (ok, fails) = common::check(&tok, &cases);
-    eprintln!("gemma4 tokenize parity: {ok}/{} cases identical", cases.len());
+    eprintln!(
+        "gemma4 tokenize parity: {ok}/{} cases identical",
+        cases.len()
+    );
     for f in fails.iter().take(20) {
         eprintln!("{f}");
     }
-    assert!(fails.is_empty(), "{} of {} cases differ", fails.len(), cases.len());
+    assert!(
+        fails.is_empty(),
+        "{} of {} cases differ",
+        fails.len(),
+        cases.len()
+    );
 }
 
 /// Decode vs the reference `/detokenize` (`{"ids", "content"}` cases captured
@@ -47,10 +55,17 @@ fn gemma4_detokenize_oracle() {
         let want = c["content"].as_str().unwrap();
         let ours = String::from_utf8_lossy(&tok.decode(&ids)).into_owned();
         if ours != want {
-            bad.push(format!("{:?}: ours {ours:?} oracle {want:?}", &ids[..ids.len().min(8)]));
+            bad.push(format!(
+                "{:?}: ours {ours:?} oracle {want:?}",
+                &ids[..ids.len().min(8)]
+            ));
         }
     }
-    eprintln!("gemma4 detokenize parity: {}/{} identical", cases.len() - bad.len(), cases.len());
+    eprintln!(
+        "gemma4 detokenize parity: {}/{} identical",
+        cases.len() - bad.len(),
+        cases.len()
+    );
     for b in bad.iter().take(20) {
         eprintln!("{b}");
     }

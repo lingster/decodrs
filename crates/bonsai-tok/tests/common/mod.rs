@@ -21,7 +21,13 @@ pub fn vocab_from_gguf(path: &str) -> VocabData {
             .collect(),
         token_types: g
             .meta_array("tokenizer.ggml.token_type")
-            .map(|a| a.to_i64_vec().unwrap().into_iter().map(|x| x as i32).collect())
+            .map(|a| {
+                a.to_i64_vec()
+                    .unwrap()
+                    .into_iter()
+                    .map(|x| x as i32)
+                    .collect()
+            })
             .unwrap_or_default(),
         merges: match g.meta_array("tokenizer.ggml.merges") {
             Some(MetaArray::Str(v)) => v.clone(),

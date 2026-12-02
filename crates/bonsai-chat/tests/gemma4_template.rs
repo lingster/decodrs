@@ -17,7 +17,10 @@ fn formatter() -> ChatFormatter {
 #[test]
 fn gemma4_detected() {
     assert_eq!(formatter().format(), ChatFormat::Gemma4);
-    assert_eq!(ChatFormat::detect(bonsai_chat::BONSAI_CHAT_TEMPLATE), ChatFormat::Qwen35);
+    assert_eq!(
+        ChatFormat::detect(bonsai_chat::BONSAI_CHAT_TEMPLATE),
+        ChatFormat::Qwen35
+    );
 }
 
 #[test]
@@ -30,13 +33,23 @@ fn gemma4_apply_template_matches_oracle() {
         let ours = f.prepare(&c["request"]);
         match (c.get("prompt").and_then(|p| p.as_str()), ours) {
             (Some(want), Ok(p)) if p.prompt == want => {}
-            (Some(want), Ok(p)) => fails.push(format!("case {i}:\n  ours   {:?}\n  oracle {want:?}", p.prompt)),
+            (Some(want), Ok(p)) => fails.push(format!(
+                "case {i}:\n  ours   {:?}\n  oracle {want:?}",
+                p.prompt
+            )),
             (Some(_), Err(e)) => fails.push(format!("case {i}: we errored: {e}")),
-            (None, Ok(p)) => fails.push(format!("case {i}: oracle errored, we rendered {:?}", p.prompt)),
+            (None, Ok(p)) => fails.push(format!(
+                "case {i}: oracle errored, we rendered {:?}",
+                p.prompt
+            )),
             (None, Err(_)) => {}
         }
     }
-    eprintln!("gemma4 apply-template parity: {}/{}", cases.len() - fails.len(), cases.len());
+    eprintln!(
+        "gemma4 apply-template parity: {}/{}",
+        cases.len() - fails.len(),
+        cases.len()
+    );
     assert!(fails.is_empty(), "{}", fails.join("\n"));
 }
 
@@ -54,11 +67,19 @@ fn gemma4_generation_prompts() {
     let p = f
         .prepare(&json!({"messages": user, "chat_template_kwargs": {"enable_thinking": false}}))
         .unwrap();
-    assert_eq!(p.generation_prompt, "<|turn>model\n<|channel>thought\n<channel|>");
+    assert_eq!(
+        p.generation_prompt,
+        "<|turn>model\n<|channel>thought\n<channel|>"
+    );
     assert!(!p.prompt.contains("<|think|>"));
 
-    let p = f.prepare(&json!({"messages": user, "reasoning_effort": "none"})).unwrap();
-    assert_eq!(p.generation_prompt, "<|turn>model\n<|channel>thought\n<channel|>");
+    let p = f
+        .prepare(&json!({"messages": user, "reasoning_effort": "none"}))
+        .unwrap();
+    assert_eq!(
+        p.generation_prompt,
+        "<|turn>model\n<|channel>thought\n<channel|>"
+    );
 
     let p = f
         .prepare(&json!({"messages": user, "parallel_tool_calls": false}))
