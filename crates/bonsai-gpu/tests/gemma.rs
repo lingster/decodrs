@@ -219,7 +219,7 @@ fn attention_gemma_geometries() {
         for mma in [false, true] {
             nv.options_mut().attn_mma_min_tokens = if mma { 16 } else { usize::MAX };
             let g = run_attn(&mut nv, &q, &k, &v, n_tok, n_kv, nh, nkv, hd, window, 1.0);
-            if mma && hd == 256 && n_tok >= 16 && window.map_or(true, |w| n_kv <= w) {
+            if mma && hd == 256 && n_tok >= 16 {
                 // tensor-core kernel: f16 queries and softmax weights (bound as in tests/seq.rs)
                 let err: Vec<f32> = c.iter().zip(&g).map(|(a, b)| a - b).collect();
                 assert!(rms(&err) < 6e-4 * rms(&c), "{what} (mma): rms error {:.3e} vs {:.3e}", rms(&err), rms(&c));

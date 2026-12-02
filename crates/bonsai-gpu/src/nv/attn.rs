@@ -144,8 +144,7 @@ impl NvBackend {
             return Err(Error::Shape("attention: unaligned f16 cache view".into()));
         }
         let windowed = window != 0 && a.n_kv > window;
-        // the tensor-core kernel has no lower bound on the key range
-        if !windowed && self.attention_mma(a)? {
+        if self.attention_mma(a, if windowed { window } else { 0 })? {
             return Ok(());
         }
         let pq = self.ptr_f32(a.q, nt * nh * hd)?;

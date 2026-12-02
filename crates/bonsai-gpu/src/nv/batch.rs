@@ -146,7 +146,7 @@ impl NvBackend {
     /// Tensor-core attention (`kernels/attn_mma.ptx`) for many queries with
     /// head dim 256. Returns `Ok(false)` when the shape is not one it
     /// handles (the caller then runs the per-query kernels).
-    pub(crate) fn attention_mma(&mut self, a: &AttnArgs) -> Result<bool> {
+    pub(crate) fn attention_mma(&mut self, a: &AttnArgs, window: usize) -> Result<bool> {
         const QBYTES: usize = 49152;
         const ENTRY: usize = 16896;
         const NRING: usize = 3;
@@ -168,20 +168,22 @@ impl NvBackend {
         }
         if !self.attn_mma_smem_set {
             self.set_max_smem("attn_mma", smem)?;
+            self.set_max_smem("attn_mma_win", smem)?;
             self.attn_mma_smem_set = true;
         }
         // 16 query rows per compute warp; as many warps per CTA (<= 6) as
-        // keep one CTA on every SM
+        // keep one CTA on every SM. The windowed entry (`window != 0`, its
+        // caller passes one only where it hides keys) needs 222 registers a
+        // thread, which an SM has for 9 warps: at most 5 + NCOP.
         let rows = nt * (nh / nkv);
-        let warps = if self.attn_tune_warps != 0 { self.attn_tune_warps } else { (rows * nkv).div_ceil(16 * self.info.sm_count as usize).clamp(1, 6) };
+        let wmax = if window != 0 { 5 } else { 6 };
+        let warps = if self.attn_tune_warps != 0 { self.attn_tune_warps.min(wmax) } else { (rows * nkv).div_ceil(16 * self.info.sm_count as usize).clamp(1, wmax) };
         let tiles = rows.div_ceil(16 * warps);
-        self.launch(
-            "attn_mma",
-            (tiles as u32, nkv as u32),
-            32 * (warps + NCOP) as u32,
-            smem,
-            &[Arg::Ptr(pq), Arg::Ptr(pk), Arg::Ptr(pv), Arg::Ptr(po), Arg::U32(nt as u32), Arg::U32(a.n_kv as u32), Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale)],
-        )?;
+        let mut args = vec![Arg::Ptr(pq), Arg::Ptr(pk), Arg::Ptr(pv), Arg::Ptr(po), Arg::U32(nt as u32), Arg::U32(a.n_kv as u32), Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale)];
+        if window != 0 {
+            args.push(Arg::U32(window.min(u32::MAX as usize) as u32));
+        }
+        self.launch(if window != 0 { "attn_mma_win" } else { "attn_mma" }, (tiles as u32, nkv as u32), 32 * (warps + NCOP) as u32, smem, &args)?;
         Ok(true)
     }
 

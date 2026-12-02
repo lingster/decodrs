@@ -62,6 +62,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // copier holds a block of K and V rows in registers. 7 x 32 threads fit
     // an SM up to 292 registers each, i.e. always.
     ("attn_mma", 255, 0),
+    // its sliding-window entry: ptxas keeps a block's 32 V fragments in
+    // registers ahead of their mma here (222); launched with at most 5
+    // compute + 4 copier warps, 288 threads, which fit an SM up to 227
+    ("attn_mma_win", 227, 0),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),
