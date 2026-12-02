@@ -325,6 +325,18 @@ impl Mat {
             Mat::Dense { w, dtype, rows, cols } => be.linear_dense(*w, *dtype, *rows, *cols, x, y, n),
         }
     }
+
+    /// The product with the input rounded to 8 bits per `block` values
+    /// first (`act_q8`); `x` is clobbered (see `Backend::linear_kquant_q8`).
+    fn apply_q8<B: Backend>(&self, be: &mut B, x: View, y: View, n: usize, block: usize) -> DevResult<()> {
+        match self {
+            Mat::Kq(w) => be.linear_kquant_q8(w, x, y, n, block),
+            Mat::Dense { w, dtype, rows, cols } => {
+                be.round_q8(x, n * cols, block)?;
+                be.linear_dense(*w, *dtype, *rows, *cols, x, y, n)
+            }
+        }
+    }
 }
 
 /// `ffn_gate` and `ffn_up`: one row-stacked matrix, or two.
@@ -1034,9 +1046,16 @@ impl<B: Backend> Gemma4Gpu<B> {
                 r.tick($name)?;
             }};
         }
+        // a projection; with `act_q8` its input is rounded to 8 bits per
+        // block first (the reference's mat-mul), inside the backend's kernel
+        // where it has one
+        let q8 = opts.act_q8;
         macro_rules! lin {
             ($name:literal, $m:expr, $x:expr, $y:expr) => {{
-                $m.apply(r.be, $x, $y, n)?;
+                match q8 {
+                    Some(block) => $m.apply_q8(r.be, $x, $y, n, block)?,
+                    None => $m.apply(r.be, $x, $y, n)?,
+                }
                 r.tick($name)?;
             }};
         }
@@ -1052,15 +1071,6 @@ impl<B: Backend> Gemma4Gpu<B> {
 
         // A trace needs the values between the primitive ops.
         let fused = opts.fused && r.trace.is_none();
-        let q8 = opts.act_q8;
-        // the reference's 8-bit rounding of a mat-mul input (off by default)
-        macro_rules! q8 {
-            ($x:expr, $width:expr) => {{
-                if let Some(block) = q8 {
-                    op!("round_q8", round_q8($x, n * $width, block));
-                }
-            }};
-        }
         if fused {
             // every layer finds its normed input in `h`
             op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layers[0].attn_norm), eps));
@@ -1082,7 +1092,6 @@ impl<B: Backend> Gemma4Gpu<B> {
                 op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layer.attn_norm), eps));
             }
             r.emit(l, "attn_norm", s.h, e)?;
-            q8!(s.h, e);
             lin!("linear attn_q", layer.wq, s.h, s.q);
             r.emit(l, "Qcur", s.q, n_q)?;
             if !fused {
@@ -1123,7 +1132,6 @@ impl<B: Backend> Gemma4Gpu<B> {
                 op!("attention (full)", attention(&args));
             }
             r.emit(l, "kqv_out", s.ao, n_q)?;
-            q8!(s.ao, n_q);
             lin!("linear attn_output", layer.wo, s.ao, s.t);
             r.emit(l, "attn_wo", s.t, e)?;
             if fused {
@@ -1139,7 +1147,6 @@ impl<B: Backend> Gemma4Gpu<B> {
             r.emit(l, "ffn_norm", s.h, e)?;
 
             // ---- feed-forward: down(gelu(gate(h)) * up(h))
-            q8!(s.h, e);
             let act = match &layer.ffn {
                 Ffn::Stacked(gu) => {
                     // one product [n][gate | up] into the adjacent gate and up slots
@@ -1155,7 +1162,6 @@ impl<B: Backend> Gemma4Gpu<B> {
                 }
             };
             r.emit(l, "ffn_geglu", act, n_ff)?;
-            q8!(act, n_ff);
             lin!("linear ffn_down", layer.down, act, s.t);
             r.emit(l, "ffn_out", s.t, e)?;
             if fused {
