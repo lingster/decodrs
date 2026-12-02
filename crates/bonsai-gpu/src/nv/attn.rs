@@ -11,7 +11,7 @@ const ATTN_GMAX: usize = 6;
 /// and the fewest keys a key split is given.
 const ATTN_G512_GMAX: usize = 16;
 const ATTN_G512_SMEM: u32 = 67648;
-const ATTN_G512_MIN_KEYS: usize = 64;
+const ATTN_G512_MIN_KEYS: usize = 16;
 
 impl NvBackend {
     /// Bench / test only: force the one-CTA-per-head `attention` kernel even
