@@ -500,7 +500,19 @@
     mov.u32 %tok0, %ctaid.y;
     mul.lo.u32 %tok0, %tok0, %nfrag;
     shl.b32 %tok0, %tok0, 3;
+#if FMT == 6
+    // (the per-tile count below costs Q6_K registers it does not have:
+    // 99 > 96, the most that 18 warps can be launched with)
     add.u32 %nfm1, %nfrag, -1;
+#else
+    // fragments of this token tile that hold tokens (the last tile may
+    // have fewer than nfrag): the others are not computed
+    sub.u32 %x, %ntok, %tok0;
+    add.u32 %x, %x, 7;
+    shr.u32 %x, %x, 3;
+    min.u32 %x, %x, %nfrag;
+    add.u32 %nfm1, %x, -1;
+#endif
     shl.b32 %x, %warp, 4;
     add.u32 %x, %row0, %x;           // first row of the warp
     add.u32 %rowa, %x, %g;
@@ -647,7 +659,7 @@ L_tail$(j)_$(UID):
     mad.lo.u32 %rd, %e, 2304, %rd;   // entry + nfrag*2304 + lane*8: hi, lo
     mov.f32 %fz, 0f00000000;
 #rep f 0 8
-    setp.le.u32 %p, %e, $(f);
+    setp.lt.u32 %p, %nfm1, $(f);
     @%p bra L_mind$(UID);
     ld.shared.v2.u32 {%p0b0, %p0b1}, [%rd + $(f * 256)];
     ld.shared.v2.f32 {%s0, %s1}, [%sc + $(f * 32)];
