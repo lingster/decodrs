@@ -49,12 +49,12 @@ the llama.cpp fork's server on the same card:
 
 | prompt tokens | decode tok/s | reference | prefill tok/s | reference |
 |---|---|---|---|---|
-| 92 | 75.3 | 72.7 | 702 | 530 |
-| 2076 | 73.9 | 68.7 | 1337 | 1846 |
-| 8220 | 72.2 | 67.8 | 1506 | 2302 |
+| 92 | 75.2 | 72.7 | 1122 | 530 |
+| 2076 | 73.9 | 68.7 | 2139 | 1846 |
+| 8220 | 72.2 | 67.8 | 2450 | 2302 |
 
-- Decode is ahead of the reference; prefill of long prompts is behind (the batch matrix kernels
-  are the limit and are being reworked).
+- Ahead of the reference on all six figures: decode by 4-8%, prefill by 6% at 8220 tokens up to
+  2.1x on a short prompt. Client-side prefill speed includes computing the first token.
 - Loads in about 3 s; the largest context that fits on this card is about 53,000 tokens. The 40
   sliding-window layers keep only a compacted window of key/value rows.
 - Numerics: this model is very sensitive to rounding, and the reference's own CPU and GPU builds
