@@ -81,16 +81,21 @@
 //! # Launches
 //!
 //! With primitive ops a layer is 31 kernel launches (1479 per decoded
-//! token), about 2.5 us each. [`Gemma4GpuOptions::fused`] (default) runs
-//! the glue as the backend's fused gemma4 ops, each defined by a primitive
-//! sequence that a trace still runs: `attn_prep` (three head norms, two
-//! RoPEs, two cache stores: 7 launches -> 1) and `norm_add_norm` (post-norm,
-//! residual add, layer scale, the next branch's input norm: 3-4 -> 1).
+//! token), about 2.5 us each plus whatever the op waits for memory.
+//! [`Gemma4GpuOptions::fused`] (default) runs the glue as the backend's
+//! fused gemma4 ops, each defined by a primitive sequence that a trace
+//! still runs: `attn_prep` (three head norms, two RoPEs, two cache stores:
+//! 7 launches -> 1) and `norm_add_norm` (post-norm, residual add, layer
+//! scale, the next branch's input norm: 3-4 -> 1).
 //! [`Gemma4GpuOptions::stack_ffn`] (default) loads `ffn_gate ++ ffn_up` as
-//! one matrix where their formats agree (one product and one `geglu_rows`).
-//! Together: 18 launches per layer, 856 per token. Measured on the 12B
-//! model, decode ms per token at 92 / 2076 tokens of context: 16.45 / 16.97
-//! (primitive), 15.15 / 15.66 (fused), 14.89 / 15.41 (fused + stacked).
+//! one matrix where their formats agree. A one-token pass then runs
+//! `attn_q`, `attn_k` and `attn_v` as one product launch
+//! (`Backend::linear_kquant_multi`), the stacked gate / up product with the
+//! GEGLU in its tail (`Backend::ffn_geglu_kquant`), and no reduce launch
+//! after any product: 9 launches per layer, 440 per token (856 before
+//! those three). Decode ms per token at 92 / 2076 tokens of context on the
+//! 12B model: 16.45 / 16.97 (primitive), 15.15 / 15.66 (fused glue),
+//! 14.89 / 15.41 (+ stacked ffn); see the README for the current numbers.
 //!
 //! # Activation rounding (`act_q8`, on by default)
 //!
@@ -109,9 +114,14 @@
 //!
 //! The rounding costs no launch: the K-quant products take the block size
 //! (`Backend::linear_kquant_q8`) and round where their kernels stage the
-//! activations, bit-identical to `Backend::round_q8` followed by the plain
-//! product (`bonsai-gpu/tests/kquant.rs`). Only a trace, `fused: false`, a
-//! dense matrix or a block other than 32 run the separate rounding kernel.
+//! activations. Batches are bit-identical to `Backend::round_q8` followed
+//! by the plain product; one-token passes (decode) multiply the 8-bit
+//! integers with the integer weight codes instead (`kq_rows`: exact
+//! integer dot products per sub-block, as the reference's CUDA kernels do,
+//! defined bit for bit by `bonsai_gpu::kq::matvec_q8_reference`), a few
+//! 1e-7 of `sum |w x|` from the f32 products and faster
+//! (`bonsai-gpu/tests/kquant.rs`). Only a trace, `fused: false`, a dense
+//! matrix or a block other than 32 run the separate rounding kernel.
 //!
 //! # Numerics
 //!

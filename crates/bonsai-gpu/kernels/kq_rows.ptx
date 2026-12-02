@@ -4,8 +4,9 @@
 // 8-bit activation rounding where the activations are staged, and
 // optionally the GEGLU of a row-stacked gate ++ up matrix in the tail.
 //
-// Device format and arithmetic per (row, block): see kq.ptx / kq.inc (the
-// same macros, so a row's block sum is the same f32 expression).
+// Device format: see kq.ptx. Arithmetic per (row, block) with exact
+// activations: kq.ptx / kq.inc (the same macros, so a row's block sum is the
+// same f32 expression); with 8-bit activations: integer dot products.
 //
 // kq_rows(x, nb, kc, q8, mode, {w, y, rows, fmt} x 3):
 //   grid.x = row chunk (32 rows = the lanes of a warp) over the matrices in
@@ -14,13 +15,15 @@
 //   walks the k-blocks [w*kc, min((w+1)*kc, nb)) (W*kc >= nb), so the W
 //   warps of a CTA read W different stretches of the same 32 rows at once.
 //   Each warp stages the 256 activations of its current block in its own
-//   shared-memory buffer (8 loads issued together, then per 32: optional
-//   rounding, store, sub-block sum), computes the block exactly as kq*_matvec1
-//   does, and leaves its 32 partial sums in shared memory. After one barrier
+//   shared-memory buffer (8 loads issued together, then per 32: store and
+//   sub-block sum, or rounding to bytes), computes the block, and leaves
+//   its 32 partial sums in shared memory. After one barrier
 //   warp 0 adds the W partials in warp order and stores y.
 //
-//   q8 != 0: every 32 activations are rounded to 8 bits as they are staged
-//   (g4_round_q8 / Backend::round_q8 with block 32, bit for bit).
+//   q8 != 0: the reference's 8-bit activation rounding (g4_round_q8 /
+//   Backend::round_q8 with block 32: the same integers xi and scales dx),
+//   and the products in integers: see KQR_BODY_I below. q8 == 0: exact f32
+//   activations, kq*_matvec1's arithmetic (KQR_BODY).
 //
 //   mode 1 (GEGLU pair; matrix 0 only, rows0 = 2*dim, dim a multiple of 32,
 //   ntid = 64*W, grid.x = dim/32): the CTA owns row chunk c of the gate half
@@ -111,14 +114,185 @@ L_k$(FMT):
     bra L_tail;
 #endmacro
 
+// The k loop of one warp with 8-bit INTEGER activations (q8). The rounding
+// of g4_round_q8 leaves x = xi * dx with xi an integer in [-127, 127] and dx
+// one scale per 32 values. The warp stages xi as bytes (four to a word, in
+// column order) with dx per 32 and T = sum xi per group, and a group of a
+// row (Q4_K / Q5_K: a sub-block of 32, Q6_K: 16 columns) is an integer dot
+// product, four codes x four activations per dp4a:
+//   I_j = sum_i q_i xi_i                                    (exact)
+//   Q4_K, Q5_K:  acc += dx_j * ((d sc_j) * I_j + (-dmin m_j) * T_j)
+//   Q6_K:        acc += dx_j' * ((d sc_g) * (I_g - 32 T_g))      (j' = g / 2)
+// in f32 (Q5_K: I = I_low4 + 16 I_bit4; Q6_K: I = I_low4 + 16 I_high2, the
+// subtraction in integers): per group one or two multiplies and one or two
+// FMAs, groups and blocks in order.
+// Against "round_q8, then the f32 kernel" the differences are: q * x is
+// exact here; the activation is xi * dx itself, not that product rounded to
+// f32; the scale multiplies an exact sum. The f32 kernel rounds 256 times
+// per block, this one 8 or 16 exact integers: a few 1e-7 of sum |w x| apart
+// (kq.rs: `matvec_q8_reference` is this arithmetic on the host, bit for bit).
+#macro KQR_BODY_I FMT
+L_ki$(FMT):
+    #KQ_LOADH $(FMT)
+    #KQ_LOADQ $(FMT), %wa, 0
+
+    // ---- the 256 activations of block k -> bytes, scales and sums -----------
+    mul.wide.u32 %off, %k, 1024;
+    add.u64 %a, %xp, %off;
+#rep i 0 8
+    ld.global.b32 %wb$(i), [%a + $(i * 128)];
+#endrep
+#rep i 0 8
+    mov.b32 %x0, %wb$(i);
+    abs.f32 %s, %x0;
+    #WARPMAX %s, %r, %ft
+    setp.gt.f32 %p, %s, 0f00000000;
+    div.rn.f32 %fq, $(f32 127.0), %s;
+    div.rn.f32 %fs, %s, $(f32 127.0);
+    mul.rn.f32 %fm, %x0, %fq;
+    cvt.rni.s32.f32 %t, %fm;         // xi, ties to even as rint
+    selp.b32 %t, %t, 0, %p;
+    selp.f32 %fs, %fs, %s, %p;       // dx (a block without a scale: its amax, 0 or NaN)
+    @%lane0 st.shared.f32 [%xb + $(256 + i * 4)], %fs;
+    // T = sum xi over the warp (Q6_K: over each half)
+    mov.b32 %u, %t;
+#if FMT != 6
+#rep hs 0 5
+    shfl.sync.bfly.b32 %r, %u, $(16 >> hs), 31, 0xffffffff;
+    add.s32 %u, %u, %r;
+#endrep
+    cvt.rn.f32.s32 %ft, %u;
+    @%lane0 st.shared.f32 [%xb + $(288 + i * 4)], %ft;
+#else
+#rep hs 1 5
+    shfl.sync.bfly.b32 %r, %u, $(16 >> hs), 31, 0xffffffff;
+    add.s32 %u, %u, %r;
+#endrep
+    @%lane16 st.shared.u32 [%xh + $(288 + i * 8)], %u;
+#endif
+    // the four lanes of a word put their bytes together
+    and.b32 %t, %t, 255;
+    shl.b32 %t, %t, %bsh;
+    shfl.sync.bfly.b32 %r, %t, 1, 31, 0xffffffff;
+    or.b32 %t, %t, %r;
+    shfl.sync.bfly.b32 %r, %t, 2, 31, 0xffffffff;
+    or.b32 %t, %t, %r;
+    @%lane4 st.shared.u32 [%xq + $(i * 32)], %t;
+#endrep
+
+    // ---- block scales -------------------------------------------------------
+#if FMT == 6
+    cvt.u16.u32 %hf, %h4;
+    cvt.f32.f16 %d, %hf;
+#else
+    cvt.u16.u32 %hf, %h0;
+    cvt.f32.f16 %d, %hf;
+    shr.u32 %t, %h0, 16;
+    cvt.u16.u32 %hf, %t;
+    cvt.f32.f16 %ndmin, %hf;
+    neg.f32 %ndmin, %ndmin;
+#endif
+
+    #KQ_LOADQ $(FMT), %wb, 1
+    #KQR_QUARTER_I $(FMT), %wa, 0
+    #KQ_LOADQ $(FMT), %wa, 2
+    #KQR_QUARTER_I $(FMT), %wb, 1
+    #KQ_LOADQ $(FMT), %wb, 3
+    #KQR_QUARTER_I $(FMT), %wa, 2
+    #KQR_QUARTER_I $(FMT), %wb, 3
+
+    add.u64 %wp, %wp, %wstep;
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_ki$(FMT);
+    bra L_tail;
+#endmacro
+
+// the 64 columns of quarter qt from register set `set`, integer path
+#macro KQR_QUARTER_I FMT, set, qt
+#if FMT == 6
+#rep v 0 4
+    mov.u32 %ii, 0;
+    mov.u32 %ih, 0;
+#rep wi 0 4
+    ld.shared.u32 %u, [%xb + $(((qt / 2) * 32 + v * 8 + (qt % 2) * 4 + wi) * 4)];
+#if v / 2 == 0
+    and.b32 %t, $(set)$(4 * (v % 2) + wi), 0x0F0F0F0F;
+#else
+    shr.u32 %t, $(set)$(4 * (v % 2) + wi), 4;
+    and.b32 %t, %t, 0x0F0F0F0F;
+#endif
+    dp4a.u32.s32 %ii, %t, %u, %ii;
+#if v == 0
+    and.b32 %t, $(set)$(8 + wi), 0x03030303;
+#else
+    shr.u32 %t, $(set)$(8 + wi), $(2 * v);
+    and.b32 %t, %t, 0x03030303;
+#endif
+    dp4a.u32.s32 %ih, %t, %u, %ih;
+#endrep
+    // I - 32 T of group (qt/2)*8 + qt%2 + 2v, in integers
+    shl.b32 %ih, %ih, 4;
+    add.s32 %ii, %ii, %ih;
+    ld.shared.u32 %u, [%xb + $(288 + ((qt / 2) * 8 + (qt % 2) + 2 * v) * 4)];
+    shl.b32 %u, %u, 5;
+    sub.s32 %ii, %ii, %u;
+    cvt.rn.f32.s32 %fq, %ii;
+    bfe.s32 %t, %h$(((qt / 2) * 8 + (qt % 2) + 2 * v) / 4), $(8 * (((qt / 2) * 8 + (qt % 2) + 2 * v) % 4)), 8;
+    cvt.rn.f32.s32 %fs, %t;
+    mul.f32 %fs, %fs, %d;
+    mul.rn.f32 %g0, %fs, %fq;
+    ld.shared.f32 %x0, [%xb + $(256 + ((qt / 2) * 4 + v) * 4)];
+    fma.rn.f32 %acc0, %x0, %g0, %acc0;
+#endrep
+#else
+#rep sb 0 2
+    mov.u32 %ii, 0;
+#if FMT == 5
+    mov.u32 %ih, 0;
+#endif
+#rep wi 0 8
+    ld.shared.u32 %u, [%xb + $(((2 * qt + sb) * 8 + wi) * 4)];
+#if sb == 0
+    and.b32 %t, $(set)$(wi), 0x0F0F0F0F;
+#else
+    shr.u32 %t, $(set)$(wi), 4;
+    and.b32 %t, %t, 0x0F0F0F0F;
+#endif
+    dp4a.u32.s32 %ii, %t, %u, %ii;
+#if FMT == 5
+#if 2 * qt + sb == 0
+    and.b32 %t, %qh$(wi), 0x01010101;
+#else
+    shr.u32 %t, %qh$(wi), $(2 * qt + sb);
+    and.b32 %t, %t, 0x01010101;
+#endif
+    dp4a.u32.s32 %ih, %t, %u, %ih;
+#endif
+#endrep
+#if FMT == 5
+    shl.b32 %ih, %ih, 4;
+    add.s32 %ii, %ii, %ih;
+#endif
+    #KQ_SCMIN $(2 * qt + sb)
+    cvt.rn.f32.s32 %fq, %ii;
+    ld.shared.f32 %x0, [%xb + $(288 + (2 * qt + sb) * 4)];
+    mul.rn.f32 %g0, %fm, %x0;
+    fma.rn.f32 %g0, %fs, %fq, %g0;
+    ld.shared.f32 %x0, [%xb + $(256 + (2 * qt + sb) * 4)];
+    fma.rn.f32 %acc0, %x0, %g0, %acc0;
+#endrep
+#endif
+#endmacro
+
 .visible .entry kq_rows(
     .param .u64 p_x, .param .u32 p_nb, .param .u32 p_kc, .param .u32 p_q8, .param .u32 p_mode,
     .param .u64 p_w0, .param .u64 p_y0, .param .u32 p_rows0, .param .u32 p_fmt0,
     .param .u64 p_w1, .param .u64 p_y1, .param .u32 p_rows1, .param .u32 p_fmt1,
     .param .u64 p_w2, .param .u64 p_y2, .param .u32 p_rows2, .param .u32 p_fmt2)
 {
-    .reg .pred %p, %valid, %lane0, %lane16, %q8, %pair;
-    .reg .b32 %me, %lane, %warp, %W, %nw, %rc, %rows, %nrc, %fmt, %nb, %k, %kend, %t, %u, %e, %xb, %xl, %xh, %pl, %r, %cell, %row, %i;
+    .reg .pred %p, %valid, %lane0, %lane16, %lane4, %q8, %pair;
+    .reg .b32 %me, %lane, %warp, %W, %nw, %rc, %rows, %nrc, %fmt, %nb, %k, %kend, %t, %u, %e, %xb, %xl, %xh, %xq, %bsh, %ii, %ih, %pl, %r, %cell, %row, %i;
     .reg .b32 %wa<12>, %wb<12>, %h<5>, %qh<8>;
     .reg .b16 %hf;
     .reg .b64 %a, %off, %wp, %xp, %wstep, %y;
@@ -132,6 +306,9 @@ L_k$(FMT):
     setp.eq.u32 %lane0, %lane, 0;
     and.b32 %t, %lane, 15;
     setp.eq.u32 %lane16, %t, 0;
+    and.b32 %t, %lane, 3;
+    setp.eq.u32 %lane4, %t, 0;
+    shl.b32 %bsh, %t, 3;             // this lane's byte in its word of four
     ld.param.u32 %t, [p_q8];
     setp.ne.u32 %q8, %t, 0;
     ld.param.u32 %t, [p_mode];
@@ -217,19 +394,33 @@ L_single:
     shr.u32 %t, %lane, 4;
     shl.b32 %t, %t, 2;
     add.u32 %xh, %xb, %t;
+    shr.u32 %t, %lane, 2;
+    shl.b32 %t, %t, 2;
+    add.u32 %xq, %xb, %t;            // this lane's word of four bytes
 
     mov.f32 %acc0, 0f00000000;
     setp.ge.u32 %p, %k, %kend;       // more warps than blocks: nothing to add
     @%p bra L_tail;
+    // 8-bit activations: the integer bodies; exact activations: the f32 ones
+    @%q8 bra L_int;
     setp.eq.u32 %p, %fmt, 4;
     @%p bra L_k4;
     setp.eq.u32 %p, %fmt, 5;
     @%p bra L_k5;
     bra L_k6;
+L_int:
+    setp.eq.u32 %p, %fmt, 4;
+    @%p bra L_ki4;
+    setp.eq.u32 %p, %fmt, 5;
+    @%p bra L_ki5;
+    bra L_ki6;
 
     #KQR_BODY 4
     #KQR_BODY 5
     #KQR_BODY 6
+    #KQR_BODY_I 4
+    #KQR_BODY_I 5
+    #KQR_BODY_I 6
 
 L_tail:
     // ---- partial sums meet in shared memory; warp 0 finishes the rows -------

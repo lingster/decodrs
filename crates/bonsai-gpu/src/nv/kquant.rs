@@ -82,7 +82,8 @@ impl NvBackend {
     /// Geometry of `kq_rows` for matrices of `nb` k-blocks with `nrc` row
     /// chunks in all; `pair`: the GEGLU mode (two row chunks per CTA).
     pub fn plan_kq_rows(&self, nb: usize, nrc: usize, pair: bool) -> KqRowsPlan {
-        let max_splits = if pair { 16 } else { 32 };
+        // at most 512 threads per CTA (the kernel may use up to 128 registers)
+        let max_splits = if pair { 8 } else { 16 };
         let kc = match self.kq_tune.rows_kc {
             // About 1920 warps in the launch (28 per SM): measured optimum of
             // every Gemma 4 12B shape (`bench kqrows`): fewer, longer-lived

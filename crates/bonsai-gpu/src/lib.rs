@@ -861,9 +861,15 @@ pub trait Backend {
     /// [`Backend::linear_kquant`] of the rounded activations:
     /// `y = W * round_q8(x; block)` per token row, `x` itself unchanged
     /// (`cols % block == 0`). Defined as the sequence below (a copy,
-    /// [`Backend::round_q8`], the product); a backend that folds the
-    /// rounding into its product must return what its own `round_q8`
-    /// followed by its own `linear_kquant` returns, bit for bit.
+    /// [`Backend::round_q8`], the product). A backend that folds the
+    /// rounding into its product returns what its own `round_q8` followed
+    /// by its own `linear_kquant` returns, bit for bit, or (the NVIDIA
+    /// backend at one token with block 32) the product of the 8-bit
+    /// integer activations with the integer weight codes,
+    /// [`kq::matvec_q8_reference`] bit for bit: the same rounded
+    /// activations `xi * dx`, without the f32 rounding of that product and
+    /// of the 256 terms of a block (a few 1e-7 of `sum |w x|` from the
+    /// sequence, inside `linear_kquant`'s own accuracy contract).
     fn linear_kquant_q8(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
         let n = n_tok * w.cols;
         if block == 0 || w.cols % block != 0 {

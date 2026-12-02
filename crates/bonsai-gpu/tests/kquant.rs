@@ -426,10 +426,32 @@ fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|f| f.to_bits()).collect()
 }
 
+/// The one-token product of 8-bit integer activations as `kq.rs` defines it
+/// (`matvec_q8_reference`), for every row of a matrix.
+fn q8_reference(fmt: KqFormat, wq: &[u8], rows: usize, cols: usize, x: &[f32], kc: usize) -> Vec<f32> {
+    let rb = kq::mat_bytes(fmt, 1, cols);
+    (0..rows).map(|r| kq::matvec_q8_reference(fmt, &wq[r * rb..(r + 1) * rb], x, kc)).collect()
+}
+
+/// `round_q8(x; 32)` on the host.
+fn q8_rounded(x: &[f32]) -> Vec<f32> {
+    let mut xr = x.to_vec();
+    for b in xr.chunks_mut(32) {
+        let amax = b.iter().fold(0f32, |m, f| m.max(f.abs()));
+        if amax > 0.0 {
+            b.iter_mut().for_each(|f| *f = (*f * (127.0 / amax)).round_ties_even() * (amax / 127.0));
+        }
+    }
+    xr
+}
+
 /// The equivalence the folded rounding is defined by: `linear_kquant_q8`
 /// with block 32 returns, bit for bit, what `round_q8` followed by
-/// `linear_kquant` returns, at every column count of the exact path (1, 2,
-/// 8 and their mixes), over launch geometries, and leaves `x` alone.
+/// `linear_kquant` returns, at every column count of the column-chunk
+/// kernels (1, 2, 8 and their mixes), over launch geometries, and leaves
+/// `x` alone. The one-token `kq_rows` kernel multiplies the 8-bit integers
+/// instead: bit for bit `kq::matvec_q8_reference`, and within the exact
+/// regime's bound of the two-step result.
 #[test]
 fn q8_folded_matches_round_then_matvec() {
     let Some((_, mut nv)) = backends() else { return };
@@ -451,7 +473,13 @@ fn q8_folded_matches_round_then_matvec() {
                     let (two, folded, xa) = q8_pair(&mut nv, fmt, &wq, rows, cols, &x, n_tok, 32);
                     let what = format!("{fmt:?} {rows}x{cols} n_tok={n_tok} T={threads} kc={kc} rows_kc={rows_kc}");
                     assert!(folded.iter().all(|v| v.is_finite()), "{what}: non-finite output");
-                    assert_eq!(bits(&two), bits(&folded), "{what}: folded rounding differs from round_q8 + linear_kquant");
+                    if rows_kc == OFF {
+                        assert_eq!(bits(&two), bits(&folded), "{what}: folded rounding differs from round_q8 + linear_kquant");
+                    } else {
+                        let kc = nv.plan_kq_rows(cols / 256, rows.div_ceil(32), false).kc as usize;
+                        assert_eq!(bits(&q8_reference(fmt, &wq, rows, cols, &x, kc)), bits(&folded), "{what}: kq_rows differs from kq::matvec_q8_reference");
+                        check_exact(&what, &two, &folded, abs_scale(fmt, &wq, rows, cols, &q8_rounded(&x), 1));
+                    }
                     assert_eq!(bits(&xa), bits(&x), "{what}: x was modified");
                 }
             }
@@ -474,18 +502,18 @@ fn q8_folded_gemma_shapes() {
             let x = q8_input(&mut rng, n_tok * cols);
             let (two, folded, _) = q8_pair(&mut nv, *fmt, &wq, *rows, *cols, &x, n_tok, 32);
             let what = format!("{name} {fmt:?} {rows}x{cols} n_tok={n_tok}");
-            assert_eq!(bits(&two), bits(&folded), "{what}: folded rounding differs from round_q8 + linear_kquant");
             if n_tok == 1 {
+                // the integer kernel: its definition bit for bit, the two-step
+                // result and the CPU backend's within the exact regime's bound
+                let kc = nv.plan_kq_rows(cols / 256, rows.div_ceil(32), false).kc as usize;
+                assert_eq!(bits(&q8_reference(*fmt, &wq, *rows, *cols, &x, kc)), bits(&folded), "{what}: kq_rows differs from kq::matvec_q8_reference");
+                let a = abs_scale(*fmt, &wq, *rows, *cols, &q8_rounded(&x), n_tok);
+                check_exact(&what, &two, &folded, a);
                 let (c, cf, _) = q8_pair(&mut cpu, *fmt, &wq, *rows, *cols, &x, n_tok, 32);
                 assert_eq!(bits(&c), bits(&cf), "{what}: CPU default body");
-                let mut xr = x.clone();
-                for b in xr.chunks_mut(32) {
-                    let amax = b.iter().fold(0f32, |m, f| m.max(f.abs()));
-                    if amax > 0.0 {
-                        b.iter_mut().for_each(|f| *f = (*f * (127.0 / amax)).round_ties_even() * (amax / 127.0));
-                    }
-                }
-                check_exact(&what, &c, &folded, abs_scale(*fmt, &wq, *rows, *cols, &xr, n_tok));
+                check_exact(&what, &c, &folded, a);
+            } else {
+                assert_eq!(bits(&two), bits(&folded), "{what}: folded rounding differs from round_q8 + linear_kquant");
             }
         }
     }
@@ -551,8 +579,11 @@ fn rows_kernel_geometry_sweep() {
 
 /// `linear_kquant_multi` (up to three matrices of different formats and
 /// row counts in one launch) returns, bit for bit, what the single
-/// products return, with and without the rounding; four matrices and
-/// batches take the loop.
+/// products return at the same k-split (here the automatic split is one
+/// block per warp for every launch; at another split the partial sums of a
+/// row are grouped differently), with and without the rounding; four
+/// matrices and batches take the loop. With the rounding, a launch of the
+/// model's q, k, v shapes is checked against `kq::matvec_q8_reference`.
 #[test]
 fn multi_matches_single_products() {
     let Some((_, mut nv)) = backends() else { return };
@@ -592,6 +623,21 @@ fn multi_matches_single_products() {
         nv.free(bx).unwrap();
     }
     nv.set_kq_tune(KqTune::default());
+    // Gemma's sliding-window q, k, v in one launch, automatic geometry
+    let cols = 3840usize;
+    let shapes = [(KqFormat::Q4K, 4096usize), (KqFormat::Q5K, 2048), (KqFormat::Q6K, 2048)];
+    let data: Vec<_> = shapes.iter().map(|(fmt, rows)| kq::random_matrix(&mut rng, *fmt, *rows, cols)).collect();
+    let mats: Vec<_> = shapes.iter().zip(&data).map(|((fmt, rows), d)| nv.load_kquant(d, fmt.ggml_type(), *rows, cols).unwrap()).collect();
+    let x = q8_input(&mut rng, cols);
+    let bx = nv.alloc_f32(&x).unwrap();
+    let ys: Vec<_> = mats.iter().map(|w| nv.alloc(w.rows * 4).unwrap()).collect();
+    let pairs: Vec<_> = mats.iter().zip(&ys).map(|(w, y)| (w, bonsai_gpu::View::from(*y))).collect();
+    nv.linear_kquant_multi(&pairs, bx.into(), 1, Some(32)).unwrap();
+    let kc = nv.plan_kq_rows(cols / 256, shapes.iter().map(|s| s.1.div_ceil(32)).sum(), false).kc as usize;
+    for (((fmt, rows), d), y) in shapes.iter().zip(&data).zip(&ys) {
+        let got = nv.download_f32((*y).into(), *rows).unwrap();
+        assert_eq!(bits(&q8_reference(*fmt, d, *rows, cols, &x, kc)), bits(&got), "q+k+v launch, {fmt:?} {rows} rows, kc {kc}: differs from kq::matvec_q8_reference");
+    }
 }
 
 /// `ffn_geglu_kquant` (gate and up rows in one CTA, GEGLU in the tail)
