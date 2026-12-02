@@ -253,17 +253,32 @@ fn top_of(logits: &[f32]) -> Vec<(u32, f64)> {
     ranking(logits, 20).into_iter().map(|i| (i, lp[i as usize])).collect()
 }
 
-// Device against the CPU pass, measured (see the report in the commit
-// message / the test output): the two differ by float rounding only in the
-// exact regime and by the f16 rounding of the tensor-core linears in the
-// batch regime, and the model amplifies either (see `crate::gemma4`,
-// "Numerics"). The bounds are the reference's own CPU-vs-GPU band on these
-// prompts (max |dp| 0.30 on t16, 0.88 on t1500), which the device must be
-// well inside of since it shares the CPU pass's arithmetic.
+// Device against the CPU pass (f16 cache on both sides), measured on the
+// RTX 3080:
+//
+// | prompt | regime | top-1 dlogp | max dlogp (top 20) | max dp | l_out rel. diff, layer 0 / 23 / 47 |
+// |---|---|---|---|---|---|
+// | hello (2) | exact | 0.000 | 0.000 | 0.000 | 2e-6 / 2e-5 / 1e-5 |
+// | chat (22) | exact | 0.000 | 0.022 | 0.000 | 1e-6 / 2e-4 / 1e-3 |
+// | t16 (17) | exact | 0.000 | 0.003 | 0.000 | 2e-6 / 9e-5 / 2e-4 |
+// | t200 (201) | batch | 0.000 | 0.049 | 0.000 | 3e-4 / 5e-4 / 2e-3 |
+// | t200 | exact | 0.000 | 0.010 | 0.000 | 3e-6 / 1e-4 / 5e-4 |
+// | t1500 (1501) | batch | -0.038 | 0.172 | 0.022 | 3e-4 / 2e-4 / 9e-3 |
+// | t1500 | batch + exact last | -0.038 | 0.133 | 0.023 | 5e-5 / 2e-4 / 5e-3 |
+// | t1500 | exact | +0.013 | 0.046 | 0.008 | 2e-6 / 6e-5 / 3e-3 |
+//
+// (prompts under 32 tokens run exact linears in every regime). The exact
+// regime differs from the CPU pass by f32 summation order only, the batch
+// regime by the f16 rounding of the tensor-core linears (3e-4 per linear);
+// the model amplifies either by 10-100x over its 48 layers. The bounds
+// are about four times the measured values, and 10-30 times tighter than
+// the reference's own CPU-vs-GPU band (max dp 0.30 on t16, 0.88 on t1500).
 /// max |dp| over the CPU pass's top 20, prompts of at most 201 tokens.
-const CPU_MAX_DP: f64 = 0.15;
+const CPU_MAX_DP: f64 = 0.01;
 /// The same at 1501 tokens.
-const CPU_MAX_DP_T1500: f64 = 0.35;
+const CPU_MAX_DP_T1500: f64 = 0.1;
+/// max |dlogp| over the CPU pass's top 20 (the tail moves more than the top).
+const CPU_MAX_DLOGP: f64 = 0.6;
 
 /// Gate (a): device versus CPU pass on contexts up to 1501 tokens, in all
 /// three regimes, with the growth of the hidden-state difference by layer.
@@ -292,7 +307,8 @@ fn device_matches_cpu_pass() {
             assert!(a.max_dp < tol, "{name} {regime:?}: max |dp| {} vs the CPU pass", a.max_dp);
             // the arg-max must agree unless the CPU pass's own top two are close
             assert!(a.argmax_ok || margin < 1.0, "{name} {regime:?}: arg-max differs from the CPU pass ({cpu_arg}, margin {margin:.2})");
-            assert!(a.overlap >= 12, "{name} {regime:?}: top-20 overlap {}", a.overlap);
+            assert!(a.max_dlogp < CPU_MAX_DLOGP, "{name} {regime:?}: max |dlogp| {} vs the CPU pass", a.max_dlogp);
+            assert!(a.overlap >= 18, "{name} {regime:?}: top-20 overlap {}", a.overlap);
         }
     }
 }
@@ -328,7 +344,7 @@ struct Greedy {
 /// prefill, then the oracle's tokens one at a time, comparing the arg-max
 /// at every step with the oracle's top token (before its sampler, see
 /// `gemma4_reference.rs`).
-fn teacher_force(m: &mut Model, name: &str, exact: bool) -> Greedy {
+fn teacher_force(m: &mut Model, name: &str, exact: bool, q8: Option<usize>, detail: Option<usize>) -> Greedy {
     let all = read_json("greedy.json");
     let fx = all.as_array().unwrap().iter().find(|f| f["name"] == name).unwrap();
     let prompt = ids(&fx["prompt"]);
@@ -337,6 +353,7 @@ fn teacher_force(m: &mut Model, name: &str, exact: bool) -> Greedy {
     assert_eq!(steps.len(), gen.len());
     m.reset();
     set_exact(m, exact);
+    m.set_act_q8(q8);
     let t0 = Instant::now();
     let mut g = Greedy { agree: 0, steps: steps.len(), diffs: Vec::new(), flattest: (1.0, 0) };
     let mut logits = m.eval(&prompt).unwrap();
@@ -345,6 +362,23 @@ fn teacher_force(m: &mut Model, name: &str, exact: bool) -> Greedy {
         let p = log_softmax(&logits)[mine as usize].exp();
         if p < g.flattest.0 {
             g.flattest = (p, i);
+        }
+        if detail == Some(i) {
+            let lp = log_softmax(&logits);
+            let top5: Vec<String> = ranking(&logits, 5).iter().map(|&t| format!("{t} (logit {:.2}, logprob {:.2})", logits[t as usize], lp[t as usize])).collect();
+            let rank = ranking(&logits, 262144).iter().position(|&t| t == top).unwrap();
+            let best_other = ranking(&logits, 2).into_iter().find(|&t| t != top).unwrap();
+            let floor = logits.iter().filter(|&&v| v < -29.0).count();
+            eprintln!(
+                "       step {i} at context {}: oracle token {top} (oracle margin {:.2}) has logit {:.2}, logprob {:.2}, my rank {rank}, my margin for it {:+.2}; my top 5: {}; {floor} of {} logits below -29",
+                m.n_past(),
+                lp1 - lp2,
+                logits[top as usize],
+                lp[top as usize],
+                lp[top as usize] - lp[best_other as usize],
+                top5.join(", "),
+                logits.len()
+            );
         }
         if mine == top {
             g.agree += 1;
@@ -356,11 +390,13 @@ fn teacher_force(m: &mut Model, name: &str, exact: bool) -> Greedy {
         }
     }
     set_exact(m, false);
+    m.set_act_q8(None);
     eprintln!(
-        "greedy {name:<6} {} + {} tokens, {} in {:.1}s: arg-max agrees at {}/{} steps; least confident step {} (top p {:.3}); differs at {:?} (step, oracle id, my id, oracle top-2 margin, my top p)",
+        "greedy {name:<6} {} + {} tokens, {}{} in {:.1}s: arg-max agrees at {}/{} steps; least confident step {} (top p {:.3}); differs at {:?} (step, oracle id, my id, oracle top-2 margin, my top p)",
         prompt.len(),
         gen.len(),
         if exact { "exact" } else { "batch prefill + exact decode" },
+        q8.map_or(String::new(), |b| format!(", activations rounded to 8 bits per {b}")),
         t0.elapsed().as_secs_f64(),
         g.agree,
         g.steps,
@@ -380,7 +416,7 @@ fn greedy_teacher_forced() {
     let mut bad = Vec::new();
     for name in ["hello", "chat", "t200"] {
         for exact in [false, true] {
-            let g = teacher_force(&mut m, name, exact);
+            let g = teacher_force(&mut m, name, exact, None, None);
             if (g.agree as f64) < 0.8 * g.steps as f64 {
                 bad.push(format!("{name} exact={exact}: {}/{}", g.agree, g.steps));
             }
@@ -410,8 +446,35 @@ fn long_context_report() {
             eprintln!("       my top probability {:.4}, entropy {:.3} nats (ln n_vocab = {:.2})", a.my_top_p, entropy, (logits.len() as f64).ln());
         }
     }
-    for exact in [false, true] {
-        let g = teacher_force(&mut m, "t3000", exact);
-        eprintln!("       t3000 greedy, exact={exact}: {}/{} agree; flattest step {} with top p {:.4}", g.agree, g.steps, g.flattest.1, g.flattest.0);
+    // the open case: step 6 of the t3000 greedy fixture (3007 tokens of
+    // context), where both reference builds predict 19896 by 12 nats
+    let all = read_json("greedy.json");
+    let fx = all.as_array().unwrap().iter().find(|f| f["name"] == "t3000").unwrap();
+    let mut seq = ids(&fx["prompt"]);
+    seq.extend_from_slice(&ids(&fx["gen"])[..6]);
+    let oracle = fx["steps"][6][0].as_u64().unwrap() as u32;
+    for (q8, regime) in [(None, Regime::Batch), (None, Regime::Exact), (Some(32), Regime::Batch), (Some(256), Regime::Batch)] {
+        m.set_act_q8(q8);
+        let (logits, _, secs) = device_eval(&mut m, &seq, regime);
+        m.set_act_q8(None);
+        let lp = log_softmax(&logits);
+        let r = ranking(&logits, 3);
+        eprintln!(
+            "step 6 as one prefill of {} tokens, {regime:?}, act_q8 {q8:?}, {secs:.1}s: top {} (logit {:.2}, p {:.3}), then {} ({:.2}), {} ({:.2}); oracle token {oracle}: logit {:.2}, logprob {:.2}",
+            seq.len(),
+            r[0],
+            logits[r[0] as usize],
+            lp[r[0] as usize].exp(),
+            r[1],
+            logits[r[1] as usize],
+            r[2],
+            logits[r[2] as usize],
+            logits[oracle as usize],
+            lp[oracle as usize]
+        );
+    }
+    for (exact, q8) in [(false, None), (true, None), (false, Some(32)), (false, Some(256)), (true, Some(32))] {
+        let g = teacher_force(&mut m, "t3000", exact, q8, Some(6));
+        eprintln!("       t3000 greedy, exact={exact}, act_q8={q8:?}: {}/{} agree; flattest step {} with top p {:.4}", g.agree, g.steps, g.flattest.1, g.flattest.0);
     }
 }
