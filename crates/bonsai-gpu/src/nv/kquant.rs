@@ -214,28 +214,41 @@ impl NvBackend {
         self.kq_i8_tune
     }
 
-    /// Compute warps per CTA of `kq*_i8` for a matrix of `rows` rows and
-    /// `tok_tiles` token tiles: one CTA per SM (see `s4_warps`).
-    pub(crate) fn kq_i8_warps(&self, fmt: KqFormat, rows: usize, tok_tiles: usize) -> usize {
+    /// Geometry of `kq*_i8` for `rows` rows and `n_tok` tokens: `(compute
+    /// warps per CTA, 8-token fragments per CTA)`.
+    ///
+    /// One CTA per SM (its ring is 72 KiB), each running for the whole K
+    /// sweep: a launch is `ceil(CTAs / SMs)` rounds, and a round takes about
+    /// `(4.6 W + 30) * D(nfrag)` (measured: the SM's throughput keeps rising
+    /// up to 16 compute warps but a CTA costs as much as 6.5 warps before
+    /// its first; with fewer fragments the per-sub-block work is shared by
+    /// fewer mma, D = 1, 0.65, 0.5 for 8, 4, 2 fragments). Small matrices
+    /// take fewer fragments (more token tiles) rather than leave SMs idle.
+    pub(crate) fn kq_i8_plan(&self, fmt: KqFormat, rows: usize, n_tok: usize) -> (usize, usize) {
         // the register file: (warps + copiers) * 32 threads * registers
         let wmax = if fmt == KqFormat::Q6K { 12 } else { KQI_WMAX };
-        if self.kq_i8_tune.warps != 0 {
-            return self.kq_i8_tune.warps.min(wmax);
-        }
+        let tune = self.kq_i8_tune;
         let sms = self.info.sm_count as usize;
-        let small = rows.div_ceil(16 * sms.div_ceil(tok_tiles).max(1)).max(1);
-        if small < 8 {
-            return small;
-        }
-        let mut best = (u64::MAX, 8);
-        for w in 8..=wmax {
-            let ctas = rows.div_ceil(16 * w) * tok_tiles;
-            let cost = (ctas.div_ceil(sms) * w) as u64;
-            if cost < best.0 {
-                best = (cost, w);
+        let rw = rows.div_ceil(16);
+        let mut best = (f64::MAX, 1, 1);
+        let forced = [(tune.nfrag.clamp(1, 8), 1.0f64)];
+        let free = [(8usize, 1.0f64), (4, 0.65), (2, 0.5)];
+        for &(max_frag, d) in if tune.nfrag != 0 { &forced[..] } else { &free[..] } {
+            let tok_tiles = n_tok.div_ceil(8 * max_frag);
+            let nfrag = n_tok.div_ceil(8 * tok_tiles);
+            for w in 1..=wmax {
+                if tune.warps != 0 && w != tune.warps.min(wmax) {
+                    continue;
+                }
+                let ctas = rw.div_ceil(w) * tok_tiles;
+                // a fragment count below the tile's maximum is that much less work
+                let cost = ctas.div_ceil(sms) as f64 * (4.6 * w as f64 + 30.0) * d * (0.4 + 0.6 * nfrag as f64 / max_frag as f64);
+                if cost < best.0 * 0.999 || (cost < best.0 * 1.001 && w > best.1) {
+                    best = (cost, w, nfrag);
+                }
             }
         }
-        best.1
+        (best.1, best.2)
     }
 
     pub(crate) fn linear_kquant_q8_impl(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
@@ -255,9 +268,8 @@ impl NvBackend {
         }
         let nb = cols / QK;
         // 8 tokens per B fragment, up to 8 fragments (64 tokens) per CTA
-        let max_frag = if self.kq_i8_tune.nfrag != 0 { self.kq_i8_tune.nfrag.min(8) } else { 8 };
-        let tok_tiles = n_tok.div_ceil(8 * max_frag);
-        let nfrag = n_tok.div_ceil(8 * tok_tiles);
+        let (warps, nfrag) = self.kq_i8_plan(w.fmt, rows, n_tok);
+        let tok_tiles = n_tok.div_ceil(8 * nfrag);
         let rec = tok_tiles * nb * nfrag * KQI_FREC;
         let records = self.scratch("kq_i8_rec", rec)?;
         let prec = self.ptr(records.into(), rec)?;
@@ -267,7 +279,6 @@ impl NvBackend {
         if self.kq_i8_tune.probe == 1 {
             return Ok(());
         }
-        let warps = self.kq_i8_warps(w.fmt, rows, tok_tiles);
         let row_tiles = rows.div_ceil(16 * warps);
         // ring: two entries (record of 8 fragments, row scales of 16 warps), counters
         let smem = (2 * (8 * KQI_FREC + 16 * 1024) + 16) as u32;
