@@ -33,14 +33,14 @@ impl NvBackend {
     /// Geometry of the small-row kernel: `(tiles per CTA, warps per tile)`.
     ///
     /// A CTA stages the plane records in its shared memory, so one is
-    /// resident per SM and it should be as full as it can be (32 warps, 25
-    /// with two fragments):
+    /// resident per SM and it should be as full as it can be (32 warps):
     /// the tiles (16 matrix rows each) are spread over the SMs in as few
     /// equal waves as possible, and what is left of the 32 warps splits
     /// each tile's blocks between several warps (`ks`, see the kernel).
     pub fn plan_fx(&self, rows: usize, bpr: usize, nfrag: usize) -> (usize, usize) {
-        // register budgets of tests/resources.rs: 64 (one fragment), 80 (two)
-        let wmax: usize = if nfrag == 1 { 32 } else { 25 };
+        // register budget of tests/resources.rs: 64, a full CTA of 1024 threads
+        let wmax: usize = 32;
+        let _ = nfrag;
         let sms = self.info.sm_count as usize;
         let tiles = rows.div_ceil(16);
         let waves = tiles.div_ceil(sms * wmax);
@@ -49,9 +49,11 @@ impl NvBackend {
             wt = self.fx_tune.warps.min(wmax);
         }
         // The split costs two 128-bit shared stores and loads per block
-        // (+24 % at 16 tiles per SM, where the SM is already busy): only
-        // matrices that leave an SM mostly idle take it.
-        let mut ks = if wt <= 8 { (wmax / wt).clamp(1, bpr) } else { 1 };
+        // (+24 % at 16 tiles per SM, where the SM is already busy) and its
+        // products make the chunks smaller: only matrices that leave an SM
+        // mostly idle take it, three warps to a tile (measured best at every
+        // row count for the 5-tile matrices; 2: +8 %, 6: +2..11 %).
+        let mut ks = if wt <= 8 { (wmax / wt).clamp(1, bpr.min(3)) } else { 1 };
         if self.fx_tune.ksplit != 0 {
             ks = self.fx_tune.ksplit.clamp(1, wmax / wt);
         }
@@ -73,7 +75,11 @@ impl NvBackend {
         };
         let pperm = self.ptr(perm.into(), QK)?;
         let nfrag = n_tok.div_ceil(8);
-        let n_slots = 8 * nfrag;
+        // token columns staged per fragment (a power of two), and the slots
+        // act_s4 has to fill
+        let lr = if nfrag == 1 { n_tok.next_power_of_two().trailing_zeros() as usize } else { 3 };
+        let rp = 1usize << lr;
+        let n_slots = if nfrag == 1 { rp } else { 16 };
         let rec = nfrag * (2 * 4 * 256 + 32);
         let nb = bpr * rec;
         let records = self.scratch("s4_records", nb)?;
@@ -91,7 +97,8 @@ impl NvBackend {
         // shared memory: the warps' tile areas, then per block of a chunk the
         // tiles' products (ks > 1) and the plane record: as many blocks as fit
         let limit = (self.info.max_smem_optin as usize).min(99 * 1024);
-        let per_block = rec + if ks > 1 { wt * nfrag * 1024 } else { 0 };
+        let rec_c = nfrag * (256 * rp + 32);
+        let per_block = rec_c + if ks > 1 { wt * nfrag * 256 * (rp / 2).max(1) } else { 0 };
         let mut chb = ((limit - warps * 448) / per_block).clamp(1, bpr);
         if self.fx_tune.chunk != 0 {
             chb = chb.min(self.fx_tune.chunk);
@@ -121,6 +128,7 @@ impl NvBackend {
                 Arg::U32(seg.1 as u32),
                 Arg::U32(chb as u32),
                 Arg::U32(ks as u32),
+                Arg::U32(lr as u32),
             ],
         )
     }
