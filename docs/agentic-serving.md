@@ -52,8 +52,10 @@ sequence or checkpoint costs another 2,400 tokens' worth of memory.**
 Consequences:
 
 1. Without sharing, six subagents with a 15K-token prefix each do not fit (90K tokens). With the
-   prefix stored once they need 15K + 6 x private tokens. **Sharing is what makes concurrency
-   possible at all on this card**, not only what makes it fast.
+   prefix stored once they need 15K + 6 x private tokens + 6 states (14,400 token-equivalents):
+   that fits at about 1,500 private tokens each and not at 3,000. **Sharing is what makes
+   concurrency possible at all on this card**, not only what makes it fast, and admission still
+   has to budget memory per request.
 2. Checkpoints are expensive. A radix tree with a checkpoint at every node is not affordable;
    checkpoints go only where requests really branch.
 3. A smaller cache element is the next lever after this design: the original server ran this
@@ -211,8 +213,9 @@ Acceptance for phases 1-2:
   mix of concurrent requests.
 - Single-stream decode and prefill no slower than today (93 / 92 / 89 tok/s decode, 850 / 1,262 /
   1,241 tok/s prefill at 83 / 2,066 / 8,210 prompt tokens).
-- On the workload benchmark with a 15K-token shared prefix and six subagents: the task fits in
-  memory, the shared prefix is computed once, and total task time beats both baselines.
+- On the workload benchmark with a 15K-token shared prefix and six subagents: the shared prefix
+  is computed once, requests that do not fit in memory queue instead of failing, and total task
+  time beats both baselines.
 
 ## 8. Other models
 
