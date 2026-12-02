@@ -102,13 +102,14 @@ impl NvBackend {
         self.attention_core(a, 0)
     }
 
-    /// `Backend::attention_window`. A window that hides nothing is plain
-    /// attention. The one or two queries of a decode pass run as plain
+    /// `Backend::attention_window`. The one or two queries of a decode pass
+    /// (a window that hides nothing is plain attention there) run as plain
     /// attention on a cache view that starts at the query's first visible
     /// key (through the decode kernel `attention_g2` where it applies), so a
     /// windowed decode step costs what an unwindowed one over `window` keys
-    /// costs; batches pass the window to the per-query kernels, which start
-    /// each query's key range at its own first visible key.
+    /// costs; batches pass the window to the tensor-core kernels (a tile
+    /// starts at its first row's first visible key) or, exact, to the
+    /// per-query kernels, which start each query's key range at its own.
     pub(crate) fn attention_window_impl(&mut self, a: &AttnArgs, window: usize) -> Result<()> {
         if a.n_kv < a.n_tok {
             return Err(Error::Shape("attention_window: n_kv < n_tok".into()));

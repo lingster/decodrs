@@ -31,8 +31,9 @@
 //! | `linear_kquant`, batches | `xh_prepare` + `kq{4,5,6}_mma` | tensor cores (`mma.sync m16n8k16`), weights dequantised to f16 straight into the A fragments, f16 activations: ~2.9e-4 of `sqrt(sum (w x)^2)` rms per output |
 //! | `embed_kquant` | `embed_kq` | gather from the same device copy, bit-identical to the dequantiser |
 //! | `gelu_mul`, `scale` | `gelu_mul`, `scale_f32` (`glue_g.ptx`) | one thread per element |
-//! | `attention`, head dim 257..512 | `attention_h512` + `attn_merge` | the per-head kernel with 512 threads and chunks of 16 keys; no K/V sharing between the query heads of a KV head, no tensor-core variant |
-//! | `attention_window` | decode (<= 2 queries): plain attention on a cache view starting at the first visible key; batches: `attention` / `attention_g` / `attention_h512` with their `win` parameter | the tensor-core kernel `attn_mma` has no lower bound on the key range and is used only while the window hides nothing (`n_kv <= window`) |
+//! | `attention`, head dim 257..512 | `attention_g512` (or `attention_h512`) + `attn_merge` | exact f32, 512 threads and chunks of 16 keys; `attention_g512` serves the (up to 16) query heads of one KV head from one CTA, so K/V rows are read once per KV head (Gemma's full layers: 16 heads on one KV head; the decode pass at depth is bound by those reads); `attention_h512`, one CTA per head, for wider groups |
+//! | `attention` / `attention_window`, `n_tok >= attn_mma_min_tokens`, head dim 512 | `attn_mma512` | tensor cores: `attn_mma` with two warps per 16 query rows (half the head dim each, partial scores swapped through shared memory), a ring of half blocks, and the window of `attn_mma_win` |
+//! | `attention_window` | decode (<= 2 queries): plain attention on a cache view starting at the first visible key; batches on the tensor cores: `attn_mma_win` (head dim 256) / `attn_mma512`, also while the window hides nothing; exact batches: `attention` / `attention_g` / `attention_g512` / `attention_h512` with their `win` parameter | `attn_mma_win` is a second entry generated from `attn_mma.ptx`: a tile starts at the block of its first row's first visible key and masks per row, so its key range is at most window + tile tokens + 15 whatever the depth |
 //!
 //! # What instructions cost on this card
 //!
@@ -149,9 +150,11 @@ pub struct NvOptions {
     /// nibble planes on the integer tensor cores; 0 selects the older f16
     /// kernel `ptq_mma`. `BONSAI_ACT_PLANES`.
     pub act_planes: u32,
-    /// `n_tok` at and above which `attention` with head dim 256 runs on the
-    /// tensor cores (`attn_mma`: queries and softmax weights rounded to
-    /// f16). `BONSAI_ATTN_MMA_MIN_TOKENS`.
+    /// `n_tok` at and above which `attention` / `attention_window` with
+    /// head dim 256 or 512 run on the tensor cores (`attn_mma`,
+    /// `attn_mma_win`, `attn_mma512`: queries and softmax weights rounded
+    /// to f16); below it, and everywhere with `usize::MAX`, the exact f32
+    /// kernels. `BONSAI_ATTN_MMA_MIN_TOKENS`.
     pub attn_mma_min_tokens: usize,
     /// `n_tok` at and above which `gdn_delta` with head dim 128 runs as one
     /// warp per state row (`gdn_prep` + `gdn_rows`). `BONSAI_GDN_ROWS_MIN_TOKENS`.
