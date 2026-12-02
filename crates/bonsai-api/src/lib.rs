@@ -55,8 +55,20 @@ pub trait Engine: Send + Sync {
     /// Text -> token ids. `parse_special` makes control tokens such as
     /// `<|im_start|>` map to their single ids.
     fn tokenize(&self, text: &str, parse_special: bool) -> Vec<u32>;
-    /// Raw bytes of one token (may be a partial UTF-8 sequence).
+    /// Raw bytes of one token (may be a partial UTF-8 sequence), control
+    /// tokens rendered as their text (llama.cpp `token_to_piece(.., special = true)`).
     fn token_bytes(&self, token: u32) -> Vec<u8>;
+    /// llama.cpp `token_to_piece(token, special)`: with `special == false`,
+    /// control tokens render as nothing. Default: [`token_bytes`](Self::token_bytes).
+    fn token_piece(&self, token: u32, special: bool) -> Vec<u8> {
+        let _ = special;
+        self.token_bytes(token)
+    }
+    /// The BOS id llama.cpp prepends when tokenizing with `add_special`
+    /// (`Some` only if the vocab adds a BOS). Default: none.
+    fn add_bos_id(&self) -> Option<u32> {
+        None
+    }
     /// True for end-of-generation tokens (never passed to `on_token`).
     fn is_eog(&self, token: u32) -> bool;
     /// Context window in tokens.
@@ -93,8 +105,9 @@ pub enum Logits {
 pub type SnapshotId = u64;
 
 /// One sequence of a loaded model: the stateful forward pass an [`Engine`] is
-/// built on. The model has recurrent layers, so its state cannot be truncated
-/// to an arbitrary position; rewinding is only possible to a snapshot.
+/// built on. Rewinding is only possible to a snapshot: a model with recurrent
+/// layers cannot truncate its state, and neither can one whose
+/// sliding-window caches keep only the last window (Gemma 4).
 pub trait Forward: Send {
     fn n_ctx(&self) -> usize;
     fn n_vocab(&self) -> usize;

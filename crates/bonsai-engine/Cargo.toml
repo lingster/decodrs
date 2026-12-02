@@ -13,3 +13,4 @@ bonsai-tok = { path = "../bonsai-tok" }
 
 [dev-dependencies]
 bonsai-gpu = { path = "../bonsai-gpu" }
+serde_json = "1"
