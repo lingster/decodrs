@@ -121,6 +121,13 @@ pub struct Nv2Backend {
     pub(crate) segs: Vec<(usize, usize, valid::Mask)>,
     /// print every cross-device copy and what it waited for (`BONSAI_NV2_TRACE=1`)
     pub(crate) trace: bool,
+    /// queue cross-device copies behind events instead of draining both
+    /// devices for each (`BONSAI_NV2_SYNC_COPY=1` turns it off)
+    pub(crate) async_copy: bool,
+    /// ranges a queued copy still reads on its source device:
+    /// `(device, buffer, lo, hi, event that fires after the copy)` (the
+    /// event handle as an integer, so the backend stays `Send`)
+    pub(crate) busy: Vec<(usize, u32, usize, usize, usize)>,
     /// trace only: time and target of the previous output declaration
     pub(crate) last: (std::time::Instant, u32, usize, usize, usize),
 }
@@ -150,7 +157,7 @@ impl Nv2Backend {
         if !(0.0..=1.0).contains(&opts.split) {
             return Err(Error::Shape(format!("nv2: split {} is not a fraction", opts.split)));
         }
-        Ok(Nv2Backend { nv: [a, b], bufs: Vec::new(), opts, cur: 0, place: 0, affinity: HashMap::new(), unread: Vec::new(), taint: None, last_was_wr: false, stats: Nv2Stats::default(), segs: Vec::new(), trace: std::env::var("BONSAI_NV2_TRACE").is_ok_and(|v| v == "1"), last: (std::time::Instant::now(), 0, 0, 0, 0) })
+        Ok(Nv2Backend { nv: [a, b], bufs: Vec::new(), opts, cur: 0, place: 0, affinity: HashMap::new(), unread: Vec::new(), taint: None, last_was_wr: false, stats: Nv2Stats::default(), segs: Vec::new(), trace: std::env::var("BONSAI_NV2_TRACE").is_ok_and(|v| v == "1"), async_copy: !std::env::var("BONSAI_NV2_SYNC_COPY").is_ok_and(|v| v == "1"), busy: Vec::new(), last: (std::time::Instant::now(), 0, 0, 0, 0) })
     }
 
     /// Static facts about device `d` (0 or 1).

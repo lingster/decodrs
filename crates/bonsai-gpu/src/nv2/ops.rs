@@ -18,6 +18,9 @@ impl Backend for Nv2Backend {
     }
 
     fn free(&mut self, buf: Buf) -> Result<()> {
+        if self.busy.iter().any(|x| x.1 == buf.0) {
+            self.drain()?;
+        }
         let e = self.entry(buf)?;
         let inner = e.inner;
         for d in 0..2 {
@@ -88,8 +91,7 @@ impl Backend for Nv2Backend {
     }
 
     fn sync(&mut self) -> Result<()> {
-        self.nv[0].sync()?;
-        self.nv[1].sync()
+        self.drain()
     }
 
     /// The tighter device: the model sizes itself as if for one card, which

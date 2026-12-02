@@ -601,6 +601,9 @@ impl Drop for NvBackend {
             for p in self.pools.iter().filter(|p| p.ptr != 0) {
                 (self.cu.mem_free)(p.ptr);
             }
+            for &e in &self.stage.events {
+                (self.cu.event_destroy)(e);
+            }
             if !self.stage.ptr.is_null() {
                 (self.cu.mem_free_host)(self.stage.ptr);
             }

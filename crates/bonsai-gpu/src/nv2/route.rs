@@ -120,6 +120,7 @@ impl Nv2Backend {
             self.last = (now, v.buf.0, v.off, bytes, d);
         }
         let inner = self.inner(v.buf, d)?;
+        self.settle(d, v.buf, v.off, v.off + bytes)?;
         self.last_was_wr = true;
         if !self.unread.is_empty() {
             self.unread.retain(|u| !(u.buf == v.buf.0 && u.off < v.off + bytes && v.off < u.off + u.len));
@@ -177,6 +178,9 @@ impl Nv2Backend {
     fn peer_copy(&mut self, b: Buf, lo: usize, hi: usize, from: usize, to: usize) -> Result<()> {
         let src = self.inner(b, from)?;
         let dst = self.inner(b, to)?;
+        if self.async_copy {
+            return self.peer_copy_queued(b, src, dst, lo, hi, from, to);
+        }
         // the source must have finished writing the range, the destination
         // reading whatever the range held before
         let t0 = std::time::Instant::now();
@@ -195,6 +199,64 @@ impl Nv2Backend {
         cu!(nv, (nv.cu.memcpy_peer)(pd, cd, ps, cs, hi - lo));
         self.stats.peer_copies += 1;
         self.stats.peer_bytes += (hi - lo) as u64;
+        Ok(())
+    }
+
+    /// [`peer_copy`](Self::peer_copy) without waiting on the host: the
+    /// destination's queue waits for the source to reach this point, then
+    /// copies; the source may run on, but waits for the copy before it
+    /// writes the range again ([`settle`](Self::settle)).
+    #[allow(clippy::too_many_arguments)]
+    fn peer_copy_queued(&mut self, b: Buf, src: Buf, dst: Buf, lo: usize, hi: usize, from: usize, to: usize) -> Result<()> {
+        if self.nv[0].events_used().max(self.nv[1].events_used()) >= 4096 {
+            self.drain()?;
+        }
+        // the destination may itself be read by a copy the other way
+        self.settle(to, b, lo, hi)?;
+        let written = self.nv[from].record_event()?;
+        let ps = self.nv[from].ptr(src.at(lo), hi - lo)?;
+        let pd = self.nv[to].ptr(dst.at(lo), hi - lo)?;
+        let cs = self.nv[from].raw_ctx();
+        self.nv[to].wait_event(written)?;
+        self.nv[to].copy_from_peer(pd, ps, cs, hi - lo)?;
+        let copied = self.nv[to].record_event()?;
+        self.busy.push((from, b.0, lo, hi, copied as usize));
+        if self.trace {
+            eprintln!("nv2 queued peer copy buf {} [{}, +{}) {} -> {}", b.0, lo, hi - lo, from, to);
+        }
+        self.stats.peer_copies += 1;
+        self.stats.peer_bytes += (hi - lo) as u64;
+        Ok(())
+    }
+
+    /// Device `d` is about to write `[lo, hi)` of `b`: its queue first waits
+    /// for the copies that still read the range there.
+    pub(crate) fn settle(&mut self, d: usize, b: Buf, lo: usize, hi: usize) -> Result<()> {
+        if self.busy.is_empty() {
+            return Ok(());
+        }
+        let mut i = 0;
+        while i < self.busy.len() {
+            let (dev, buf, s, t, ev) = self.busy[i];
+            if dev == d && buf == b.0 && s < hi && lo < t {
+                self.nv[d].wait_event(ev as crate::nv::ffi::CUevent)?;
+                self.busy.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Wait for both devices; afterwards no queued copy is outstanding.
+    pub(crate) fn drain(&mut self) -> Result<()> {
+        self.nv[0].sync()?;
+        self.nv[1].sync()?;
+        // a queue may have been waiting for the other one
+        self.nv[0].sync()?;
+        self.busy.clear();
+        self.nv[0].reset_events();
+        self.nv[1].reset_events();
         Ok(())
     }
 

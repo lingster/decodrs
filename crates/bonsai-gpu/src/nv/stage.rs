@@ -14,11 +14,14 @@ const STAGE_BYTES: usize = 64 << 20;
 pub(crate) struct Stage {
     pub ptr: *mut c_void,
     used: usize,
+    /// events of this context, reused after [`NvBackend::reset_events`]
+    pub events: Vec<CUevent>,
+    events_used: usize,
 }
 
 impl Default for Stage {
     fn default() -> Self {
-        Stage { ptr: std::ptr::null_mut(), used: 0 }
+        Stage { ptr: std::ptr::null_mut(), used: 0, events: Vec::new(), events_used: 0 }
     }
 }
 
@@ -62,6 +65,48 @@ impl NvBackend {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), at, data.len()) };
         self.stage.used += (data.len() + 63) & !63;
         cu!(self, (self.cu.memcpy_htod_async)(p, at as *const c_void, data.len(), std::ptr::null_mut()));
+        Ok(())
+    }
+
+    /// An event that fires when everything queued on this device so far has
+    /// run. Valid until [`reset_events`](Self::reset_events).
+    pub(crate) fn record_event(&mut self) -> Result<CUevent> {
+        self.enter()?;
+        if self.stage.events_used == self.stage.events.len() {
+            let mut e = std::ptr::null_mut();
+            cu!(self, (self.cu.event_create)(&mut e, 0));
+            self.stage.events.push(e);
+        }
+        let e = self.stage.events[self.stage.events_used];
+        self.stage.events_used += 1;
+        cu!(self, (self.cu.event_record)(e, std::ptr::null_mut()));
+        Ok(e)
+    }
+
+    /// Events handed out since the last reset.
+    pub(crate) fn events_used(&self) -> usize {
+        self.stage.events_used
+    }
+
+    /// Every event may be recorded anew. Only when no queue on any device
+    /// still waits for one (both devices drained).
+    pub(crate) fn reset_events(&mut self) {
+        self.stage.events_used = 0;
+    }
+
+    /// Work queued on this device from now on starts after `event` (of any
+    /// device) has fired. Does not block the host.
+    pub(crate) fn wait_event(&mut self, event: CUevent) -> Result<()> {
+        self.enter()?;
+        cu!(self, (self.cu.stream_wait_event)(std::ptr::null_mut(), event, 0));
+        Ok(())
+    }
+
+    /// Queue a copy of `bytes` from `src` in context `src_ctx` to `dst` on
+    /// this device, behind the ops already issued here.
+    pub(crate) fn copy_from_peer(&mut self, dst: u64, src: u64, src_ctx: CUcontext, bytes: usize) -> Result<()> {
+        self.enter()?;
+        cu!(self, (self.cu.memcpy_peer_async)(dst, self.ctx, src, src_ctx, bytes, std::ptr::null_mut()));
         Ok(())
     }
 }

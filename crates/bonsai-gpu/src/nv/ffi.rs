@@ -22,6 +22,7 @@ pub type CUcontext = *mut c_void;
 pub type CUmodule = *mut c_void;
 pub type CUfunction = *mut c_void;
 pub type CUstream = *mut c_void;
+pub type CUevent = *mut c_void;
 pub type CUdeviceptr = u64;
 
 pub const CUDA_SUCCESS: CUresult = 0;
@@ -125,6 +126,11 @@ cuda_api! {
     memcpy_dtod_async = "cuMemcpyDtoDAsync_v2": fn(CUdeviceptr, CUdeviceptr, usize, CUstream);
     memset_d8_async = "cuMemsetD8Async": fn(CUdeviceptr, u8, usize, CUstream);
     memcpy_peer = "cuMemcpyPeer": fn(CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, usize);
+    memcpy_peer_async = "cuMemcpyPeerAsync": fn(CUdeviceptr, CUcontext, CUdeviceptr, CUcontext, usize, CUstream);
+    event_create = "cuEventCreate": fn(*mut CUevent, c_uint);
+    event_record = "cuEventRecord": fn(CUevent, CUstream);
+    event_destroy = "cuEventDestroy_v2": fn(CUevent);
+    stream_wait_event = "cuStreamWaitEvent": fn(CUstream, CUevent, c_uint);
     module_load_data = "cuModuleLoadData": fn(*mut CUmodule, *const c_void);
     module_load_data_ex = "cuModuleLoadDataEx": fn(*mut CUmodule, *const c_void, c_uint, *mut c_int, *mut *mut c_void);
     module_unload = "cuModuleUnload": fn(CUmodule);
