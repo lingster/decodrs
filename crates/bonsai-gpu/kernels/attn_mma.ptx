@@ -43,7 +43,24 @@
 // Numerics: Q and P are rounded to f16 (K and V are f16 in the cache), the
 // products accumulate in f32. See `attention` in tests/seq.rs for the bound.
 //
-// grid.x = row tile, grid.y = KV head, block = 32 * (W + NCOP), W <= 6.
+// Two entries are generated from this text (`#rep WV`):
+//   attn_mma      every query sees keys 0 ..= its position; the text of this
+//                 variant is exactly what it was before the window existed
+//                 (ptxas's schedule, and with it the register count, moves
+//                 with any instruction added to the mask section).
+//   attn_mma_win  sliding window, one more parameter `p_win`: the query at
+//                 position p sees keys max(p + 1, win) - win ..= p. A CTA
+//                 starts at the block that holds the first visible key of
+//                 its first row (`%k0`, a multiple of 16) and masks, per
+//                 row, the keys before that row's own first one, so a
+//                 tile's key range is at most win + (its tokens) + 15 keys
+//                 whatever the cache depth. A block can then be entirely
+//                 hidden from a row whose window starts later, which is why
+//                 its running maximum starts at -1e30 and not at -inf
+//                 (exp(-inf - M) must be 0, not NaN).
+//
+// grid.x = row tile, grid.y = KV head, block = 32 * (W + NCOP), W <= 6
+// (attn_mma_win: W <= 4, it needs more than 204 registers).
 // Dynamic shared memory: 49152 (Q) + NRING * 16896 + 16 bytes.
 .version 8.0
 .target sm_86
@@ -60,10 +77,18 @@
 
 .extern .shared .align 16 .b8 am_sm[];
 
+#rep WV 0 2
+#if WV == 0
 .visible .entry attn_mma(
     .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_out,
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
     .param .f32 p_scale)
+#else
+.visible .entry attn_mma_win(
+    .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_out,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
+    .param .f32 p_scale, .param .u32 p_win)
+#endif
 {
     .reg .pred %p, %q, %okA, %okB, %lead0;
     .reg .b32 %me, %T, %lane, %warp, %nw, %g, %t, %base, %ntok, %nkv, %nh, %nkvh, %G, %kvh;
@@ -72,6 +97,9 @@
     .reg .f32 %scale, %f, %ft, %mA, %mB, %MA, %MB, %MAn, %MBn, %lA, %lB, %fA, %fB, %zf;
     .reg .b16 %hp<8>;
     .reg .b32 %pa<4>, %r;
+#if WV
+    .reg .b32 %win, %k0, %stA, %stB, %smax, %span;
+#endif
     .reg .b32 %qv<16>, %bv<16>;
     .reg .f32 %s<8>, %o<128>;
     .reg .b32 %w<8>;
@@ -106,6 +134,18 @@
     add.u32 %x, %x, %z;
     add.u32 %x, %x, 16;              // pos + 1 + 15
     shr.u32 %nblk, %x, 4;
+#if WV
+    // first block: the one holding the first visible key of the first row
+    ld.param.u32 %win, [p_win];
+    div.u32 %x, %R0, %G;
+    add.u32 %x, %x, %z;
+    add.u32 %x, %x, 1;
+    max.u32 %x, %x, %win;
+    sub.u32 %x, %x, %win;
+    shr.u32 %x, %x, 4;
+    sub.u32 %nblk, %nblk, %x;        // blocks of this CTA
+    shl.b32 %k0, %x, 4;              // its first key
+#endif
     setp.lt.u32 %p, %me, 4;
     shl.b32 %x, %me, 2;
     add.u32 %x, %x, %ready;
@@ -124,6 +164,21 @@
     min.u32 %e, %x, %u;
     div.u32 %e, %e, %G;
     add.u32 %pmin, %e, %z;           // smallest position in the warp
+#if WV
+    add.u32 %e, %x, 15;
+    min.u32 %e, %e, %u;
+    div.u32 %e, %e, %G;
+    add.u32 %e, %e, %z;
+    add.u32 %e, %e, 1;
+    max.u32 %e, %e, %win;
+    sub.u32 %smax, %e, %win;         // latest window start in the warp
+    // blocks whose first key k has (k - smax) < span (unsigned) need no
+    // mask: they start at or after every row's window and end at or
+    // before every row's position
+    sub.s32 %e, %pmin, %smax;
+    add.s32 %e, %e, -14;
+    max.s32 %span, %e, 0;
+#endif
 #rep i 0 2
 #if i == 0
     add.u32 %e, %x, %g;
@@ -143,12 +198,24 @@
     add.u64 %off, %off, %a;          // + 2t elements
 #if i == 0
     add.u32 %posA, %key, %z;
+#if WV
+    add.u32 %stA, %posA, 1;
+    max.u32 %stA, %stA, %win;
+    sub.u32 %stA, %stA, %win;        // first visible key of the row
+    sub.u32 %posA, %posA, %stA;      // key x is visible iff x - stA <= posA (unsigned)
+#endif
     ld.param.u64 %qA, [p_q];
     add.u64 %qA, %qA, %off;
     ld.param.u64 %oA, [p_out];
     add.u64 %oA, %oA, %off;
 #else
     add.u32 %posB, %key, %z;
+#if WV
+    add.u32 %stB, %posB, 1;
+    max.u32 %stB, %stB, %win;
+    sub.u32 %stB, %stB, %win;
+    sub.u32 %posB, %posB, %stB;
+#endif
     ld.param.u64 %qB, [p_q];
     add.u64 %qB, %qB, %off;
     ld.param.u64 %oB, [p_out];
@@ -184,8 +251,13 @@
     mov.f32 %o$(i), 0f00000000;
 #endrep
     mov.f32 %zf, 0f00000000;
+#if WV
+    mov.f32 %MA, $(f32 -1e30);
+    mov.f32 %MB, $(f32 -1e30);
+#else
     mov.f32 %MA, 0fFF800000;
     mov.f32 %MB, 0fFF800000;
+#endif
     mov.f32 %lA, 0f00000000;
     mov.f32 %lB, 0f00000000;
     shl.b32 %rdkoff, %lane, 3;       // lane slot of a fragment
@@ -236,6 +308,7 @@ L_wait:
 
     // ---- causal mask, only where the block reaches the warp's positions
     shl.b32 %key, %kb, 4;
+#if WV == 0
     add.u32 %x, %key, 15;
     setp.le.u32 %p, %x, %pmin;
     @%p bra L_nomask;
@@ -250,6 +323,27 @@ L_wait:
     selp.f32 %s$(4*kf+2+c), 0fFF800000, %s$(4*kf+2+c), %p;
 #endrep
 #endrep
+#else
+    // ... or lies (partly) before a row's window
+    add.u32 %key, %key, %k0;
+    sub.u32 %x, %key, %smax;
+    setp.lt.u32 %p, %x, %span;
+    @%p bra L_nomask;
+    shl.b32 %x, %t, 1;
+    add.u32 %key, %key, %x;          // key of c0 in fragment 0
+#rep kf 0 2
+#rep c 0 2
+    sub.u32 %x, %key, %stA;
+    add.u32 %x, %x, $(8 * kf + c);
+    setp.gt.u32 %p, %x, %posA;
+    selp.f32 %s$(4*kf+c), 0fFF800000, %s$(4*kf+c), %p;
+    sub.u32 %x, %key, %stB;
+    add.u32 %x, %x, $(8 * kf + c);
+    setp.gt.u32 %p, %x, %posB;
+    selp.f32 %s$(4*kf+2+c), 0fFF800000, %s$(4*kf+2+c), %p;
+#endrep
+#endrep
+#endif
 L_nomask:
 
     // ---- row maxima over the 4 lanes that hold a row
@@ -392,6 +486,9 @@ L_cfree:
     mad.lo.u32 %rd, %e, $(ENTRY), %base;
     add.u32 %rd, %rd, $(QBYTES);
     shl.b32 %key, %kb, 4;
+#if WV
+    add.u32 %key, %key, %k0;
+#endif
     add.u32 %key, %key, %g;          // first key of this copier in the block
     // K rows i = c + NCOP*m, V pairs c + NCOP*m (keys 2*pair, 2*pair + 1)
 #rep m 0 $(16 / NCOP)
@@ -404,6 +501,9 @@ L_cfree:
 #rep m 0 $(8 / NCOP)
 #rep h 0 2
     shl.b32 %x, %kb, 4;
+#if WV
+    add.u32 %x, %x, %k0;
+#endif
     mad.lo.u32 %z, %g, 2, %x;
     add.u32 %x, %z, $(2 * NCOP * m + h);
     min.u32 %x, %x, %u;
@@ -452,3 +552,4 @@ L_cfree:
     @%p bra L_cblock;
     ret;
 }
+#endrep

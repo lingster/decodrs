@@ -62,6 +62,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // copier holds a block of K and V rows in registers. 7 x 32 threads fit
     // an SM up to 292 registers each, i.e. always.
     ("attn_mma", 255, 0),
+    // its sliding-window entry: ptxas keeps a block's 32 V fragments in
+    // registers ahead of their mma here (222); launched with at most 4
+    // compute + 4 copier warps, 256 threads, which fit an SM at any count
+    ("attn_mma_win", 255, 0),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),
@@ -138,6 +142,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // attention for head dims up to 512: 512-thread CTAs, 3 per SM (full
     // occupancy) need <= 42 regs
     ("attention_h512", 42, 2112),
+    // tensor-core attention, head dim 512: one CTA per SM (89.5 KiB of
+    // dynamic shared memory) of at most 4 compute + 4 copier warps, 256
+    // threads, which fit an SM at any register count ptxas can emit (255)
+    ("attn_mma512", 255, 0),
+    // K/V-sharing f32 attention for head dims up to 512: one 512-thread
+    // CTA per SM (67.6 KiB of dynamic shared memory), which needs <= 128 regs
+    ("attention_g512", 128, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),
