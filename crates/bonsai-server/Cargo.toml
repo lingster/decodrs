@@ -15,6 +15,9 @@ bonsai-chat = { path = "../bonsai-chat" }
 bonsai-engine = { path = "../bonsai-engine" }
 bonsai-model = { path = "../bonsai-model" }
 bonsai-gpu = { path = "../bonsai-gpu" }
+bonsai-sched = { path = "../bonsai-sched" }
+bonsai-gguf = { path = "../bonsai-gguf" }
+bonsai-tok = { path = "../bonsai-tok" }
 axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }

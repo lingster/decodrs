@@ -11,6 +11,8 @@ use bonsai_chat::ChatDefaults;
 use bonsai_engine::{CacheConfig, CpuForward, ModelEngine};
 use bonsai_server::mock::MockEngine;
 use bonsai_server::{router, ServerConfig};
+
+mod sched_engine;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -83,9 +85,15 @@ struct Args {
     min_p: Option<f32>,
 
     // --- llama-server flags accepted for launch-line compatibility ---
-    /// Slots (-np). Only 1 is supported.
+    /// Slots (-np). 1: one request at a time, with drafting. More: agentic
+    /// serving on the GPU backends (several sequences per pass, a scheduler,
+    /// a prefix cache shared between requests); `-c` is then the longest
+    /// sequence, and `--backend gpu2` runs one replica per card.
     #[arg(long = "parallel", default_value_t = 1)]
     parallel: usize,
+    /// With `-np` > 1 on two cards: which card a request goes to.
+    #[arg(long, default_value = "balance", value_parser = ["affinity", "balance"])]
+    route: String,
     /// (-ngl) ignored.
     #[arg(long = "n-gpu-layers", alias = "gpu-layers", hide = true)]
     n_gpu_layers: Option<String>,
@@ -211,6 +219,11 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     let Some(path) = &args.model else {
         return Err("--model <gguf> is required (or use --mock)".into());
     };
+    if args.parallel > 1 && args.backend != "cpu" {
+        let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[bonsai_gpu::nv::NvOptions::default().device] };
+        let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
+        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route });
+    }
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
         // two NVIDIA devices, the layers split between them (see bonsai_gpu::nv2)
@@ -256,11 +269,8 @@ fn default_params(args: &Args) -> GenParams {
 async fn main() {
     let args = Args::parse_from(normalize_args(std::env::args()));
 
-    if args.parallel > 1 {
-        eprintln!(
-            "srv  llama_server: warning: -np {} requested but only 1 slot is supported; using 1",
-            args.parallel
-        );
+    if args.parallel > 1 && (args.backend == "cpu" || args.mock) {
+        eprintln!("srv  llama_server: warning: -np {} requested but this backend has 1 slot; using 1", args.parallel);
     }
     let _ignored = (
         &args.n_gpu_layers,
