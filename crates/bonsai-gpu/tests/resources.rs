@@ -102,6 +102,14 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("store_f16", 42, 0),
     ("regroup_heads", 42, 0),
     ("rope", 42, 0),
+    // --- multi-sequence serving ---
+    // exact multi-row mat-vec (shared memory is dynamic: 14.6 KiB per four
+    // columns): nj * NC partial sums and NC block sums in registers.
+    // PLACEHOLDER budgets, set from the tuned kernel
+    ("ptq_rows4", 255, 0),
+    ("ptq_rows8", 255, 0),
+    ("ptq_rows12", 255, 0),
+    ("ptq_rows16", 255, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

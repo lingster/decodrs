@@ -593,4 +593,14 @@ impl Backend for NvBackend {
             None => crate::host::top_candidates(&self.download_f32(x, n)?, k),
         }
     }
+
+    // ------------------------------------------------ multi-sequence serving
+
+    fn linear_ptq1_0_rows(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_rows: usize, add: Option<View>) -> Result<()> {
+        self.enter()?;
+        self.rows_exact = true;
+        let r = self.linear_ptq1_0_impl(w, x, outs, n_rows, add);
+        self.rows_exact = false;
+        r
+    }
 }

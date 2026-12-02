@@ -635,4 +635,34 @@ pub trait Backend {
         }
         Ok(best as u32)
     }
+
+    // ------------------------------------------------ multi-sequence serving
+    //
+    // A batched decode pass holds one row per sequence (plus draft rows). A
+    // sequence's output must not depend on what else is in the pass, so the
+    // ops below are defined row by row: row `t` of the result is exactly what
+    // a call with that row alone produces.
+
+    /// `y[t, r] = [add[t, r] +] sum_c W[r, c] * x[t, c]` for `n_rows`
+    /// unrelated rows, **always in the exact regime**: row `t` is
+    /// bit-identical to a one-row [`Backend::linear_ptq1_0_split`] (or
+    /// [`Backend::linear_ptq1_0_add`] when `add` is given, which needs a
+    /// single segment and may be the output), whatever `n_rows` is. `outs`
+    /// splits the matrix rows as in `linear_ptq1_0_split`.
+    fn linear_ptq1_0_rows(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_rows: usize, add: Option<View>) -> Result<()> {
+        if add.is_some() && outs.len() != 1 {
+            return Err(Error::Shape("linear_ptq1_0_rows: a residual addend needs a single output segment".into()));
+        }
+        for t in 0..n_rows {
+            let xt = x.add_f32(t * w.cols);
+            match add {
+                Some(a) => self.linear_ptq1_0_add(w, xt, a.add_f32(t * w.rows), outs[0].1.add_f32(t * w.rows), 1)?,
+                None => {
+                    let o: Vec<(usize, View)> = outs.iter().map(|(r, v)| (*r, v.add_f32(t * r))).collect();
+                    self.linear_ptq1_0_split(w, xt, &o, 1)?
+                }
+            }
+        }
+        Ok(())
+    }
 }

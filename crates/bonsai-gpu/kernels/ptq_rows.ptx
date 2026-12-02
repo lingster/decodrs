@@ -1,0 +1,310 @@
+// PTQ1_0 mat-vec for 3..16 activation columns ("rows" of a multi-sequence
+// decode pass) in ONE pass over the weights, exact f32 and bit-identical per
+// column to ptq_matvec / ptq_matvec2 (kernels/ptq_matvec.ptx).
+//
+// Why not the table kernel with more columns: its 26 x 256-entry tables are
+// 26.6 KiB per column, so three columns fill an SM's shared memory. This
+// kernel keeps only the two small staging tables the table kernel builds its
+// tables FROM, per 128-column block of W and data byte position m (0..25):
+//
+//     A[m][hi]  hi = trits 0..2 of the byte (27 sums of 3 activations)
+//     B[m][lo]  lo = trits 3..4            ( 9 sums of 2 activations)
+//
+// and forms T = A[m][hi(b)] + B[m][lo(b)] for every weight byte b itself:
+// two shared loads and two adds per byte and column instead of one and one,
+// but 3.7 KiB of shared memory per column instead of 26.6. Columns are kept
+// four to an entry (16 bytes), so one 128-bit load serves four columns.
+//
+// Bit-exactness contract (tests/rows.rs checks it against one-column
+// launches): per column the values and their order are exactly ptq_matvec's:
+// the same A and B entries (same operations on the same activations),
+// T = A + B, the 26 T's of a block summed in order m = 0..25 from +0, one FMA
+// with the block scale, k-blocks accumulated in order within a k-chunk of
+// `kc` blocks, chunks summed by ptq_reduce_n. hi and lo are the reference
+// multiply chain's trits in closed form: with r_n = (3^n b) mod 256 the
+// chain's digits d_n = (3 r_n) >> 8 satisfy 27 b = 256 (9 d0 + 3 d1 + d2) + r3
+// and 9 r3 = 256 (3 d3 + d4) + r5, so hi = (27 b) >> 8 and
+// lo = (9 ((27 b) & 255)) >> 8 for every byte value, canonical or not.
+//
+// Shared memory, per group g of four columns (GSZ = 14976 bytes):
+//     A at g*GSZ + m*432 + hi*16 (+ 4 * column in group)
+//     B at g*GSZ + 11232 + m*144 + lo*16
+// A table spans 27 x 4 words, i.e. at most 4 distinct addresses per bank:
+// data-dependent lookups cost no more passes than a conflict-free 128-bit
+// load.
+//
+// Work split as in ptq_matvec: grid.x = k-chunk (kc k-blocks), grid.y = row
+// chunk (nj * ntid rows); a thread owns nj rows and keeps nj * NC partial
+// sums in registers. Per k-block: issue the first row's weight loads, barrier
+// (every lookup of the previous block is done), stage A/B (78 jobs per
+// group), barrier, then the rows, each row's weights requested one row ahead.
+//
+//   x:    column c at p_x + c * p_xstride (bytes)
+//   part: column c at p_part + c * p_pstride (bytes), [kchunk][row] each
+//   columns >= p_ncol of the last group are computed on a copy of column
+//   p_ncol - 1 and not stored
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def RW_AM 432
+#def RW_BM 144
+#def RW_OFFB 11232
+#def RW_GSZ 14976
+
+.extern .shared .align 16 .b8 rows_sm[];
+
+// issue the 7 word loads of row slot j into %w(7*(j % 2)) ..
+#macro RW_LOADROW j
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_rl_$(UID);
+    mad.lo.u32 %e, %T, $(j), %row0;
+    add.u32 %u, %rows, -1;
+    min.u32 %e, %e, %u;
+    cvt.u64.u32 %off, %e;
+    ld.param.u64 %a, [p_row_stride];
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %a, %blk, %off;
+#rep i 0 7
+    ld.global.nc.u32 %w$((j % 2) * 7 + i), [%a + $(4 * i)];
+#endrep
+L_rl_$(UID):
+#endmacro
+
+// (oa, ob) = shared addresses of A[.][hi(b)], B[.][lo(b)] of group 0, table
+// 0, for byte bi of word wreg
+#macro RW_INDEX wreg, bi
+#if bi == 0
+    and.b32 %t, $(wreg), 255;
+#else
+    shr.u32 %t, $(wreg), $(8 * bi);
+#if bi < 3
+    and.b32 %t, %t, 255;
+#endif
+#endif
+    mul.lo.u32 %t, %t, 27;
+    shr.u32 %oa, %t, 4;
+    and.b32 %oa, %oa, 0x1f0;
+    and.b32 %t, %t, 255;
+    mul.lo.u32 %t, %t, 9;
+    shr.u32 %ob, %t, 4;
+    and.b32 %ob, %ob, 0xf0;
+    add.u32 %oa, %oa, %base;
+    add.u32 %ob, %ob, %base;
+#endmacro
+
+// one weight byte (table m) for the four columns of group g
+#macro RW_BYTE m, g
+    ld.shared.v4.f32 {%ta0, %ta1, %ta2, %ta3}, [%oa + $(g * RW_GSZ + m * RW_AM)];
+    ld.shared.v4.f32 {%tb0, %tb1, %tb2, %tb3}, [%ob + $(g * RW_GSZ + RW_OFFB + m * RW_BM)];
+#rep i 0 4
+    add.f32 %ta$(i), %ta$(i), %tb$(i);
+#endrep
+#rep i 0 4
+    add.f32 %s$(g * 4 + i), %s$(g * 4 + i), %ta$(i);
+#endrep
+#endmacro
+
+// 26 bytes + scale for row slot j, NC columns
+#macro RW_SUMROW j, NC
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_summed;
+#rep c 0 $(NC)
+    mov.f32 %s$(c), 0f00000000;
+#endrep
+#rep m 0 26
+    #RW_INDEX %w$((j % 2) * 7 + m / 4), $(m % 4)
+#rep g 0 $(NC / 4)
+    #RW_BYTE $(m), $(g)
+#endrep
+#endrep
+    shr.u32 %t, %w$((j % 2) * 7 + 6), 16;
+    cvt.u16.u32 %h, %t;
+    cvt.f32.f16 %fd, %h;
+#rep c 0 $(NC)
+    fma.rn.f32 %acc$(j * NC + c), %fd, %s$(c), %acc$(j * NC + c);
+#endrep
+#endmacro
+
+#macro PTQ_ROWS NAME, NC, NJMAX
+.visible .entry $(NAME)(
+    .param .u64 p_w, .param .u64 p_x, .param .u64 p_part,
+    .param .u32 p_rows, .param .u32 p_bpr,
+    .param .u64 p_row_stride, .param .u64 p_blk_stride,
+    .param .u32 p_kc, .param .u32 p_nj,
+    .param .u64 p_xstride, .param .u64 p_pstride, .param .u32 p_ncol)
+{
+    .reg .pred %p, %q, %q24, %np;
+    .reg .b32 %me, %T, %rows, %nj, %k, %kend, %row0, %ncol, %nc1;
+    .reg .b32 %t, %u, %m, %e, %r, %jid, %g, %col, %oa, %ob;
+    .reg .b32 %pa, %pb, %base;
+    .reg .b32 %w<14>;
+    .reg .b64 %blk, %xblk, %a, %off, %xs, %xe, %us;
+    .reg .f32 %acc<$(NJMAX * NC)>, %s<$(NC)>, %ta<4>, %tb<4>;
+    .reg .f32 %f, %fd, %cf, %x0, %x1, %x2, %x3, %x4, %c0, %c1;
+    .reg .b16 %h;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %nj, [p_nj];
+    ld.param.u32 %ncol, [p_ncol];
+    add.u32 %nc1, %ncol, -1;
+    ld.param.u64 %xs, [p_xstride];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %base, rows_sm;
+
+    mov.u32 %t, %ctaid.y;
+    mul.lo.u32 %t, %t, %nj;
+    mad.lo.u32 %row0, %t, %T, %me;
+#rep j 0 $(NJMAX * NC)
+    mov.f32 %acc$(j), 0f00000000;
+#endrep
+
+    mov.u32 %k, %ctaid.x;
+    ld.param.u32 %t, [p_kc];
+    mul.lo.u32 %k, %k, %t;
+    add.u32 %kend, %k, %t;
+    ld.param.u32 %t, [p_bpr];
+    min.u32 %kend, %kend, %t;
+
+L_kloop:
+    ld.param.u64 %xblk, [p_x];
+    mul.wide.u32 %off, %k, 512;
+    add.u64 %xblk, %xblk, %off;
+    cvt.u64.u32 %off, %k;
+    ld.param.u64 %a, [p_blk_stride];
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %blk, [p_w];
+    add.u64 %blk, %blk, %off;
+
+    // ---- first row: issue the weight loads now ----------------------------
+    #RW_LOADROW 0
+
+    // every lookup of the previous k-block is done before A/B are rewritten
+    bar.sync 0;
+
+    // ---- staging: job (g = jid / 78, c = (jid % 78) / 26, m = jid % 26)
+    // writes the 9 A entries with trit0 = c and the 3 B entries with
+    // trit3 = c of table m for the four columns of group g; the arithmetic
+    // per column is ptq_matvec's phase 1
+    mov.u32 %jid, %me;
+    setp.ge.u32 %p, %jid, $(NC / 4 * 78);
+    @%p bra L_staged;
+L_stage:
+    div.u32 %g, %jid, 78;
+    rem.u32 %t, %jid, 78;
+    rem.u32 %m, %t, 26;
+    div.u32 %r, %t, 26;
+    // element base (e) / stride (u) of table m
+    setp.lt.u32 %p, %m, 16;
+    setp.lt.u32 %q24, %m, 24;
+    add.u32 %e, %m, 96;
+    mov.u32 %u, 2;
+    add.u32 %t, %m, 64;
+    selp.b32 %e, %t, %e, %q24;
+    selp.b32 %u, 8, %u, %q24;
+    selp.b32 %e, %m, %e, %p;
+    selp.b32 %u, 16, %u, %p;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %xe, %xblk, %off;
+    mul.wide.u32 %us, %u, 4;
+    // pa -> A[m][9c] of group g, pb -> B[m][3c]
+    mul.lo.u32 %pa, %g, $(RW_GSZ);
+    add.u32 %pa, %pa, %base;
+    mul.lo.u32 %pb, %m, $(RW_BM);
+    mad.lo.u32 %pb, %r, 48, %pb;
+    add.u32 %pb, %pb, %pa;
+    mad.lo.u32 %pa, %m, $(RW_AM), %pa;
+    mad.lo.u32 %pa, %r, 144, %pa;
+    add.s32 %t, %r, -1;
+    cvt.rn.f32.s32 %cf, %t;          // c - 1 in {-1, 0, 1}
+    shl.b32 %g, %g, 2;
+#rep qc 0 4
+    add.u32 %col, %g, $(qc);
+    min.u32 %col, %col, %nc1;
+    cvt.u64.u32 %off, %col;
+    mul.lo.u64 %off, %off, %xs;
+    add.u64 %a, %xe, %off;
+    ld.global.f32 %x0, [%a];
+    add.u64 %a, %a, %us;
+    ld.global.f32 %x1, [%a];
+    add.u64 %a, %a, %us;
+    ld.global.f32 %x2, [%a];
+    add.u64 %a, %a, %us;
+    ld.global.f32 %x3, [%a];
+    add.u64 %a, %a, %us;
+    mov.f32 %x4, 0f00000000;         // qh bytes have no 5th trit
+    @%q24 ld.global.f32 %x4, [%a];
+    mul.f32 %x0, %x0, %cf;           // (trit0 - 1) * x0   (exact)
+    mul.f32 %x3, %x3, %cf;           // (trit3 - 1) * x3
+#rep t1 0 3
+#if t1 == 0
+    sub.f32 %f, %x0, %x1;
+#endif
+#if t1 == 1
+    mov.f32 %f, %x0;
+#endif
+#if t1 == 2
+    add.f32 %f, %x0, %x1;
+#endif
+    sub.f32 %c0, %f, %x2;
+    add.f32 %c1, %f, %x2;
+    st.shared.f32 [%pa + $((t1 * 3 + 0) * 16 + qc * 4)], %c0;
+    st.shared.f32 [%pa + $((t1 * 3 + 1) * 16 + qc * 4)], %f;
+    st.shared.f32 [%pa + $((t1 * 3 + 2) * 16 + qc * 4)], %c1;
+#endrep
+    sub.f32 %c0, %x3, %x4;
+    add.f32 %c1, %x3, %x4;
+    st.shared.f32 [%pb + $(RW_OFFB + 0 + qc * 4)], %c0;
+    st.shared.f32 [%pb + $(RW_OFFB + 16 + qc * 4)], %x3;
+    st.shared.f32 [%pb + $(RW_OFFB + 32 + qc * 4)], %c1;
+#endrep
+    add.u32 %jid, %jid, %T;
+    setp.lt.u32 %p, %jid, $(NC / 4 * 78);
+    @%p bra L_stage;
+L_staged:
+    bar.sync 0;
+
+    // ---- rows: request the next row's weights, then sum this one ----------
+#rep j 0 $(NJMAX)
+#if j + 1 < NJMAX
+    #RW_LOADROW $(j + 1)
+#endif
+    #RW_SUMROW $(j), $(NC)
+#endrep
+L_summed:
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_kloop;
+
+    // ---- store the partial sums: part_c[ctaid.x*rows + row_j] -------------
+    mov.u32 %t, %ctaid.x;
+    mul.lo.u32 %t, %t, %rows;
+    ld.param.u64 %blk, [p_part];
+    ld.param.u64 %xblk, [p_pstride];
+#rep j 0 $(NJMAX)
+    setp.le.u32 %p, %nj, $(j);
+    @%p bra L_end;
+    mad.lo.u32 %e, %T, $(j), %row0;
+    setp.lt.u32 %np, %e, %rows;
+    add.u32 %u, %t, %e;
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %blk, %off;
+#rep c 0 $(NC)
+    setp.gt.u32 %q, %ncol, $(c);
+    and.pred %q, %q, %np;
+    @%q st.global.f32 [%a], %acc$(j * NC + c);
+    add.u64 %a, %a, %xblk;
+#endrep
+#endrep
+L_end:
+    ret;
+}
+#endmacro
+
+#PTQ_ROWS ptq_rows4, 4, 12
+#PTQ_ROWS ptq_rows8, 8, 6
+#PTQ_ROWS ptq_rows12, 12, 4
+#PTQ_ROWS ptq_rows16, 16, 3
