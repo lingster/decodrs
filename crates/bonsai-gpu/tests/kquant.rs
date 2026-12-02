@@ -89,7 +89,7 @@ fn matvec_geometry_sweep() {
     for fmt in KqFormat::ALL {
         for threads in [32u32, 64, 96, 160, 256] {
             for kc in [1u32, 2, 4, 6] {
-                nv.set_kq_tune(KqTune { threads, kc, probe: 0 });
+                nv.set_kq_tune(KqTune { threads, kc, probe: 0, rows_kc: u32::MAX });
                 for n_tok in [1usize, 2, 9] {
                     run(&mut nv, fmt, rows, cols, n_tok, 7, &format!("T={threads} kc={kc}"));
                 }
@@ -437,13 +437,19 @@ fn q8_folded_matches_round_then_matvec() {
     let mut rng = Rng(900);
     for fmt in KqFormat::ALL {
         for (rows, cols) in [(1usize, 256usize), (33, 512), (70, 768), (513, 1280), (1000, 1536)] {
-            for (threads, kc) in [(0u32, 0u32), (32, 1), (96, 2), (160, 4), (256, 6)] {
-                nv.set_kq_tune(KqTune { threads, kc, probe: 0 });
+            // column-chunk kernels (+ reduce) over their geometries, and the
+            // one-token kq_rows kernel over its k-splits
+            const OFF: u32 = u32::MAX;
+            for (threads, kc, rows_kc) in [(0u32, 0u32, OFF), (32, 1, OFF), (96, 2, OFF), (160, 4, OFF), (256, 6, OFF), (0, 0, 0), (0, 0, 1), (0, 0, 2), (0, 0, 6)] {
+                nv.set_kq_tune(KqTune { threads, kc, probe: 0, rows_kc });
                 for n_tok in [1usize, 2, 3, 8, 11] {
+                    if rows_kc != OFF && n_tok > 1 {
+                        continue;
+                    }
                     let wq = kq::random_matrix(&mut rng, fmt, rows, cols);
                     let x = q8_input(&mut rng, n_tok * cols);
                     let (two, folded, xa) = q8_pair(&mut nv, fmt, &wq, rows, cols, &x, n_tok, 32);
-                    let what = format!("{fmt:?} {rows}x{cols} n_tok={n_tok} T={threads} kc={kc}");
+                    let what = format!("{fmt:?} {rows}x{cols} n_tok={n_tok} T={threads} kc={kc} rows_kc={rows_kc}");
                     assert!(folded.iter().all(|v| v.is_finite()), "{what}: non-finite output");
                     assert_eq!(bits(&two), bits(&folded), "{what}: folded rounding differs from round_q8 + linear_kquant");
                     assert_eq!(bits(&xa), bits(&x), "{what}: x was modified");
@@ -519,5 +525,122 @@ fn q8_folded_tensor_core_and_other_blocks() {
             assert_eq!(bits(&xa), bits(&x), "{fmt:?} block {block}: x was modified");
         }
         mma(&mut nv, false);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// kq_rows: one-token products that finish their rows inside the CTA
+// ---------------------------------------------------------------------------
+
+/// Every k-split of `kq_rows` against the CPU oracle, on shapes with a
+/// partial last row chunk, more warps than blocks and one block.
+#[test]
+fn rows_kernel_geometry_sweep() {
+    let Some((_, mut nv)) = backends() else { return };
+    exact(&mut nv);
+    for fmt in KqFormat::ALL {
+        for (rows, cols) in [(1usize, 256usize), (33, 512), (1000, 1536), (513, 8448)] {
+            for rows_kc in [0u32, 1, 2, 3, 5, 33] {
+                nv.set_kq_tune(KqTune { rows_kc, ..Default::default() });
+                run(&mut nv, fmt, rows, cols, 1, 40 + rows_kc as u64, &format!("kq_rows kc={rows_kc}"));
+            }
+        }
+    }
+    nv.set_kq_tune(KqTune::default());
+}
+
+/// `linear_kquant_multi` (up to three matrices of different formats and
+/// row counts in one launch) returns, bit for bit, what the single
+/// products return, with and without the rounding; four matrices and
+/// batches take the loop.
+#[test]
+fn multi_matches_single_products() {
+    let Some((_, mut nv)) = backends() else { return };
+    exact(&mut nv);
+    let mut rng = Rng(910);
+    let cols = 1280usize;
+    let shapes = [(KqFormat::Q4K, 4096usize), (KqFormat::Q5K, 513), (KqFormat::Q6K, 2048), (KqFormat::Q4K, 31)];
+    let mats: Vec<_> = shapes.iter().map(|(fmt, rows)| nv.load_kquant(&kq::random_matrix(&mut rng, *fmt, *rows, cols), fmt.ggml_type(), *rows, cols).unwrap()).collect();
+    for n_tok in [1usize, 3] {
+        let x = q8_input(&mut rng, n_tok * cols);
+        let bx = nv.alloc_f32(&x).unwrap();
+        for q8 in [None, Some(32), Some(64)] {
+            for count in 1..=4usize {
+                for rows_kc in [0u32, 1, 4] {
+                    nv.set_kq_tune(KqTune { rows_kc, ..Default::default() });
+                    let ys: Vec<_> = mats[..count].iter().map(|w| nv.alloc(n_tok * w.rows * 4).unwrap()).collect();
+                    let pairs: Vec<_> = mats[..count].iter().zip(&ys).map(|(w, y)| (w, bonsai_gpu::View::from(*y))).collect();
+                    nv.linear_kquant_multi(&pairs, bx.into(), n_tok, q8).unwrap();
+                    for (w, y) in &pairs {
+                        let got = nv.download_f32(*y, n_tok * w.rows).unwrap();
+                        let single = nv.alloc(n_tok * w.rows * 4).unwrap();
+                        match q8 {
+                            Some(b) => nv.linear_kquant_q8(w, bx.into(), single.into(), n_tok, b).unwrap(),
+                            None => nv.linear_kquant(w, bx.into(), single.into(), n_tok).unwrap(),
+                        }
+                        let want = nv.download_f32(single.into(), n_tok * w.rows).unwrap();
+                        assert_eq!(bits(&got), bits(&want), "multi {count} matrices, {:?} {} rows, n_tok={n_tok} q8={q8:?} kc={rows_kc}", w.fmt, w.rows);
+                        nv.free(single).unwrap();
+                    }
+                    assert_eq!(bits(&nv.download_f32(bx.into(), n_tok * cols).unwrap()), bits(&x), "x was modified");
+                    for y in ys {
+                        nv.free(y).unwrap();
+                    }
+                }
+            }
+        }
+        nv.free(bx).unwrap();
+    }
+    nv.set_kq_tune(KqTune::default());
+}
+
+/// `ffn_geglu_kquant` (gate and up rows in one CTA, GEGLU in the tail)
+/// returns, bit for bit, the product followed by `geglu_rows`, and matches
+/// the CPU backend's definition within the exact regime's bound.
+#[test]
+fn ffn_geglu_matches_product_then_geglu() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    exact(&mut nv);
+    let mut rng = Rng(911);
+    for fmt in KqFormat::ALL {
+        for (dim, cols) in [(32usize, 256usize), (96, 768), (2048, 1280), (15360, 3840), (48, 512)] {
+            if dim == 15360 && fmt != KqFormat::Q4K {
+                continue;
+            }
+            let wq = kq::random_matrix(&mut rng, fmt, 2 * dim, cols);
+            for n_tok in [1usize, 2] {
+                let x = q8_input(&mut rng, n_tok * cols);
+                for q8 in [None, Some(32)] {
+                    let mut out = Vec::new();
+                    for be in [&mut nv as &mut dyn Backend, &mut cpu as &mut dyn Backend] {
+                        let w = be.load_kquant(&wq, fmt.ggml_type(), 2 * dim, cols).unwrap();
+                        let bx = be.alloc_f32(&x).unwrap();
+                        let tmp = be.alloc(n_tok * 2 * dim * 4).unwrap();
+                        let (a1, a2) = (be.alloc(n_tok * dim * 4).unwrap(), be.alloc(n_tok * dim * 4).unwrap());
+                        be.ffn_geglu_kquant(&w, bx.into(), tmp.into(), a1.into(), n_tok, q8).unwrap();
+                        match q8 {
+                            Some(b) => be.linear_kquant_q8(&w, bx.into(), tmp.into(), n_tok, b).unwrap(),
+                            None => be.linear_kquant(&w, bx.into(), tmp.into(), n_tok).unwrap(),
+                        }
+                        be.geglu_rows(tmp.into(), a2.into(), n_tok, dim).unwrap();
+                        let (fused, seq) = (be.download_f32(a1.into(), n_tok * dim).unwrap(), be.download_f32(a2.into(), n_tok * dim).unwrap());
+                        assert_eq!(bits(&fused), bits(&seq), "{} {fmt:?} dim {dim} cols {cols} n_tok={n_tok} q8={q8:?}: fused differs from product + geglu_rows", be.name());
+                        assert_eq!(bits(&be.download_f32(bx.into(), n_tok * cols).unwrap()), bits(&x), "x was modified");
+                        let gu = be.download_f32(tmp.into(), n_tok * 2 * dim).unwrap();
+                        out.push((fused, gu));
+                        for b in [w.buf, bx, tmp, a1, a2] {
+                            be.free(b).unwrap();
+                        }
+                    }
+                    // device vs CPU: d(gelu(g) u) <= |u| dg + |g| du with dg, du the product's bound
+                    if dim <= 2048 {
+                        let (g, c) = (&out[0], &out[1]);
+                        let a = abs_scale(fmt, &wq, 2 * dim, cols, &x, n_tok);
+                        let scale = c.1.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
+                        assert_close(&format!("geglu {fmt:?} dim {dim} n_tok={n_tok} q8={q8:?}"), &g.0, &c.0, 0.0, 2.0 * 2e-5 * a * scale);
+                    }
+                }
+            }
+        }
     }
 }

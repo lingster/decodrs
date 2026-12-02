@@ -1,0 +1,307 @@
+// K-quant mat-vec of ONE activation column (decode) that finishes its rows
+// inside the CTA: no partial-sum buffer and no reduce launch, up to three
+// matrices that read the same activations in one launch, the reference's
+// 8-bit activation rounding where the activations are staged, and
+// optionally the GEGLU of a row-stacked gate ++ up matrix in the tail.
+//
+// Device format and arithmetic per (row, block): see kq.ptx / kq.inc (the
+// same macros, so a row's block sum is the same f32 expression).
+//
+// kq_rows(x, nb, kc, q8, mode, {w, y, rows, fmt} x 3):
+//   grid.x = row chunk (32 rows = the lanes of a warp) over the matrices in
+//   turn: nrc0 chunks of matrix 0, then matrix 1, then matrix 2 (rows_i = 0:
+//   no such matrix). A CTA of W = ntid/32 warps owns one row chunk; warp w
+//   walks the k-blocks [w*kc, min((w+1)*kc, nb)) (W*kc >= nb), so the W
+//   warps of a CTA read W different stretches of the same 32 rows at once.
+//   Each warp stages the 256 activations of its current block in its own
+//   shared-memory buffer (8 loads issued together, then per 32: optional
+//   rounding, store, sub-block sum), computes the block exactly as kq*_matvec1
+//   does, and leaves its 32 partial sums in shared memory. After one barrier
+//   warp 0 adds the W partials in warp order and stores y.
+//
+//   q8 != 0: every 32 activations are rounded to 8 bits as they are staged
+//   (g4_round_q8 / Backend::round_q8 with block 32, bit for bit).
+//
+//   mode 1 (GEGLU pair; matrix 0 only, rows0 = 2*dim, dim a multiple of 32,
+//   ntid = 64*W, grid.x = dim/32): the CTA owns row chunk c of the gate half
+//   (warps 0..W) and row chunk c of the up half (warps W..2W) and stores
+//     y[i] = gelu(g_i) * u_i        (g4_geglu_rows' arithmetic)
+//   for its 32 i, instead of the 2*dim products.
+//
+// Shared memory (dynamic): [warp][272 f32] activations + sums, then
+// [warp][32 f32] partial sums: 1216 bytes per warp.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "kq.inc"
+
+.extern .shared .align 16 .b8 kqr_sm[];
+
+// the k loop of one warp for format FMT: stage, four quarters, next block
+#macro KQR_BODY FMT
+L_k$(FMT):
+    // header and first quarter: in flight while the activations are staged
+    #KQ_LOADH $(FMT)
+    #KQ_LOADQ $(FMT), %wa, 0
+
+    // ---- the 256 activations of block k -> this warp's buffer ---------------
+    mul.wide.u32 %off, %k, 1024;
+    add.u64 %a, %xp, %off;
+#rep i 0 8
+    ld.global.b32 %wb$(i), [%a + $(i * 128)];
+#endrep
+#rep i 0 8
+    mov.b32 %x0, %wb$(i);
+    // the reference's 8-bit rounding of these 32 values (when q8)
+    abs.f32 %s, %x0;
+    #WARPMAX %s, %r, %ft
+    setp.gt.f32 %p, %s, 0f00000000;
+    and.pred %p, %p, %q8;
+    div.rn.f32 %fq, $(f32 127.0), %s;
+    div.rn.f32 %fs, %s, $(f32 127.0);
+    mul.rn.f32 %fm, %x0, %fq;
+    cvt.rni.f32.f32 %fm, %fm;
+    mul.rn.f32 %fm, %fm, %fs;
+    selp.f32 %x0, %fm, %x0, %p;
+    st.shared.f32 [%xl + $(i * 128)], %x0;
+#if FMT != 6
+    // the sum of sub-block i
+    #WARPSUM %x0, %r, %ft
+    @%lane0 st.shared.f32 [%xb + $(1024 + i * 4)], %x0;
+#else
+    // the sums of the 16-column groups 2i (lanes 0..15) and 2i + 1
+#rep hs 1 5
+    mov.b32 %r, %x0;
+    shfl.sync.bfly.b32 %r, %r, $(16 >> hs), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %x0, %x0, %ft;
+#endrep
+    @%lane16 st.shared.f32 [%xh + $(1024 + i * 8)], %x0;
+#endif
+#endrep
+
+    // ---- block scales -------------------------------------------------------
+#if FMT == 6
+    cvt.u16.u32 %hf, %h4;
+    cvt.f32.f16 %d, %hf;
+#else
+    cvt.u16.u32 %hf, %h0;
+    cvt.f32.f16 %d, %hf;
+    shr.u32 %t, %h0, 16;
+    cvt.u16.u32 %hf, %t;
+    cvt.f32.f16 %ndmin, %hf;
+    neg.f32 %ndmin, %ndmin;
+#endif
+
+    // ---- four quarters; the next quarter's words are loaded ahead ---------
+    #KQ_LOADQ $(FMT), %wb, 1
+    #KQ_QUARTER $(FMT), 1, %wa, 0
+    #KQ_LOADQ $(FMT), %wa, 2
+    #KQ_QUARTER $(FMT), 1, %wb, 1
+    #KQ_LOADQ $(FMT), %wb, 3
+    #KQ_QUARTER $(FMT), 1, %wa, 2
+    #KQ_QUARTER $(FMT), 1, %wb, 3
+
+    add.u64 %wp, %wp, %wstep;
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_k$(FMT);
+    bra L_tail;
+#endmacro
+
+.visible .entry kq_rows(
+    .param .u64 p_x, .param .u32 p_nb, .param .u32 p_kc, .param .u32 p_q8, .param .u32 p_mode,
+    .param .u64 p_w0, .param .u64 p_y0, .param .u32 p_rows0, .param .u32 p_fmt0,
+    .param .u64 p_w1, .param .u64 p_y1, .param .u32 p_rows1, .param .u32 p_fmt1,
+    .param .u64 p_w2, .param .u64 p_y2, .param .u32 p_rows2, .param .u32 p_fmt2)
+{
+    .reg .pred %p, %valid, %lane0, %lane16, %q8, %pair;
+    .reg .b32 %me, %lane, %warp, %W, %nw, %rc, %rows, %nrc, %fmt, %nb, %k, %kend, %t, %u, %e, %xb, %xl, %xh, %pl, %r, %cell, %row, %i;
+    .reg .b32 %wa<12>, %wb<12>, %h<5>, %qh<8>;
+    .reg .b16 %hf;
+    .reg .b64 %a, %off, %wp, %xp, %wstep, %y;
+    .reg .f32 %acc0, %g0, %x0, %fq, %fs, %fm, %d, %ndmin, %s, %ft, %fz, %fe;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %nw, %ntid.x;
+    shr.u32 %nw, %nw, 5;             // warps of the CTA
+    setp.eq.u32 %lane0, %lane, 0;
+    and.b32 %t, %lane, 15;
+    setp.eq.u32 %lane16, %t, 0;
+    ld.param.u32 %t, [p_q8];
+    setp.ne.u32 %q8, %t, 0;
+    ld.param.u32 %t, [p_mode];
+    setp.eq.u32 %pair, %t, 1;
+    ld.param.u32 %nb, [p_nb];
+    mov.u32 %rc, %ctaid.x;
+
+    // ---- which matrix this CTA works on -------------------------------------
+    ld.param.u32 %rows, [p_rows0];
+    add.u32 %nrc, %rows, 31;
+    shr.u32 %nrc, %nrc, 5;
+    @%pair bra L_m0;
+    setp.lt.u32 %p, %rc, %nrc;
+    @%p bra L_m0;
+    sub.u32 %rc, %rc, %nrc;
+    ld.param.u32 %rows, [p_rows1];
+    add.u32 %nrc, %rows, 31;
+    shr.u32 %nrc, %nrc, 5;
+    setp.lt.u32 %p, %rc, %nrc;
+    @%p bra L_m1;
+    sub.u32 %rc, %rc, %nrc;
+    ld.param.u32 %rows, [p_rows2];
+    add.u32 %nrc, %rows, 31;
+    shr.u32 %nrc, %nrc, 5;
+    ld.param.u64 %wp, [p_w2];
+    ld.param.u64 %y, [p_y2];
+    ld.param.u32 %fmt, [p_fmt2];
+    bra L_mdone;
+L_m1:
+    ld.param.u64 %wp, [p_w1];
+    ld.param.u64 %y, [p_y1];
+    ld.param.u32 %fmt, [p_fmt1];
+    bra L_mdone;
+L_m0:
+    ld.param.u64 %wp, [p_w0];
+    ld.param.u64 %y, [p_y0];
+    ld.param.u32 %fmt, [p_fmt0];
+L_mdone:
+
+    // ---- this warp's k-split and row chunk ----------------------------------
+    // W = k-splits per row chunk; in pair mode the upper half of the warps
+    // works on the row chunk nrc/2 further (the `up` half of the matrix)
+    mov.u32 %W, %nw;
+    mov.u32 %u, %warp;               // k-split
+    @!%pair bra L_single;
+    shr.u32 %W, %nw, 1;
+    setp.ge.u32 %p, %warp, %W;
+    @!%p bra L_single;
+    sub.u32 %u, %warp, %W;
+    shr.u32 %t, %nrc, 1;
+    add.u32 %rc, %rc, %t;
+L_single:
+    ld.param.u32 %t, [p_kc];
+    mul.lo.u32 %k, %u, %t;
+    add.u32 %kend, %k, %t;
+    min.u32 %kend, %kend, %nb;
+
+    // cell = words * 128 bytes: Q4_K 36, Q5_K 44, Q6_K 53 words
+    setp.eq.u32 %p, %fmt, 4;
+    selp.u32 %cell, 4608, 5632, %p;
+    setp.eq.u32 %p, %fmt, 6;
+    selp.u32 %cell, 6784, %cell, %p;
+    // wp = &cell(k, rc)[word 0][lane];  a block of the matrix is nrc cells
+    mul.wide.u32 %wstep, %nrc, %cell;
+    cvt.u64.u32 %off, %k;
+    mul.lo.u64 %off, %off, %wstep;
+    add.u64 %wp, %wp, %off;
+    mul.wide.u32 %off, %rc, %cell;
+    add.u64 %wp, %wp, %off;
+    mul.wide.u32 %off, %lane, 4;
+    add.u64 %wp, %wp, %off;
+    ld.param.u64 %xp, [p_x];
+    add.u64 %xp, %xp, %off;          // x + lane * 4
+
+    // shared: this warp's activation buffer, its lane slot, its partial slot
+    mov.u32 %xb, kqr_sm;
+    mul.lo.u32 %t, %nw, 1088;
+    add.u32 %pl, %xb, %t;            // partial sums [warp][lane]
+    mul.lo.u32 %t, %warp, 1088;
+    add.u32 %xb, %xb, %t;
+    shl.b32 %t, %lane, 2;
+    add.u32 %xl, %xb, %t;
+    shr.u32 %t, %lane, 4;
+    shl.b32 %t, %t, 2;
+    add.u32 %xh, %xb, %t;
+
+    mov.f32 %acc0, 0f00000000;
+    setp.ge.u32 %p, %k, %kend;       // more warps than blocks: nothing to add
+    @%p bra L_tail;
+    setp.eq.u32 %p, %fmt, 4;
+    @%p bra L_k4;
+    setp.eq.u32 %p, %fmt, 5;
+    @%p bra L_k5;
+    bra L_k6;
+
+    #KQR_BODY 4
+    #KQR_BODY 5
+    #KQR_BODY 6
+
+L_tail:
+    // ---- partial sums meet in shared memory; warp 0 finishes the rows -------
+    shl.b32 %t, %warp, 7;
+    add.u32 %t, %t, %pl;
+    shl.b32 %u, %lane, 2;
+    add.u32 %t, %t, %u;
+    st.shared.f32 [%t], %acc0;
+    bar.sync 0;
+    setp.ne.u32 %p, %warp, 0;
+    @%p bra L_end;
+    add.u32 %pl, %pl, %u;            // &part[0][lane]
+    mov.f32 %acc0, 0f00000000;
+    mov.u32 %i, 0;
+L_sum:
+    ld.shared.f32 %ft, [%pl];
+    add.f32 %acc0, %acc0, %ft;
+    add.u32 %pl, %pl, 128;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %W;
+    @%p bra L_sum;
+    mov.u32 %rc, %ctaid.x;
+    @%pair bra L_geglu;
+    // rc within the matrix was reduced above; recompute the row from it
+    ld.param.u32 %t, [p_rows0];
+    add.u32 %t, %t, 31;
+    shr.u32 %t, %t, 5;
+    setp.lt.u32 %p, %rc, %t;
+    @%p bra L_row;
+    sub.u32 %rc, %rc, %t;
+    ld.param.u32 %t, [p_rows1];
+    add.u32 %t, %t, 31;
+    shr.u32 %t, %t, 5;
+    setp.lt.u32 %p, %rc, %t;
+    @%p bra L_row;
+    sub.u32 %rc, %rc, %t;
+L_row:
+    shl.b32 %row, %rc, 5;
+    add.u32 %row, %row, %lane;
+    setp.lt.u32 %valid, %row, %rows;
+    mul.wide.u32 %off, %row, 4;
+    add.u64 %y, %y, %off;
+    @%valid st.global.f32 [%y], %acc0;
+    bra L_end;
+
+L_geglu:
+    // the up half's partials follow the gate half's
+    mov.f32 %g0, 0f00000000;
+    mov.u32 %i, 0;
+L_sum2:
+    ld.shared.f32 %ft, [%pl];
+    add.f32 %g0, %g0, %ft;
+    add.u32 %pl, %pl, 128;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %W;
+    @%p bra L_sum2;
+    // y = gelu(gate) * up, as g4_geglu_rows / gelu_mul
+    mul.f32 %fz, %acc0, %acc0;
+    fma.rn.f32 %fz, %fz, $(f32 0.044715), $(f32 1.0);
+    mul.f32 %fz, %fz, %acc0;
+    mul.f32 %fz, %fz, $(f32 1.5957691216057308);
+    #EXPNEG %fe, %fz
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %acc0, %acc0, %fe;
+    mul.f32 %acc0, %acc0, %g0;
+    shl.b32 %row, %rc, 5;
+    add.u32 %row, %row, %lane;
+    shr.u32 %t, %rows, 1;
+    setp.lt.u32 %valid, %row, %t;
+    mul.wide.u32 %off, %row, 4;
+    add.u64 %y, %y, %off;
+    @%valid st.global.f32 [%y], %acc0;
+L_end:
+    ret;
+}

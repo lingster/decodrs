@@ -879,4 +879,42 @@ pub trait Backend {
         self.free(tmp)?;
         r.and(s)
     }
+
+    /// Several K-quant products of the same activations (gemma4's `attn_q`,
+    /// `attn_k`, `attn_v`): for every `(W_i, y_i)`,
+    /// `y_i = W_i * x` ([`Backend::linear_kquant`]), or
+    /// `W_i * round_q8(x; block)` ([`Backend::linear_kquant_q8`]) with
+    /// `q8 = Some(block)`. All matrices have `x`'s width. Defined as the
+    /// loop below; a backend may run them as one launch.
+    fn linear_kquant_multi(&mut self, mats: &[(&KqMat, View)], x: View, n_tok: usize, q8: Option<usize>) -> Result<()> {
+        for (w, y) in mats {
+            match q8 {
+                Some(block) => self.linear_kquant_q8(w, x, *y, n_tok, block)?,
+                None => self.linear_kquant(w, x, *y, n_tok)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// gemma4's gated feed-forward projection in one op: with `gu` the
+    /// row-stacked `ffn_gate ++ ffn_up` matrix (`2 * dim` rows),
+    ///
+    /// ```text
+    /// tmp = gu * x                      (or gu * round_q8(x; block))
+    /// act[t, i] = gelu(tmp[t, i]) * tmp[t, dim + i]
+    /// ```
+    ///
+    /// i.e. [`Backend::linear_kquant`] / [`Backend::linear_kquant_q8`] then
+    /// [`Backend::geglu_rows`]. `tmp: [n_tok, 2 * dim]` is scratch (its
+    /// contents afterwards are unspecified), `act: [n_tok, dim]`.
+    fn ffn_geglu_kquant(&mut self, gu: &KqMat, x: View, tmp: View, act: View, n_tok: usize, q8: Option<usize>) -> Result<()> {
+        if gu.rows % 2 != 0 {
+            return Err(Error::Shape("ffn_geglu_kquant: the stacked matrix needs an even number of rows".into()));
+        }
+        match q8 {
+            Some(block) => self.linear_kquant_q8(gu, x, tmp, n_tok, block)?,
+            None => self.linear_kquant(gu, x, tmp, n_tok)?,
+        }
+        self.geglu_rows(tmp, act, n_tok, gu.rows / 2)
+    }
 }

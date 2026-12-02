@@ -24,7 +24,24 @@ pub struct KqTune {
     /// instruction cost with the weights served from cache, results wrong),
     /// 2 = skip the reduce launch (results wrong)
     pub probe: u32,
+    /// one-token products through `kq_rows` (rows finished inside the CTA):
+    /// k-blocks per warp; 0 = automatic, `u32::MAX` = never use `kq_rows`
+    /// (the column-chunk kernels plus the reduce launch instead)
+    pub rows_kc: u32,
 }
+
+/// Launch geometry of `kq_rows`: `splits` warps per row chunk, each walking
+/// `kc` k-blocks (`splits * kc >= nb`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KqRowsPlan {
+    pub splits: u32,
+    pub kc: u32,
+}
+
+/// Most rows a matrix may have for the one-launch `kq_rows` path: the LM
+/// head (262144 rows, one k-chunk, no reduce launch anyway) stays on the
+/// column-chunk kernel.
+const KQ_ROWS_MAX_ROWS: usize = 65536;
 
 fn kernel_matvec(fmt: KqFormat, nt: usize) -> &'static str {
     match (fmt, nt) {
@@ -60,6 +77,66 @@ impl NvBackend {
             (n_rcta * nb + target / 2) / target
         };
         KqPlan { threads, kc: kc.clamp(1, nb) as u32 }
+    }
+
+    /// Geometry of `kq_rows` for matrices of `nb` k-blocks with `nrc` row
+    /// chunks in all; `pair`: the GEGLU mode (two row chunks per CTA).
+    pub fn plan_kq_rows(&self, nb: usize, nrc: usize, pair: bool) -> KqRowsPlan {
+        let max_splits = if pair { 16 } else { 32 };
+        let kc = match self.kq_tune.rows_kc {
+            0 | u32::MAX => {
+                // enough CTAs for every SM, and warps that live for a few blocks
+                if nrc >= 4 * self.info.sm_count as usize {
+                    3
+                } else {
+                    1
+                }
+            }
+            kc => kc as usize,
+        };
+        let kc = kc.clamp(nb.div_ceil(max_splits), nb);
+        KqRowsPlan { splits: nb.div_ceil(kc) as u32, kc: kc as u32 }
+    }
+
+    /// Whether a one-token product of these matrices takes the `kq_rows` path.
+    pub(crate) fn kq_rows_ok(&self, mats: &[&KqMat]) -> bool {
+        // (a batch threshold of one token sends even those to the tensor cores)
+        self.opts.kq_mma_min_tokens.max(self.opts.mma_min_tokens) > 1 && self.kq_tune.rows_kc != u32::MAX && self.kq_tune.probe == 0 && !mats.is_empty() && mats.len() <= 3 && mats.iter().all(|w| w.rows <= KQ_ROWS_MAX_ROWS && w.cols == mats[0].cols)
+    }
+
+    /// One launch of `kq_rows`: `y_i = W_i * x` for up to three matrices of
+    /// the same width and one activation column, `x` rounded to 8 bits per
+    /// 32 when `q8`. `pair`: one row-stacked `gate ++ up` matrix whose
+    /// output is `gelu(gate) * up` (`rows / 2` values at `y`).
+    pub(crate) fn kq_rows_launch(&mut self, mats: &[(&KqMat, View)], x: View, q8: bool, pair: bool) -> Result<()> {
+        let cols = mats[0].0.cols;
+        let nb = cols / QK;
+        let px = self.ptr_f32(x, cols)?;
+        let mut args = vec![Arg::Ptr(px), Arg::U32(nb as u32), Arg::U32(0), Arg::U32(q8 as u32), Arg::U32(pair as u32)];
+        let mut nrc = 0usize;
+        for i in 0..3 {
+            match mats.get(i) {
+                Some((w, y)) => {
+                    let (pw, _, _) = self.kq_geometry(w)?;
+                    let out = if pair { w.rows / 2 } else { w.rows };
+                    let py = self.ptr_f32(*y, out)?;
+                    if x.buf == y.buf && x.off < y.off + out * 4 && y.off < x.off + cols * 4 {
+                        return Err(Error::Shape("linear_kquant: x and y overlap".into()));
+                    }
+                    nrc += w.rows.div_ceil(32);
+                    args.extend([Arg::Ptr(pw), Arg::Ptr(py), Arg::U32(w.rows as u32), Arg::U32(w.fmt.digit())]);
+                }
+                None => args.extend([Arg::Ptr(0), Arg::Ptr(0), Arg::U32(0), Arg::U32(0)]),
+            }
+        }
+        if pair && (mats.len() != 1 || mats[0].0.rows % 64 != 0) {
+            return Err(Error::Shape("kq_rows: the GEGLU mode takes one matrix of 2 * dim rows, dim a multiple of 32".into()));
+        }
+        let plan = self.plan_kq_rows(nb, nrc, pair);
+        args[2] = Arg::U32(plan.kc);
+        let warps = plan.splits * if pair { 2 } else { 1 };
+        let grid = if pair { nrc / 2 } else { nrc };
+        self.launch("kq_rows", (grid as u32, 1), warps * 32, warps * 1216, &args)
     }
 
     pub(crate) fn load_kquant_impl(&mut self, data: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Result<KqMat> {
@@ -103,6 +180,9 @@ impl NvBackend {
         }
         let nb = cols / QK;
         let nrc = rows.div_ceil(32);
+        if n_tok == 1 && self.kq_rows_ok(&[w]) {
+            return self.kq_rows_launch(&[(w, y)], x, q8, false);
+        }
         if n_tok >= self.opts.kq_mma_min_tokens.max(self.opts.mma_min_tokens) {
             return self.linear_kq_mma(w.fmt, pw, px, py, rows, nb, bstride, rcstride, n_tok, q8);
         }

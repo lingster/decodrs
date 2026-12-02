@@ -126,6 +126,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("kq4_mma", 127, 32768),
     ("kq5_mma", 127, 32768),
     ("kq6_mma", 127, 32768),
+    // one-token mat-vec that finishes its rows in the CTA (all three formats
+    // in one entry). PROVISIONAL budget.
+    ("kq_rows", 64, 0),
     ("embed_kq", 42, 0),
     ("gelu_mul", 42, 0),
     ("scale_f32", 42, 0),

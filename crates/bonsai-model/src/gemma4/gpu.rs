@@ -1131,16 +1131,27 @@ impl<B: Backend> Gemma4Gpu<B> {
                 Some(wv) => q8!(s.h, e, &[&layer.wq, &layer.wk, wv]),
                 None => q8!(s.h, e, &[&layer.wq, &layer.wk]),
             };
-            lin!("linear attn_q", layer.wq, s.h, s.q, fold);
-            r.emit(l, "Qcur", s.q, n_q)?;
-            if !fused {
-                op!("norm heads", norm(NormKind::Rms, s.q, hd, s.q, n * nh, hd, Some(layer.q_norm), eps));
-                r.emit(l, "Qcur_normed", s.q, n_q)?;
-            }
-            lin!("linear attn_k", layer.wk, s.h, s.k, fold);
-            r.emit(l, "Kcur", s.k, n_kv)?;
-            if let Some(wv) = &layer.wv {
-                lin!("linear attn_v", wv, s.h, s.v, fold);
+            // q, k and v read the same input: one op (one launch per token
+            // on the NVIDIA backend) when all three are K-quant matrices
+            let qkv = match (fused, &layer.wq, &layer.wk, &layer.wv) {
+                (true, Mat::Kq(q), Mat::Kq(k), Some(Mat::Kq(v))) => Some(([(q, s.q), (k, s.k), (v, s.v)], 3)),
+                (true, Mat::Kq(q), Mat::Kq(k), None) => Some(([(q, s.q), (k, s.k), (k, s.k)], 2)),
+                _ => None,
+            };
+            if let Some((mats, count)) = qkv {
+                op!("linear attn_q+k+v", linear_kquant_multi(&mats[..count], s.h, n, fold));
+            } else {
+                lin!("linear attn_q", layer.wq, s.h, s.q, fold);
+                r.emit(l, "Qcur", s.q, n_q)?;
+                if !fused {
+                    op!("norm heads", norm(NormKind::Rms, s.q, hd, s.q, n * nh, hd, Some(layer.q_norm), eps));
+                    r.emit(l, "Qcur_normed", s.q, n_q)?;
+                }
+                lin!("linear attn_k", layer.wk, s.h, s.k, fold);
+                r.emit(l, "Kcur", s.k, n_kv)?;
+                if let Some(wv) = &layer.wv {
+                    lin!("linear attn_v", wv, s.h, s.v, fold);
+                }
             }
             if fused {
                 let a = AttnPrepArgs { q: s.q, k: s.k, v: s.v, v_from_k: layer.wv.is_none(), q_norm: layer.q_norm, k_norm: layer.k_norm, cs, n_rot: layer.n_rot, k_dst, v_dst, n_tok: n, n_head: nh, n_head_kv: nkv, hd, eps };
@@ -1191,8 +1202,14 @@ impl<B: Backend> Gemma4Gpu<B> {
                 Ffn::Stacked(gu) => {
                     let fold = q8!(s.h, e, &[gu]);
                     // one product [n][gate | up] into the adjacent gate and up slots
-                    lin!("linear ffn_gate+up", gu, s.h, s.gate, fold);
-                    op!("geglu", geglu_rows(s.gate, s.act, n, n_ff));
+                    match gu {
+                        // ... and the GEGLU with it, as one op
+                        Mat::Kq(w) if fused => op!("ffn_gate+up, geglu", ffn_geglu_kquant(w, s.h, s.gate, s.act, n, fold)),
+                        _ => {
+                            lin!("linear ffn_gate+up", gu, s.h, s.gate, fold);
+                            op!("geglu", geglu_rows(s.gate, s.act, n, n_ff));
+                        }
+                    }
                     s.act
                 }
                 Ffn::Split(gate, up) => {
