@@ -154,6 +154,13 @@ fn check(nv: &mut NvBackend, rng: &mut Rng, cs: &Case) {
         }
     }
     nv.set_attn_mma_warps(0);
+    // A window that hides nothing is plain attention, bit for bit (the
+    // windowed entries only add masks that never fire and start the running
+    // maximum at -1e30 instead of -inf)
+    if cs.window != 0 && cs.n_kv <= cs.window {
+        let plain = run(nv, &Case { window: 0, ..*cs }, &d, 0, cs.n_tok);
+        assert!(plain.iter().zip(first.as_ref().unwrap()).all(|(a, b)| a.to_bits() == b.to_bits()), "{cs:?}: differs from plain attention");
+    }
 }
 
 const W: usize = 1024;

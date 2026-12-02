@@ -110,14 +110,18 @@ impl NvBackend {
     /// costs; batches pass the window to the per-query kernels, which start
     /// each query's key range at its own first visible key.
     pub(crate) fn attention_window_impl(&mut self, a: &AttnArgs, window: usize) -> Result<()> {
-        if window == 0 || a.n_kv <= window {
-            return self.attention_impl(a);
-        }
         if a.n_kv < a.n_tok {
             return Err(Error::Shape("attention_window: n_kv < n_tok".into()));
         }
+        if window == 0 {
+            return self.attention_impl(a);
+        }
         if a.n_tok > 2 {
+            // batches, also while the window hides nothing (see `attention_core`)
             return self.attention_core(a, window);
+        }
+        if a.n_kv <= window {
+            return self.attention_impl(a);
         }
         let w = a.n_head * a.hd;
         let row = a.n_head_kv * a.hd * 2;
@@ -151,9 +155,13 @@ impl NvBackend {
             return Err(Error::Shape("attention: unaligned f16 cache view".into()));
         }
         let windowed = window != 0 && a.n_kv > window;
-        // tensor cores: head dim 256 (`attn_mma`, `attn_mma_win`) and 512 (`attn_mma512`)
-        let win = if windowed { window } else { 0 };
-        if self.attention_mma(a, win)? || self.attention_mma512(a, win)? {
+        // Tensor cores: head dim 256 (`attn_mma`, `attn_mma_win`) and 512
+        // (`attn_mma512`). A caller's window is passed on even while it
+        // hides nothing (`n_kv <= window`): `attn_mma_win` is then the same
+        // arithmetic, bit for bit, as `attn_mma`, in a faster instruction
+        // schedule (ptxas loads a block's V fragments ahead of their mma
+        // there). Plain `attention` (`window == 0`) keeps `attn_mma`.
+        if self.attention_mma(a, window)? || self.attention_mma512(a, window)? {
             return Ok(());
         }
         let pq = self.ptr_f32(a.q, nt * nh * hd)?;

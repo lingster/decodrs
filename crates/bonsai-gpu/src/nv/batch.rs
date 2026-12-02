@@ -172,8 +172,8 @@ impl NvBackend {
             self.attn_mma_smem_set = true;
         }
         // 16 query rows per compute warp; as many warps per CTA (<= 6) as
-        // keep one CTA on every SM. The windowed entry (`window != 0`, its
-        // caller passes one only where it hides keys) needs 222 registers a
+        // keep one CTA on every SM. The windowed entry (`window != 0`,
+        // whether or not it hides keys at this depth) needs 222 registers a
         // thread: at most 4 + NCOP warps (a launch of 5 + NCOP, 288 threads
         // x 224, is refused on the 3080 although it is below 65536).
         let rows = nt * (nh / nkv);
