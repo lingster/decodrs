@@ -249,10 +249,13 @@ fn gemma4_gpu_forward(path: &str, n_ctx: usize) -> Result<Box<dyn Forward>, Stri
     use bonsai_model::gemma4::{Gemma4Gpu, Gemma4GpuOptions};
     let nv = bonsai_gpu::nv::NvBackend::new().map_err(|e| e.to_string())?;
     let mut opts = Gemma4GpuOptions::new(n_ctx);
-    // BONSAI_GEMMA_ACT_Q8=32|256: round mat-mul inputs to 8 bits like the
-    // reference llama.cpp backends (see `Gemma4GpuOptions::act_q8`)
-    if let Some(block) = std::env::var("BONSAI_GEMMA_ACT_Q8").ok().and_then(|s| s.parse().ok()) {
-        opts.act_q8 = Some(block);
+    // Mat-mul inputs are rounded to 8 bits per block of 32 like the
+    // reference llama.cpp CUDA backend by default (matching the reference
+    // needs it, see `Gemma4GpuOptions::act_q8`). BONSAI_GEMMA_ACT_Q8=256
+    // picks another block, BONSAI_GEMMA_ACT_Q8=0 (or off / exact) the
+    // exact f32 pass.
+    if let Ok(s) = std::env::var("BONSAI_GEMMA_ACT_Q8") {
+        opts.act_q8 = Gemma4GpuOptions::parse_act_q8(&s)?;
     }
     let m = Gemma4Gpu::load_with(path, nv, opts).map_err(|e| e.to_string())?;
     let r = m.load_report();

@@ -13,7 +13,8 @@
 //! (default 256), `--exact` (never use the f16 tensor-core kernels),
 //! `--unfused` (primitive ops instead of the fused glue ops), `--no-stack`
 //! (`ffn_gate` and `ffn_up` as two matrices), `--act-q8 BLOCK` (the
-//! reference's 8-bit activation rounding, block 32 or 256), `--gen N`
+//! reference's 8-bit activation rounding: block 32, the default, or 256;
+//! `--act-q8 0` or `--no-act-q8` is the exact f32 pass), `--gen N`
 //! tokens generated per benchmark section (default 200), `--sizes A,B,C`
 //! prompt lengths (default 92,2076,8220), `--prompt FILE` (a JSON array of
 //! token ids to cut the prompts from; default: `$GEMMA_FIXTURES/logprobs.json`'s
@@ -64,7 +65,7 @@ fn parse_args() -> Args {
         exact: false,
         unfused: false,
         no_stack: false,
-        act_q8: None,
+        act_q8: Gemma4GpuOptions::new(1).act_q8,
         profile: false,
         plan: false,
         tokens: Vec::new(),
@@ -86,7 +87,8 @@ fn parse_args() -> Args {
             "--exact" => a.exact = true,
             "--unfused" => a.unfused = true,
             "--no-stack" => a.no_stack = true,
-            "--act-q8" => a.act_q8 = Some(num(it.next(), "--act-q8")),
+            "--act-q8" => a.act_q8 = Gemma4GpuOptions::parse_act_q8(&it.next().unwrap_or_default()).unwrap_or_else(|e| panic!("{e}")),
+            "--no-act-q8" => a.act_q8 = None,
             "--profile" => a.profile = true,
             "--plan" => a.plan = true,
             "--stepwise" => a.stepwise = true,
@@ -99,7 +101,7 @@ fn parse_args() -> Args {
         }
     }
     if a.path.is_empty() {
-        eprintln!("usage: gemma_gpu_eval MODEL.gguf [--n-ctx N] [--chunk N] [--exact] [--unfused] [--no-stack] [--act-q8 BLOCK] [--profile] [--plan] [--gen N] [--sizes A,B,C] [--prompt FILE] [--json PATH] [--tokens IDS [--top N] [--stepwise]]");
+        eprintln!("usage: gemma_gpu_eval MODEL.gguf [--n-ctx N] [--chunk N] [--exact] [--unfused] [--no-stack] [--act-q8 BLOCK | --no-act-q8] [--profile] [--plan] [--gen N] [--sizes A,B,C] [--prompt FILE] [--json PATH] [--tokens IDS [--top N] [--stepwise]]");
         std::process::exit(2);
     }
     a

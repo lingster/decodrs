@@ -172,6 +172,104 @@ pub fn dequantize_block(fmt: KqFormat, blk: &[u8], o: &mut [f32]) {
     }
 }
 
+/// The 8-bit rounding of 32 activations as integers: `(xi, dx)` with
+/// `round_q8(x)[i] == xi[i] as f32 * dx` (that product rounded to f32) for a
+/// block with a positive finite maximum; `xi = 0`, `dx = amax` otherwise.
+fn q8_ints(x: &[f32]) -> ([i32; 32], f32) {
+    let amax = x.iter().fold(0f32, |m, f| m.max(f.abs()));
+    let mut xi = [0i32; 32];
+    if amax > 0.0 {
+        let (id, d) = (127.0 / amax, amax / 127.0);
+        for (o, f) in xi.iter_mut().zip(x) {
+            *o = (*f * id).round_ties_even() as i32;
+        }
+        (xi, d)
+    } else {
+        (xi, amax)
+    }
+}
+
+/// One output of the NVIDIA backend's one-token product with 8-bit integer
+/// activations (`kq_rows`, `Backend::linear_kquant_q8` with block 32 at one
+/// token): the definition of that arithmetic, operation for operation, so
+/// that the kernel can be checked bit for bit.
+///
+/// `row`: the row's on-disk blocks, `x`: the unrounded activations
+/// (`256 * blocks`), `kc`: k-blocks per warp of the launch (the partial
+/// sums of `kc` consecutive blocks are added in order).
+///
+/// Per 32 activations: `xi = rint(x * (127 / amax))`, `dx = amax / 127`
+/// (the rounding of [`crate::Backend::round_q8`], kept as integers). Per
+/// block, in f32 with `acc` running over the blocks of a warp:
+///
+/// ```text
+/// Q4_K, Q5_K, sub-block j = 0..8:   I = sum q_i xi_i,  T = sum xi_i   (integers)
+///     acc = fma(dx_j, fma(d * sc_j, I, (-dmin * m_j) * T), acc)
+/// Q6_K, group g of 16 in the order 0 2 4 6 1 3 5 7 8 10 12 14 9 11 13 15:
+///     acc = fma(dx_(g/2), (d * sc_g) * (I - 32 T), acc)       I = sum q_i xi_i, q in 0..64
+/// ```
+pub fn matvec_q8_reference(fmt: KqFormat, row: &[u8], x: &[f32], kc: usize) -> f32 {
+    let bb = fmt.block_bytes();
+    assert!(kc > 0 && row.len() % bb == 0 && x.len() == row.len() / bb * QK);
+    let block = |blk: &[u8], x: &[f32], mut acc: f32| -> f32 {
+        let mut xi = [0i32; QK];
+        let mut dx = [0f32; 8];
+        for j in 0..8 {
+            let (v, d) = q8_ints(&x[32 * j..32 * j + 32]);
+            xi[32 * j..32 * j + 32].copy_from_slice(&v);
+            dx[j] = d;
+        }
+        match fmt {
+            KqFormat::Q4K | KqFormat::Q5K => {
+                let (d, ndmin) = (half(&blk[0..2]), -half(&blk[2..4]));
+                let scales = &blk[4..16];
+                let (qh, qs) = if fmt == KqFormat::Q5K { (Some(&blk[16..48]), &blk[48..176]) } else { (None, &blk[16..144]) };
+                for j in 0..8 {
+                    let (p, h) = (j / 2, j % 2);
+                    let (sc, m) = scale_min(scales, j);
+                    let (mut i_sum, mut t_sum) = (0i32, 0i32);
+                    for l in 0..32 {
+                        let mut q = ((qs[32 * p + l] >> (4 * h)) & 0xF) as i32;
+                        if let Some(qh) = qh {
+                            q |= (((qh[l] >> j) & 1) as i32) << 4;
+                        }
+                        i_sum += q * xi[32 * j + l];
+                        t_sum += xi[32 * j + l];
+                    }
+                    let (fs, fm) = (sc as f32 * d, m as f32 * ndmin);
+                    let g = fs.mul_add(i_sum as f32, fm * t_sum as f32);
+                    acc = dx[j].mul_add(g, acc);
+                }
+            }
+            KqFormat::Q6K => {
+                let d = half(&blk[208..210]);
+                for g in [0usize, 2, 4, 6, 1, 3, 5, 7, 8, 10, 12, 14, 9, 11, 13, 15] {
+                    let (mut i_sum, mut t_sum) = (0i32, 0i32);
+                    for e in 16 * g..16 * g + 16 {
+                        let (hf, v, l) = (e / 128, (e / 32) % 4, e % 32);
+                        let lo = (blk[64 * hf + 32 * (v % 2) + l] >> (4 * (v / 2))) & 0xF;
+                        let hi = (blk[128 + 32 * hf + l] >> (2 * v)) & 3;
+                        i_sum += (lo | (hi << 4)) as i32 * xi[e];
+                        t_sum += xi[e];
+                    }
+                    let fs = (blk[192 + g] as i8) as f32 * d;
+                    acc = dx[g / 2].mul_add(fs * (i_sum - 32 * t_sum) as f32, acc);
+                }
+            }
+        }
+        acc
+    };
+    let mut y = 0f32;
+    for (wb, wx) in row.chunks(kc * bb).zip(x.chunks(kc * QK)) {
+        let mut acc = 0f32;
+        for (blk, xb) in wb.chunks_exact(bb).zip(wx.chunks_exact(QK)) {
+            acc = block(blk, xb, acc);
+        }
+        y += acc;
+    }
+    y
+}
+
 /// Dequantise on-disk blocks to f32 (`out.len() == blocks * 256`).
 pub fn dequantize(fmt: KqFormat, data: &[u8], out: &mut [f32]) {
     let bb = fmt.block_bytes();
