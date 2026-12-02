@@ -48,8 +48,13 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
 - Kernels: an exact multi-row ternary mat-vec (`ptq_rows3`..`16`), bit-identical per row to the
   one-row kernel, plus per-row RoPE and arg-max. Measured on the real model (RTX 3080, no
   drafting), tokens per second summed over the sequences in a pass: 72 at one sequence, 140 at
-  four, 158 at eight, flat beyond. Exact arithmetic therefore tops out near 2.2x one stream; a
-  fixed-point decode regime is being evaluated as the faster alternative.
+  four, 158 at eight, flat beyond. Exact arithmetic therefore tops out near 2.2x one stream.
+- A fixed-point decode regime (`ptq_fx`, selected with `BONSAI_FIXED_POINT=1`; exact stays the
+  default): 69 at one sequence, 221 at four, 346 at eight, 430 at sixteen, with every row
+  bit-identical to the same sequence alone in that regime. Against exact decode it produced the
+  same token at all 5,481 teacher-forced steps tested (greedy, contexts up to about 3,400 tokens),
+  and it is as close to the original server's outputs as exact decode is. Single stream: about 4%
+  slower without drafting, about 11% faster with it.
 - Not built yet: attention through a page table, the GPU model behind `BatchForward`, the server
   on the scheduler.
 
