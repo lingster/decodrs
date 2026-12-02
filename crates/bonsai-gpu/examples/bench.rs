@@ -8,6 +8,7 @@
 //! cargo run --release -p bonsai-gpu --example bench -- sweep [row]       # mat-vec geometry sweep
 //! cargo run --release -p bonsai-gpu --example bench -- sweep2 [full]     # two-column mat-vec vs one column
 //! cargo run --release -p bonsai-gpu --example bench -- ceiling           # raw DRAM read ceiling
+//! cargo run --release -p bonsai-gpu --example bench -- fixed             # where a decode mat-vec's time goes
 //! cargo run --release -p bonsai-gpu --example bench -- attn              # attention kernels vs cache depth
 //! ```
 //!
@@ -867,6 +868,58 @@ fn sweep3() {
     }
 }
 
+/// Where a decode mat-vec's time goes, per real shape and for one and two
+/// columns: the whole op, the mat-vec launch alone, the reduce launch alone,
+/// the mat-vec with no DRAM traffic (its instruction cost), with the weights
+/// served from cache (plus shared-memory bank conflicts), and a plain read
+/// of the same bytes (the ceiling at this size, best of several geometries).
+fn fixed() {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false };
+    const STACKS: &[(&str, usize, usize)] = &[
+        ("ffn gate+up", 34816, 5120),
+        ("ffn_down", 5120, 17408),
+        ("gdn qkv+gate", 16384, 5120),
+        ("ssm_out/attn_out", 5120, 6144),
+        ("attn q+k+v", 14336, 5120),
+        ("lm_head", 248320, 5120),
+    ];
+    let tiny = nv.alloc(64 * 4).unwrap();
+    let floor = rep.time(&mut nv, 200, |nv| nv.add(tiny.into(), tiny.into(), tiny.into(), 16).unwrap());
+    println!("== mat-vec time split on {} ({} SMs); one trivial launch {:.2} us ==", nv.info().name, nv.info().sm_count, floor * 1e6);
+    println!("{:<18} {:>7} {:>4} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>7}", "shape", "MB", "cols", "full", "matvec", "reduce", "no-DRAM", "cached", "read", "GB/s");
+    for &(name, rows, cols) in STACKS {
+        let (w, bytes) = rand_mat(&mut nv, rows, cols);
+        let mut rng = Rng(5);
+        let x = rand_buf(&mut nv, &mut rng, 2 * cols, 1.0);
+        let y = nv.alloc(2 * rows * 4).unwrap();
+        let reps = if rows > 100000 { 20 } else { 100 };
+        let n_rec = bytes / 28;
+        let mut read = f64::MAX;
+        for (threads, rpt) in [(256u32, 4u32), (512, 4), (512, 16), (1024, 16), (512, 64), (256, 64)] {
+            let out = nv.alloc(n_rec / rpt as usize * 4 + 4096).unwrap();
+            read = read.min(rep.time(&mut nv, reps, |nv| nv.bench_read(w.buf, n_rec, out, threads, rpt).unwrap()));
+            nv.free(out).unwrap();
+        }
+        for n in [1usize, 2] {
+            let mut t = [0.0f64; 5];
+            for (i, skip) in [0u32, 2, 1, 3, 4].into_iter().enumerate() {
+                nv.set_matvec_tune(MatvecTune { threads: 0, nj: 0, kc: 0, skip });
+                t[i] = rep.time(&mut nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), n).unwrap()) * 1e6;
+            }
+            // skips 3 and 4 still launch the reduce
+            println!(
+                "{:<18} {:>7.1} {:>4} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>7.0}",
+                name, bytes as f64 / 1e6, n, t[0], t[1], t[2], t[3] - t[2], t[4] - t[2], read * 1e6, bytes as f64 / (t[0] * 1e-6) / 1e9
+            );
+        }
+        nv.set_matvec_tune(MatvecTune::default());
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
 /// What a cross-device hand-off costs: a chain `y = A x; x = B y` with A
 /// and B on the same card and on different cards (two hand-offs per
 /// iteration: `rows` f32 one way, `cols` f32 back).
@@ -912,6 +965,10 @@ fn main() {
     let val = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     if has("sweep") {
         sweep(if has("row") { PtqLayout::RowMajor } else { PtqLayout::BlockMajor });
+        return;
+    }
+    if has("fixed") {
+        fixed();
         return;
     }
     if has("peer") {
