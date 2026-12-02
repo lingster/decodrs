@@ -20,37 +20,55 @@
 // has nothing to hide it behind.
 //
 // What a small pass needs instead (one fragment = 8 tokens = 8 mma per
-// block and 16 rows; measured: an ordinary instruction costs a quadrant
-// cycle and an mma 16, so a warp's block is ~245 + 8 * 16 quadrant cycles,
-// half of it the trit decode):
+// block and 16 rows), each point measured (ledger: kloop-serving-fx):
 //   - No ring, no copiers, no counters.
 //   - Weights: the warp's 16 rows of a block are 448 contiguous bytes
 //     (block-major layout): ONE 128-bit global load per lane (28 lanes),
 //     requested a block ahead, and passed to the lanes that decode them
 //     through a 448-byte warp-private staging area in shared memory (no
 //     other warp reads it, so no synchronisation).
-//   - Activation planes: a block's record is 2 KiB per fragment and the
-//     same for every warp. Read from global memory in front of each mma
-//     (cache hits) it costs ~150 cycles of latency per load, nine per block:
-//     the first version of this kernel had the same floor as ptq_s4. So the
-//     CTA stages the records of as many blocks as fit its shared memory at
-//     once (p_chb blocks): two barriers per chunk, not per block. A chunk
-//     costs a DRAM round trip for the copy and its barriers (~1.5 us), so
-//     the records are staged compactly (only the token columns the pass
-//     has): for up to two rows every matrix of the model is one chunk.
+//   - Activation planes: a block's record is the same for every warp. Read
+//     from global memory in front of each mma (cache hits) it costs ~150
+//     cycles of latency per load, nine per block: the first version of this
+//     kernel had the same floor as ptq_s4. So the CTA stages the records of
+//     as many blocks as fit its shared memory at once (p_chb blocks): two
+//     barriers per chunk, not per block. A chunk costs ~1.5-2.5 us (the
+//     copy's round trip to DRAM, the barriers), so the records are staged
+//     compactly (only the token columns the pass has): with one or two rows
+//     every 5120-wide matrix of the model is one chunk.
 //   - One fragment: two integer accumulators (columns 0..63 and 64..127 of
 //     the block), summed at the end: the sum is exact, and a dependent mma
 //     chain is 4 long instead of 8. Two fragments: one each, interleaved.
 //   - K split. A matrix with few rows and many blocks (ffn_down: 320 tiles
 //     of 16 rows, 136 blocks) gives an SM five warps, each walking 136
-//     blocks one after the other at ~950 cycles a block: latency bound,
-//     three times slower than the exact kernel. Only the f32 accumulation
-//     has to be in block order; the integer products need not. So p_ks
-//     warps share a tile: warp s computes blocks s, s + ks, ... of a chunk
-//     and leaves float(I) and d * s per block in shared memory; after the
-//     chunk's barrier the tile's first warp runs the fma chain over the
-//     chunk in order (two loads and four fma per block). With p_ks = 1 the
-//     products go straight into the accumulators as before.
+//     blocks one after the other: latency bound, twice the exact kernel's
+//     time. Only the f32 accumulation has to be in block order; the integer
+//     products need not. So p_ks warps share a tile: warp s computes blocks
+//     s, s + ks, ... of a chunk and leaves float(I) and d * s per block in
+//     shared memory; after the chunk's barrier the tile's first warp runs
+//     the fma chain over the chunk in order (two loads and four fma per
+//     block). With p_ks = 1 the products go straight into the accumulators.
+//   - Registers: 55/56 per thread, so a CTA can be 1024 threads (32 warps)
+//     and ffn_up+gate is one wave of 68 CTAs. What costs registers here is
+//     register QUADS (128-bit loads/stores and mma operands need four
+//     consecutive registers), not the live values: the record copy borrows
+//     the K loop's quads; with four of its own the kernel needed 64/80.
+//
+// Where a block's time goes with the SM full (ffn_up+gate, one row, by
+// removing each part): both trit decodes 21 %, the tile load + staging
+// 16 %, six of the eight mma 11 %, the plane loads 0 %; a third is none of
+// these (launch, record copy, int -> f32 accumulation, loop).
+//
+// Tried and reverted:
+//   - prefetch.global.L1 (CCTL.PF1) of the tile three blocks ahead: +6 %.
+//   - K loop unrolled twice with two tile register sets (ptxas sinks the
+//     one-block-ahead request to the end of the loop body): no change; the
+//     kernel was not waiting for DRAM (weights served from cache: -10 %).
+//   - Trit decode by table (byte -> five nibbles, 32 interleaved copies so
+//     that every lane has its own bank): ~100 instructions per block became
+//     22 shared loads and the kernel was 8-19 % slower.
+//   - K split of 6 warps a tile instead of 3: +2..11 %; K split for the
+//     16-tile matrices: +24 %.
 //
 // Layout precondition (checked by the planner, which otherwise runs
 // ptq_s4_p4): block-major weights, rows % 4 == 0, 16-byte aligned base.

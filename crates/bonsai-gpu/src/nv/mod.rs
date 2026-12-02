@@ -27,6 +27,8 @@
 //! | `norm_hadamard`, `gated_fold`, batches with block 1024 | `norm_hadamard_b`, `gated_fold_b` | the transform in registers, one warp per block (5 + 5 butterfly stages around a transpose through shared memory), no barrier per stage |
 //! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
 //! | `gdn_delta`, `n_tok >= gdn_rows_min_tokens`, head dim 128 | `gdn_prep` + `gdn_rows` | one warp per state row, the row in registers; q/k normalised and gates computed once per token |
+//! | fixed-point linear, 1..16 rows (multi-sequence serving) | `act_s4_p4` + `ptq_fx_f1` / `ptq_fx_f2` | `ptq_s4_p4`'s arithmetic bit for bit per row, self-contained warps; see `kernels/ptq_fx.ptx`, [`fx`] |
+//! | `conv_silu_rows`, `gdn_delta_rows`, `store_f16_rows` (multi-sequence serving) | same names (`rows_rec.ptx`) | one token of each of R sequences in one launch, a state (or cache row) per row |
 //!
 //! # What instructions cost on this card
 //!
@@ -87,6 +89,13 @@
 //!   small ones 2-5 us. `norm_hadamard`, `gated_fold` and
 //!   `linear_ptq1_0_add` bring a gated-delta-net layer from 24 launches to
 //!   15 (227 -> 207 us).
+//! * **A third regime, opt-in.** With [`NvOptions::fixed_point`]
+//!   (`Backend::set_fixed_point`, `BONSAI_FIXED_POINT=1`) the ternary
+//!   linears use the fixed-point arithmetic at every row count, one row
+//!   included. A row's result then does not depend on the rows it shares a
+//!   pass with (as in the exact regime), which is what lets one pass serve
+//!   decode rows of many sequences at ~0.6 ms of linears per extra row
+//!   instead of ~4.9 (docs/agentic-serving.md, section 4).
 //! * Ops are queued on the default stream and return immediately;
 //!   `download` / `sync` wait. Internal scratch buffers (mat-vec partial
 //!   sums, f16 activations, attention partials) grow on demand and are
