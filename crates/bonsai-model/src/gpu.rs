@@ -95,6 +95,9 @@ use crate::hparams::{Hparams, ModelError};
 mod draft;
 // multi-sequence serving: the batched decode pass experiment
 pub mod multi;
+mod wide;
+mod wide_ctl;
+mod wide_pass;
 
 type DevResult<T> = bonsai_gpu::Result<T>;
 
@@ -122,11 +125,14 @@ pub struct GpuOptions {
     /// it the trunk's embedding table stays on the host (rows are uploaded
     /// per pass), which pays for most of the head's device memory.
     pub mtp: bool,
+    /// Allocate the buffers of the wide pass (up to three chained drafts per
+    /// pass, see `gpu/wide.rs`). Pays off on a backend with two replicas.
+    pub wide: bool,
 }
 
 impl GpuOptions {
     pub fn new(n_ctx: usize) -> Self {
-        GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB, mtp: true }
+        GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB, mtp: true, wide: false }
     }
 }
 
@@ -409,6 +415,8 @@ pub struct GpuModel<B: Backend> {
     dec: draft::Decode,
     /// the MTP draft head
     mtp: Option<draft::Mtp>,
+    /// the wide pass's buffers and bookkeeping (`GpuOptions::wide`)
+    wide: Option<wide::Wide>,
 }
 
 fn tensor<'a>(g: &'a GgufFile, name: &str) -> Result<&'a TensorInfo, ModelError> {
@@ -721,6 +729,8 @@ impl<B: Backend> GpuModel<B> {
         let mut layers = Vec::with_capacity(hp.n_layer);
         let (mut ig, mut ia) = (0usize, 0usize);
         for (il, sm) in small.iter().enumerate() {
+            // a backend spanning several devices keeps a layer on one of them
+            ld.be.place_hint(il, hp.n_layer + 1).map_err(dev)?;
             let n = |s: &str| format!("blk.{il}.{s}.weight");
             let mixer = if hp.is_recurrent(il) {
                 let base = ig * (conv_len + s_len);
@@ -766,6 +776,7 @@ impl<B: Backend> GpuModel<B> {
         }
         // llama.cpp ties the head to the embedding table when output.weight
         // is absent; that table is latent here, so refuse rather than guess.
+        ld.be.place_hint(hp.n_layer, hp.n_layer + 1).map_err(dev)?;
         let output = ld.stack(&["output.weight".to_string()], e, &[hp.n_vocab])?;
         let mut weights = ld.weights;
         let mtp = match mtp_il {
@@ -777,6 +788,12 @@ impl<B: Backend> GpuModel<B> {
             None => None,
         };
         let dec = draft::Decode::new(&mut be, &hp).map_err(dev)?;
+        // the wide pass writes both gates of a token with one launch
+        let stacked = layers.iter().all(|l| match &l.mixer {
+            Mixer::Gdn(g) => g.alpha_beta_stacked,
+            Mixer::Attn(_) => true,
+        });
+        let wide = if opts.wide && mtp.is_some() && stacked { Some(wide::Wide::new(&mut be, &hp, plan.state).map_err(dev)?) } else { None };
 
         be.sync().map_err(dev)?;
         let (free_after, _) = be.mem_info().map_err(dev)?;
@@ -806,6 +823,7 @@ impl<B: Backend> GpuModel<B> {
             chunk_capacity,
             dec,
             mtp,
+            wide,
         })
     }
 
@@ -937,6 +955,7 @@ impl<B: Backend> GpuModel<B> {
     /// Queues everything; with `want_logits` the last token's logits end up
     /// in `slots.logits`.
     fn forward(&mut self, tokens: &[u32], want_logits: bool, trace: Option<&mut (dyn FnMut(TraceItem<'_>) + '_)>) -> DevResult<()> {
+        self.touch_state();
         let GpuModel { be, hp, layers, slots: s, prof, embd, host_embd, gguf, embd_fold, rope, out_norm, output, n_past, .. } = self;
         let n = tokens.len();
         let p0 = *n_past;
@@ -1107,6 +1126,13 @@ impl<B: Backend> GpuModel<B> {
         Ok(())
     }
 
+    /// The recurrent state is about to change outside the wide pass.
+    fn touch_state(&mut self) {
+        if let Some(w) = self.wide.as_mut() {
+            w.stale1 = true;
+        }
+    }
+
     fn zero_state(&mut self) -> DevResult<()> {
         self.be.zero(self.state.into(), self.plan.state)
     }
@@ -1224,6 +1250,9 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     fn reset(&mut self) {
         self.reject_pending();
         self.dec.clear();
+        if let Some(w) = self.wide.as_mut() {
+            w.clear();
+        }
         if let Some(m) = self.mtp.as_mut() {
             m.rows = 0;
             m.ahead = None;
@@ -1275,6 +1304,9 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
         }
         self.be.copy(s.buf.into(), self.state.into(), self.plan.state).map_err(|e| format!("restore: {e}"))?;
         self.dec.clear();
+        if let Some(w) = self.wide.as_mut() {
+            w.clear();
+        }
         if let Some(m) = self.mtp.as_mut() {
             m.rows = s.tokens.len();
             m.ahead = None;
@@ -1313,10 +1345,35 @@ impl<B: Backend + Send> Forward for GpuModel<B> {
     }
 
     fn accept_draft_k(&mut self, k: usize) -> Result<Logits, String> {
+        if self.wide_pending() {
+            return self.wide_accept(k);
+        }
         self.accept_draft_impl(k)
     }
 
     fn reject_draft(&mut self) {
+        self.wide_reject();
         self.reject_pending();
+    }
+
+    fn max_drafts(&self) -> usize {
+        self.wide_drafts().max(self.has_draft_head() as usize)
+    }
+
+    fn draft_n(&mut self, token: u32, n: usize) -> Result<Vec<u32>, String> {
+        if n > 1 && self.wide_drafts() > 0 {
+            return self.wide_draft(token, n);
+        }
+        Ok(self.draft_impl(token)?.into_iter().collect())
+    }
+
+    fn eval_drafts_k(&mut self, token: u32, drafts: &[u32], k: usize) -> Result<Logits, String> {
+        if self.wide.as_ref().is_some_and(|w| w.active) {
+            return self.wide_eval(token, drafts, k);
+        }
+        match drafts {
+            [d] => self.eval_draft_impl(token, *d, k),
+            _ => Err("this model evaluates one drafted token per pass".into()),
+        }
     }
 }

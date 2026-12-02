@@ -116,6 +116,8 @@ pub mod rows;
 mod rows_glue;
 pub mod fx;
 mod rows_rec;
+mod stage;
+mod tuned;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -151,6 +153,9 @@ pub struct NvOptions {
     pub mma_min_tokens: usize,
     /// Spin instead of yielding while waiting in `sync`/`download`.
     pub spin: bool,
+    /// Use the one-launch `attn_prep` kernel (`BONSAI_FUSED_PREP=0` keeps
+    /// the six launches; for measurements).
+    pub fused_attn_prep: bool,
     /// Activation precision of the batched linear: 4 (16-bit fixed point per
     /// token and 128-column block, the default) or 3 (12-bit, 4/3 faster)
     /// nibble planes on the integer tensor cores; 0 selects the older f16
@@ -210,7 +215,7 @@ impl Default for NvOptions {
         let rows_min_tokens = std::env::var("BONSAI_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
         let fixed_point = std::env::var("BONSAI_FIXED_POINT").is_ok_and(|v| v != "0");
         let fx_max_rows = std::env::var("BONSAI_FX_MAX_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens, fixed_point, fx_max_rows }
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, fused_attn_prep: !std::env::var("BONSAI_FUSED_PREP").is_ok_and(|v| v == "0"), act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens, fixed_point, fx_max_rows }
     }
 }
 
@@ -295,6 +300,8 @@ pub struct NvBackend {
     /// state offsets of the rows of the last batched recurrent op (`rows_rec`)
     pub(crate) rows_rel_host: [Vec<u64>; 2],
     pub(crate) gdn_rows_rec_smem_set: bool,
+    /// pinned staging ring of `upload_staged` (multi-device backend only)
+    pub(crate) stage: stage::Stage,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -428,6 +435,7 @@ impl NvBackend {
                 fx_smem_set: 0,
                 rows_rel_host: [Vec::new(), Vec::new()],
                 gdn_rows_rec_smem_set: false,
+                stage: Default::default(),
             })
         }
     }
@@ -652,6 +660,15 @@ impl Drop for NvBackend {
             }
             for p in self.pools.iter().filter(|p| p.ptr != 0) {
                 (self.cu.mem_free)(p.ptr);
+            }
+            if !self.stage.side.is_null() {
+                (self.cu.stream_destroy)(self.stage.side);
+            }
+            for &e in &self.stage.events {
+                (self.cu.event_destroy)(e);
+            }
+            if !self.stage.ptr.is_null() {
+                (self.cu.mem_free_host)(self.stage.ptr);
             }
             for m in &self.modules {
                 (self.cu.module_unload)(*m);

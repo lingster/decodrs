@@ -76,6 +76,7 @@ fn scenario(seed: u64) -> Scenario {
             seed: Some(r.next()),
             cache_prompt: r.chance(90),
             draft: r.chance(60),
+            ..Default::default()
         };
         let cancel_after = if r.chance(15) { Some(r.range(1, 6) as usize) } else { None };
         let cancel_at_step = if r.chance(10) { Some(arrive + r.range(0, 20) as usize) } else { None };

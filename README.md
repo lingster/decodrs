@@ -68,6 +68,13 @@ CPU and GPU forward passes with plain kernels checked against that reference, th
 kernel at a time: `scripts/kloop.py` runs the tests, measures, and logs keep / revert in a ledger,
 and `scripts/bench_openai.py` runs the same end-to-end benchmark on both servers.
 
+## RTX 3090s (2026-12-02)
+
+- One 3090 uses its own measured launch geometries: decode 101 / 100 / 97 tok/s with drafting.
+- Two 3090s: `--backend gpu2` splits the layers between the cards. Prefill of long prompts runs at
+  about 2,300 tok/s (1.8x one card); decode is the same as on one card.
+- Details, the comparison table and what was not measured: `docs/dual-3090.md`.
+
 See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
 For a learner's reference to every PTX kernel and the decode and prefill flows, open
 `docs/ptx-kernels/bonsai-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).

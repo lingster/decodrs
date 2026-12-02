@@ -17,6 +17,7 @@ mod common;
 use bonsai_api::Logits;
 use bonsai_gpu::cpu::CpuBackend;
 use bonsai_gpu::nv::NvBackend;
+use bonsai_gpu::nv2::{Nv2Backend, Nv2Options};
 use bonsai_gpu::Backend;
 use bonsai_model::{mtp::argmax, CpuModel, CpuMtp, GpuModel, GpuOptions, MtpState};
 use common::{Builder, Kv, Rng, TempModel, Tensor};
@@ -336,17 +337,73 @@ fn drafted_passes_equal_one_token_passes_bitwise() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => drafted_equals_plain(&CpuBackend::new, what),
         Be::Nv => drafted_equals_plain(&|| NvBackend::new().unwrap(), what),
+        Be::Nv2 => drafted_equals_plain(&|| Nv2Backend::new().unwrap(), what),
     });
 }
 
 enum Be {
     Cpu,
     Nv,
+    /// two NVIDIA devices, the layers split between them
+    Nv2,
 }
 fn each_backend_typed(f: &mut dyn FnMut(&str, Be)) {
     f("cpu backend", Be::Cpu);
     if NvBackend::try_new().is_some() {
         f("nv backend", Be::Nv);
+    }
+    if Nv2Backend::try_new().is_some() {
+        f("nv2 backend", Be::Nv2);
+    }
+}
+
+/// The two-device backend runs the single-device kernels, so wherever the
+/// layers are split it must give the single-device logits and drafts bit for
+/// bit: prefill over several chunks, draft passes accepted and rejected.
+#[test]
+fn two_device_backend_equals_one_device_bitwise() {
+    if Nv2Backend::try_new().is_none() {
+        return;
+    }
+    let file = model(33);
+    let mut one = load(&file, NvBackend::new().unwrap(), 64);
+    for split in [0.0f32, 0.3, 0.5, 0.7, 1.0] {
+        let what = format!("nv2 split {split}");
+        let mut two = load(&file, Nv2Backend::with_options(Nv2Options { split, ..Default::default() }).unwrap(), 64);
+        let prefix = toks(19, 70); // three chunks of 8
+        let seq = toks(24, 71);
+        let want = plain_logits(&mut one, &prefix, &seq);
+        two.reset();
+        assert_eq!(bits(&Go::eval(&mut two, &prefix)), bits(&{
+            Go::reset(&mut one);
+            Go::eval(&mut one, &prefix)
+        }), "{what}: prefill");
+        let mut i = 0;
+        while i + 1 < seq.len() {
+            // the head's own guess after the same history
+            if i % 5 == 0 {
+                assert_eq!(Go::draft_logits(&mut two, seq[i]).map(|d| (d.0, bits(&d.1))), Go::draft_logits(&mut one, seq[i]).map(|d| (d.0, bits(&d.1))), "{what}: draft at {i}");
+            }
+            let l = Go::eval(&mut one, &[seq[i]]);
+            assert_eq!(bits(&l), bits(&want[i]));
+            if i % 3 == 2 {
+                let l = Go::eval_draft(&mut two, seq[i], (seq[i + 1] + 1) % VOCAB as u32);
+                assert_eq!(bits(&l), bits(&want[i]), "{what}: rejected draft pass at {i}");
+                Go::reject(&mut two);
+                i += 1;
+            } else {
+                let l = Go::eval_draft(&mut two, seq[i], seq[i + 1]);
+                assert_eq!(bits(&l), bits(&want[i]), "{what}: accepted draft pass at {i}");
+                assert_eq!(bits(&Go::accept(&mut two)), bits(&want[i + 1]), "{what}: accepted draft at {}", i + 1);
+                let l = Go::eval(&mut one, &[seq[i + 1]]);
+                assert_eq!(bits(&l), bits(&want[i + 1]));
+                i += 2;
+            }
+        }
+        if split > 0.0 && split < 1.0 {
+            let st = two.backend_mut().take_stats();
+            assert!(st.peer_copies > 0, "{what}: the pass must cross devices");
+        }
     }
 }
 
@@ -414,6 +471,7 @@ fn snapshot_restore_reset_and_prefill_around_drafts() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => state_at_rest(&CpuBackend::new, what),
         Be::Nv => state_at_rest(&|| NvBackend::new().unwrap(), what),
+        Be::Nv2 => state_at_rest(&|| Nv2Backend::new().unwrap(), what),
     });
 }
 
@@ -439,6 +497,7 @@ fn decode_pass_equals_general_pass_bitwise() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => decode_vs_general(&CpuBackend::new, what),
         Be::Nv => decode_vs_general(&|| NvBackend::new().unwrap(), what),
+        Be::Nv2 => decode_vs_general(&|| Nv2Backend::new().unwrap(), what),
     });
 }
 
@@ -511,6 +570,7 @@ fn draft_head_matches_cpu_reference() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => head_vs_reference(&CpuBackend::new, what, 2e-2),
         Be::Nv => head_vs_reference(&|| NvBackend::new().unwrap(), what, 3e-2),
+        Be::Nv2 => head_vs_reference(&|| Nv2Backend::new().unwrap(), what, 3e-2),
     });
 }
 
@@ -567,6 +627,7 @@ fn context_limit_snapshots_and_headless_model() {
     each_backend_typed(&mut |what, be| match be {
         Be::Cpu => limits_and_snapshots(&CpuBackend::new, what),
         Be::Nv => limits_and_snapshots(&|| NvBackend::new().unwrap(), what),
+        Be::Nv2 => limits_and_snapshots(&|| Nv2Backend::new().unwrap(), what),
     });
 }
 
@@ -592,3 +653,97 @@ fn memory_plan_with_draft_head() {
     assert_eq!(m.bytes_per_snapshot(), with.state);
 }
 
+
+/// The wide pass (up to three chained drafts per pass, `gpu/wide.rs`) gives
+/// the logits of plain one-token passes bit for bit, whatever is accepted,
+/// and leaves the state at rest of plain decoding when something else
+/// (a plain step, a two-token draft pass, a snapshot) comes in between.
+fn wide_equals_plain<B: Backend + Send>(mk: &dyn Fn() -> B, what: &str) {
+    use bonsai_api::Forward;
+    let file = model(34);
+    let mut a = GpuModel::load_with(&file.0, mk(), GpuOptions { chunk: 8, wide: true, ..GpuOptions::new(96) }).unwrap();
+    let mut b = load(&file, mk(), 96);
+    assert_eq!(Forward::max_drafts(&a), 3, "{what}");
+    assert_eq!(Forward::max_drafts(&b), 1, "{what}");
+    let dense = |l: Logits| match l {
+        Logits::Dense(v) => v,
+        Logits::Sparse(_) => panic!("asked for every logit"),
+    };
+    let mut hist = [0usize; 4];
+    for (case, n_prefix) in [(0u64, 0usize), (1, 3), (2, 13)] {
+        let prefix = toks(n_prefix, 140 + case);
+        let seq = toks(70, 150 + case);
+        let want = plain_logits(&mut b, &prefix, &seq);
+        Go::reset(&mut a);
+        if !prefix.is_empty() {
+            Go::eval(&mut a, &prefix);
+        }
+        let mut rng = Rng(160 + case);
+        let mut i = 0;
+        let mut snap = None;
+        while i + 4 < seq.len() {
+            let roll = rng.next() % 12;
+            if roll == 0 {
+                let l = Go::eval(&mut a, &[seq[i]]);
+                assert_eq!(bits(&l), bits(&want[i]), "{what} case {case}: plain step at {i}");
+                i += 1;
+                continue;
+            }
+            if roll == 1 {
+                let l = Go::eval_draft(&mut a, seq[i], seq[i + 1]);
+                assert_eq!(bits(&l), bits(&want[i]), "{what} case {case}: two-token pass at {i}");
+                assert_eq!(bits(&Go::accept(&mut a)), bits(&want[i + 1]), "{what} case {case}: two-token pass at {i}");
+                i += 2;
+                continue;
+            }
+            if roll == 2 && snap.is_none() {
+                snap = Some((Go::snapshot(&mut a), i));
+            }
+            let n = 1 + (rng.next() % 3) as usize;
+            let got = Forward::draft_n(&mut a, seq[i], n).unwrap();
+            assert_eq!(got.len(), n, "{what} case {case}: drafts at {i}");
+            // the chain to verify: right for `k` tokens, then wrong
+            let k = (rng.next() % (n as u32 + 1)) as usize;
+            let chain: Vec<u32> = (0..n).map(|j| if j < k { seq[i + 1 + j] } else { (seq[i + 1 + j] + 1) % VOCAB as u32 }).collect();
+            let l = dense(Forward::eval_drafts_k(&mut a, seq[i], &chain, 0).unwrap());
+            assert_eq!(bits(&l), bits(&want[i]), "{what} case {case}: first token of a wide pass at {i} ({n} drafts)");
+            for j in 0..k {
+                let l = dense(Forward::accept_draft_k(&mut a, 0).unwrap());
+                assert_eq!(bits(&l), bits(&want[i + 1 + j]), "{what} case {case}: accepted draft {j} of {n} at {i}");
+            }
+            if k < n && roll % 2 == 0 {
+                Go::reject(&mut a);
+            }
+            hist[k] += 1;
+            i += 1 + k;
+            assert_eq!(Go::n_past(&a), n_prefix + i);
+        }
+        // the state at rest: plain steps to the end, then back to a snapshot
+        while i < seq.len() {
+            let l = Go::eval(&mut a, &[seq[i]]);
+            assert_eq!(bits(&l), bits(&want[i]), "{what} case {case}: plain tail at {i}");
+            i += 1;
+        }
+        if let Some((id, at)) = snap {
+            if Go::restore(&mut a, id).is_ok() {
+                let l = Go::eval(&mut a, &[seq[at]]);
+                assert_eq!(bits(&l), bits(&want[at]), "{what} case {case}: after restoring the snapshot at {at}");
+            }
+            Forward::drop_snapshot(&mut a, id);
+        }
+    }
+    assert!(hist.iter().all(|h| *h >= 3), "{what}: accepted counts {hist:?}");
+}
+
+#[test]
+fn wide_passes_equal_one_token_passes_bitwise() {
+    each_backend_typed(&mut |what, be| match be {
+        Be::Cpu => wide_equals_plain(&CpuBackend::new, what),
+        Be::Nv => wide_equals_plain(&|| NvBackend::new().unwrap(), what),
+        Be::Nv2 => {
+            wide_equals_plain(&|| Nv2Backend::new().unwrap(), what);
+            let twin = || Nv2Backend::with_options(Nv2Options { replicate: true, ..Default::default() }).unwrap();
+            wide_equals_plain(&twin, "nv2 backend, replicated weights");
+        }
+    });
+}
