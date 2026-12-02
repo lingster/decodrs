@@ -383,3 +383,50 @@ fn read_hadamard(g: &GgufFile) -> Result<Option<Hadamard>, ModelError> {
         gdn_v_grouped: g.meta_bool("prism.hadamard.gdn_v_grouped").unwrap_or(false),
     }))
 }
+
+/// Hyper-parameters of any supported architecture, dispatched on
+/// `general.architecture`. Each architecture keeps its own loader:
+/// [`Hparams::from_gguf`] (qwen35, unchanged) and
+/// [`Gemma4Hparams::from_gguf`](crate::gemma4::Gemma4Hparams::from_gguf).
+#[derive(Clone, Debug)]
+pub enum ModelHparams {
+    Qwen35(Hparams),
+    Gemma4(crate::gemma4::Gemma4Hparams),
+}
+
+impl ModelHparams {
+    /// The architectures [`ModelHparams::from_gguf`] accepts.
+    pub const ARCHITECTURES: &'static [&'static str] = &["qwen35", "gemma4"];
+
+    /// Read the hyper-parameters with the loader of the file's architecture.
+    pub fn from_gguf(g: &GgufFile) -> Result<Self, ModelError> {
+        let arch = g
+            .meta_str("general.architecture")
+            .ok_or_else(|| ModelError::MissingKey("general.architecture".into()))?;
+        match arch {
+            "qwen35" => Ok(ModelHparams::Qwen35(Hparams::from_gguf(g)?)),
+            "gemma4" => Ok(ModelHparams::Gemma4(
+                crate::gemma4::Gemma4Hparams::from_gguf(g)?,
+            )),
+            other => Err(ModelError::Unsupported(format!(
+                "architecture '{other}' (implemented: {})",
+                Self::ARCHITECTURES.join(", ")
+            ))),
+        }
+    }
+
+    /// `general.architecture`.
+    pub fn arch(&self) -> &str {
+        match self {
+            ModelHparams::Qwen35(h) => &h.arch,
+            ModelHparams::Gemma4(h) => &h.arch,
+        }
+    }
+
+    pub fn n_vocab(&self) -> usize {
+        match self {
+            ModelHparams::Qwen35(h) => h.n_vocab,
+            ModelHparams::Gemma4(h) => h.n_vocab,
+        }
+    }
+}
