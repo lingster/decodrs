@@ -20,6 +20,10 @@ pub struct KqPlan {
 pub struct KqTune {
     pub threads: u32,
     pub kc: u32,
+    /// bench only: 1 = every warp reads the first cell (the kernel's
+    /// instruction cost with the weights served from cache, results wrong),
+    /// 2 = skip the reduce launch (results wrong)
+    pub probe: u32,
 }
 
 fn kernel_matvec(fmt: KqFormat, nt: usize) -> &'static str {
@@ -96,6 +100,7 @@ impl NvBackend {
             return self.linear_kq_mma(w.fmt, pw, px, py, rows, nb, bstride, rcstride, n_tok);
         }
         let plan = self.plan_kq(w.fmt, rows, nb);
+        let (bstride, rcstride) = if self.kq_tune.probe == 1 { (0, 0) } else { (bstride, rcstride) };
         let kc = plan.kc as usize;
         let n_kc = nb.div_ceil(kc);
         let grid_y = nrc.div_ceil(plan.threads as usize / 32) as u32;
@@ -135,7 +140,7 @@ impl NvBackend {
                     Arg::Ptr(rcstride),
                 ],
             )?;
-            if n_kc > 1 {
+            if n_kc > 1 && self.kq_tune.probe != 2 {
                 self.launch(
                     "ptq_reduce_n",
                     (rows.div_ceil(256) as u32, nt as u32),

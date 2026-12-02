@@ -89,7 +89,7 @@ fn matvec_geometry_sweep() {
     for fmt in KqFormat::ALL {
         for threads in [32u32, 64, 96, 160, 256] {
             for kc in [1u32, 2, 4, 6] {
-                nv.set_kq_tune(KqTune { threads, kc });
+                nv.set_kq_tune(KqTune { threads, kc, probe: 0 });
                 for n_tok in [1usize, 2, 9] {
                     run(&mut nv, fmt, rows, cols, n_tok, 7, &format!("T={threads} kc={kc}"));
                 }

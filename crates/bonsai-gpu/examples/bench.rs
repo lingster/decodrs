@@ -600,6 +600,8 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
     println!("\n{:<34} {:>7} {:>10} {:>6} {:>6} {:>9} {:>10} {:>10} {:>8}", "Gemma 4 K-quant matrix", "MB", "us/matvec", "GB/s", "%ceil", "plan TxK", "us/2 tok", "ms/256tok", "GMAC/s");
     let mut rng = Rng(123);
     let (mut tok_s, mut tok_bytes, mut batch_s, mut complete) = (0f64, 0f64, 0f64, true);
+    // per format: [decode seconds, decode bytes, batch seconds, kinds measured (decode), kinds measured (batch)], weighted by the model's counts
+    let mut per = [[0f64; 5]; 3];
     for &(kind, fmt, rows, cols, count) in GEMMA_MATS {
         let d = fmt.digit();
         let names = [format!("kq{}_matvec/{}", d, kind), format!("kq{}_batch/{}", d, kind), format!("kq{}_exact/{}", d, kind)];
@@ -624,6 +626,10 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
             rep.add(&names[0], 2, s2);
             tok_s += s * count as f64;
             tok_bytes += bytes * count as f64;
+            let pf = &mut per[d as usize - 4];
+            pf[0] += s * count as f64;
+            pf[1] += bytes * count as f64;
+            pf[3] += 1.0;
             let gbs = bytes / s / 1e9;
             line += &format!(" {:>10.1} {:>6.0} {:>5.0}% {:>9} {:>10.1}", s * 1e6, gbs, 100.0 * gbs / DRAM_GBS, format!("{}x{}", plan.threads, plan.kc), s2 * 1e6);
         } else {
@@ -634,6 +640,8 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
             let bs = rep.time(nv, 3, |nv| nv.linear_kquant(&w, x.into(), y.into(), nb).unwrap());
             rep.add(&names[1], nb, bs);
             batch_s += bs * count as f64;
+            per[d as usize - 4][2] += bs * count as f64;
+            per[d as usize - 4][4] += 1.0;
             line += &format!(" {:>10.2} {:>8.1}", bs * 1e3, (rows * cols * nb) as f64 / bs / 1e9);
         } else if !head {
             complete = false;
@@ -650,6 +658,22 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
         println!("{}", line);
         for b in [w.buf, x, y] {
             nv.free(b).unwrap();
+        }
+    }
+    // per format, when all of its kinds ran: what one token (one 256-token
+    // batch) spends in that format's matrices. These are the records the
+    // tuning loop matches (`--match kq4_matvec_model`).
+    for (i, fmt) in kq::KqFormat::ALL.iter().enumerate() {
+        let kinds = GEMMA_MATS.iter().filter(|m| m.1 == *fmt).count() as f64;
+        let nbatch = GEMMA_MATS.iter().filter(|m| m.1 == *fmt && m.2 < 100000).count() as f64;
+        let d = fmt.digit();
+        if per[i][3] == kinds {
+            rep.add(&format!("kq{}_matvec_model/all {} matrices of the model, one token", d, fmt.name()), 1, per[i][0]);
+            println!("  {}: {:.2} GB per token in {:.2} ms = {:.0} GB/s ({:.0}% of {:.0})", fmt.name(), per[i][1] / 1e9, per[i][0] * 1e3, per[i][1] / per[i][0] / 1e9, 100.0 * per[i][1] / per[i][0] / 1e9 / DRAM_GBS, DRAM_GBS);
+        }
+        if per[i][4] == nbatch {
+            rep.add(&format!("kq{}_batch_model/all {} matrices of the model but the head", d, fmt.name()), NB, per[i][2]);
+            println!("  {}: a {}-token batch through its matrices in {:.1} ms", fmt.name(), NB, per[i][2] * 1e3);
         }
     }
     if complete {
@@ -770,10 +794,14 @@ fn kq_sweep(filter: &str) {
         let mut kcs: Vec<u32> = [1u32, 2, 3, 4, 5, 8, 15, 16, 30, 32, 60].iter().copied().filter(|k| (*k as usize) < nb).collect();
         kcs.push(nb as u32);
         let mut best = (f64::MAX, KqTune::default());
+        let quick = std::env::args().any(|a| a == "probe");
         for threads in [32u32, 64, 96, 128, 192, 256] {
+            if quick {
+                break;
+            }
             let mut line = format!("  T={:3}:", threads);
             for &kc in &kcs {
-                let tune = KqTune { threads, kc };
+                let tune = KqTune { threads, kc, probe: 0 };
                 nv.set_kq_tune(tune);
                 let s = rep.time(&mut nv, if rows > 100000 { 10 } else { 50 }, |nv| nv.linear_kquant(&w, x.into(), y.into(), 1).unwrap());
                 line += &format!(" kc{}={:.1}", kc, s * 1e6);
@@ -783,7 +811,27 @@ fn kq_sweep(filter: &str) {
             }
             println!("{}", line);
         }
+        // where the time of the default plan goes
         nv.set_kq_tune(KqTune::default());
+        let plan = nv.plan_kq(fmt, rows, nb);
+        let reps = if rows > 100000 { 10 } else { 100 };
+        let full = rep.time(&mut nv, reps, |nv| nv.linear_kquant(&w, x.into(), y.into(), 1).unwrap());
+        nv.set_kq_tune(KqTune { probe: 2, ..Default::default() });
+        let no_reduce = rep.time(&mut nv, reps, |nv| nv.linear_kquant(&w, x.into(), y.into(), 1).unwrap());
+        nv.set_kq_tune(KqTune { probe: 1, ..Default::default() });
+        let cached = rep.time(&mut nv, reps, |nv| nv.linear_kquant(&w, x.into(), y.into(), 1).unwrap());
+        nv.set_kq_tune(KqTune::default());
+        println!(
+            "  default plan {}x{}: {:.1} us = {:.0} GB/s; without the reduce launch {:.1} us; weights from cache (instruction cost) {:.1} us; bytes at {:.0} GB/s {:.1} us",
+            plan.threads,
+            plan.kc,
+            full * 1e6,
+            bytes / full / 1e9,
+            no_reduce * 1e6,
+            cached * 1e6,
+            DRAM_GBS,
+            bytes / DRAM_GBS / 1e3
+        );
         println!("  best {:.1} us = {:.0} GB/s with {:?}", best.0 * 1e6, bytes / best.0 / 1e9, best.1);
         for b in [w.buf, x, y] {
             nv.free(b).unwrap();
