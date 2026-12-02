@@ -81,18 +81,23 @@
 //! # Launches
 //!
 //! With primitive ops a layer is 31 kernel launches (1479 per decoded
-//! token), about 2.5 us each. [`Gemma4GpuOptions::fused`] (default) runs
-//! the glue as the backend's fused gemma4 ops, each defined by a primitive
-//! sequence that a trace still runs: `attn_prep` (three head norms, two
-//! RoPEs, two cache stores: 7 launches -> 1) and `norm_add_norm` (post-norm,
-//! residual add, layer scale, the next branch's input norm: 3-4 -> 1).
+//! token), about 2.5 us each plus whatever the op waits for memory.
+//! [`Gemma4GpuOptions::fused`] (default) runs the glue as the backend's
+//! fused gemma4 ops, each defined by a primitive sequence that a trace
+//! still runs: `attn_prep` (three head norms, two RoPEs, two cache stores:
+//! 7 launches -> 1) and `norm_add_norm` (post-norm, residual add, layer
+//! scale, the next branch's input norm: 3-4 -> 1).
 //! [`Gemma4GpuOptions::stack_ffn`] (default) loads `ffn_gate ++ ffn_up` as
-//! one matrix where their formats agree (one product and one `geglu_rows`).
-//! Together: 18 launches per layer, 856 per token. Measured on the 12B
-//! model, decode ms per token at 92 / 2076 tokens of context: 16.45 / 16.97
-//! (primitive), 15.15 / 15.66 (fused), 14.89 / 15.41 (fused + stacked).
+//! one matrix where their formats agree. A one-token pass then runs
+//! `attn_q`, `attn_k` and `attn_v` as one product launch
+//! (`Backend::linear_kquant_multi`), the stacked gate / up product with the
+//! GEGLU in its tail (`Backend::ffn_geglu_kquant`), and no reduce launch
+//! after any product: 9 launches per layer, 440 per token (856 before
+//! those three). Decode ms per token at 92 / 2076 tokens of context on the
+//! 12B model: 16.45 / 16.97 (primitive), 15.15 / 15.66 (fused glue),
+//! 14.89 / 15.41 (+ stacked ffn); see the README for the current numbers.
 //!
-//! # Activation rounding (`act_q8`)
+//! # Activation rounding (`act_q8`, on by default)
 //!
 //! The reference llama.cpp backends round the input of every mat-mul to 8
 //! bits per block (32 values on CUDA, 256 on the CPU), and this model's
@@ -101,10 +106,22 @@
 //! pass and with or without the f16 tensor-core prefill, is nearly flat
 //! (top logit 0.5, the reference's token at logit -9), while with the
 //! rounding it predicts the reference's token by 12 nats, as the reference
-//! does (`tests/gemma4_gpu_reference.rs`, `long_context_report`).
-//! [`Gemma4GpuOptions::act_q8`] / [`Gemma4Gpu::set_act_q8`] apply that
-//! rounding (`Backend::round_q8`, one more launch per distinct mat-mul
-//! input: 193 per token, about 2 % of decode speed). Off by default.
+//! does (`tests/gemma4_gpu_reference.rs`, `long_context_report`). Matching
+//! the reference therefore requires the rounding, and
+//! [`Gemma4GpuOptions::act_q8`] is `Some(32)` by default (the reference's
+//! CUDA block). `None` ([`Gemma4Gpu::set_act_q8`], `BONSAI_GEMMA_ACT_Q8=0`
+//! in the server, `--act-q8 0` in the example) is the exact f32 pass.
+//!
+//! The rounding costs no launch: the K-quant products take the block size
+//! (`Backend::linear_kquant_q8`) and round where their kernels stage the
+//! activations. Batches are bit-identical to `Backend::round_q8` followed
+//! by the plain product; one-token passes (decode) multiply the 8-bit
+//! integers with the integer weight codes instead (`kq_rows`: exact
+//! integer dot products per sub-block, as the reference's CUDA kernels do,
+//! defined bit for bit by `bonsai_gpu::kq::matvec_q8_reference`), a few
+//! 1e-7 of `sum |w x|` from the f32 products and faster
+//! (`bonsai-gpu/tests/kquant.rs`). Only a trace, `fused: false`, a dense
+//! matrix or a block other than 32 run the separate rounding kernel.
 //!
 //! # Numerics
 //!
@@ -174,14 +191,25 @@ pub struct Gemma4GpuOptions {
     pub stack_ffn: bool,
     /// Round the input of every mat-mul to 8 bits per block of this many
     /// values (`Backend::round_q8`), as the reference llama.cpp backends do
-    /// (32: its CUDA backend, 256: its CPU backend). `None` (the default)
-    /// is the exact forward pass. See the module docs, "Activation rounding".
+    /// (32: its CUDA backend, 256: its CPU backend). The default is
+    /// `Some(32)`: matching the reference requires it. `None` is the exact
+    /// f32 forward pass. See the module docs, "Activation rounding".
     pub act_q8: Option<usize>,
 }
 
 impl Gemma4GpuOptions {
+    /// The value of an `act_q8` switch given as text (`BONSAI_GEMMA_ACT_Q8`,
+    /// `--act-q8`): `0`, `off`, `none` or `exact` is the exact pass
+    /// (`None`), a number the block size.
+    pub fn parse_act_q8(s: &str) -> Result<Option<usize>, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "none" | "exact" => Ok(None),
+            t => t.parse::<usize>().map(Some).map_err(|_| format!("act_q8: `{s}` is neither a block size nor 0 / off / none / exact")),
+        }
+    }
+
     pub fn new(n_ctx: usize) -> Self {
-        Gemma4GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB, swa_rows: None, snapshot_host_bytes: 2048 * MIB, fused: true, stack_ffn: true, act_q8: None }
+        Gemma4GpuOptions { n_ctx, chunk: 256, reserve: 300 * MIB, swa_rows: None, snapshot_host_bytes: 2048 * MIB, fused: true, stack_ffn: true, act_q8: Some(32) }
     }
 }
 
@@ -325,6 +353,24 @@ impl Mat {
             Mat::Dense { w, dtype, rows, cols } => be.linear_dense(*w, *dtype, *rows, *cols, x, y, n),
         }
     }
+
+    /// The product of the activations rounded to 8 bits per `block`
+    /// (`Backend::linear_kquant_q8`: `x` is left as it is). Only K-quant
+    /// matrices fold the rounding in; see [`q8_in_place`].
+    fn apply_q8<B: Backend>(&self, be: &mut B, x: View, y: View, n: usize, block: Option<usize>) -> DevResult<()> {
+        match (self, block) {
+            (Mat::Kq(w), Some(block)) => be.linear_kquant_q8(w, x, y, n, block),
+            _ => self.apply(be, x, y, n),
+        }
+    }
+}
+
+/// Whether the 8-bit rounding of an input read by `mats` has to be done in
+/// place by `Backend::round_q8` first (a dense matrix among them has no
+/// product with the rounding folded in). Rounding twice is not the same as
+/// rounding once, so it is one or the other for all readers of an input.
+fn q8_in_place(mats: &[&Mat]) -> bool {
+    mats.iter().any(|m| matches!(m, Mat::Dense { .. }))
 }
 
 /// `ffn_gate` and `ffn_up`: one row-stacked matrix, or two.
@@ -789,8 +835,9 @@ impl<B: Backend> Gemma4Gpu<B> {
         Ok(())
     }
     /// Switch the reference's 8-bit activation rounding on (block size) or
-    /// off (see [`Gemma4GpuOptions::act_q8`]). The block must divide every
-    /// mat-mul input width and be a multiple of 32.
+    /// off (`None`: the exact pass; see [`Gemma4GpuOptions::act_q8`], whose
+    /// default is `Some(32)`). The block must divide every mat-mul input
+    /// width and be a multiple of 32.
     pub fn set_act_q8(&mut self, block: Option<usize>) {
         self.opts.act_q8 = block;
     }
@@ -1034,9 +1081,10 @@ impl<B: Backend> Gemma4Gpu<B> {
                 r.tick($name)?;
             }};
         }
+        // a product; `$q8` is the block of the rounding folded into it
         macro_rules! lin {
-            ($name:literal, $m:expr, $x:expr, $y:expr) => {{
-                $m.apply(r.be, $x, $y, n)?;
+            ($name:literal, $m:expr, $x:expr, $y:expr, $q8:expr) => {{
+                $m.apply_q8(r.be, $x, $y, n, $q8)?;
                 r.tick($name)?;
             }};
         }
@@ -1053,11 +1101,18 @@ impl<B: Backend> Gemma4Gpu<B> {
         // A trace needs the values between the primitive ops.
         let fused = opts.fused && r.trace.is_none();
         let q8 = opts.act_q8;
-        // the reference's 8-bit rounding of a mat-mul input (off by default)
+        // The reference's 8-bit rounding of a mat-mul input (`act_q8`): the
+        // block to fold into the products that read `$x`, after rounding
+        // `$x` in place instead when one of the readers cannot fold it.
+        // A trace runs the primitive sequence (a separate `round_q8`).
         macro_rules! q8 {
-            ($x:expr, $width:expr) => {{
-                if let Some(block) = q8 {
-                    op!("round_q8", round_q8($x, n * $width, block));
+            ($x:expr, $width:expr, $mats:expr) => {{
+                match q8 {
+                    Some(block) if !fused || q8_in_place($mats) => {
+                        op!("round_q8", round_q8($x, n * $width, block));
+                        None
+                    }
+                    other => other,
                 }
             }};
         }
@@ -1082,17 +1137,31 @@ impl<B: Backend> Gemma4Gpu<B> {
                 op!("norm", norm(NormKind::Rms, s.x, e, s.h, n, e, Some(layer.attn_norm), eps));
             }
             r.emit(l, "attn_norm", s.h, e)?;
-            q8!(s.h, e);
-            lin!("linear attn_q", layer.wq, s.h, s.q);
-            r.emit(l, "Qcur", s.q, n_q)?;
-            if !fused {
-                op!("norm heads", norm(NormKind::Rms, s.q, hd, s.q, n * nh, hd, Some(layer.q_norm), eps));
-                r.emit(l, "Qcur_normed", s.q, n_q)?;
-            }
-            lin!("linear attn_k", layer.wk, s.h, s.k);
-            r.emit(l, "Kcur", s.k, n_kv)?;
-            if let Some(wv) = &layer.wv {
-                lin!("linear attn_v", wv, s.h, s.v);
+            let fold = match &layer.wv {
+                Some(wv) => q8!(s.h, e, &[&layer.wq, &layer.wk, wv]),
+                None => q8!(s.h, e, &[&layer.wq, &layer.wk]),
+            };
+            // q, k and v read the same input: one op (one launch per token
+            // on the NVIDIA backend) when all three are K-quant matrices
+            let qkv = match (fused, &layer.wq, &layer.wk, &layer.wv) {
+                (true, Mat::Kq(q), Mat::Kq(k), Some(Mat::Kq(v))) => Some(([(q, s.q), (k, s.k), (v, s.v)], 3)),
+                (true, Mat::Kq(q), Mat::Kq(k), None) => Some(([(q, s.q), (k, s.k), (k, s.k)], 2)),
+                _ => None,
+            };
+            if let Some((mats, count)) = qkv {
+                op!("linear attn_q+k+v", linear_kquant_multi(&mats[..count], s.h, n, fold));
+            } else {
+                lin!("linear attn_q", layer.wq, s.h, s.q, fold);
+                r.emit(l, "Qcur", s.q, n_q)?;
+                if !fused {
+                    op!("norm heads", norm(NormKind::Rms, s.q, hd, s.q, n * nh, hd, Some(layer.q_norm), eps));
+                    r.emit(l, "Qcur_normed", s.q, n_q)?;
+                }
+                lin!("linear attn_k", layer.wk, s.h, s.k, fold);
+                r.emit(l, "Kcur", s.k, n_kv)?;
+                if let Some(wv) = &layer.wv {
+                    lin!("linear attn_v", wv, s.h, s.v, fold);
+                }
             }
             if fused {
                 let a = AttnPrepArgs { q: s.q, k: s.k, v: s.v, v_from_k: layer.wv.is_none(), q_norm: layer.q_norm, k_norm: layer.k_norm, cs, n_rot: layer.n_rot, k_dst, v_dst, n_tok: n, n_head: nh, n_head_kv: nkv, hd, eps };
@@ -1123,8 +1192,8 @@ impl<B: Backend> Gemma4Gpu<B> {
                 op!("attention (full)", attention(&args));
             }
             r.emit(l, "kqv_out", s.ao, n_q)?;
-            q8!(s.ao, n_q);
-            lin!("linear attn_output", layer.wo, s.ao, s.t);
+            let fold = q8!(s.ao, n_q, &[&layer.wo]);
+            lin!("linear attn_output", layer.wo, s.ao, s.t, fold);
             r.emit(l, "attn_wo", s.t, e)?;
             if fused {
                 // post-norm, residual add and the FFN's input norm
@@ -1139,24 +1208,31 @@ impl<B: Backend> Gemma4Gpu<B> {
             r.emit(l, "ffn_norm", s.h, e)?;
 
             // ---- feed-forward: down(gelu(gate(h)) * up(h))
-            q8!(s.h, e);
             let act = match &layer.ffn {
                 Ffn::Stacked(gu) => {
+                    let fold = q8!(s.h, e, &[gu]);
                     // one product [n][gate | up] into the adjacent gate and up slots
-                    lin!("linear ffn_gate+up", gu, s.h, s.gate);
-                    op!("geglu", geglu_rows(s.gate, s.act, n, n_ff));
+                    match gu {
+                        // ... and the GEGLU with it, as one op
+                        Mat::Kq(w) if fused => op!("ffn_gate+up, geglu", ffn_geglu_kquant(w, s.h, s.gate, s.act, n, fold)),
+                        _ => {
+                            lin!("linear ffn_gate+up", gu, s.h, s.gate, fold);
+                            op!("geglu", geglu_rows(s.gate, s.act, n, n_ff));
+                        }
+                    }
                     s.act
                 }
                 Ffn::Split(gate, up) => {
-                    lin!("linear ffn_gate", gate, s.h, s.gate);
-                    lin!("linear ffn_up", up, s.h, s.up);
+                    let fold = q8!(s.h, e, &[gate, up]);
+                    lin!("linear ffn_gate", gate, s.h, s.gate, fold);
+                    lin!("linear ffn_up", up, s.h, s.up, fold);
                     op!("gelu_mul", gelu_mul(s.gate, s.up, s.up, n * n_ff));
                     s.up
                 }
             };
             r.emit(l, "ffn_geglu", act, n_ff)?;
-            q8!(act, n_ff);
-            lin!("linear ffn_down", layer.down, act, s.t);
+            let fold = q8!(act, n_ff, &[&layer.down]);
+            lin!("linear ffn_down", layer.down, act, s.t, fold);
             r.emit(l, "ffn_out", s.t, e)?;
             if fused {
                 // post-norm, residual add, layer scale and the next layer's input norm
@@ -1182,10 +1258,14 @@ impl<B: Backend> Gemma4Gpu<B> {
             if r.trace.is_none() {
                 op!("norm", norm(NormKind::Rms, s.x.add_f32(last), e, s.h.add_f32(last), 1, e, Some(*out_norm), eps));
             }
-            if let Some(block) = q8 {
-                op!("round_q8", round_q8(s.h.add_f32(last), e, block));
-            }
-            output.apply(r.be, s.h.add_f32(last), s.logits, 1)?;
+            let fold = match q8 {
+                Some(block) if !fused || q8_in_place(&[&*output]) => {
+                    op!("round_q8", round_q8(s.h.add_f32(last), e, block));
+                    None
+                }
+                other => other,
+            };
+            output.apply_q8(r.be, s.h.add_f32(last), s.logits, 1, fold)?;
             r.tick("linear lm_head")?;
         }
         Ok(())

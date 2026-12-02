@@ -803,7 +803,7 @@ fn kq_sweep(filter: &str) {
             }
             let mut line = format!("  T={:3}:", threads);
             for &kc in &kcs {
-                let tune = KqTune { threads, kc, probe: 0 };
+                let tune = KqTune { threads, kc, probe: 0, rows_kc: u32::MAX };
                 nv.set_kq_tune(tune);
                 let s = rep.time(&mut nv, if rows > 100000 { 10 } else { 50 }, |nv| nv.linear_kquant(&w, x.into(), y.into(), 1).unwrap());
                 line += &format!(" kc{}={:.1}", kc, s * 1e6);
@@ -838,6 +838,131 @@ fn kq_sweep(filter: &str) {
         for b in [w.buf, x, y] {
             nv.free(b).unwrap();
         }
+    }
+}
+
+// ---- gemma4 decode: one-token products through `kq_rows` (contiguous block)
+
+/// One-token K-quant products with the 8-bit rounding folded in: the
+/// column-chunk kernels plus reduce launch against `kq_rows` over its
+/// k-blocks per warp, then the multi-matrix launches of a layer (q, k, v)
+/// and the GEGLU pair, for the kinds whose name contains `filter`.
+fn kq_rows_sweep(filter: &str) {
+    use bonsai_gpu::nv::kquant::KqTune;
+    use bonsai_gpu::View;
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false, only: Vec::new() };
+    let mut rng = Rng(321);
+    let old = KqTune { rows_kc: u32::MAX, ..Default::default() };
+    println!("host load average {}", std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
+    for &(kind, fmt, rows, cols, _) in GEMMA_MATS {
+        let name = format!("kq{}/{}", fmt.digit(), kind);
+        if !name.contains(filter) || rows > 65536 {
+            continue;
+        }
+        let nb = cols / 256;
+        let data = kq::random_matrix(&mut rng, fmt, rows, cols);
+        let w = nv.load_kquant(&data, fmt.ggml_type(), rows, cols).unwrap();
+        let bytes = kq::device_bytes(fmt, rows, cols) as f64;
+        let x = rand_buf(&mut nv, &mut rng, cols, 1.0);
+        let y = nv.alloc(rows * 4).unwrap();
+        nv.set_kq_tune(old);
+        let t_old = rep.time(&mut nv, 200, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), 1, 32).unwrap());
+        let mut line = format!("{:<28} {:5.1} MB  chunks+reduce {:6.1} us ({:3.0} GB/s) | kq_rows", name, bytes / 1e6, t_old * 1e6, bytes / t_old / 1e9);
+        let mut best = (f64::MAX, 0u32);
+        for kc in [1u32, 2, 3, 4, 5, 8, 15, 16, 32].into_iter().filter(|k| (*k as usize) <= nb && nb.div_ceil(*k as usize) <= 32) {
+            nv.set_kq_tune(KqTune { rows_kc: kc, ..Default::default() });
+            let t = rep.time(&mut nv, 200, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), 1, 32).unwrap());
+            line += &format!(" kc{}={:.1}", kc, t * 1e6);
+            if t < best.0 {
+                best = (t, kc);
+            }
+        }
+        nv.set_kq_tune(KqTune::default());
+        let plan = nv.plan_kq_rows(nb, rows.div_ceil(32), false);
+        let t = rep.time(&mut nv, 200, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), 1, 32).unwrap());
+        println!("{} | auto kc{} {:.1} us ({:.0} GB/s), best kc{} {:.1}", line, plan.kc, t * 1e6, bytes / t / 1e9, best.1, best.0 * 1e6);
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+    // the products of a layer that read the same input, separately and as one launch
+    let groups: &[(&str, &[(kq::KqFormat, usize)])] = &[
+        ("swa q4 4096 + k5 2048 + v4 2048", &[(kq::KqFormat::Q4K, 4096), (kq::KqFormat::Q5K, 2048), (kq::KqFormat::Q4K, 2048)]),
+        ("swa q6 4096 + k5 2048 + v6 2048", &[(kq::KqFormat::Q6K, 4096), (kq::KqFormat::Q5K, 2048), (kq::KqFormat::Q6K, 2048)]),
+        ("full q6 8192 + k5 512", &[(kq::KqFormat::Q6K, 8192), (kq::KqFormat::Q5K, 512)]),
+    ];
+    for (name, shapes) in groups {
+        if !format!("qkv/{name}").contains(filter) {
+            continue;
+        }
+        let cols = 3840usize;
+        let mats: Vec<_> = shapes.iter().map(|(fmt, rows)| nv.load_kquant(&kq::random_matrix(&mut rng, *fmt, *rows, cols), fmt.ggml_type(), *rows, cols).unwrap()).collect();
+        let bytes: f64 = mats.iter().map(|w| kq::device_bytes(w.fmt, w.rows, w.cols) as f64).sum();
+        let x = rand_buf(&mut nv, &mut rng, cols, 1.0);
+        let ys: Vec<Buf> = mats.iter().map(|w| nv.alloc(w.rows * 4).unwrap()).collect();
+        let pairs: Vec<_> = mats.iter().zip(&ys).map(|(w, y)| (w, View::from(*y))).collect();
+        nv.set_kq_tune(old);
+        let t_old = rep.time(&mut nv, 200, |nv| nv.linear_kquant_multi(&pairs, x.into(), 1, Some(32)).unwrap());
+        nv.set_kq_tune(KqTune::default());
+        let t_sep = rep.time(&mut nv, 200, |nv| {
+            for (w, y) in &pairs {
+                nv.linear_kquant_q8(w, x.into(), *y, 1, 32).unwrap();
+            }
+        });
+        let mut line = format!("qkv/{:<34} {:5.1} MB  chunks+reduce {:6.1} us | kq_rows one by one {:.1} | one launch", name, bytes / 1e6, t_old * 1e6, t_sep * 1e6);
+        for kc in [0u32, 1, 2, 3, 5] {
+            nv.set_kq_tune(KqTune { rows_kc: kc, ..Default::default() });
+            let t = rep.time(&mut nv, 200, |nv| nv.linear_kquant_multi(&pairs, x.into(), 1, Some(32)).unwrap());
+            line += &format!(" kc{}={:.1}", kc, t * 1e6);
+        }
+        nv.set_kq_tune(KqTune::default());
+        println!("{}  (bytes at {:.0} GB/s: {:.1} us)", line, DRAM_GBS, bytes / DRAM_GBS / 1e3);
+        for b in mats.iter().map(|w| w.buf).chain(ys).chain([x]) {
+            nv.free(b).unwrap();
+        }
+    }
+    // the residual tail after a product, as in decode (its inputs are cold
+    // by then): product alone, tail alone (inputs hot), both
+    for (name, fmt, rows, cols) in [("tail/attn_out 4096->3840", kq::KqFormat::Q5K, 3840usize, 4096usize), ("tail/ffn_down 15360->3840", kq::KqFormat::Q4K, 3840, 15360)] {
+        if !name.contains(filter) {
+            continue;
+        }
+        let w = nv.load_kquant(&kq::random_matrix(&mut rng, fmt, rows, cols), fmt.ggml_type(), rows, cols).unwrap();
+        let x = rand_buf(&mut nv, &mut rng, cols, 1.0);
+        let (t, res, h, w1, w2) = (nv.alloc(rows * 4).unwrap(), rand_buf(&mut nv, &mut rng, rows, 1.0), nv.alloc(rows * 4).unwrap(), rand_buf(&mut nv, &mut rng, rows, 1.0), rand_buf(&mut nv, &mut rng, rows, 1.0));
+        let t_lin = rep.time(&mut nv, 200, |nv| nv.linear_kquant_q8(&w, x.into(), t.into(), 1, 32).unwrap());
+        let t_nan = rep.time(&mut nv, 200, |nv| nv.norm_add_norm(t.into(), w1.into(), res.into(), 0.999, Some((w2.into(), h.into())), 1, rows, 1e-6).unwrap());
+        let t_seq = rep.time(&mut nv, 200, |nv| {
+            nv.linear_kquant_q8(&w, x.into(), t.into(), 1, 32).unwrap();
+            nv.norm_add_norm(t.into(), w1.into(), res.into(), 0.999, Some((w2.into(), h.into())), 1, rows, 1e-6).unwrap();
+        });
+        println!("{:<28} product {:.1} us, norm_add_norm alone {:.1}, product + norm_add_norm {:.1} (the tail costs {:.1})", name, t_lin * 1e6, t_nan * 1e6, t_seq * 1e6, (t_seq - t_lin) * 1e6);
+        for b in [w.buf, x, t, res, h, w1, w2] {
+            nv.free(b).unwrap();
+        }
+    }
+    if "geglu/ffn_gate|up 3840->2x15360".contains(filter) {
+        let (dim, cols) = (15360usize, 3840usize);
+        let w = nv.load_kquant(&kq::random_matrix(&mut rng, kq::KqFormat::Q4K, 2 * dim, cols), 12, 2 * dim, cols).unwrap();
+        let bytes = kq::device_bytes(w.fmt, w.rows, w.cols) as f64;
+        let x = rand_buf(&mut nv, &mut rng, cols, 1.0);
+        let (tmp, act) = (nv.alloc(2 * dim * 4).unwrap(), nv.alloc(dim * 4).unwrap());
+        nv.set_kq_tune(old);
+        let t_old = rep.time(&mut nv, 200, |nv| nv.ffn_geglu_kquant(&w, x.into(), tmp.into(), act.into(), 1, Some(32)).unwrap());
+        nv.set_kq_tune(KqTune::default());
+        let t_sep = rep.time(&mut nv, 200, |nv| {
+            nv.linear_kquant_q8(&w, x.into(), tmp.into(), 1, 32).unwrap();
+            nv.geglu_rows(tmp.into(), act.into(), 1, dim).unwrap();
+        });
+        let mut line = format!("geglu/ffn_gate|up 3840->2x15360  {:5.1} MB  chunks+reduce+geglu {:6.1} us | kq_rows + geglu {:.1} | pair", bytes / 1e6, t_old * 1e6, t_sep * 1e6);
+        for kc in [0u32, 1, 2, 3, 4, 5, 8, 15] {
+            nv.set_kq_tune(KqTune { rows_kc: kc, ..Default::default() });
+            let t = rep.time(&mut nv, 200, |nv| nv.ffn_geglu_kquant(&w, x.into(), tmp.into(), act.into(), 1, Some(32)).unwrap());
+            line += &format!(" kc{}={:.1}", kc, t * 1e6);
+        }
+        nv.set_kq_tune(KqTune::default());
+        println!("{}  (bytes at {:.0} GB/s: {:.1} us)", line, DRAM_GBS, bytes / DRAM_GBS / 1e3);
     }
 }
 
@@ -1147,6 +1272,10 @@ fn main() {
     }
     if has("kqcross") {
         kq_cross(args.iter().skip_while(|a| *a != "kqcross").nth(1).map(|s| s.as_str()).unwrap_or(""));
+        return;
+    }
+    if has("kqrows") {
+        kq_rows_sweep(args.iter().skip_while(|a| *a != "kqrows").nth(1).map(|s| s.as_str()).unwrap_or(""));
         return;
     }
     if has("kqsweep") {

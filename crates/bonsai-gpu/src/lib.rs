@@ -855,4 +855,72 @@ pub trait Backend {
         }
         self.upload_f32(x, &v)
     }
+
+    // ---- gemma4 decode: products with the activation rounding folded in
+
+    /// [`Backend::linear_kquant`] of the rounded activations:
+    /// `y = W * round_q8(x; block)` per token row, `x` itself unchanged
+    /// (`cols % block == 0`). Defined as the sequence below (a copy,
+    /// [`Backend::round_q8`], the product). A backend that folds the
+    /// rounding into its product returns what its own `round_q8` followed
+    /// by its own `linear_kquant` returns, bit for bit, or (the NVIDIA
+    /// backend at one token with block 32) the product of the 8-bit
+    /// integer activations with the integer weight codes,
+    /// [`kq::matvec_q8_reference`] bit for bit: the same rounded
+    /// activations `xi * dx`, without the f32 rounding of that product and
+    /// of the 256 terms of a block (a few 1e-7 of `sum |w x|` from the
+    /// sequence, inside `linear_kquant`'s own accuracy contract).
+    fn linear_kquant_q8(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
+        let n = n_tok * w.cols;
+        if block == 0 || w.cols % block != 0 {
+            return Err(Error::Shape("linear_kquant_q8: the block must divide the matrix's columns".into()));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let tmp = self.alloc(n * 4)?;
+        let r = self.copy(x, tmp.into(), n * 4).and_then(|_| self.round_q8(tmp.into(), n, block)).and_then(|_| self.linear_kquant(w, tmp.into(), y, n_tok));
+        // the product may still be queued on an asynchronous backend
+        let s = self.sync();
+        self.free(tmp)?;
+        r.and(s)
+    }
+
+    /// Several K-quant products of the same activations (gemma4's `attn_q`,
+    /// `attn_k`, `attn_v`): for every `(W_i, y_i)`,
+    /// `y_i = W_i * x` ([`Backend::linear_kquant`]), or
+    /// `W_i * round_q8(x; block)` ([`Backend::linear_kquant_q8`]) with
+    /// `q8 = Some(block)`. All matrices have `x`'s width. Defined as the
+    /// loop below; a backend may run them as one launch.
+    fn linear_kquant_multi(&mut self, mats: &[(&KqMat, View)], x: View, n_tok: usize, q8: Option<usize>) -> Result<()> {
+        for (w, y) in mats {
+            match q8 {
+                Some(block) => self.linear_kquant_q8(w, x, *y, n_tok, block)?,
+                None => self.linear_kquant(w, x, *y, n_tok)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// gemma4's gated feed-forward projection in one op: with `gu` the
+    /// row-stacked `ffn_gate ++ ffn_up` matrix (`2 * dim` rows),
+    ///
+    /// ```text
+    /// tmp = gu * x                      (or gu * round_q8(x; block))
+    /// act[t, i] = gelu(tmp[t, i]) * tmp[t, dim + i]
+    /// ```
+    ///
+    /// i.e. [`Backend::linear_kquant`] / [`Backend::linear_kquant_q8`] then
+    /// [`Backend::geglu_rows`]. `tmp: [n_tok, 2 * dim]` is scratch (its
+    /// contents afterwards are unspecified), `act: [n_tok, dim]`.
+    fn ffn_geglu_kquant(&mut self, gu: &KqMat, x: View, tmp: View, act: View, n_tok: usize, q8: Option<usize>) -> Result<()> {
+        if gu.rows % 2 != 0 {
+            return Err(Error::Shape("ffn_geglu_kquant: the stacked matrix needs an even number of rows".into()));
+        }
+        match q8 {
+            Some(block) => self.linear_kquant_q8(gu, x, tmp, n_tok, block)?,
+            None => self.linear_kquant(gu, x, tmp, n_tok)?,
+        }
+        self.geglu_rows(tmp, act, n_tok, gu.rows / 2)
+    }
 }

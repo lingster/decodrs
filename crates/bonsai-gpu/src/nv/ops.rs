@@ -648,4 +648,57 @@ impl Backend for NvBackend {
         self.enter()?;
         self.round_q8_impl(x, n, block)
     }
+
+    fn linear_kquant_q8(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
+        self.enter()?;
+        if block == 32 {
+            // one warp per block of 32 where the kernels stage the activations
+            return self.linear_kquant_q8_impl(w, x, y, n_tok, true);
+        }
+        // any other block: round a scratch copy with the separate kernel
+        let n = n_tok * w.cols;
+        if block == 0 || w.cols % block != 0 {
+            return Err(crate::Error::Shape("linear_kquant_q8: the block must divide the matrix's columns".into()));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let tmp: View = self.scratch("kq_q8_x", n * 4)?.into();
+        self.copy(x, tmp, n * 4)?;
+        self.round_q8_impl(tmp, n, block)?;
+        self.linear_kquant_impl(w, tmp, y, n_tok)
+    }
+
+    // ---- one-token products that finish their rows in the CTA (`kq_rows`)
+    fn linear_kquant_multi(&mut self, mats: &[(&KqMat, View)], x: View, n_tok: usize, q8: Option<usize>) -> Result<()> {
+        self.enter()?;
+        let ws: Vec<&KqMat> = mats.iter().map(|m| m.0).collect();
+        if n_tok == 1 && matches!(q8, None | Some(32)) && self.kq_rows_ok(&ws) {
+            return self.kq_rows_launch(mats, x, q8.is_some(), false);
+        }
+        for (w, y) in mats {
+            match q8 {
+                Some(block) => self.linear_kquant_q8(w, x, *y, n_tok, block)?,
+                None => self.linear_kquant(w, x, *y, n_tok)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn ffn_geglu_kquant(&mut self, gu: &KqMat, x: View, tmp: View, act: View, n_tok: usize, q8: Option<usize>) -> Result<()> {
+        self.enter()?;
+        if gu.rows % 2 != 0 {
+            return Err(crate::Error::Shape("ffn_geglu_kquant: the stacked matrix needs an even number of rows".into()));
+        }
+        if n_tok == 1 && matches!(q8, None | Some(32)) && gu.rows % 64 == 0 && self.kq_rows_ok(&[gu]) {
+            // gate and up rows of a chunk in one CTA, GEGLU in its tail
+            self.ptr_f32(tmp, gu.rows)?;
+            return self.kq_rows_launch(&[(gu, act)], x, q8.is_some(), true);
+        }
+        match q8 {
+            Some(block) => self.linear_kquant_q8(gu, x, tmp, n_tok, block)?,
+            None => self.linear_kquant(gu, x, tmp, n_tok)?,
+        }
+        self.geglu_rows(tmp, act, n_tok, gu.rows / 2)
+    }
 }

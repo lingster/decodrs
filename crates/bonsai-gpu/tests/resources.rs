@@ -130,6 +130,12 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("kq4_mma", 127, 32768),
     ("kq5_mma", 127, 32768),
     ("kq6_mma", 127, 32768),
+    // one-token mat-vec that finishes its rows in the CTA: three formats x
+    // (f32, 8-bit integer activations) in one entry, CTAs of 32..512 threads
+    // (1..16 k-splits; the launcher caps them). Bandwidth-bound: at 50
+    // registers (a single-format entry, 40 resident warps per SM instead of
+    // 32) it was not faster (ledger). 64 keeps two 512-thread CTAs per SM.
+    ("kq_rows", 64, 0),
     ("embed_kq", 42, 0),
     ("gelu_mul", 42, 0),
     ("scale_f32", 42, 0),
@@ -139,6 +145,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("g4_attn_prep", 42, 0),
     ("g4_geglu_rows", 42, 0),
     ("g4_round_q8", 42, 0),
+    // xh_prepare with the 8-bit rounding in front (one warp per block of 32)
+    ("g4_xh_prepare_q8", 42, 0),
     // attention for head dims up to 512: 512-thread CTAs, 3 per SM (full
     // occupancy) need <= 42 regs
     ("attention_h512", 42, 2112),
