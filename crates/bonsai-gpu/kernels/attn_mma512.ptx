@@ -53,6 +53,40 @@
 
 .extern .shared .align 16 .b8 a5_sm[];
 
+// Copier c: request its rows of block `blk` (keys i = c mod NCOP of K into
+// %ck, key pairs c mod NCOP of V into %cv; both half rows of each). Issued
+// a half block before the rows are laid out, so that the ~1000 cycles a
+// global load takes pass while the copier stores the other half block and
+// waits for its slot. Rows past n_kv repeat the last one (they are masked).
+#macro CKLOAD blk
+    shl.b32 %key, $(blk), 4;
+    add.u32 %key, %key, %k0;
+    add.u32 %x, %key, %g;            // first key of this copier in the block
+#rep m 0 $(16 / NCOP)
+    add.u32 %z, %x, $(NCOP * m);
+    min.u32 %z, %z, %u;
+    mul.wide.u32 %off, %z, %stride;
+    add.u64 %a, %kcb, %off;
+    ld.global.v4.u32 {%ck$(8*m), %ck$(8*m+1), %ck$(8*m+2), %ck$(8*m+3)}, [%a];
+    ld.global.v4.u32 {%ck$(8*m+4), %ck$(8*m+5), %ck$(8*m+6), %ck$(8*m+7)}, [%a + 512];
+#endrep
+#endmacro
+#macro CVLOAD blk
+    shl.b32 %key, $(blk), 4;
+    add.u32 %key, %key, %k0;
+    mad.lo.u32 %x, %g, 2, %key;      // first key of pair c
+#rep pr 0 $(8 / NCOP)
+#rep h 0 2
+    add.u32 %z, %x, $(2 * NCOP * pr + h);
+    min.u32 %z, %z, %u;
+    mul.wide.u32 %off, %z, %stride;
+    add.u64 %a, %vcb, %off;
+    ld.global.v4.u32 {%cv$(16*pr+8*h), %cv$(16*pr+8*h+1), %cv$(16*pr+8*h+2), %cv$(16*pr+8*h+3)}, [%a];
+    ld.global.v4.u32 {%cv$(16*pr+8*h+4), %cv$(16*pr+8*h+5), %cv$(16*pr+8*h+6), %cv$(16*pr+8*h+7)}, [%a + 512];
+#endrep
+#endrep
+#endmacro
+
 .visible .entry attn_mma512(
     .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_out,
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
@@ -66,7 +100,7 @@
     .reg .f32 %scale, %f, %ft, %mA, %mB, %MA, %MB, %MAn, %MBn, %lA, %lB, %fA, %fB, %zf;
     .reg .b16 %hp<8>;
     .reg .b32 %pa<4>, %r;
-    .reg .b32 %qv<16>, %bv<16>, %cv<32>;
+    .reg .b32 %qv<16>, %bv<16>, %cv<32>, %ck<32>, %nb;
     .reg .f32 %s<8>, %sx<8>, %o<128>;
     .reg .b32 %w<8>;
 
@@ -460,6 +494,8 @@ L_copier:
     add.u64 %vcb, %vcb, %off;
     add.u32 %u, %nkv, -1;
     mov.u32 %kb, 0;
+    #CKLOAD %kb
+    #CVLOAD %kb
 L_cblock:
     // ------------------------------------------------ K: half block 2 kb
     shl.b32 %hb, %kb, 1;
@@ -475,17 +511,6 @@ L_csynck$(ri):
 L_cfreek:
     mad.lo.u32 %rd, %e, $(SLOT), %base;
     add.u32 %rd, %rd, $(QBYTES);
-    shl.b32 %key, %kb, 4;
-    add.u32 %key, %key, %k0;
-    add.u32 %x, %key, %g;            // first key of this copier in the block
-#rep m 0 $(16 / NCOP)
-    add.u32 %z, %x, $(NCOP * m);
-    min.u32 %z, %z, %u;              // rows past n_kv: repeat the last (masked)
-    mul.wide.u32 %off, %z, %stride;
-    add.u64 %a, %kcb, %off;
-    ld.global.v4.u32 {%cv$(8*m), %cv$(8*m+1), %cv$(8*m+2), %cv$(8*m+3)}, [%a];
-    ld.global.v4.u32 {%cv$(8*m+4), %cv$(8*m+5), %cv$(8*m+6), %cv$(8*m+7)}, [%a + 512];
-#endrep
     // key i = c + NCOP*m is key g = i & 7 of fragment group kf = i >> 3;
     // of half row hh this lane holds words 4L..4L+3, i.e. step
     // 16 hh + (L >> 1), half L & 1, lane t = 0..3 of the reader:
@@ -500,12 +525,14 @@ L_cfreek:
 #rep m 0 $(16 / NCOP)
 #rep hh 0 2
 #rep tt 0 4
-    st.shared.u32 [%x + $(((m / 2) * 32 + hh * 16) * FRAG + (m % 2) * 128 + 8 * tt)], %cv$(8*m+4*hh+tt);
+    st.shared.u32 [%x + $(((m / 2) * 32 + hh * 16) * FRAG + (m % 2) * 128 + 8 * tt)], %ck$(8*m+4*hh+tt);
 #endrep
 #endrep
 #endrep
     add.u32 %hb, %hb, 1;
     st.volatile.shared.u32 [%ready], %hb;
+    add.u32 %nb, %kb, 1;
+    #CKLOAD %nb
 
     // -------------------------------------------- V: half block 2 kb + 1
     rem.u32 %e, %hb, $(NRING);
@@ -520,18 +547,6 @@ L_csyncv$(ri):
 L_cfreev:
     mad.lo.u32 %rd, %e, $(SLOT), %base;
     add.u32 %rd, %rd, $(QBYTES);
-    mad.lo.u32 %x, %g, 2, %key;      // first key of pair c
-    // pairs c + NCOP*pr (keys 2*pair, 2*pair + 1), both half rows
-#rep pr 0 $(8 / NCOP)
-#rep h 0 2
-    add.u32 %z, %x, $(2 * NCOP * pr + h);
-    min.u32 %z, %z, %u;
-    mul.wide.u32 %off, %z, %stride;
-    add.u64 %a, %vcb, %off;
-    ld.global.v4.u32 {%cv$(16*pr+8*h), %cv$(16*pr+8*h+1), %cv$(16*pr+8*h+2), %cv$(16*pr+8*h+3)}, [%a];
-    ld.global.v4.u32 {%cv$(16*pr+8*h+4), %cv$(16*pr+8*h+5), %cv$(16*pr+8*h+6), %cv$(16*pr+8*h+7)}, [%a + 512];
-#endrep
-#endrep
     // V'[pair][n] = {V[2 pair][n], V[2 pair + 1][n]}: pair c + NCOP*pr is
     // lane t = c, word pr of the reader; of half row hh this lane holds dims
     // n = 256 hh + 8L + i: fragment 32 hh + L, slot (i*4 + t)
@@ -555,6 +570,7 @@ L_cfreev:
 #endrep
     add.u32 %hb, %hb, 1;
     st.volatile.shared.u32 [%ready], %hb;
+    #CVLOAD %nb
     add.u32 %kb, %kb, 1;
     setp.lt.u32 %p, %kb, %nblk;
     @%p bra L_cblock;
