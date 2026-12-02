@@ -225,8 +225,9 @@ impl NvBackend {
     /// fewer mma, D = 1, 0.65, 0.5 for 8, 4, 2 fragments). Small matrices
     /// take fewer fragments (more token tiles) rather than leave SMs idle.
     pub(crate) fn kq_i8_plan(&self, fmt: KqFormat, rows: usize, n_tok: usize) -> (usize, usize) {
-        // the register file: (warps + copiers) * 32 threads * registers
-        let wmax = if fmt == KqFormat::Q6K { 12 } else { KQI_WMAX };
+        // the register file allows 16 + 2 warps for all three (<= 96 registers)
+        let _ = fmt;
+        let wmax = KQI_WMAX;
         let tune = self.kq_i8_tune;
         let sms = self.info.sm_count as usize;
         let rw = rows.div_ceil(16);
