@@ -1,7 +1,8 @@
 # Agentic serving for bonsai-rs: batched passes, a scheduler and a shared prefix cache
 
 Status: design, 2026-12-02. Target model: Ternary-Bonsai-2-27B (`qwen35`) on the RTX 3080 (10 GB).
-Nothing here is built yet. Kernel work starts only after the Gemma 4 port has merged; the
+Sections 1-9 are the design as written for the 3080; section 10 is what was then built and
+measured on two RTX 3090s. Nothing here was built when the design was written. Kernel work starts only after the Gemma 4 port has merged; the
 pure-logic parts and the benchmark (phase 0) do not touch kernels and can start now.
 
 ## 1. What we are optimising for
@@ -282,3 +283,159 @@ The batched kernels are per weight format.
    this.
 5. Should a returning session's checkpoint be dropped early when memory is short, paying a
    re-prefill, or should new requests queue?
+
+## 10. RTX 3090s: what is built and measured (2026-12-02, branch `serving/agentic-3090`)
+
+Two RTX 3090s (24 GB, 82 SMs each, PCIe 4.0 x8). Everything below is measured on this
+machine with the real model; host load 2-6 from other work. The branch also carries the
+3090 single-sequence work (`docs/dual-3090.md`).
+
+### Built
+
+| Piece | Where | State |
+|---|---|---|
+| Attention through a page table | `kernels/attn2.inc`, `attn_mma.inc` (shared source, `_pg` entries), `nv/paged.rs`, `Backend::attention_paged` | Bit-identical to the contiguous kernels; the original entries expand to the same PTX |
+| Pool of pages and state slots, page tables, forks | `bonsai-model/src/gpu/batch.rs`, `batch_seq.rs` | Any mix of pages and slots within the budget fits |
+| The pass over rows of several sequences | `gpu/batch_pass.rs` | Decode rows batched (`*_rows` kernels), prompt entries per sequence |
+| `BatchForward` on the device | `bonsai-sched/src/gpu.rs` (`GpuBatch`) | No drafting yet (`BatchCaps::draft` false) |
+| Server on the scheduler | `bonsai-server -np N` (`src/sched_engine.rs`) | `-np 1` is today's single-request engine, unchanged |
+| Two cards | `--backend gpu2 -np N`: a replica and a scheduler per card, a router, prefix mirroring | See "Two cards" |
+
+**Arithmetic.** The serving passes run in the fixed-point regime with per-row glue
+(`set_fixed_point`, `set_rows_exact`). Attention takes the decode kernel for decode rows and
+the tensor-core kernel for prompt rows *at every row count* (it gives a query the same bits
+whatever else is in the launch: `tests/paged.rs`). So a row's result depends on its
+sequence and its kind only. Checked: mixed passes equal sequences alone bit for bit, forks
+included (CPU and NVIDIA backends, `bonsai-model/tests/gpu_batch.rs`); the scheduler over
+the adapter gives every request the tokens it gets alone (tiny model on the CPU backend,
+where it also equals the single-stream `Session`; real model on the device with eight
+overlapping requests on a 700-token shared prefix, `bonsai-sched/tests/gpu.rs`).
+
+Not checked: equality with the single-request server's tokens on the real model (it decodes
+in the exact regime, with drafting; section 4 measured the two regimes against each other
+on the 3080).
+
+**A latent kernel fault found on the way.** `attention_g2` multiplies stale shared memory by
+a zero key element for head dims below 256; when the stale words hold inf or NaN the
+result is NaN. Only shapes with head dim below 256 are exposed (the tiny test models, not
+this model). The paged entry stores zeros there; the unpaged kernel is unchanged and still
+exposed.
+
+### Measured: rows per pass (question 1)
+
+`examples/multi_seq.rs` (the experiment of section 4, contiguous caches, contexts under 100
+tokens), summed tokens per second:
+
+| Rows R | 3080 exact | 3090 exact | 3080 fixed point | 3090 fixed point |
+|---|---|---|---|---|
+| 1 | 72 | 75.5 | 69 | 69.0 |
+| 2 | 111 | 119.4 | 126 | 126.2 |
+| 4 | 143 | 152.2 | 220 | 219.7 |
+| 8 | 164 | 175.0 | 344 | 352.3 |
+| 12 | 167 | 180.2 | 360 | 371.2 |
+| 16 | 165 | 174.2 | 428 | 443.4 |
+
+The 3090 is 2-7 % faster. The conclusions of section 4 hold: exact saturates near 175
+tok/s, the fixed-point regime does not saturate up to 16 rows.
+
+**Launch geometry.** `plan_fx` plans by SM count, so it already spreads the tiles over 82
+SMs. A sweep of tiles per CTA (2..32) and block split (1..4) per matrix at 4, 8 and 16 rows
+(`bench -- fx --warps W --ks K`) found nothing better than the automatic choice beyond
+noise (the best alternative: 1-2 % on one matrix). No retune.
+
+The serving pass itself (`examples/batch_bench.rs`: paged caches, sequences forked from one
+prefix, top-40 logits read back per row):
+
+| Rows R | context 512: ms/pass, summed tok/s | context 12,600: ms/pass, summed tok/s |
+|---|---|---|
+| 1 | 15.0, 67 | 17.0, 59 |
+| 2 | 16.5, 122 | 20.2, 99 |
+| 3 | 18.7, 161 | 24.0, 125 |
+| 4 | 20.1, 199 | 26.5, 151 |
+| 6 | 23.3, 258 | 33.4, 180 |
+| 8 | 25.1, 318 | 39.2, 204 |
+| 12 | 35.6, 337 | 56.5, 212 |
+| 16 | 39.3, 408 | 68.7, 233 |
+
+At depth the pass is limited by attention: every sequence reads the shared prefix's keys
+and values again, about 2.4 ms per sequence per pass at 15,000 positions (profile at 6
+rows, 15,000 positions, 36.9 ms: attention 14.2, ternary linears 14.1, recurrent state
+3.7, norms and folds 2.4, gate projections 1.5). Prompt rows through this path: 1,100-1,200
+tok/s at 256 rows per pass (the single-request path: 1,190-1,290).
+
+### Memory on 24 GB (question 2)
+
+One card, after the weights (no draft head): **17,200 MiB of pool = 1,075 pages**.
+
+| Item | Size |
+|---|---|
+| Page (256 positions, 16 layers, K and V, f16) | 16.0 MiB |
+| State slot, per live sequence or checkpoint | 160 MiB = 10 pages (157 MB of state in page-sized pieces) |
+| Positions if the pool held only pages | 275,000 |
+
+What fits, with a 15,000-token prefix stored once (59 pages, plus its checkpoint):
+
+| Private tokens per subagent | Subagents live at once |
+|---|---|
+| 1,500 (6 pages + a slot = 256 MiB) | 62 |
+| 3,000 (12 pages + a slot = 352 MiB) | 45 |
+| 8,000 (32 pages + a slot = 672 MiB) | 23 |
+
+On the 3080 the same scenario fitted six subagents at 1,500 private tokens. Memory is no
+longer what limits concurrency here; the row cap and pass time are. So:
+
+- the page stays at 256 positions (a fork copies at most 16 MiB; smaller pages would save
+  little and lengthen page tables);
+- the default checkpoint cap (64, about 10 GB if all were held) is affordable;
+- an 8-bit cache is not needed on this card.
+
+Not built: the draft head's cache is not part of a page (no drafting in this path yet).
+
+### Two cards (question 4)
+
+Three ways to use the second card were considered:
+
+1. **Split the layers** (the `gpu2` backend of the single-request server). Prefill is
+   1.8x faster, decode is not. It would need the multi-row and paged kernels on the
+   two-card backend. Not built.
+2. **A replica per card, each with its own scheduler; a router places requests.** Decode
+   rows of a burst are spread over both cards. A prefix is cached per card, so a card
+   that has not seen the shared prefix computes it again.
+3. **2 plus mirroring.** When a long prompt goes to one card while the other is idle and
+   does not hold it, the idle card evaluates the same prompt at the same time (one token,
+   thrown away). The burst that follows finds the prefix on both cards.
+
+Measured on the reference scenario (`bench/agentbench.py`, a lead agent and six subagents,
+shared prefix 12,594 tokens as the server counts them, 34 requests, 80 tokens each, 1.5 s
+of tool time between turns, fixed replies):
+
+| Server | Wall time | Time to first token p50 / p95 | Decode p50 per stream | Prompt tokens evaluated / cached |
+|---|---|---|---|---|
+| Single-request server, one card (drafting) | 76.5 s | 7.02 / 13.22 s | 89.3 tok/s | 45,832 / 412,851 |
+| Scheduler, one card (`-np 8`) | 56.7 s | 1.20 / 3.46 s | 25.0 tok/s | 27,205 / 431,478 |
+| Two cards, route by prefix (all requests land on one card) | 57.1 s | 1.21 / 3.45 s | 24.8 tok/s | 27,205 / 431,478 |
+| Two cards, route by load, no mirroring | 57.2 s | 0.82 / 12.37 s | 42.9 tok/s | 42,217 / 416,466 |
+| Two cards, route by load, mirroring (the default) | 46.1 s, 46.4 s | 0.78 / 2.84 s | 39.3 tok/s | 28,947 / 429,736 |
+
+Decision: **a replica per card, routing by load, with mirroring.** Without mirroring the
+second card pays for the prefix when the burst arrives and the session is no faster than on
+one card. The mirrored evaluation is not in the client's token counts: it costs one more
+prefill of the prefix in energy, and no wall time.
+
+About 12 s of every run is tool time on the critical path and 11.5 s is the first prefill
+of the prefix, which no policy here shortens (splitting the layers would).
+
+### Not built, not measured
+
+- **Drafting in the serving path.** The scheduler supports draft rows; the device adapter
+  does not offer them. Through the scheduler one stream decodes at 59-67 tok/s against
+  89-100 through the single-request server, which is why `-np 1` keeps the old engine.
+- **Shared reads in attention.** Sequences that share prefix pages each read them again.
+  A launch serving the queries of several sequences over the shared pages would remove most
+  of the attention time at depth.
+- The original server with `-np 6` on this workload (the second baseline of section 7).
+- More than one trace: one generated scenario, one run each (two for the default policy).
+  No live-reply runs, no recorded harness traffic.
+- Eviction and admission under memory pressure on the device (the pool was never full;
+  the tiny-model test exercises both).
+- The 3080: none of this was run there. The paged kernels do not depend on the SM count.

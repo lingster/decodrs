@@ -84,9 +84,9 @@ pub(super) struct Seq {
 pub struct Batch {
     pub(super) lay: BatchLayout,
     pub(super) pool: Buf,
-    free: Vec<u32>,
-    page_unit: HashMap<u32, u32>,
-    slot_units: HashMap<u32, Vec<u32>>,
+    pub(super) free: Vec<u32>,
+    pub(super) page_unit: HashMap<u32, u32>,
+    pub(super) slot_units: HashMap<u32, Vec<u32>>,
     units_per_slot: usize,
     /// per recurrent layer: `(unit within the slot, byte offset)` of the conv window and of the state
     pub(super) conv_at: Vec<(usize, usize)>,
@@ -96,7 +96,7 @@ pub struct Batch {
     pub(super) seqs: HashMap<u32, Seq>,
     pub(super) tbl: Buf,
     pub(super) tbl_cap: usize,
-    tbl_free: Vec<usize>,
+    pub(super) tbl_free: Vec<usize>,
     pub(super) arena: Buf,
     pub(super) logits: Buf,
     pub(super) logit_rows: usize,
@@ -153,7 +153,7 @@ impl Batch {
         Ok(&self.slot_units[&id])
     }
     /// The pieces of slot `id` as `(pool byte offset, bytes)`, conv windows then states.
-    fn pieces(&mut self, id: u32, conv_bytes: usize, s_bytes: usize) -> Result<Vec<(usize, usize)>, String> {
+    pub(super) fn pieces(&mut self, id: u32, conv_bytes: usize, s_bytes: usize) -> Result<Vec<(usize, usize)>, String> {
         let unit = self.lay.page_bytes;
         let (conv_at, s_at) = (self.conv_at.clone(), self.s_at.clone());
         let units = self.slot(id)?;
@@ -168,7 +168,7 @@ impl Batch {
     }
 }
 
-fn dev(e: bonsai_gpu::Error) -> String {
+pub(super) fn dev(e: bonsai_gpu::Error) -> String {
     e.to_string()
 }
 
@@ -246,97 +246,5 @@ impl<B: Backend> GpuModel<B> {
         }
         self.be.set_fixed_point(false);
         self.be.set_rows_exact(false);
-    }
-
-    /// Open `seq` at `pos` on state slot `slot`: a copy of slot `from` (a
-    /// checkpoint taken at `pos`), or the empty state (`pos` must be 0).
-    pub fn batch_seq_open(&mut self, b: &mut Batch, seq: u32, slot: u32, from: Option<u32>, pos: usize) -> Result<(), String> {
-        if b.seqs.contains_key(&seq) {
-            return Err(format!("batch: sequence {seq} is already open"));
-        }
-        if from.is_none() && pos != 0 {
-            return Err("batch: a sequence without a checkpoint starts at position 0".into());
-        }
-        let (cb, sb) = (self.hp.conv_state_len() * 4, self.hp.gdn_state_len() * 4);
-        let dst = b.pieces(slot, cb, sb)?;
-        match from {
-            Some(f) if f != slot => {
-                let src = b.pieces(f, cb, sb)?;
-                for ((s, n), (d, _)) in src.iter().zip(&dst) {
-                    self.be.copy(b.pool.at(*s), b.pool.at(*d), *n).map_err(dev)?;
-                }
-            }
-            Some(_) => {}
-            None => {
-                for (d, n) in &dst {
-                    self.be.zero(b.pool.at(*d), *n).map_err(dev)?;
-                }
-            }
-        }
-        let tbl = b.tbl_free.pop().ok_or("batch: too many open sequences")?;
-        b.seqs.insert(seq, Seq { slot, pos, tbl, pages: Vec::new() });
-        Ok(())
-    }
-
-    /// Close `seq`; its slot keeps its state.
-    pub fn batch_seq_close(&mut self, b: &mut Batch, seq: u32) {
-        if let Some(s) = b.seqs.remove(&seq) {
-            b.tbl_free.push(s.tbl);
-        }
-    }
-
-    /// Copy the state of `seq` into slot `dst` (a checkpoint).
-    pub fn batch_save_state(&mut self, b: &mut Batch, seq: u32, dst: u32) -> Result<(), String> {
-        let slot = b.seqs.get(&seq).ok_or_else(|| format!("batch: unknown sequence {seq}"))?.slot;
-        let (cb, sb) = (self.hp.conv_state_len() * 4, self.hp.gdn_state_len() * 4);
-        let (src, dst) = (b.pieces(slot, cb, sb)?, b.pieces(dst, cb, sb)?);
-        for ((s, n), (d, _)) in src.iter().zip(&dst) {
-            self.be.copy(b.pool.at(*s), b.pool.at(*d), *n).map_err(dev)?;
-        }
-        Ok(())
-    }
-
-    /// Copy page `src` into page `dst` (a fork's partly filled last page).
-    pub fn batch_copy_page(&mut self, b: &mut Batch, src: u32, dst: u32) -> Result<(), String> {
-        let (s, d) = (b.page_off(src)?, b.page_off(dst)?);
-        let bytes = b.kv_at.last().map(|(_, v)| v + (v - b.kv_at[b.kv_at.len() - 1].0)).unwrap_or(0);
-        self.be.copy(b.pool.at(s), b.pool.at(d), bytes).map_err(dev)
-    }
-
-    /// The scheduler no longer uses these pages and slots.
-    pub fn batch_release(&mut self, b: &mut Batch, pages: &[u32], slots: &[u32]) {
-        for p in pages {
-            if let Some(u) = b.page_unit.remove(p) {
-                b.free.push(u);
-            }
-        }
-        for s in slots {
-            if let Some(us) = b.slot_units.remove(s) {
-                b.free.extend(us);
-            }
-        }
-    }
-
-    /// Bring `seq`'s row of the device page table in line with `pages`
-    /// (the first `need` of them). Nothing is queued on the device between
-    /// passes, so the upload cannot race a kernel.
-    pub(super) fn batch_table(&mut self, b: &mut Batch, seq: u32, pages: &[u32], need: usize) -> Result<View, String> {
-        if need > pages.len() || need > b.tbl_cap {
-            return Err(format!("batch: sequence {seq} needs {need} pages, its entry brings {} (the table holds {})", pages.len(), b.tbl_cap));
-        }
-        let row = b.seqs[&seq].tbl;
-        let have = b.seqs[&seq].pages.clone();
-        let lo = (0..need).find(|i| have.get(*i) != Some(&pages[*i]));
-        if let Some(lo) = lo {
-            let mut raw = Vec::with_capacity((need - lo) * 8);
-            for p in &pages[lo..need] {
-                raw.extend_from_slice(&(b.page_off(*p)? as u64).to_le_bytes());
-            }
-            self.be.upload(b.tbl.at((row * b.tbl_cap + lo) * 8), &raw).map_err(dev)?;
-            let s = b.seqs.get_mut(&seq).unwrap();
-            s.pages.truncate(lo);
-            s.pages.extend_from_slice(&pages[lo..need]);
-        }
-        Ok(b.tbl.at(row * b.tbl_cap * 8))
     }
 }

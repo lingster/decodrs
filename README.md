@@ -55,8 +55,11 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
   same token at all 5,481 teacher-forced steps tested (greedy, contexts up to about 3,400 tokens),
   and it is as close to the original server's outputs as exact decode is. Single stream: about 4%
   slower without drafting, about 11% faster with it.
-- Not built yet: attention through a page table, the GPU model behind `BatchForward`, the server
-  on the scheduler.
+- On the RTX 3090s (branch `serving/agentic-3090`): attention through a page table, the GPU
+  model behind `BatchForward`, and `bonsai-server -np N` on the scheduler (`--backend gpu2`: a
+  replica per card). A lead agent and six subagents on a 12.6K-token shared prefix: 76.5 s on the
+  single-request server, 56.7 s on one card, 46.1 s on two. No drafting in this path yet.
+  Section 10 of `docs/agentic-serving.md` has the numbers and what was not measured.
 
 ## Porting another GGUF
 

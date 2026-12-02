@@ -94,6 +94,7 @@ use crate::hparams::{Hparams, ModelError};
 
 pub mod batch;
 mod batch_pass;
+mod batch_seq;
 mod draft;
 // multi-sequence serving: the batched decode pass experiment
 pub mod multi;

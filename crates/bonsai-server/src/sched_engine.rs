@@ -29,6 +29,8 @@ pub struct SchedArgs<'a> {
     pub devices: &'a [i32],
     /// how a request picks a card when there are two
     pub route: Route,
+    /// warm an idle card with a long prompt another card is evaluating
+    pub mirror: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +110,7 @@ pub fn load(a: &SchedArgs) -> Result<Arc<dyn Engine>, String> {
     if cards.len() == 1 {
         return Ok(cards.pop().unwrap().engine);
     }
-    Ok(Arc::new(Router { cards, route: a.route }))
+    Ok(Arc::new(Router { cards: Arc::new(cards), route: a.route, mirror: a.mirror }))
 }
 
 struct Card {
@@ -121,18 +123,40 @@ struct Card {
 
 const RECENT: usize = 32;
 
+/// A prompt is worth mirroring when the idle card lacks this many of its tokens.
+const MIRROR_MIN: usize = 2048;
+
 /// Places each request on one card.
+///
+/// **Mirroring.** A prefix is cached per card. When a request brings a long
+/// prompt to one card while another card is idle and does not hold it, the
+/// idle card evaluates the same prompt at the same time (one generated
+/// token, thrown away). It costs no wall time, and the burst of subagents
+/// that follows a lead agent's first request can then be spread over the
+/// cards without any of them computing the shared prefix again.
 pub struct Router {
-    cards: Vec<Card>,
+    cards: Arc<Vec<Card>>,
     route: Route,
+    mirror: bool,
+}
+
+fn lcp(c: &Card, prompt: &[u32]) -> usize {
+    c.recent.lock().unwrap().iter().map(|p| p.iter().zip(prompt).take_while(|(a, b)| a == b).count()).max().unwrap_or(0)
+}
+
+fn remember(c: &Card, prompt: &[u32]) {
+    let mut r = c.recent.lock().unwrap();
+    if r.len() == RECENT {
+        r.remove(0);
+    }
+    r.push(prompt.to_vec());
 }
 
 impl Router {
     fn pick(&self, prompt: &[u32]) -> usize {
-        let lcp = |c: &Card| c.recent.lock().unwrap().iter().map(|p| p.iter().zip(prompt).take_while(|(a, b)| a == b).count()).max().unwrap_or(0);
         let key = |i: usize| {
             let c = &self.cards[i];
-            let (shared, busy) = (lcp(c), c.busy.load(Ordering::Relaxed));
+            let (shared, busy) = (lcp(c, prompt), c.busy.load(Ordering::Relaxed));
             match self.route {
                 // coarse: a few hundred tokens of prefix do not outweigh a free card
                 Route::Affinity => (usize::MAX - shared / 1024, busy, i),
@@ -140,6 +164,24 @@ impl Router {
             }
         };
         (0..self.cards.len()).min_by_key(|i| key(*i)).unwrap()
+    }
+
+    /// Start the prompt on every idle card that lacks most of it.
+    fn mirror(&self, on: usize, prompt: &[u32], params: &GenParams) {
+        for i in 0..self.cards.len() {
+            let c = &self.cards[i];
+            if i == on || c.busy.load(Ordering::Relaxed) != 0 || prompt.len() < lcp(c, prompt) + MIRROR_MIN {
+                continue;
+            }
+            c.busy.fetch_add(1, Ordering::Relaxed);
+            remember(c, prompt);
+            let (cards, prompt) = (self.cards.clone(), prompt.to_vec());
+            let params = GenParams { max_tokens: 1, cache_prompt: true, ..params.clone() };
+            std::thread::spawn(move || {
+                let _ = cards[i].engine.generate(&prompt, &params, &mut |_| true);
+                cards[i].busy.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
     }
 }
 
@@ -168,14 +210,11 @@ impl Engine for Router {
     fn generate(&self, prompt: &[u32], params: &GenParams, on_token: &mut dyn FnMut(u32) -> bool) -> Result<(GenStats, StopReason), String> {
         let i = self.pick(prompt);
         let c = &self.cards[i];
-        c.busy.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut r = c.recent.lock().unwrap();
-            if r.len() == RECENT {
-                r.remove(0);
-            }
-            r.push(prompt.to_vec());
+        if self.mirror && params.cache_prompt {
+            self.mirror(i, prompt, params);
         }
+        c.busy.fetch_add(1, Ordering::Relaxed);
+        remember(c, prompt);
         let out = c.engine.generate(prompt, params, on_token);
         c.busy.fetch_sub(1, Ordering::Relaxed);
         out

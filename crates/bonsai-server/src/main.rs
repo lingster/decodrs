@@ -94,6 +94,10 @@ struct Args {
     /// With `-np` > 1 on two cards: which card a request goes to.
     #[arg(long, default_value = "balance", value_parser = ["affinity", "balance"])]
     route: String,
+    /// With `-np` > 1 on two cards: do not warm the idle card with a long
+    /// prompt the other card is evaluating.
+    #[arg(long)]
+    no_mirror: bool,
     /// (-ngl) ignored.
     #[arg(long = "n-gpu-layers", alias = "gpu-layers", hide = true)]
     n_gpu_layers: Option<String>,
@@ -222,7 +226,7 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     if args.parallel > 1 && args.backend != "cpu" {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[bonsai_gpu::nv::NvOptions::default().device] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
-        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route });
+        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route, mirror: !args.no_mirror });
     }
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
