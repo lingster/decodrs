@@ -94,6 +94,8 @@ use crate::hparams::{Hparams, ModelError};
 
 mod draft;
 mod wide;
+mod wide_ctl;
+mod wide_pass;
 
 type DevResult<T> = bonsai_gpu::Result<T>;
 
