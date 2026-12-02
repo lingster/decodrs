@@ -297,23 +297,36 @@ machine with the real model; host load 2-6 from other work. The branch also carr
 | Attention through a page table | `kernels/attn2.inc`, `attn_mma.inc` (shared source, `_pg` entries), `nv/paged.rs`, `Backend::attention_paged` | Bit-identical to the contiguous kernels; the original entries expand to the same PTX |
 | Pool of pages and state slots, page tables, forks | `bonsai-model/src/gpu/batch.rs`, `batch_seq.rs` | Any mix of pages and slots within the budget fits |
 | The pass over rows of several sequences | `gpu/batch_pass.rs` | Decode rows batched (`*_rows` kernels), prompt entries per sequence |
+| Attention that reads a shared prefix once | `kernels/attn_mma.inc` (`attn_mma_ck`), `attn_chunk.ptx`, `Backend::attention_shared` | On by default in the server (`--no-shared-attention` turns it off) |
 | `BatchForward` on the device | `bonsai-sched/src/gpu.rs` (`GpuBatch`) | No drafting yet (`BatchCaps::draft` false) |
 | Server on the scheduler | `bonsai-server -np N` (`src/sched_engine.rs`) | `-np 1` is today's single-request engine, unchanged |
 | Two cards | `--backend gpu2 -np N`: a replica and a scheduler per card, a router, prefix mirroring | See "Two cards" |
+| Server switches | `--route balance\|affinity`, `--no-mirror`, `--mixed-rows N` (default 128), `--no-shared-attention` | |
 
 **Arithmetic.** The serving passes run in the fixed-point regime with per-row glue
-(`set_fixed_point`, `set_rows_exact`). Attention takes the decode kernel for decode rows and
-the tensor-core kernel for prompt rows *at every row count* (it gives a query the same bits
-whatever else is in the launch: `tests/paged.rs`). So a row's result depends on its
-sequence and its kind only. Checked: mixed passes equal sequences alone bit for bit, forks
+(`set_fixed_point`, `set_rows_exact`). Prompt rows take the tensor-core attention kernel *at
+every row count* (it gives a query the same bits whatever else is in the launch:
+`tests/paged.rs`). Decode rows take the decode kernel while their sequence has at most
+1,024 positions; beyond that their key range is cut into chunks of 1,024, each chunk's
+partial softmax is computed on the tensor cores and the chunks are merged in order (with
+`--no-shared-attention`: the decode kernel at every length). So a row's result depends on
+its sequence and its kind only.
+
+**Shared reads.** Chunks that lie in pages several sequences share are computed in one
+launch for all of them: the keys and values of a shared prefix are read once per pass, not
+once per sequence. A chunk's record depends on the row's query and the chunk's keys only,
+so the row's bits do not depend on who shared the launch (`tests/paged.rs`: rows sharing
+0, 1 and 3 chunks against the same rows alone). Checked: mixed passes equal sequences alone bit for bit, forks
 included (CPU and NVIDIA backends, `bonsai-model/tests/gpu_batch.rs`); the scheduler over
 the adapter gives every request the tokens it gets alone (tiny model on the CPU backend,
 where it also equals the single-stream `Session`; real model on the device with eight
 overlapping requests on a 700-token shared prefix, `bonsai-sched/tests/gpu.rs`).
 
-Not checked: equality with the single-request server's tokens on the real model (it decodes
-in the exact regime, with drafting; section 4 measured the two regimes against each other
-on the 3080).
+Against the single-request server (exact regime, exact-score decode attention, drafting):
+16 prompts of about 600 to 1,800 tokens, 200 greedy tokens each. All 3,215 generated tokens
+are the same from the single-request server with and without drafting, from the scheduler
+with per-sequence attention, and from the scheduler with shared attention. That is one
+small set of prompts, not a guarantee: the regimes differ in rounding (section 4).
 
 **A latent kernel fault found on the way.** `attention_g2` multiplies stale shared memory by
 a zero key element for head dims below 256; when the stale words hold inf or NaN the
@@ -346,22 +359,25 @@ noise (the best alternative: 1-2 % on one matrix). No retune.
 The serving pass itself (`examples/batch_bench.rs`: paged caches, sequences forked from one
 prefix, top-40 logits read back per row):
 
-| Rows R | context 512: ms/pass, summed tok/s | context 12,600: ms/pass, summed tok/s |
-|---|---|---|
-| 1 | 15.0, 67 | 17.0, 59 |
-| 2 | 16.5, 122 | 20.2, 99 |
-| 3 | 18.7, 161 | 24.0, 125 |
-| 4 | 20.1, 199 | 26.5, 151 |
-| 6 | 23.3, 258 | 33.4, 180 |
-| 8 | 25.1, 318 | 39.2, 204 |
-| 12 | 35.6, 337 | 56.5, 212 |
-| 16 | 39.3, 408 | 68.7, 233 |
+| Rows R | context 512: ms/pass, summed tok/s | context 12,600, per-sequence attention | context 12,600, shared attention |
+|---|---|---|---|
+| 1 | 14.5, 69 | 17.0, 59 | 16.0, 62 |
+| 2 | 16.1, 125 | 20.2, 99 | 18.5, 108 |
+| 3 | | 24.0, 125 | 20.2, 149 |
+| 4 | 18.8, 213 | 26.5, 151 | 21.9, 183 |
+| 6 | | 33.4, 180 | 26.4, 228 |
+| 8 | 23.9, 335 | 39.2, 204 | 29.5, 272 |
+| 12 | | 56.5, 212 | 43.1, 278 |
+| 16 | 37.7, 424 | 68.7, 233 | 49.1, 326 |
 
-At depth the pass is limited by attention: every sequence reads the shared prefix's keys
-and values again, about 2.4 ms per sequence per pass at 15,000 positions (profile at 6
-rows, 15,000 positions, 36.9 ms: attention 14.2, ternary linears 14.1, recurrent state
-3.7, norms and folds 2.4, gate projections 1.5). Prompt rows through this path: 1,100-1,200
-tok/s at 256 rows per pass (the single-request path: 1,190-1,290).
+With per-sequence attention the pass is limited by attention at depth: every sequence
+reads the shared prefix's keys and values again, about 2.4 ms per sequence per pass at
+15,000 positions (profile at 6 rows, 15,000 positions, 36.9 ms: attention 14.2, ternary
+linears 14.1, recurrent state 3.7, norms and folds 2.4, gate projections 1.5). Shared
+attention takes that to 1.9 ms for the first sequence and about 0.8 ms for each further
+one (6 rows at 12,600 positions: attention 6.5 of 29.1 ms). The 0.8 ms is launch overhead:
+each sequence's own chunks and its merge are still a launch per layer. Prompt rows through
+this path: 1,030-1,200 tok/s at 256 rows per pass (the single-request path: 1,190-1,290).
 
 ### Memory on 24 GB (question 2)
 
@@ -430,9 +446,8 @@ of the prefix, which no policy here shortens (splitting the layers would).
 - **Drafting in the serving path.** The scheduler supports draft rows; the device adapter
   does not offer them. Through the scheduler one stream decodes at 59-67 tok/s against
   89-100 through the single-request server, which is why `-np 1` keeps the old engine.
-- **Shared reads in attention.** Sequences that share prefix pages each read them again.
-  A launch serving the queries of several sequences over the shared pages would remove most
-  of the attention time at depth.
+- **One launch for all sequences' own attention chunks.** Each decoding sequence still
+  costs two small launches per attention layer (about 0.8 ms per sequence per pass).
 - The original server with `-np 6` on this workload (the second baseline of section 7).
 - More than one trace: one generated scenario, one run each (two for the default policy).
   No live-reply runs, no recorded harness traffic.
