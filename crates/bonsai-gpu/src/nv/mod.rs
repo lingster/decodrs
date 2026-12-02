@@ -116,6 +116,7 @@ pub mod rows;
 mod rows_glue;
 pub mod fx;
 mod rows_rec;
+mod paged;
 mod stage;
 mod tuned;
 
@@ -300,6 +301,7 @@ pub struct NvBackend {
     /// state offsets of the rows of the last batched recurrent op (`rows_rec`)
     pub(crate) rows_rel_host: [Vec<u64>; 2],
     pub(crate) gdn_rows_rec_smem_set: bool,
+    pub(crate) attn_mma_pg_smem_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
     pub(crate) stage: stage::Stage,
 }
@@ -435,6 +437,7 @@ impl NvBackend {
                 fx_smem_set: 0,
                 rows_rel_host: [Vec::new(), Vec::new()],
                 gdn_rows_rec_smem_set: false,
+                attn_mma_pg_smem_set: false,
                 stage: Default::default(),
             })
         }

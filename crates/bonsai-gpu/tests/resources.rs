@@ -62,9 +62,11 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // copier holds a block of K and V rows in registers. 7 x 32 threads fit
     // an SM up to 292 registers each, i.e. always.
     ("attn_mma", 255, 0),
+    ("attn_mma_pg", 255, 0),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),
+    ("attention_g2_pg", 85, 30 * 1024),
     // gdn: one 128-thread CTA per head (shared memory is dynamic, 66 KiB at
     // launch, so one CTA per SM); anything <= 64 regs keeps it trivially resident
     ("gdn_delta", 64, 0),

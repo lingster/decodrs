@@ -588,6 +588,11 @@ impl Backend for NvBackend {
         self.attention_pair_impl(a)
     }
 
+    fn attention_paged(&mut self, a: &AttnArgs, pg: &crate::PagedKv, decode: bool) -> Result<()> {
+        self.enter()?;
+        self.attention_paged_impl(a, pg, decode)
+    }
+
     fn attn_prep(&mut self, a: &crate::AttnPrep) -> Result<()> {
         self.attn_prep_impl(a)
     }

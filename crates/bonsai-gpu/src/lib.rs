@@ -218,6 +218,47 @@ pub struct AttnPrep {
     pub eps: f32,
 }
 
+/// A key/value cache held in pages and read through a page table
+/// (multi-sequence serving: sequences share the pages of a common prefix).
+///
+/// Position `p` of the sequence lives in page `p / page_rows` at row
+/// `p % page_rows`. `table` holds one little-endian `u64` per page: the
+/// page's byte offset from `pool`. Inside a page a layer's key block starts
+/// at `k_off` and its value block at `v_off`, each `[page_rows][n_head_kv][hd]` f16.
+#[derive(Clone, Copy, Debug)]
+pub struct PagedKv {
+    pub table: View,
+    pub pool: View,
+    pub k_off: usize,
+    pub v_off: usize,
+    /// a power of two, at least 16
+    pub page_rows: usize,
+}
+
+/// [`Backend::attention_paged`] without a kernel of its own: copies the
+/// sequence's pages into a contiguous scratch cache and runs the ordinary
+/// kernels on it (correct on any backend, slow at depth).
+pub fn attention_paged_gather<B: Backend + ?Sized>(be: &mut B, a: &AttnArgs, pg: &PagedKv, decode: bool) -> Result<()> {
+    let row = a.n_head_kv * a.hd * 2;
+    let n_pages = a.n_kv.div_ceil(pg.page_rows);
+    let mut raw = vec![0u8; n_pages * 8];
+    be.download(pg.table, &mut raw)?;
+    let k = be.alloc((a.n_kv * row).max(16))?;
+    let v = be.alloc((a.n_kv * row).max(16))?;
+    for (i, e) in raw.chunks_exact(8).enumerate() {
+        let page = pg.pool.off + u64::from_le_bytes(e.try_into().unwrap()) as usize;
+        let rows = (a.n_kv - i * pg.page_rows).min(pg.page_rows);
+        be.copy(View { buf: pg.pool.buf, off: page + pg.k_off }, k.at(i * pg.page_rows * row), rows * row)?;
+        be.copy(View { buf: pg.pool.buf, off: page + pg.v_off }, v.at(i * pg.page_rows * row), rows * row)?;
+    }
+    let flat = AttnArgs { k_cache: k.into(), v_cache: v.into(), ..*a };
+    let r = if decode { be.attention_pair(&flat) } else { be.attention(&flat) };
+    let r = r.and_then(|_| be.sync());
+    be.free(k)?;
+    be.free(v)?;
+    r
+}
+
 /// [`Backend::attn_prep`] as the six ops it stands for.
 pub fn attn_prep_unfused<B: Backend + ?Sized>(be: &mut B, a: &AttnPrep) -> Result<()> {
     let (n, hd, kv_w) = (a.n_tok, a.hd, a.n_head_kv * a.hd);
@@ -696,6 +737,17 @@ pub trait Backend {
             self.attention(&AttnArgs { q: a.q.add_f32(t * w), out: a.out.add_f32(t * w), n_tok: 1, n_kv: a.n_kv + 1 - a.n_tok + t, ..*a })?;
         }
         Ok(())
+    }
+
+    /// [`Backend::attention`] over a cache read through a page table
+    /// (`a.k_cache` / `a.v_cache` are ignored). `decode`: the queries are
+    /// the one or two rows of a decode entry and take the arithmetic of
+    /// [`Backend::attention_pair`]; otherwise they are prompt rows and take
+    /// the prefill arithmetic at every row count, so that a row's result
+    /// does not depend on how the scheduler cut the prompt into passes.
+    /// Bit-identical to the same kernels over a contiguous cache.
+    fn attention_paged(&mut self, a: &AttnArgs, pg: &PagedKv, decode: bool) -> Result<()> {
+        attention_paged_gather(self, a, pg, decode)
     }
 
     /// A superset of the `k` best of the `n` f32 at `x`, as unordered
