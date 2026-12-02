@@ -261,6 +261,18 @@ impl Backend for Nv2Backend {
         self.attn_prep_impl(a)
     }
 
+    fn sigmoid_fold(&mut self, gate: View, gate_stride: usize, x: View, y: View, n_tok: usize, n_head: usize, hd: usize, block: usize, signs: Option<View>) -> Result<()> {
+        self.sigmoid_fold_impl(gate, gate_stride, x, y, n_tok, n_head, hd, block, signs)
+    }
+
+    fn gdn_in(&mut self, a: &crate::GdnIn) -> Result<()> {
+        self.gdn_in_impl(a)
+    }
+
+    fn linear_gated_fold(&mut self, w: &PtqMat, x: View, gate: View, up: View, y: View, n_tok: usize, block: usize, signs: Option<View>) -> Result<()> {
+        self.linear_gated_fold_impl(w, x, gate, up, y, n_tok, block, signs)
+    }
+
     fn conv_silu(&mut self, x: View, state: View, kernel: View, y: View, n_tok: usize, ch: usize, ks: usize) -> Result<()> {
         self.conv_silu_spec(None, x, state, kernel, y, n_tok, ch, ks, n_tok)
     }
