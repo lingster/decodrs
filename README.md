@@ -35,6 +35,24 @@ slow CPU reference; `--mock` runs without a model.
   Decode with it, 200 tokens after prompts of 83 / 2066 / 8210 tokens: 93 / 92 / 89 tok/s greedy
   (original fork with `--spec-draft-n-max 1`: 91 / 89 / 86).
 
+## Agentic serving (in progress, branch `serving/agentic`)
+
+Serving a coding harness that runs subagents: several sequences per GPU pass, a scheduler, and a
+prefix cache shared between requests. Design: `docs/agentic-serving.md`.
+
+- `crates/bonsai-sched`: page allocator, prefix tree of checkpoints, scheduler, and the
+  `BatchForward` trait they sit on, tested against a fake model (every request must produce the
+  tokens it produces alone, under any interleaving). Not wired to the GPU model or the server yet.
+- `bench/agentbench.py`: replays a lead agent and a burst of subagents against any
+  OpenAI-compatible server and reports the wall time of the whole session.
+- Kernels: an exact multi-row ternary mat-vec (`ptq_rows3`..`16`), bit-identical per row to the
+  one-row kernel, plus per-row RoPE and arg-max. Measured on the real model (RTX 3080, no
+  drafting), tokens per second summed over the sequences in a pass: 72 at one sequence, 140 at
+  four, 158 at eight, flat beyond. Exact arithmetic therefore tops out near 2.2x one stream; a
+  fixed-point decode regime is being evaluated as the faster alternative.
+- Not built yet: attention through a page table, the GPU model behind `BatchForward`, the server
+  on the scheduler.
+
 ## Porting another GGUF
 
 Other models do not load yet: each needs a forward pass for its architecture and kernels for its
