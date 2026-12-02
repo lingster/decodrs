@@ -456,6 +456,9 @@ fn q8_rounded(x: &[f32]) -> Vec<f32> {
 fn q8_folded_matches_round_then_matvec() {
     let Some((_, mut nv)) = backends() else { return };
     exact(&mut nv);
+    // (batches of 9 tokens and more go to the integer tensor-core kernels by
+    // default, tested further down: here the column-chunk kernels at every size)
+    nv.options_mut().kq_i8_min_tokens = usize::MAX;
     let mut rng = Rng(900);
     for fmt in KqFormat::ALL {
         for (rows, cols) in [(1usize, 256usize), (33, 512), (70, 768), (513, 1280), (1000, 1536)] {
@@ -527,6 +530,9 @@ fn q8_folded_gemma_shapes() {
 #[test]
 fn q8_folded_tensor_core_and_other_blocks() {
     let Some((_, mut nv)) = backends() else { return };
+    // the f16 kernel with folded rounding is what block-32 batches run when
+    // the integer kernels (the default from 9 tokens) are switched off
+    nv.options_mut().kq_i8_min_tokens = usize::MAX;
     let mut rng = Rng(902);
     for fmt in KqFormat::ALL {
         for (rows, cols) in [(17usize, 256usize), (300, 1280), (2048, 3840)] {
@@ -687,6 +693,248 @@ fn ffn_geglu_matches_product_then_geglu() {
                     }
                 }
             }
+        }
+    }
+}
+
+// ------------------------------------- integer tensor-core path (round_q8)
+
+use bonsai_gpu::nv::kquant::KqI8Tune;
+
+/// Activations for the rounded path, per (token, block of 32): mostly a
+/// shifted normal, and the corner cases of the 8-bit rounding: all-zero
+/// blocks, blocks saturated at +-amax with one sign (every code +-127, the
+/// largest |I| and |S|) or alternating signs, a single spike (everything
+/// else rounds to zero), and blocks of very small or very large magnitude.
+fn q8_acts(rng: &mut Rng, n_tok: usize, cols: usize) -> Vec<f32> {
+    let mut x: Vec<f32> = rng.normals(n_tok * cols, 1.5).iter().map(|v| v + 0.4).collect();
+    for b in x.chunks_mut(32) {
+        let r = rng.next_u64();
+        let amp = 0.5 + 3.0 * ((r >> 32) & 0xFFFF) as f32 / 65536.0;
+        match r % 20 {
+            0 | 1 => b.fill(0.0),
+            2 => b.fill(amp),
+            3 => b.fill(-amp),
+            4 => b.iter_mut().enumerate().for_each(|(i, v)| *v = if i % 2 == 0 { amp } else { -amp }),
+            5 => {
+                b.iter_mut().for_each(|v| *v *= 1e-3);
+                b[(r >> 8) as usize % 32] = if r & 64 == 0 { 40.0 } else { -40.0 };
+            }
+            6 => b.iter_mut().for_each(|v| *v *= 1e-12),
+            7 => b.iter_mut().for_each(|v| *v *= 1e9),
+            _ => {}
+        }
+    }
+    x
+}
+
+/// What the two-f16 split of the minimum term of Q4_K / Q5_K may cost one
+/// output (row bytes `row`, rounded activations `xr` of its token), beyond
+/// f32 rounding: `2^-39 |dmin| m_j max_j |xs_j S_j|` per sub-block
+/// (`kernels/kq_i8.ptx`, `kq8_act`), here with a factor 2. It is zero for
+/// Q6_K and far below f32 rounding unless a sub-block's activations are
+/// more than 2^16 times smaller than the largest of their block.
+fn min_split_slack(fmt: KqFormat, row: &[u8], xr: &[f32]) -> f64 {
+    if fmt == KqFormat::Q6K {
+        return 0.0;
+    }
+    let mut slack = 0f64;
+    for (blk, xb) in row.chunks_exact(fmt.block_bytes()).zip(xr.chunks_exact(256)) {
+        let dmin = bonsai_gpu::host::f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])).abs() as f64;
+        let big = xb.chunks_exact(32).map(|sb| sb.iter().map(|v| *v as f64).sum::<f64>().abs()).fold(0f64, f64::max);
+        let msum: f64 = (0..8).map(|j| kq::scale_min(&blk[4..16], j).1 as f64).sum();
+        slack += dmin * msum * big;
+    }
+    slack * (0.5f64).powi(38)
+}
+
+/// The integer kernel against the definition (`round_q8(32)`, then the
+/// exact dot product), three ways:
+///  * the rounded activations (written back to `x` on request) are
+///    bit-identical to the oracle's `round_q8`;
+///  * for a subset of the tokens (tile and fragment edges), every row
+///    against `CpuBackend::linear_kquant_q8`;
+///  * for every token, a sample of rows against an f64 dot product of the
+///    dequantised row with the oracle's rounded activations.
+///
+/// The bound. With c the 8-bit codes, q the weight codes, the kernel
+/// computes `xs * ((d sc) * I - (dmin m) * S)` per sub-block (Q6_K:
+/// `(d xs) * (sc0 I0 + sc1 I1)`) with I, S and the Q6_K sum exact integers,
+/// and adds the sub-blocks in f32. The oracle rounds every weight
+/// (`d sc q - dmin m`, three roundings) and every rounded activation
+/// (`c * xs`) to f32 and sums in f64. Either way an output carries a few
+/// f32 roundings (6e-8 relative) per term on terms whose magnitudes sum to
+/// about `A = sum_c |w x'|` (for Q4_K / Q5_K the two parts `d sc q` and
+/// `dmin m` of a weight are rounded separately; their sum of magnitudes is
+/// a small multiple of A), and K/32 (<= 480) f32 additions of partial sums
+/// below A: independent errors that add like a random walk, a few 1e-7 * A
+/// observed (the test prints the worst). Asserted: 2e-5 * A, the bound of
+/// the exact mat-vec path (per output where A is computed per output, with
+/// the rms of A over a sample of the token's outputs for the full-row
+/// comparison), plus [`min_split_slack`] for Q4_K / Q5_K: the one place
+/// where the kernel is not exact integer arithmetic followed by f32
+/// scaling. `q8_acts` puts blocks of 1e9 and 1e-12 times the usual
+/// magnitude next to ordinary ones, so that term is exercised (it reaches
+/// 1e-2 of an output where a 1e9 sub-block meets all-zero weights).
+fn q8_case(nv: &mut NvBackend, fmt: KqFormat, rows: usize, cols: usize, n_tok: usize, seed: u64, what: &str) -> f64 {
+    let what = format!("{} {:?} {}x{} n_tok={}", what, fmt, rows, cols, n_tok);
+    let mut cpu = CpuBackend::new();
+    let mut rng = Rng(seed);
+    let wq = kq::random_matrix(&mut rng, fmt, rows, cols);
+    let x = q8_acts(&mut rng, n_tok, cols);
+    // device: once as used (x is not written), once with the rounded
+    // activations written back; the outputs must not depend on it
+    let w = nv.load_kquant(&wq, fmt.ggml_type(), rows, cols).unwrap();
+    let bx = nv.alloc_f32(&x).unwrap();
+    let by = nv.alloc(n_tok * rows * 4).unwrap();
+    let tune = nv.kq_i8_tune();
+    nv.linear_kquant_q8(&w, bx.into(), by.into(), n_tok, 32).unwrap();
+    let g0 = nv.download_f32(by.into(), n_tok * rows).unwrap();
+    nv.upload_f32(by.into(), &vec![f32::NAN; n_tok * rows]).unwrap();
+    nv.set_kq_i8_tune(KqI8Tune { write_back: true, ..tune });
+    nv.linear_kquant_q8(&w, bx.into(), by.into(), n_tok, 32).unwrap();
+    nv.set_kq_i8_tune(tune);
+    let g = nv.download_f32(by.into(), n_tok * rows).unwrap();
+    let gx = nv.download_f32(bx.into(), n_tok * cols).unwrap();
+    assert!(g.iter().zip(&g0).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: outputs differ with the rounded activations written back");
+    for b in [w.buf, bx, by] {
+        nv.free(b).unwrap();
+    }
+    // the oracle's rounding of every activation
+    let cx = cpu.alloc_f32(&x).unwrap();
+    cpu.round_q8(cx.into(), n_tok * cols, 32).unwrap();
+    let xr = cpu.download_f32(cx.into(), n_tok * cols).unwrap();
+    cpu.free(cx).unwrap();
+    let bad = gx.iter().zip(&xr).position(|(a, b)| a.to_bits() != b.to_bits());
+    assert!(bad.is_none(), "{what}: rounded activation {:?} differs: {:?}", bad, bad.map(|i| (x[i], gx[i], xr[i])));
+    assert!(g.iter().all(|v| v.is_finite()), "{what}: non-finite output");
+    // a subset of tokens, every row, through the oracle's linear_kquant_q8
+    let mut toks: Vec<usize> = [0usize, 1, 7, 8, 31, 32, 63, 64, 65, 127, 128, 191, 192, 254, 255, 256, n_tok / 2, n_tok.saturating_sub(2), n_tok - 1].into_iter().filter(|t| *t < n_tok).collect();
+    toks.sort();
+    toks.dedup();
+    if rows * cols * toks.len() > 400_000_000 {
+        // the scalar oracle's patience: first, last and three edges
+        toks = vec![0, n_tok / 2, n_tok - 1];
+        toks.dedup();
+    }
+    let xs: Vec<f32> = toks.iter().flat_map(|t| x[t * cols..(t + 1) * cols].iter().copied()).collect();
+    let cw = cpu.load_kquant(&wq, fmt.ggml_type(), rows, cols).unwrap();
+    let cx = cpu.alloc_f32(&xs).unwrap();
+    let cy = cpu.alloc(toks.len() * rows * 4).unwrap();
+    cpu.linear_kquant_q8(&cw, cx.into(), cy.into(), toks.len(), 32).unwrap();
+    let c = cpu.download_f32(cy.into(), toks.len() * rows).unwrap();
+    let rb = kq::mat_bytes(fmt, 1, cols);
+    for (i, t) in toks.iter().enumerate() {
+        // the scale of this token's outputs (the magnitudes differ by token)
+        let xt = &xr[t * cols..(t + 1) * cols];
+        let a = abs_scale(fmt, &wq, rows, cols, xt, 1) as f64;
+        for r in 0..rows {
+            let (got, want) = (g[t * rows + r] as f64, c[i * rows + r] as f64);
+            let tol = 2e-5 * a + min_split_slack(fmt, &wq[r * rb..(r + 1) * rb], xt);
+            assert!((got - want).abs() <= tol, "{what} token {t} row {r}: {got} vs {want} (err {:.3e}, tolerance {tol:.3e})", (got - want).abs());
+        }
+    }
+    // every token, a sample of rows, f64
+    let mut rs: Vec<usize> = (0..rows).step_by((rows / 24).max(1)).chain([1, 15, 16, 17, 31, 32, rows.saturating_sub(17), rows.saturating_sub(2), rows - 1]).filter(|r| *r < rows).collect();
+    rs.sort();
+    rs.dedup();
+    let mut wr = vec![0f32; cols];
+    let mut worst = 0f64;
+    for r in rs {
+        kq::dequantize(fmt, &wq[r * rb..(r + 1) * rb], &mut wr);
+        for t in 0..n_tok {
+            let xt = &xr[t * cols..(t + 1) * cols];
+            let (dot, abs) = wr.iter().zip(xt).fold((0f64, 0f64), |(d, a), (w, x)| (d + *w as f64 * *x as f64, a + (*w as f64 * *x as f64).abs()));
+            let got = g[t * rows + r] as f64;
+            let slack = min_split_slack(fmt, &wq[r * rb..(r + 1) * rb], xt);
+            let err = (got - dot).abs();
+            assert!(err <= 2e-5 * abs + slack + 1e-30, "{what}: row {r} token {t}: {got} vs {dot} (err {err:.3e}, sum |w x| {abs:.3e}, split slack {slack:.3e})");
+            // the f32 part alone, where the split cannot matter
+            if abs > 0.0 && slack < 1e-9 * abs {
+                worst = worst.max(err / abs);
+            }
+        }
+    }
+    worst
+}
+
+#[test]
+fn i8_batch_small_and_odd_shapes() {
+    let Some((_, mut nv)) = backends() else { return };
+    nv.options_mut().kq_i8_min_tokens = 1;
+    let mut worst = 0f64;
+    for fmt in KqFormat::ALL {
+        for (i, (rows, cols)) in [(1usize, 256usize), (3, 512), (17, 256), (33, 768), (70, 768), (129, 512), (513, 1280), (2049, 512)].iter().enumerate() {
+            // (one token is the `kq_rows` kernel whatever the threshold)
+            for n_tok in [2usize, 3, 7, 8, 9, 33, 63, 64, 65, 130] {
+                worst = worst.max(q8_case(&mut nv, fmt, *rows, *cols, n_tok, 700 + i as u64, "i8 small"));
+            }
+        }
+    }
+    eprintln!("i8 small shapes: worst |err| / sum |w x| = {worst:.3e}");
+}
+
+#[test]
+fn i8_batch_geometry_sweep() {
+    let Some((_, mut nv)) = backends() else { return };
+    nv.options_mut().kq_i8_min_tokens = 1;
+    let (rows, cols) = (1000usize, 1536usize);
+    for fmt in KqFormat::ALL {
+        for warps in [1usize, 2, 3, 5, 8, 13, 16] {
+            for nfrag in [1usize, 2, 3, 5, 8] {
+                nv.set_kq_i8_tune(KqI8Tune { warps, nfrag, ..Default::default() });
+                for n_tok in [9usize, 100] {
+                    q8_case(&mut nv, fmt, rows, cols, n_tok, 9, &format!("i8 W={warps} nfrag={nfrag}"));
+                }
+            }
+        }
+    }
+    nv.set_kq_i8_tune(KqI8Tune::default());
+}
+
+/// Every Gemma matrix kind at the batch sizes around the tile edges.
+#[test]
+fn i8_batch_gemma_shapes() {
+    let Some((_, mut nv)) = backends() else { return };
+    let mut worst = 0f64;
+    for (i, (name, fmt, rows, cols)) in GEMMA.iter().enumerate() {
+        for n_tok in [32usize, 33, 255, 256, 300] {
+            worst = worst.max(q8_case(&mut nv, *fmt, *rows, *cols, n_tok, 800 + i as u64, name));
+        }
+    }
+    eprintln!("i8 gemma shapes: worst |err| / sum |w x| = {worst:.3e}");
+}
+
+/// `linear_kquant_multi` on a batch with block 32: the integer kernels with
+/// one activation record shared by the matrices planned alike; the same
+/// bits as one `linear_kquant_q8` per matrix.
+#[test]
+fn i8_multi_shares_the_activation_record() {
+    let Some((_, mut nv)) = backends() else { return };
+    let mut rng = Rng(77);
+    let cols = 768usize;
+    // different heights: 4096 and 512 rows are planned with different fragment counts at 256 tokens
+    let shapes = [(KqFormat::Q4K, 4096usize), (KqFormat::Q5K, 512), (KqFormat::Q6K, 4096), (KqFormat::Q5K, 2048)];
+    let wqs: Vec<Vec<u8>> = shapes.iter().map(|(f, r)| kq::random_matrix(&mut rng, *f, *r, cols)).collect();
+    let mats: Vec<_> = shapes.iter().zip(&wqs).map(|((f, r), wq)| nv.load_kquant(wq, f.ggml_type(), *r, cols).unwrap()).collect();
+    for n_tok in [9usize, 40, 256] {
+        let x = q8_acts(&mut rng, n_tok, cols);
+        let bx = nv.alloc_f32(&x).unwrap();
+        let ys: Vec<_> = mats.iter().map(|w| nv.alloc(n_tok * w.rows * 4).unwrap()).collect();
+        let pairs: Vec<_> = mats.iter().zip(&ys).map(|(w, y)| (w, (*y).into())).collect();
+        nv.linear_kquant_multi(&pairs, bx.into(), n_tok, Some(32)).unwrap();
+        for (w, y) in &pairs {
+            let got = nv.download_f32(*y, n_tok * w.rows).unwrap();
+            let single = nv.alloc(n_tok * w.rows * 4).unwrap();
+            nv.linear_kquant_q8(w, bx.into(), single.into(), n_tok, 32).unwrap();
+            let want = nv.download_f32(single.into(), n_tok * w.rows).unwrap();
+            nv.free(single).unwrap();
+            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{:?} {} rows n_tok={}: multi differs from the single product", w.fmt, w.rows, n_tok);
+        }
+        assert_eq!(nv.download_f32(bx.into(), n_tok * cols).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>(), x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "x must be left alone");
+        nv.free(bx).unwrap();
+        for y in ys {
+            nv.free(y).unwrap();
         }
     }
 }

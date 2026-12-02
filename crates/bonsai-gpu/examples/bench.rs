@@ -12,6 +12,8 @@
 //! cargo run --release -p bonsai-gpu --example bench -- --only kq4_matvec # only entries whose name contains the text
 //! cargo run --release -p bonsai-gpu --example bench -- kqsweep [SUBSTR]  # K-quant mat-vec geometry sweep
 //! cargo run --release -p bonsai-gpu --example bench -- kqcross [SUBSTR]  # K-quant exact vs tensor-core path by batch size
+//! cargo run --release -p bonsai-gpu --example bench -- kqi8 [SUBSTR] [N_TOK..]  # integer batch kernel by CTA geometry
+//! cargo run --release -p bonsai-gpu --example bench -- kqi8cross [SUBSTR]  # rounded products by batch size: exact, f16, integer
 //! ```
 //!
 //! `--only SUBSTR` (repeatable; an entry runs if it matches any) skips every
@@ -601,15 +603,19 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
     let mut rng = Rng(123);
     let (mut tok_s, mut tok_bytes, mut batch_s, mut complete) = (0f64, 0f64, 0f64, true);
     // per format: [decode seconds, decode bytes, batch seconds, kinds measured (decode), kinds measured (batch)], weighted by the model's counts
-    let mut per = [[0f64; 5]; 3];
+    let mut per = [[0f64; 7]; 3];
     for &(kind, fmt, rows, cols, count) in GEMMA_MATS {
         let d = fmt.digit();
-        let names = [format!("kq{}_matvec/{}", d, kind), format!("kq{}_batch/{}", d, kind), format!("kq{}_exact/{}", d, kind)];
+        let names = [format!("kq{}_matvec/{}", d, kind), format!("kq{}_batch/{}", d, kind), format!("kq{}_exact/{}", d, kind), format!("kq{}_i8/{}", d, kind)];
         if !names.iter().any(|n| rep.wants(n)) {
             complete = false;
             continue;
         }
         let head = rows > 100000;
+        if head && !rep.wants(&names[0]) {
+            // only the mat-vec is measured on the head: do not build 834 MB for nothing
+            continue;
+        }
         let nb = if head { 2 } else { NB };
         let data = kq::random_matrix(&mut rng, fmt, rows, cols);
         let w = nv.load_kquant(&data, fmt.ggml_type(), rows, cols).unwrap();
@@ -646,6 +652,14 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
         } else if !head {
             complete = false;
         }
+        if !head && rep.wants(&names[3]) {
+            // the rounded path (`linear_kquant_q8`, block 32): integer tensor cores
+            let bs = rep.time(nv, 3, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), nb, 32).unwrap());
+            rep.add(&names[3], nb, bs);
+            per[d as usize - 4][5] += bs * count as f64;
+            per[d as usize - 4][6] += 1.0;
+            line += &format!("  q8 {:.3} ms {:.1} GMAC/s", bs * 1e3, (rows * cols * nb) as f64 / bs / 1e9);
+        }
         if !head && rep.wants(&names[2]) && !rep.only.is_empty() {
             // the exact path on a batch (only on request: it is slow)
             let keep = nv.options().kq_mma_min_tokens;
@@ -670,6 +684,10 @@ fn bench_gemma(nv: &mut NvBackend, rep: &mut Report) {
         if per[i][3] == kinds {
             rep.add(&format!("kq{}_matvec_model/all {} matrices of the model, one token", d, fmt.name()), 1, per[i][0]);
             println!("  {}: {:.2} GB per token in {:.2} ms = {:.0} GB/s ({:.0}% of {:.0})", fmt.name(), per[i][1] / 1e9, per[i][0] * 1e3, per[i][1] / per[i][0] / 1e9, 100.0 * per[i][1] / per[i][0] / 1e9 / DRAM_GBS, DRAM_GBS);
+        }
+        if per[i][6] == nbatch {
+            rep.add(&format!("kq{}_i8_model/all {} matrices of the model but the head, rounded", d, fmt.name()), NB, per[i][5]);
+            println!("  {}: a {}-token batch through its matrices, round_q8(32) path, in {:.1} ms", fmt.name(), NB, per[i][5] * 1e3);
         }
         if per[i][4] == nbatch {
             rep.add(&format!("kq{}_batch_model/all {} matrices of the model but the head", d, fmt.name()), NB, per[i][2]);
@@ -963,6 +981,85 @@ fn kq_rows_sweep(filter: &str) {
         }
         nv.set_kq_tune(KqTune::default());
         println!("{}  (bytes at {:.0} GB/s: {:.1} us)", line, DRAM_GBS, bytes / DRAM_GBS / 1e3);
+    }
+}
+
+/// The integer batch kernel (`linear_kquant_q8`, block 32) by CTA geometry
+/// and batch size, for the kinds whose name contains `filter`: the
+/// activation kernel alone, then ms per call per (compute warps, fragments).
+fn kq_i8_sweep(filter: &str, n_toks: &[usize]) {
+    use bonsai_gpu::nv::kquant::KqI8Tune;
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false, only: Vec::new() };
+    let mut rng = Rng(123);
+    for &(kind, fmt, rows, cols, _) in GEMMA_MATS {
+        let name = format!("kq{}/{}", fmt.digit(), kind);
+        if !name.contains(filter) || rows > 100000 {
+            continue;
+        }
+        let data = kq::random_matrix(&mut rng, fmt, rows, cols);
+        let w = nv.load_kquant(&data, fmt.ggml_type(), rows, cols).unwrap();
+        let nmax = n_toks.iter().copied().max().unwrap_or(256);
+        let x = rand_buf(&mut nv, &mut rng, nmax * cols, 1.0);
+        let y = nv.alloc(nmax * rows * 4).unwrap();
+        for &n_tok in n_toks {
+            nv.set_kq_i8_tune(KqI8Tune { probe: 1, ..Default::default() });
+            let act = rep.time(&mut nv, 5, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), n_tok, 32).unwrap());
+            nv.set_kq_i8_tune(KqI8Tune::default());
+            let def = rep.time(&mut nv, 5, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), n_tok, 32).unwrap());
+            println!("{} n_tok {}: default {:.3} ms = {:.1} TMAC/s; activation kernel {:.3} ms", name, n_tok, def * 1e3, (rows * cols * n_tok) as f64 / def / 1e12, act * 1e3);
+            for nfrag in [8usize, 4, 2] {
+                let mut line = format!("  nfrag {nfrag}:");
+                for warps in [2usize, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22] {
+                    nv.set_kq_i8_tune(KqI8Tune { warps, nfrag, probe: 2, write_back: false });
+                    let s = rep.time(&mut nv, 5, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), n_tok, 32).unwrap());
+                    line += &format!(" w{warps} {:.3}", s * 1e3);
+                }
+                println!("{line}");
+            }
+            nv.set_kq_i8_tune(KqI8Tune::default());
+        }
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
+/// `linear_kquant_q8` (block 32) by batch size, for the kinds whose name
+/// contains `filter`: `round_q8` + the exact mat-vec, `round_q8` + the f16
+/// tensor-core kernel, and the integer kernel (us per call, and us per token
+/// of the integer kernel: where `kq_i8_min_tokens` should sit and what a
+/// larger chunk buys).
+fn kq_i8_cross(filter: &str) {
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false, only: Vec::new() };
+    let mut rng = Rng(123);
+    println!("{:<34} {:>6} {:>12} {:>12} {:>12} {:>10}   (us per call)", "matrix", "n_tok", "q8+exact", "q8+f16", "integer", "us/token");
+    for &(kind, fmt, rows, cols, _) in GEMMA_MATS {
+        let name = format!("kq{}/{}", fmt.digit(), kind);
+        if !name.contains(filter) || rows > 100000 {
+            continue;
+        }
+        let data = kq::random_matrix(&mut rng, fmt, rows, cols);
+        let w = nv.load_kquant(&data, fmt.ggml_type(), rows, cols).unwrap();
+        let x = rand_buf(&mut nv, &mut rng, 512 * cols, 1.0);
+        let y = nv.alloc(512 * rows * 4).unwrap();
+        for n_tok in [1usize, 2, 4, 8, 12, 16, 24, 32, 48, 64, 92, 128, 192, 256, 384, 512] {
+            let mut t = [0f64; 3];
+            for (i, (i8_min, mma_min)) in [(usize::MAX, usize::MAX), (usize::MAX, 1), (1, 1)].into_iter().enumerate() {
+                if i == 0 && n_tok > 64 {
+                    continue; // the exact path on large batches is slow and not a candidate
+                }
+                nv.options_mut().mma_min_tokens = 1;
+                nv.options_mut().kq_mma_min_tokens = mma_min;
+                nv.options_mut().kq_i8_min_tokens = i8_min;
+                t[i] = rep.time(&mut nv, if n_tok <= 64 { 20 } else { 5 }, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), n_tok, 32).unwrap());
+            }
+            println!("{:<34} {:>6} {:>12.1} {:>12.1} {:>12.1} {:>10.3}", name, n_tok, t[0] * 1e6, t[1] * 1e6, t[2] * 1e6, t[2] * 1e6 / n_tok as f64);
+        }
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
     }
 }
 
@@ -1276,6 +1373,16 @@ fn main() {
     }
     if has("kqrows") {
         kq_rows_sweep(args.iter().skip_while(|a| *a != "kqrows").nth(1).map(|s| s.as_str()).unwrap_or(""));
+        return;
+    }
+    if has("kqi8cross") {
+        kq_i8_cross(args.iter().skip_while(|a| *a != "kqi8cross").nth(1).map(|s| s.as_str()).unwrap_or(""));
+        return;
+    }
+    if has("kqi8") {
+        let rest: Vec<&String> = args.iter().skip_while(|a| *a != "kqi8").skip(1).collect();
+        let n_toks: Vec<usize> = rest.iter().skip(1).filter_map(|s| s.parse().ok()).collect();
+        kq_i8_sweep(rest.first().map(|s| s.as_str()).unwrap_or(""), if n_toks.is_empty() { &[256] } else { &n_toks });
         return;
     }
     if has("kqsweep") {

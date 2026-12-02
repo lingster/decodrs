@@ -435,6 +435,25 @@ fn nv_backend_exact_linears() {
     check_act_q8(&*mk, "nv backend (exact)", 2e-2);
 }
 
+/// `act_q8` with block 32 through the integer tensor-core kernels
+/// (`Backend::linear_kquant_q8`, forced at every batch size): the same
+/// checks as with the rounding as a separate op in front of the exact
+/// mat-vec.
+#[test]
+fn nv_backend_act_q8_integer_kernels() {
+    if NvBackend::try_new().is_none() {
+        return;
+    }
+    let mk = || {
+        let mut o = NvOptions::default();
+        o.mma_min_tokens = usize::MAX;
+        o.attn_mma_min_tokens = usize::MAX;
+        o.kq_i8_min_tokens = 1;
+        NvBackend::with_options(o).expect("NVIDIA backend")
+    };
+    check_act_q8(&mk, "nv backend (integer kernels)", 2e-2);
+}
+
 /// Default regime switch: the 40-token pass rounds every linear's weights
 /// and input to f16 (3e-4 relative per linear), which the random 6-layer
 /// network grows to ~1e-2 x rms.

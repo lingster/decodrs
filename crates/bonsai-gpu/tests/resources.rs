@@ -130,6 +130,15 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("kq4_mma", 127, 32768),
     ("kq5_mma", 127, 32768),
     ("kq6_mma", 127, 32768),
+    // K-quant integer tensor-core batch kernel (linear_kquant_q8): one CTA
+    // per SM (its ring is dynamic shared memory, 72 KiB) of 16 compute
+    // warps + 2 copiers = 576 threads, launchable up to 96 regs (measured:
+    // 576 threads at 101 regs and 544 threads at 112 regs are refused, 512
+    // threads at 112 regs are not)
+    ("kq4_i8", 96, 0),
+    ("kq5_i8", 96, 0),
+    ("kq6_i8", 96, 0),
+    ("kq8_act", 64, 0),
     // one-token mat-vec that finishes its rows in the CTA: three formats x
     // (f32, 8-bit integer activations) in one entry, CTAs of 32..512 threads
     // (1..16 k-splits; the launcher caps them). Bandwidth-bound: at 50

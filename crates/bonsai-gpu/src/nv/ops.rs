@@ -676,6 +676,15 @@ impl Backend for NvBackend {
         if n_tok == 1 && matches!(q8, None | Some(32)) && self.kq_rows_ok(&ws) {
             return self.kq_rows_launch(mats, x, q8.is_some(), false);
         }
+        if q8 == Some(32) && n_tok >= self.opts.kq_i8_min_tokens && n_tok > 1 {
+            // integer tensor-core kernels: one activation record for all
+            // the matrices planned with the same fragment count
+            let mut have = None;
+            for (w, y) in mats {
+                self.linear_kq_i8_shared(w, x, *y, n_tok, &mut have)?;
+            }
+            return Ok(());
+        }
         for (w, y) in mats {
             match q8 {
                 Some(block) => self.linear_kquant_q8(w, x, *y, n_tok, block)?,

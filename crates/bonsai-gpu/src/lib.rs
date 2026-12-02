@@ -869,7 +869,18 @@ pub trait Backend {
     /// [`kq::matvec_q8_reference`] bit for bit: the same rounded
     /// activations `xi * dx`, without the f32 rounding of that product and
     /// of the 256 terms of a block (a few 1e-7 of `sum |w x|` from the
-    /// sequence, inside `linear_kquant`'s own accuracy contract).
+    /// sequence, inside `linear_kquant`'s own accuracy contract). Batches
+    /// with block 32 on the NVIDIA backend (`n_tok >= kq_i8_min_tokens`)
+    /// are the same thing on the integer tensor cores (`kq8_act` +
+    /// `kq*_i8`): 8-bit activation codes times weight codes, summed
+    /// exactly per 32-column sub-block, the scales applied in f32. No
+    /// weight and no activation is rounded beyond `round_q8`: the result
+    /// is within `2e-5 * sum_c |w x|` of the exact product per output (a
+    /// few 1e-7 of it observed), plus, for Q4_K / Q5_K,
+    /// `2^-39 |dmin| m_j max_j |sum of the sub-block's x|` per sub-block
+    /// of a block (the minimum term goes through one f16 mma per block; it
+    /// only shows where a sub-block's activations are 2^16 times smaller
+    /// than its neighbours', see `kernels/kq_i8.ptx`).
     fn linear_kquant_q8(&mut self, w: &KqMat, x: View, y: View, n_tok: usize, block: usize) -> Result<()> {
         let n = n_tok * w.cols;
         if block == 0 || w.cols % block != 0 {

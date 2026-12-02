@@ -165,6 +165,47 @@ Only once layout, occupancy and the SASS are sound.
   chain, four weight rows in flight instead of two, and a three-set pipeline
   for the gated-delta-net state load each looked right and changed nothing.
 
+## 9. Instruction count before tensor cores (lessons from the K-quant batch kernel)
+
+`kernels/kq_i8.ptx` (Gemma 4: 8-bit activation codes against 4/5/6-bit
+weight codes on `mma.sync m16n8k32`, scales applied per 32-column sub-block
+in f32). What the probes said, in the order they overturned the plan:
+
+- **The mma was not the limit.** Replacing the mma by four XORs changed the
+  time by 3 %; removing the 16 float instructions that scale and add its
+  four results per lane took 43 % off. A kernel whose every mma needs
+  per-output float work is bound by the instructions around the mma (about
+  0.45 SM-cycles each with 18 warps resident, twice the cost the same
+  instruction has in a loop of its own). Count instructions per mma first;
+  time a build with the mma removed before designing around its rate.
+- **Low-rank parts belong on the tensor cores too.** The minimum term of
+  Q4_K / Q5_K is a rank-8 product per block (`m_j` x `xs_j S_j`): one f16
+  mma per block instead of four FMAs per integer mma (-6 % overall), exact
+  to 2^-39 of the block's largest term with a two-f16 split.
+- **Decode a row once.** Four lanes of a compute warp hold the same row;
+  whatever depends only on the row (sub-block scales) is decoded by the
+  copier warps, one row per lane, and read back with one shared load.
+- **A global load costs its warp about 0.7 us when its value is used.**
+  Request the next half block's words into a second register bank half a
+  block ahead (weight loads were 12-22 % of the run time before that).
+- **A warp issues in order.** A shared load or an mma followed directly by
+  its consumer is a stall: interleave the stages of neighbouring fragments
+  (two register sets by fragment parity).
+- **Rounds.** One CTA per SM for the whole K sweep means a launch takes
+  `ceil(CTAs / 68)` rounds of the longest CTA: pick the warps per CTA (odd
+  counts included) and the fragments per CTA so the last round is full
+  (`kq_i8_plan`). 60 CTAs on 68 SMs is 12 % of the card idle.
+- **Registers are not monotonic in the source.** Holding fewer values across
+  the loop took Q6_K from 112 to 95 registers; three further "reductions"
+  (one register set less, an address rebuilt per sub-block) each came back
+  at 99. Read `cuobjdump -res-usage` after every edit. Measured launch
+  limit on this card: 576 threads up to 96 registers, 544 up to 104, 512 up
+  to 112 (about 57 K registers per CTA, not 65 K).
+- **A memory-bound helper stays memory-bound.** The activation kernel reads
+  x once (15.7 MB for 256 x 15360 f32); writing the rounded values back
+  doubled its time, and a version with ten times fewer instructions was no
+  faster.
+
 ## Checklist for one tuning change
 
 - [ ] Stated which limit the change targets (memory, compute, launch).
