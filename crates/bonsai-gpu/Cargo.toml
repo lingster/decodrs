@@ -12,3 +12,8 @@ build = "build.rs"
 
 [[example]]
 name = "bench"
+
+# Tests only: cross-check the K-quant dequantisers against the ones verified
+# against llama.cpp's gguf-py, and read real tensors from a model file.
+[dev-dependencies]
+bonsai-gguf = { path = "../bonsai-gguf" }

@@ -27,6 +27,7 @@
 
 pub mod cpu;
 pub mod host;
+pub mod kq;
 pub mod nv;
 pub mod ptq;
 pub mod q6;
@@ -208,6 +209,22 @@ pub struct GdnSpecArgs {
 #[derive(Clone, Copy, Debug)]
 pub struct Q6Mat {
     pub buf: Buf,
+    pub rows: usize,
+    pub cols: usize,
+}
+
+/// A K-quant matrix (GGUF `Q4_K`, `Q5_K` or `Q6_K` weights, exactly) on the
+/// backend, `rows x cols` (`rows` = output features, `cols` = input
+/// features, `cols % 256 == 0`), created by [`Backend::load_kquant`].
+///
+/// The backend chooses the layout and stays at (Q6_K: within 1 % of) the
+/// on-disk size; see [`kq`]. The same handle serves
+/// [`Backend::linear_kquant`] (any `n_tok`) and [`Backend::embed_kquant`],
+/// so a tied embedding / output matrix is uploaded once.
+#[derive(Clone, Copy, Debug)]
+pub struct KqMat {
+    pub buf: Buf,
+    pub fmt: kq::KqFormat,
     pub rows: usize,
     pub cols: usize,
 }
@@ -580,6 +597,95 @@ pub trait Backend {
         self.free(be)?;
         self.free(st)?;
         r
+    }
+
+    // ------------------------------------------- K-quant matrices (gemma4)
+
+    /// Take a K-quant matrix exactly as stored in the GGUF: `ggml_type` 12
+    /// (`Q4_K`), 13 (`Q5_K`) or 14 (`Q6_K`), `rows` rows of `cols/256` blocks
+    /// (`data.len() == rows * cols/256 * block bytes`; GGUF dims are
+    /// `[cols, rows]`). Honour [`Backend::reserve_weights`] like
+    /// `load_ptq1_0`. Free with `free(mat.buf)`.
+    fn load_kquant(&mut self, data: &[u8], ggml_type: u32, rows: usize, cols: usize) -> Result<KqMat> {
+        let _ = (data, ggml_type, rows, cols);
+        Err(Error::Unavailable(format!("{}: K-quant matrices are not implemented", self.name())))
+    }
+
+    /// `y[t, r] = sum_c W[r, c] * x[t, c]`, `x: [n_tok, cols]`,
+    /// `y: [n_tok, rows]`, any `n_tok >= 1`. No bias. `x` and `y` must not
+    /// overlap.
+    ///
+    /// Accuracy contract: the weights are the dequantised f32 values of the
+    /// reference (`w = d*sc*q - dmin*m`, resp. `d*sc*(q - 32)`). Below the
+    /// backend's batch threshold the result is their f32 dot product with
+    /// `x` up to summation order and the distribution of the multiplication
+    /// over a sub-block (an error of a few 1e-6 of `sum |w x|`); at and above
+    /// it the NVIDIA backend rounds both the weights and the activations to
+    /// f16 for the tensor cores (see `nv`): an error of about 3e-4 of
+    /// `sqrt(sum (w x)^2)` per output (rms).
+    fn linear_kquant(&mut self, w: &KqMat, x: View, y: View, n_tok: usize) -> Result<()> {
+        let _ = (w, x, y, n_tok);
+        Err(Error::Unavailable(format!("{}: K-quant matrices are not implemented", self.name())))
+    }
+
+    /// Token-embedding gather from a K-quant matrix whose *rows* are the
+    /// vocabulary: `y[t, :] = dequant(table[ids[t], :])`, `y: [ids.len(),
+    /// table.cols]`, bit-identical to the reference dequantiser. Scaling by
+    /// `sqrt(n_embd)` is a separate [`Backend::scale`].
+    fn embed_kquant(&mut self, table: &KqMat, ids: &[u32], y: View) -> Result<()> {
+        let _ = (table, ids, y);
+        Err(Error::Unavailable(format!("{}: K-quant matrices are not implemented", self.name())))
+    }
+
+    // ------------------------------------------------- glue ops (gemma4)
+
+    /// `y[i] = gelu(gate[i]) * x[i]` with ggml's tanh approximation
+    /// `gelu(g) = 0.5 g (1 + tanh(sqrt(2/pi) g (1 + 0.044715 g^2)))`
+    /// (`ggml_cuda_op_gelu_single`; the GEGLU of `LLM_FFN_GELU` +
+    /// `LLM_FFN_PAR`: `gate` is the `ffn_gate` projection, `x` the `ffn_up`
+    /// one). In place OK.
+    fn gelu_mul(&mut self, gate: View, x: View, y: View, n: usize) -> Result<()> {
+        let _ = (gate, x, y, n);
+        Err(Error::Unavailable(format!("{}: gelu_mul is not implemented", self.name())))
+    }
+
+    /// `y[i] = x[i] * s` for `n` elements (embedding scale, per-layer output
+    /// scale). In place OK.
+    fn scale(&mut self, x: View, y: View, n: usize, s: f32) -> Result<()> {
+        let _ = (x, y, n, s);
+        Err(Error::Unavailable(format!("{}: scale is not implemented", self.name())))
+    }
+
+    /// [`Backend::attention`] where a query only sees the last `window` keys
+    /// up to and including its own position (sliding-window attention):
+    /// query `t` at absolute position `p = n_kv - n_tok + t` attends cache
+    /// rows `max(0, p + 1 - window) ..= p`. `window == 0` means no limit.
+    ///
+    /// Defined as the per-query loop below: one plain `attention` call on a
+    /// cache view that starts at the query's first visible row.
+    fn attention_window(&mut self, a: &AttnArgs, window: usize) -> Result<()> {
+        if window == 0 || a.n_kv <= window {
+            return self.attention(a);
+        }
+        if a.n_kv < a.n_tok {
+            return Err(Error::Shape("attention_window: n_kv < n_tok".into()));
+        }
+        let w = a.n_head * a.hd;
+        let row = a.n_head_kv * a.hd * 2;
+        for t in 0..a.n_tok {
+            let p = a.n_kv - a.n_tok + t;
+            let start = (p + 1).saturating_sub(window);
+            self.attention(&AttnArgs {
+                q: a.q.add_f32(t * w),
+                out: a.out.add_f32(t * w),
+                k_cache: View { buf: a.k_cache.buf, off: a.k_cache.off + start * row },
+                v_cache: View { buf: a.v_cache.buf, off: a.v_cache.off + start * row },
+                n_tok: 1,
+                n_kv: p + 1 - start,
+                ..*a
+            })?;
+        }
+        Ok(())
     }
 
     /// Take a `Q6_K` matrix exactly as stored in the GGUF: `rows` rows of

@@ -12,10 +12,12 @@
 
 // ---------------------------------------------------------------------
 // attention(q, kc, vc, part, n_tok, n_kv, n_head, n_head_kv, hd, scale,
-//           nsplit, klen)
+//           nsplit, klen, win)
 //   grid.x = head*nsplit + split, grid.y = query token t, 256 threads.
 //   Query t is at absolute position last = n_kv - n_tok + t and sees keys
-//   0..=last; this CTA handles keys [split*klen, min((split+1)*klen, last+1)).
+//   first..=last, first = max(0, last + 1 - win) (win = 0xffffffff: all of
+//   them); this CTA handles keys
+//   [first + split*klen, min(first + (split+1)*klen, last+1)).
 //   Per chunk of 8 keys:
 //     A: warp w scores key j+w: s = scale * <q, K[j+w]> (lanes stride the
 //        head dim, butterfly-shuffle sum), -inf if out of range
@@ -26,7 +28,8 @@
 .visible .entry attention(
     .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_part,
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
-    .param .u32 p_hd, .param .f32 p_scale, .param .u32 p_nsplit, .param .u32 p_klen)
+    .param .u32 p_hd, .param .f32 p_scale, .param .u32 p_nsplit, .param .u32 p_klen,
+    .param .u32 p_win)
 {
     .reg .pred %p, %valid, %own, %lane0, %dv<8>;
     .reg .f32 %kf<8>;
@@ -60,6 +63,13 @@
     sub.u32 %t, %t, %u;
     add.u32 %t, %t, %tk;
     add.u32 %t, %t, 1;               // last + 1
+    // sliding window: the first visible key is max(last + 1, win) - win
+    // (win = 0xffffffff: no window, the range starts at key 0 as before)
+    ld.param.u32 %u, [p_win];
+    max.u32 %c, %t, %u;
+    sub.u32 %c, %c, %u;
+    add.u32 %j, %j, %c;
+    add.u32 %jend, %jend, %c;
     min.u32 %jend, %jend, %t;
 
     // q -> shared
@@ -287,7 +297,8 @@ L_done:
 .visible .entry attention_g(
     .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_part,
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
-    .param .u32 p_hd, .param .f32 p_scale, .param .u32 p_nsplit, .param .u32 p_klen)
+    .param .u32 p_hd, .param .f32 p_scale, .param .u32 p_nsplit, .param .u32 p_klen,
+    .param .u32 p_win)
 {
     .reg .pred %p, %valid, %own, %a2, %lead, %live, %dv<8>;
     .reg .f32 %kf<8>;                 // key elements of this lane
@@ -330,6 +341,13 @@ L_done:
     sub.u32 %t, %t, %u;
     add.u32 %t, %t, %tk;
     add.u32 %t, %t, 1;               // last + 1
+    // sliding window: the first visible key is max(last + 1, win) - win
+    // (win = 0xffffffff: no window, the range starts at key 0 as before)
+    ld.param.u32 %u, [p_win];
+    max.u32 %c, %t, %u;
+    sub.u32 %c, %c, %u;
+    add.u32 %j, %j, %c;
+    add.u32 %jend, %jend, %c;
     min.u32 %jend, %jend, %t;
 
     // the G queries -> shared: q[g][i] at g*1024 + 4*i

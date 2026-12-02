@@ -102,6 +102,36 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("store_f16", 42, 0),
     ("regroup_heads", 42, 0),
     ("rope", 42, 0),
+    // --- Gemma 4 (K-quant) ---
+    // K-quant decode mat-vec, one row per thread, CTAs of up to 256 threads
+    // (shared memory is dynamic: two activation buffers, 2 KiB per column).
+    // 40 warps per SM (5 CTAs of 256) need <= 51 regs. The first version
+    // (an int -> float convert per weight) sat at 40-41, i.e. 48 warps;
+    // without the convert the kernels need 43-49 and are faster all the
+    // same (ledger: kq*_matvec_model), so their cliff is this one.
+    ("kq4_matvec1", 51, 0),
+    ("kq4_matvec2", 51, 0),
+    ("kq5_matvec1", 51, 0),
+    ("kq5_matvec2", 51, 0),
+    ("kq6_matvec1", 51, 0),
+    ("kq6_matvec2", 51, 0),
+    // 8 columns (the exact path on batches) is compute bound: 32 warps per
+    // SM need <= 64 regs
+    ("kq4_matvec8", 64, 0),
+    ("kq5_matvec8", 64, 0),
+    ("kq6_matvec8", 64, 0),
+    // K-quant tensor-core batch kernel: 256-thread CTAs with a 32 KiB tile;
+    // two per SM (16 warps keep the tensor cores busy: 8 independent
+    // accumulator sets per warp) need <= 127 regs and <= 48 KiB shared each
+    ("kq4_mma", 127, 32768),
+    ("kq5_mma", 127, 32768),
+    ("kq6_mma", 127, 32768),
+    ("embed_kq", 42, 0),
+    ("gelu_mul", 42, 0),
+    ("scale_f32", 42, 0),
+    // attention for head dims up to 512: 512-thread CTAs, 3 per SM (full
+    // occupancy) need <= 42 regs
+    ("attention_h512", 42, 2112),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

@@ -39,12 +39,12 @@ impl NvBackend {
         if !(1..=2).contains(&nt) || a.n_kv < nt {
             return Err(Error::Shape("attention_pair: one or two query tokens".into()));
         }
-        if nkv == 0 || nh % nkv != 0 || hd > 256 || hd == 0 {
-            return Err(Error::Shape("attention: need n_head % n_head_kv == 0, hd <= 256".into()));
+        if nkv == 0 || nh % nkv != 0 || hd > 512 || hd == 0 {
+            return Err(Error::Shape("attention: need n_head % n_head_kv == 0, hd <= 512".into()));
         }
         let g0 = self.attn_geometry(1, a.n_kv + 1 - nt, nh, nkv);
         let g1 = self.attn_geometry(1, a.n_kv, nh, nkv);
-        if g0 != g1 || g1.0 != "attention_g" || self.attn_pair_off {
+        if g0 != g1 || g1.0 != "attention_g" || self.attn_pair_off || hd > 256 {
             for t in 0..nt {
                 let one = AttnArgs { q: a.q.add_f32(t * nh * hd), out: a.out.add_f32(t * nh * hd), n_tok: 1, n_kv: a.n_kv + 1 - nt + t, ..*a };
                 self.attention_impl(&one)?;
@@ -92,17 +92,60 @@ impl NvBackend {
     }
 
     pub(crate) fn attention_impl(&mut self, a: &AttnArgs) -> Result<()> {
+        self.attention_core(a, 0)
+    }
+
+    /// `Backend::attention_window`. A window that hides nothing is plain
+    /// attention. The one or two queries of a decode pass run as plain
+    /// attention on a cache view that starts at the query's first visible
+    /// key (through the decode kernel `attention_g2` where it applies), so a
+    /// windowed decode step costs what an unwindowed one over `window` keys
+    /// costs; batches pass the window to the per-query kernels, which start
+    /// each query's key range at its own first visible key.
+    pub(crate) fn attention_window_impl(&mut self, a: &AttnArgs, window: usize) -> Result<()> {
+        if window == 0 || a.n_kv <= window {
+            return self.attention_impl(a);
+        }
+        if a.n_kv < a.n_tok {
+            return Err(Error::Shape("attention_window: n_kv < n_tok".into()));
+        }
+        if a.n_tok > 2 {
+            return self.attention_core(a, window);
+        }
+        let w = a.n_head * a.hd;
+        let row = a.n_head_kv * a.hd * 2;
+        for t in 0..a.n_tok {
+            let p = a.n_kv - a.n_tok + t;
+            let start = p + 1 - window.min(p + 1);
+            let one = AttnArgs {
+                q: a.q.add_f32(t * w),
+                out: a.out.add_f32(t * w),
+                k_cache: crate::View { buf: a.k_cache.buf, off: a.k_cache.off + start * row },
+                v_cache: crate::View { buf: a.v_cache.buf, off: a.v_cache.off + start * row },
+                n_tok: 1,
+                n_kv: p + 1 - start,
+                ..*a
+            };
+            self.attention_pair_impl(&one)?;
+        }
+        Ok(())
+    }
+
+    /// `attention` with an optional sliding window (`window == 0`: none).
+    fn attention_core(&mut self, a: &AttnArgs, window: usize) -> Result<()> {
         let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
         if nt == 0 {
             return Ok(());
         }
-        if nkv == 0 || nh % nkv != 0 || a.n_kv < nt || hd > 256 || hd == 0 {
-            return Err(Error::Shape("attention: need n_head % n_head_kv == 0, n_kv >= n_tok, hd <= 256".into()));
+        if nkv == 0 || nh % nkv != 0 || a.n_kv < nt || hd > 512 || hd == 0 {
+            return Err(Error::Shape("attention: need n_head % n_head_kv == 0, n_kv >= n_tok, hd <= 512".into()));
         }
         if a.k_cache.off % 2 != 0 || a.v_cache.off % 2 != 0 {
             return Err(Error::Shape("attention: unaligned f16 cache view".into()));
         }
-        if self.attention_mma(a)? {
+        let windowed = window != 0 && a.n_kv > window;
+        // the tensor-core kernel has no lower bound on the key range
+        if !windowed && self.attention_mma(a)? {
             return Ok(());
         }
         let pq = self.ptr_f32(a.q, nt * nh * hd)?;
@@ -114,14 +157,25 @@ impl NvBackend {
         // heads of a KV head applies. Split the key range so that a single
         // decode token still fills the card, but never below `min_keys`
         // keys per split (each split costs a merge record per head).
-        let (kernel, units, nsplit, klen) = self.attn_geometry(nt, a.n_kv, nh, nkv);
+        // A query sees at most `window` keys.
+        let n_keys = if windowed { window } else { a.n_kv };
+        let (kernel, units, nsplit, klen, block) = if hd > 256 {
+            // head dims up to 512: one 512-thread CTA per (query, head, split),
+            // 3 resident per SM, chunks of 16 keys
+            let want = (3 * self.info.sm_count as usize).div_ceil(nh * nt);
+            let nsplit = want.clamp(1, (n_keys / 64).max(1));
+            ("attention_h512", nh, nsplit, n_keys.div_ceil(nsplit).div_ceil(16) * 16, 512)
+        } else {
+            let (kernel, units, nsplit, klen) = self.attn_geometry(nt, n_keys, nh, nkv);
+            (kernel, units, nsplit, klen, 256)
+        };
         let rec = hd + 2;
         let part = self.scratch("attn_part", nt * nh * nsplit * rec * 4)?;
         let pp = self.ptr(part.into(), nt * nh * nsplit * rec * 4)?;
         self.launch(
             kernel,
             ((units * nsplit) as u32, nt as u32),
-            256,
+            block,
             0,
             &[
                 Arg::Ptr(pq),
@@ -136,12 +190,13 @@ impl NvBackend {
                 Arg::F32(a.scale),
                 Arg::U32(nsplit as u32),
                 Arg::U32(klen as u32),
+                Arg::U32(if windowed { window as u32 } else { u32::MAX }),
             ],
         )?;
         self.launch(
             "attn_merge",
             (nh as u32, nt as u32),
-            256,
+            block,
             0,
             &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
         )

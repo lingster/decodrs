@@ -129,6 +129,52 @@ pub fn mrope_table(pos: &[i32], n_tok: usize, sections: [usize; 4], n_rot: usize
     out
 }
 
+/// `(cos, sin)` table for [`crate::Backend::rope`] for plain (NEOX-paired)
+/// RoPE as ggml's `ggml_rope_ext` computes it without YaRN (gemma4: both the
+/// sliding-window layers, `freq_base_swa` over `n_rot` = head dim 256, and
+/// the full-attention layers, `freq_base` over 512 with the
+/// `rope_freqs.weight` factors): pair `i < n_rot/2` of position `p` rotates
+/// by `theta_i = p * freq_base^(-2i/n_rot) / freq_factors[i]`, with the f32
+/// running product `theta *= theta_scale` of `ggml_rope_cache_init`.
+/// Returns `[pos.len(), n_rot/2, 2]`.
+pub fn rope_table(pos: &[i32], n_rot: usize, freq_base: f32, freq_factors: Option<&[f32]>) -> Vec<f32> {
+    let half = n_rot / 2;
+    if let Some(ff) = freq_factors {
+        assert!(ff.len() >= half);
+    }
+    let theta_scale = freq_base.powf(-2.0 / n_rot as f32);
+    let mut out = vec![0f32; pos.len() * half * 2];
+    for (t, p) in pos.iter().enumerate() {
+        let mut theta = *p as f32;
+        for i in 0..half {
+            let th = theta / freq_factors.map(|f| f[i]).unwrap_or(1.0);
+            out[(t * half + i) * 2] = th.cos();
+            out[(t * half + i) * 2 + 1] = th.sin();
+            theta *= theta_scale;
+        }
+    }
+    out
+}
+
+/// ggml's tanh-approximated GELU (`ggml_cuda_op_gelu_single`),
+/// `0.5 x (1 + tanh(z))` with `z = sqrt(2/pi) x (1 + 0.044715 x^2)`,
+/// evaluated in f64 in the algebraically identical form `x / (1 + exp(-2z))`.
+/// The literal form cancels in `1 + tanh(z)` at very negative `z` (the f32
+/// reference is off by up to `|x| * 2^-24` there, where the value itself is
+/// below 1e-4); this is the function it approximates.
+pub fn gelu(x: f32) -> f32 {
+    let x = x as f64;
+    let z = 0.797_884_560_802_865_4 * x * (1.0 + 0.044715 * x * x);
+    (x / (1.0 + (-2.0 * z).exp())) as f32
+}
+
+/// Gemma's final logit soft-cap `cap * tanh(x / cap)` (host side: it is
+/// monotonic, so it can be applied to the few candidates a sampler reads
+/// back with `top_candidates` instead of to the whole row on the device).
+pub fn softcap(x: f32, cap: f32) -> f32 {
+    cap * (x / cap).tanh()
+}
+
 /// Text-only convenience: ggml fills sections t/h/w with the token position
 /// and e with 0.
 pub fn text_positions(first: i32, n_tok: usize) -> Vec<i32> {

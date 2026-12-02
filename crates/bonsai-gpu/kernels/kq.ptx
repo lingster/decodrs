@@ -1,0 +1,569 @@
+// K-quant mat-vec (GGUF Q4_K, Q5_K, Q6_K), 1, 2 or 8 activation columns per
+// pass over the weights, exact f32 (the decode path), and the K-quant
+// embedding gather.
+//
+// Device format (src/kq.rs): the on-disk block of 256 weights cut into u32
+// words (Q4_K 36, Q5_K 44, Q6_K 53 with 2 bytes of padding), the matrix cut
+// into 256-column blocks b and 32-row chunks rc (one warp), a (b, rc) cell
+// being [word][lane], lane l = row rc*32 + l. A warp therefore has one row
+// per lane, and every load of a warp is one 128-byte line. The kernels take
+// the distance between cells along b and along rc as parameters.
+//
+// kq{4,5,6}_matvec{1,2,8}:
+//   grid.x = k-chunk (kc consecutive blocks), grid.y = run of ntid/32 row
+//   chunks, ntid a multiple of 32, <= 256. Per block the CTA copies the
+//   block's activations (256 per column) into shared memory, where all lanes
+//   read the same address (a broadcast, no bank conflict); two buffers
+//   alternate so one barrier per block is enough. Per-chunk partial sums go
+//   to part[kchunk][row] per column (ptq_reduce / ptq_reduce_n sum them);
+//   with a single k-chunk the launcher passes y itself as `part`.
+//
+// Arithmetic per (row, block):
+//   Q4_K, Q5_K (8 sub-blocks j of 32 weights, w = d*sc_j*q - dmin*m_j):
+//       sum_j (d*sc_j) * (sum_i q_i x_i)  -  (dmin*m_j) * S_j,
+//     S_j = sum of x over sub-block j, which does not depend on the row: the
+//     warp that copies those 32 activations sums them (5 shuffles) and
+//     leaves S_j next to the block's activations.
+//   Q6_K (16 groups g of 16 weights, w = d*sc_g*(q - 32)):
+//       sum_g (d*sc_g) * (sum_i (q_i - 32) x_i)
+//   No code is converted from int to float (an I2F per weight was most of
+//   the kernel's instruction cost): the code bits are dropped into the
+//   mantissa of 16.0, 32.0 or 64.0, which gives B + q exactly, and
+//   sum (B + q) x = sum q x + B S with S the group's sum of x (for Q6_K the
+//   copying warp also leaves the sums of its two 16-column halves).
+//   Codes are integers (exact in f32), so the only differences from the
+//   dequantise-then-multiply reference are f32 summation order and, for
+//   Q4_K / Q5_K, the scale being applied to a sum instead of to each term.
+//
+// A block is taken in four quarters of 64 weights; the words of the next
+// quarter are requested before the current one is computed.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.extern .shared .align 16 .b8 kq_sm[];
+
+// g_t += fq * x[col][t] for all columns
+#macro KQ_MAC NT, col
+#if NT == 1
+    ld.shared.f32 %x0, [%xb + $(col * 4)];
+    fma.rn.f32 %g0, %fq, %x0, %g0;
+#endif
+#if NT == 2
+    ld.shared.v2.f32 {%x0, %x1}, [%xb + $(col * 8)];
+    fma.rn.f32 %g0, %fq, %x0, %g0;
+    fma.rn.f32 %g1, %fq, %x1, %g1;
+#endif
+#if NT == 8
+    ld.shared.v4.f32 {%x0, %x1, %x2, %x3}, [%xb + $(col * 32)];
+    ld.shared.v4.f32 {%x4, %x5, %x6, %x7}, [%xb + $(col * 32 + 16)];
+#rep mt 0 8
+    fma.rn.f32 %g$(mt), %fq, %x$(mt), %g$(mt);
+#endrep
+#endif
+#endmacro
+
+// plane (word index in the block) of register i of quarter qt
+#macro KQ_PLANE FMT, qt, i
+#if FMT == 4
+#def PL $(4 + 8 * qt + i)
+#endif
+#if FMT == 5
+#def PL $(12 + 8 * qt + i)
+#endif
+#if FMT == 6
+#if i < 4
+#def PL $((qt / 2) * 16 + (qt % 2) * 4 + i)
+#else
+#if i < 8
+#def PL $((qt / 2) * 16 + 8 + (qt % 2) * 4 + i - 4)
+#else
+#def PL $(32 + (qt / 2) * 8 + (qt % 2) * 4 + i - 8)
+#endif
+#endif
+#endif
+#endmacro
+
+// issue the plane loads of quarter qt into register set `set`
+#macro KQ_LOADQ FMT, set, qt
+#rep li 0 $(8 + 4 * (FMT == 6))
+    #KQ_PLANE $(FMT), $(qt), $(li)
+    ld.global.nc.u32 $(set)$(li), [%wp + $(PL * 128)];
+#endrep
+#endmacro
+
+// header words of the block: Q4_K d|dmin and scales (words 0..3), Q5_K also
+// qh (words 4..11), Q6_K the 16 scales and d (words 48..52)
+#macro KQ_LOADH FMT
+#if FMT == 6
+#rep li 0 5
+    ld.global.nc.u32 %h$(li), [%wp + $((48 + li) * 128)];
+#endrep
+#else
+#rep li 0 4
+    ld.global.nc.u32 %h$(li), [%wp + $(li * 128)];
+#endrep
+#endif
+#if FMT == 5
+#rep li 0 8
+    ld.global.nc.u32 %qh$(li), [%wp + $((4 + li) * 128)];
+#endrep
+#endif
+#endmacro
+
+// Q4_K / Q5_K sub-block j: %fs = d * sc_j, %fm = -dmin * m_j. Byte i of
+// `scales` is byte i%4 of header word 1 + i/4.
+#macro KQ_SCMIN j
+#if j < 4
+    bfe.u32 %t, %h$(1 + j / 4), $(8 * (j % 4)), 6;
+    bfe.u32 %u, %h$(1 + (j + 4) / 4), $(8 * ((j + 4) % 4)), 6;
+#else
+    bfe.u32 %t, %h$(1 + (j + 4) / 4), $(8 * ((j + 4) % 4)), 4;
+    bfe.u32 %u, %h$(1 + (j - 4) / 4), $(8 * ((j - 4) % 4) + 6), 2;
+    shl.b32 %u, %u, 4;
+    or.b32 %t, %t, %u;
+    bfe.u32 %u, %h$(1 + (j + 4) / 4), $(8 * ((j + 4) % 4) + 4), 4;
+    bfe.u32 %e, %h$(1 + j / 4), $(8 * (j % 4) + 6), 2;
+    shl.b32 %e, %e, 4;
+    or.b32 %u, %u, %e;
+#endif
+    cvt.rn.f32.u32 %fs, %t;
+    mul.f32 %fs, %fs, %d;
+    cvt.rn.f32.u32 %fm, %u;
+    mul.f32 %fm, %fm, %ndmin;
+#endmacro
+
+// dst = (src's bit field at `from`, masked) moved to bit `to`
+#macro KQ_FIELD dst, src, from, to, mask
+#if from < to
+    shl.b32 $(dst), $(src), $(to - from);
+#else
+    shr.u32 $(dst), $(src), $(from - to);
+#endif
+    and.b32 $(dst), $(dst), $(mask);
+#endmacro
+
+// the 64 columns of quarter qt from register set `set`
+#macro KQ_QUARTER FMT, NT, set, qt
+#if FMT == 6
+#rep v 0 4
+#rep tt 0 NT
+    mov.f32 %g$(tt), 0f00000000;
+#endrep
+#rep wi 0 4
+#rep ki 0 4
+    // 64 + q as an f32 bit pattern (no int -> float convert): the 6 code
+    // bits dropped into the mantissa of 64.0
+    #KQ_FIELD %t, $(set)$(4 * (v % 2) + wi), $(8 * ki + 4 * (v / 2)), 17, 0x001E0000
+    #KQ_FIELD %u, $(set)$(8 + wi), $(8 * ki + 2 * v), 21, 0x00600000
+    or.b32 %t, %t, %u;
+    or.b32 %t, %t, 0x42800000;
+    mov.b32 %fq, %t;
+    #KQ_MAC $(NT), $((qt / 2) * 128 + v * 32 + (qt % 2) * 16 + wi * 4 + ki)
+#endrep
+#endrep
+    // scale of group (qt/2)*8 + qt%2 + 2v
+    bfe.s32 %t, %h$(((qt / 2) * 8 + (qt % 2) + 2 * v) / 4), $(8 * (((qt / 2) * 8 + (qt % 2) + 2 * v) % 4)), 8;
+    cvt.rn.f32.s32 %fs, %t;
+    mul.f32 %fs, %fs, %d;
+    // sum (q - 32) x = sum (64 + q) x - 96 S, S = the group's sum of x
+#rep tt 0 NT
+    ld.shared.f32 %x0, [%xb + $(1024 * NT + (((qt / 2) * 8 + (qt % 2) + 2 * v) * NT + tt) * 4)];
+    fma.rn.f32 %g$(tt), %x0, $(f32 -96.0), %g$(tt);
+    fma.rn.f32 %acc$(tt), %fs, %g$(tt), %acc$(tt);
+#endrep
+#endrep
+#else
+#rep sb 0 2
+#rep tt 0 NT
+    mov.f32 %g$(tt), 0f00000000;
+#endrep
+#rep wi 0 8
+#rep ki 0 4
+    // the code as a float without an int -> float convert (2.4 SM-cycles
+    // per weight went there): its bits dropped into the mantissa of 16.0
+    // (Q5_K: 32.0) give 16 + q exactly; the bias leaves with the S_j term
+#if FMT == 4
+    #KQ_FIELD %t, $(set)$(wi), $(8 * ki + 4 * sb), 19, 0x00780000
+    or.b32 %t, %t, 0x41800000;
+#else
+    #KQ_FIELD %t, $(set)$(wi), $(8 * ki + 4 * sb), 18, 0x003C0000
+    #KQ_FIELD %u, %qh$(wi), $(8 * ki + 2 * qt + sb), 22, 0x00400000
+    or.b32 %t, %t, %u;
+    or.b32 %t, %t, 0x42000000;
+#endif
+    mov.b32 %fq, %t;
+    #KQ_MAC $(NT), $(qt * 64 + sb * 32 + wi * 4 + ki)
+#endrep
+#endrep
+    #KQ_SCMIN $(2 * qt + sb)
+    // sum (q + B) x = sum q x + B S_j:  fm <- fm - B fs
+#if FMT == 4
+    fma.rn.f32 %fm, %fs, $(f32 -16.0), %fm;
+#else
+    fma.rn.f32 %fm, %fs, $(f32 -32.0), %fm;
+#endif
+#rep tt 0 NT
+    fma.rn.f32 %acc$(tt), %fs, %g$(tt), %acc$(tt);
+    ld.shared.f32 %x0, [%xb + $(1024 * NT + ((2 * qt + sb) * NT + tt) * 4)];
+    fma.rn.f32 %acc$(tt), %fm, %x0, %acc$(tt);
+#endrep
+#endrep
+#endif
+#endmacro
+
+#macro KQ_ENTRY name, FMT, NT
+.visible .entry $(name)(
+    .param .u64 p_w, .param .u64 p_x, .param .u64 p_part,
+    .param .u32 p_rows, .param .u32 p_nb, .param .u32 p_nrc,
+    .param .u32 p_kc, .param .u64 p_xstride, .param .u64 p_pstride,
+    .param .u64 p_bstride, .param .u64 p_rcstride)
+{
+    .reg .pred %p, %valid, %lane0, %lane16;
+    .reg .b32 %me, %T, %lane, %rc, %rows, %nb, %nrc, %k, %kend, %t, %u, %e, %xb, %base, %sw, %r;
+    .reg .b32 %wa<12>, %wb<12>, %h<5>, %qh<8>;
+    .reg .b16 %hf;
+    .reg .b64 %a, %off, %wp, %xp, %xs, %wstep;
+    .reg .f32 %acc<$(NT)>, %g<$(NT)>, %x<$(NT)>, %fq, %fs, %fm, %d, %ndmin, %s, %ft;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %nb, [p_nb];
+    ld.param.u32 %nrc, [p_nrc];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    and.b32 %lane, %me, 31;
+    setp.eq.u32 %lane0, %lane, 0;
+    and.b32 %t, %lane, 15;
+    setp.eq.u32 %lane16, %t, 0;
+    shr.u32 %rc, %me, 5;
+    shr.u32 %t, %T, 5;
+    mov.u32 %u, %ctaid.y;
+    mad.lo.u32 %rc, %u, %t, %rc;     // row chunk of this warp
+    // rows past the end: the warp still loads x and meets the barriers; it
+    // computes on the last chunk and stores nothing
+    shl.b32 %t, %rc, 5;
+    add.u32 %t, %t, %lane;
+    setp.lt.u32 %valid, %t, %rows;
+    add.u32 %u, %nrc, -1;
+    min.u32 %rc, %rc, %u;
+    mov.u32 %base, kq_sm;
+    mov.u32 %sw, 0;
+#rep tt 0 NT
+    mov.f32 %acc$(tt), 0f00000000;
+#endrep
+
+    // k range of this CTA
+    mov.u32 %k, %ctaid.x;
+    ld.param.u32 %t, [p_kc];
+    mul.lo.u32 %k, %k, %t;
+    add.u32 %kend, %k, %t;
+    min.u32 %kend, %kend, %nb;
+
+    // wp = &cell(k, rc)[word 0][lane]
+    ld.param.u64 %wstep, [p_bstride];
+    cvt.u64.u32 %off, %k;
+    mul.lo.u64 %off, %off, %wstep;
+    ld.param.u64 %wp, [p_w];
+    add.u64 %wp, %wp, %off;
+    ld.param.u64 %a, [p_rcstride];
+    cvt.u64.u32 %off, %rc;
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %wp, %wp, %off;
+    mul.wide.u32 %off, %lane, 4;
+    add.u64 %wp, %wp, %off;
+
+L_kloop:
+    // header and first quarter: in flight during the x copy
+    #KQ_LOADH $(FMT)
+    #KQ_LOADQ $(FMT), %wa, 0
+
+    // ---- activations of this block -> shared buffer (alternating) ---------
+    add.u32 %xb, %base, %sw;
+    mul.wide.u32 %off, %k, 1024;
+    ld.param.u64 %xp, [p_x];
+    add.u64 %xp, %xp, %off;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %xp, %xp, %off;
+    ld.param.u64 %xs, [p_xstride];
+    mov.u32 %e, %me;
+    setp.ge.u32 %p, %e, 256;
+    @%p bra L_xdone;
+L_xloop:
+    mov.u64 %a, %xp;
+    mul.lo.u32 %t, %e, $(NT * 4);
+    add.u32 %t, %t, %xb;
+#rep tt 0 NT
+    ld.global.f32 %x$(tt), [%a];
+    add.u64 %a, %a, %xs;
+#endrep
+#rep tt 0 NT
+    st.shared.f32 [%t + $(tt * 4)], %x$(tt);
+#endrep
+#if FMT != 6
+    // this warp holds the 32 activations of sub-block e/32: their sum
+    shr.u32 %u, %e, 5;
+    mul.lo.u32 %u, %u, $(NT * 4);
+    add.u32 %u, %u, %xb;
+#rep tt 0 NT
+    mov.f32 %s, %x$(tt);
+    #WARPSUM %s, %r, %ft
+    @%lane0 st.shared.f32 [%u + $(1024 * NT + tt * 4)], %s;
+#endrep
+#else
+    // this warp holds the activations of the two 16-column groups e/16 and
+    // e/16 + 1 in its lane halves: their sums (lanes 0 and 16 store)
+    shr.u32 %u, %e, 4;               // e already counts the lane
+    mul.lo.u32 %u, %u, $(NT * 4);
+    add.u32 %u, %u, %xb;
+#rep tt 0 NT
+    mov.f32 %s, %x$(tt);
+#rep hs 1 5
+    mov.b32 %r, %s;
+    shfl.sync.bfly.b32 %r, %r, $(16 >> hs), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %s, %s, %ft;
+#endrep
+    @%lane16 st.shared.f32 [%u + $(1024 * NT + tt * 4)], %s;
+#endrep
+#endif
+    mul.wide.u32 %off, %T, 4;
+    add.u64 %xp, %xp, %off;
+    add.u32 %e, %e, %T;
+    setp.lt.u32 %p, %e, 256;
+    @%p bra L_xloop;
+L_xdone:
+    bar.sync 0;
+
+    // ---- block scales -------------------------------------------------------
+#if FMT == 6
+    cvt.u16.u32 %hf, %h4;
+    cvt.f32.f16 %d, %hf;
+#else
+    cvt.u16.u32 %hf, %h0;
+    cvt.f32.f16 %d, %hf;
+    shr.u32 %t, %h0, 16;
+    cvt.u16.u32 %hf, %t;
+    cvt.f32.f16 %ndmin, %hf;
+    neg.f32 %ndmin, %ndmin;
+#endif
+
+    // ---- four quarters; the next quarter's words are loaded ahead ---------
+    #KQ_LOADQ $(FMT), %wb, 1
+    #KQ_QUARTER $(FMT), $(NT), %wa, 0
+    #KQ_LOADQ $(FMT), %wa, 2
+    #KQ_QUARTER $(FMT), $(NT), %wb, 1
+    #KQ_LOADQ $(FMT), %wb, 3
+    #KQ_QUARTER $(FMT), $(NT), %wa, 2
+    #KQ_QUARTER $(FMT), $(NT), %wb, 3
+
+    add.u64 %wp, %wp, %wstep;
+    xor.b32 %sw, %sw, $(272 * NT * 4);
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_kloop;
+
+    // ---- partial sums: part_t[ctaid.x*rows + row] --------------------------
+    @!%valid bra L_end;
+    shl.b32 %t, %rc, 5;
+    add.u32 %t, %t, %lane;
+    mov.u32 %u, %ctaid.x;
+    mad.lo.u32 %t, %u, %rows, %t;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    ld.param.u64 %xs, [p_pstride];
+#rep tt 0 NT
+    st.global.f32 [%a], %acc$(tt);
+    add.u64 %a, %a, %xs;
+#endrep
+L_end:
+    ret;
+}
+#endmacro
+
+#KQ_ENTRY kq4_matvec1, 4, 1
+#KQ_ENTRY kq4_matvec2, 4, 2
+#KQ_ENTRY kq4_matvec8, 4, 8
+#KQ_ENTRY kq5_matvec1, 5, 1
+#KQ_ENTRY kq5_matvec2, 5, 2
+#KQ_ENTRY kq5_matvec8, 5, 8
+#KQ_ENTRY kq6_matvec1, 6, 1
+#KQ_ENTRY kq6_matvec2, 6, 2
+#KQ_ENTRY kq6_matvec8, 6, 8
+
+// ---------------------------------------------------------------------
+// embed_kq(w, ids, y, fmt, nb, bstride, rcstride):
+//   y[tok, :] = dequant(row ids[tok]), bit-identical to the host
+//   dequantiser (every multiply and the subtract are rounded separately).
+//   grid.x = block, grid.y = token, 256 threads = the block's 256 weights.
+//   A thread reads the handful of bytes its weight needs; the byte at
+//   on-disk offset o of the block is at cell + (o/4)*128 + o%4.
+// ---------------------------------------------------------------------
+
+// dst = byte at on-disk offset `o` (a register) of this row's block
+#macro KQ_LDB dst, o
+    shr.u32 %t, $(o), 2;
+    shl.b32 %t, %t, 7;
+    and.b32 %u, $(o), 3;
+    add.u32 %t, %t, %u;
+    cvt.u64.u32 %off, %t;
+    add.u64 %a, %cell, %off;
+    ld.global.u8 $(dst), [%a];
+#endmacro
+
+// dst (f32) = the f16 at on-disk offset `o` (a constant, even)
+#macro KQ_LDF dst, o
+    ld.global.u16 %hf, [%cell + $((o / 4) * 128 + o % 4)];
+    cvt.f32.f16 $(dst), %hf;
+#endmacro
+
+.visible .entry embed_kq(
+    .param .u64 p_w, .param .u64 p_ids, .param .u64 p_y,
+    .param .u32 p_fmt, .param .u32 p_nb, .param .u64 p_bstride, .param .u64 p_rcstride)
+{
+    .reg .pred %p, %hi;
+    .reg .b32 %e, %b, %nb, %tok, %id, %fmt, %t, %u, %o, %q, %j, %l, %pp, %sb, %b1, %b2, %b3, %sc, %mn, %v;
+    .reg .b16 %hf;
+    .reg .b64 %a, %off, %cell, %y;
+    .reg .f32 %d, %dmin, %f, %fm;
+
+    ld.param.u32 %nb, [p_nb];
+    ld.param.u32 %fmt, [p_fmt];
+    mov.u32 %e, %tid.x;
+    mov.u32 %b, %ctaid.x;
+    mov.u32 %tok, %ctaid.y;
+    ld.param.u64 %a, [p_ids];
+    mul.wide.u32 %off, %tok, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %id, [%a];
+    // cell = w + b*bstride + (id/32)*rcstride + (id%32)*4
+    ld.param.u64 %cell, [p_w];
+    ld.param.u64 %a, [p_bstride];
+    cvt.u64.u32 %off, %b;
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %cell, %cell, %off;
+    ld.param.u64 %a, [p_rcstride];
+    shr.u32 %t, %id, 5;
+    cvt.u64.u32 %off, %t;
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %cell, %cell, %off;
+    and.b32 %t, %id, 31;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %cell, %cell, %off;
+    // y + ((tok*nb + b)*256 + e) * 4
+    mad.lo.u32 %t, %tok, %nb, %b;
+    shl.b32 %t, %t, 8;
+    add.u32 %t, %t, %e;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %y, [p_y];
+    add.u64 %y, %y, %off;
+
+    and.b32 %l, %e, 31;
+    setp.eq.u32 %p, %fmt, 6;
+    @%p bra L_q6;
+
+    // ---- Q4_K / Q5_K: p = e/64, sb = (e/32)%2, sub-block j = 2p + sb -------
+    shr.u32 %pp, %e, 6;
+    shr.u32 %sb, %e, 5;
+    and.b32 %sb, %sb, 1;
+    shr.u32 %j, %e, 5;
+    #KQ_LDF %d, 0
+    #KQ_LDF %dmin, 2
+    // code: nibble sb of qs[32p + l]; qs starts at 16 (Q4_K) or 48 (Q5_K)
+    shl.b32 %o, %pp, 5;
+    add.u32 %o, %o, %l;
+    setp.eq.u32 %p, %fmt, 5;
+    selp.b32 %t, 48, 16, %p;
+    add.u32 %o, %o, %t;
+    #KQ_LDB %q, %o
+    shl.b32 %t, %sb, 2;
+    shr.u32 %q, %q, %t;
+    and.b32 %q, %q, 15;
+    @!%p bra L_k_scales;
+    // Q5_K: bit 4 is bit j of qh[l]
+    add.u32 %o, %l, 16;
+    #KQ_LDB %b1, %o
+    shr.u32 %b1, %b1, %j;
+    and.b32 %b1, %b1, 1;
+    shl.b32 %b1, %b1, 4;
+    or.b32 %q, %q, %b1;
+L_k_scales:
+    // 6-bit scale and minimum of sub-block j (get_scale_min_k4)
+    setp.ge.u32 %hi, %j, 4;
+    @%hi bra L_k_hi;
+    add.u32 %o, %j, 4;
+    #KQ_LDB %sc, %o
+    and.b32 %sc, %sc, 63;
+    add.u32 %o, %j, 8;
+    #KQ_LDB %mn, %o
+    and.b32 %mn, %mn, 63;
+    bra L_k_w;
+L_k_hi:
+    add.u32 %o, %j, 8;
+    #KQ_LDB %b1, %o
+    add.u32 %o, %j, 0;
+    #KQ_LDB %b2, %o
+    add.u32 %o, %j, 4;
+    #KQ_LDB %b3, %o
+    and.b32 %sc, %b1, 15;
+    shr.u32 %b2, %b2, 6;
+    shl.b32 %b2, %b2, 4;
+    or.b32 %sc, %sc, %b2;
+    shr.u32 %mn, %b1, 4;
+    shr.u32 %b3, %b3, 6;
+    shl.b32 %b3, %b3, 4;
+    or.b32 %mn, %mn, %b3;
+L_k_w:
+    // w = (d*sc)*q - dmin*m
+    cvt.rn.f32.u32 %f, %sc;
+    mul.rn.f32 %f, %d, %f;
+    cvt.rn.f32.u32 %fm, %q;
+    mul.rn.f32 %f, %f, %fm;
+    cvt.rn.f32.u32 %fm, %mn;
+    mul.rn.f32 %fm, %dmin, %fm;
+    sub.rn.f32 %f, %f, %fm;
+    st.global.f32 [%y], %f;
+    ret;
+
+L_q6:
+    // ---- Q6_K: hf = e/128, v = (e/32)%4 --------------------------------------
+    shr.u32 %pp, %e, 7;
+    shr.u32 %v, %e, 5;
+    and.b32 %v, %v, 3;
+    #KQ_LDF %d, 208
+    // low 4 bits: nibble v/2 of ql[64hf + 32(v%2) + l]
+    shl.b32 %o, %pp, 6;
+    and.b32 %t, %v, 1;
+    shl.b32 %t, %t, 5;
+    add.u32 %o, %o, %t;
+    add.u32 %o, %o, %l;
+    #KQ_LDB %q, %o
+    shr.u32 %t, %v, 1;
+    shl.b32 %t, %t, 2;
+    shr.u32 %q, %q, %t;
+    and.b32 %q, %q, 15;
+    // high 2 bits: bits 2v.. of qh[32hf + l]
+    shl.b32 %o, %pp, 5;
+    add.u32 %o, %o, %l;
+    add.u32 %o, %o, 128;
+    #KQ_LDB %b1, %o
+    shl.b32 %t, %v, 1;
+    shr.u32 %b1, %b1, %t;
+    and.b32 %b1, %b1, 3;
+    shl.b32 %b1, %b1, 4;
+    or.b32 %q, %q, %b1;
+    add.s32 %q, %q, -32;
+    // scale: i8 at 192 + e/16
+    shr.u32 %o, %e, 4;
+    add.u32 %o, %o, 192;
+    #KQ_LDB %sc, %o
+    cvt.s32.s8 %sc, %sc;
+    cvt.rn.f32.s32 %f, %sc;
+    mul.rn.f32 %f, %d, %f;
+    cvt.rn.f32.s32 %fm, %q;
+    mul.rn.f32 %f, %f, %fm;
+    st.global.f32 [%y], %f;
+    ret;
+}
