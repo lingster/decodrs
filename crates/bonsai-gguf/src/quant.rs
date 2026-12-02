@@ -255,6 +255,48 @@ pub fn dequantize_q4_k(data: &[u8], out: &mut [f32]) {
     }
 }
 
+/// Dequantise Q5_K (type 13): 176-byte super-blocks of 256 weights.
+///
+/// Layout: `d` (half), `dmin` (half), 12 bytes of 6-bit scales/mins (as
+/// Q4_K), 32 bytes of high bits (`qh[l]` bit `2*pair` / `2*pair+1` belongs to
+/// weight `l` of the pair's first / second sub-block), then 128 bytes of low
+/// 4-bit codes laid out as in Q4_K. `w = d*sc*q - dmin*m` with `q` in 0..32.
+pub fn dequantize_q5_k(data: &[u8], out: &mut [f32]) {
+    assert_eq!(data.len() % 176, 0);
+    assert_eq!(out.len(), data.len() / 176 * 256);
+    for (blk, o) in data.chunks_exact(176).zip(out.chunks_exact_mut(256)) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let scales = &blk[4..16];
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let scale_min = |j: usize| -> (u8, u8) {
+            if j < 4 {
+                (scales[j] & 63, scales[j + 4] & 63)
+            } else {
+                (
+                    (scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4),
+                    (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+                )
+            }
+        };
+        for pair in 0..4 {
+            let (sc1, m1) = scale_min(2 * pair);
+            let (sc2, m2) = scale_min(2 * pair + 1);
+            let (d1, min1) = (d * sc1 as f32, dmin * m1 as f32);
+            let (d2, min2) = (d * sc2 as f32, dmin * m2 as f32);
+            let q = &qs[pair * 32..pair * 32 + 32];
+            let o = &mut o[pair * 64..pair * 64 + 64];
+            for l in 0..32 {
+                let h1 = ((qh[l] >> (2 * pair)) & 1) << 4;
+                let h2 = ((qh[l] >> (2 * pair + 1)) & 1) << 4;
+                o[l] = d1 * ((q[l] & 0xF) | h1) as f32 - min1;
+                o[l + 32] = d2 * ((q[l] >> 4) | h2) as f32 - min2;
+            }
+        }
+    }
+}
+
 /// Dequantise Q6_K (type 14): 210-byte super-blocks of 256 weights.
 ///
 /// Layout: 128 bytes `ql` (low 4 bits), 64 bytes `qh` (high 2 bits), 16 `i8`

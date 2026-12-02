@@ -49,6 +49,7 @@ pub mod ggml_type {
     pub const F16: u32 = 1;
     pub const Q8_0: u32 = 8;
     pub const Q4_K: u32 = 12;
+    pub const Q5_K: u32 = 13;
     pub const Q6_K: u32 = 14;
     pub const I8: u32 = 24;
     pub const I16: u32 = 25;
@@ -99,6 +100,7 @@ pub fn type_name(ggml_type: u32) -> &'static str {
         F16 => "F16",
         Q8_0 => "Q8_0",
         Q4_K => "Q4_K",
+        Q5_K => "Q5_K",
         Q6_K => "Q6_K",
         I8 => "I8",
         I16 => "I16",
@@ -721,6 +723,7 @@ impl GgufFile {
             }
             Q8_0 => quant::dequantize_q8_0(bytes, out),
             Q4_K => quant::dequantize_q4_k(bytes, out),
+            Q5_K => quant::dequantize_q5_k(bytes, out),
             Q6_K => quant::dequantize_q6_k(bytes, out),
             PQ2_0 => quant::dequantize_pq2_0(bytes, out),
             PTQ1_0 => quant::dequantize_ptq1_0(bytes, out),
