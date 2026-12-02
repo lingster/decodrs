@@ -77,7 +77,9 @@ def main():
         if r.returncode != 0:
             tail = "\n".join((r.stdout + r.stderr).splitlines()[-25:])
             print(tail)
-            log("FAIL", 0.0, "-", f"check failed: {cmd}")
+            # the last line says why (a failed assertion, or a command that could not even start)
+            last = ((r.stdout + r.stderr).strip().splitlines() or [""])[-1].replace("\t", " ")[:200]
+            log("FAIL", 0.0, "-", f"check failed: {cmd} :: {last}")
             print("\nFAIL: a check failed; fix or revert before measuring")
             sys.exit(1)
 

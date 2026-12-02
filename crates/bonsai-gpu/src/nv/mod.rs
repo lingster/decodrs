@@ -27,6 +27,12 @@
 //! | `norm_hadamard`, `gated_fold`, batches with block 1024 | `norm_hadamard_b`, `gated_fold_b` | the transform in registers, one warp per block (5 + 5 butterfly stages around a transpose through shared memory), no barrier per stage |
 //! | `gdn_delta` | `gdn_delta` | head state resident in shared memory for the whole call |
 //! | `gdn_delta`, `n_tok >= gdn_rows_min_tokens`, head dim 128 | `gdn_prep` + `gdn_rows` | one warp per state row, the row in registers; q/k normalised and gates computed once per token |
+//! | `linear_kquant`, `n_tok < max(kq_mma_min_tokens, mma_min_tokens)` | `kq{4,5,6}_matvec{1,2,8}` (+ `ptq_reduce_n`) | Q4_K / Q5_K / Q6_K, exact f32: one row per thread on a word-transposed copy of the on-disk blocks (`kq.rs`), codes turned into floats without an int -> float convert, 1, 2 or 8 columns per pass; no reduce launch when one CTA covers all k-blocks |
+//! | `linear_kquant`, batches | `xh_prepare` + `kq{4,5,6}_mma` | tensor cores (`mma.sync m16n8k16`), weights dequantised to f16 straight into the A fragments, f16 activations: ~2.9e-4 of `sqrt(sum (w x)^2)` rms per output |
+//! | `embed_kquant` | `embed_kq` | gather from the same device copy, bit-identical to the dequantiser |
+//! | `gelu_mul`, `scale` | `gelu_mul`, `scale_f32` (`glue_g.ptx`) | one thread per element |
+//! | `attention`, head dim 257..512 | `attention_h512` + `attn_merge` | the per-head kernel with 512 threads and chunks of 16 keys; no K/V sharing between the query heads of a KV head, no tensor-core variant |
+//! | `attention_window` | decode (<= 2 queries): plain attention on a cache view starting at the first visible key; batches: `attention` / `attention_g` / `attention_h512` with their `win` parameter | the tensor-core kernel `attn_mma` has no lower bound on the key range and is used only while the window hides nothing (`n_kv <= window`) |
 //!
 //! # What instructions cost on this card
 //!
