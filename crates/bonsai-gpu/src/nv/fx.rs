@@ -48,7 +48,10 @@ impl NvBackend {
         if self.fx_tune.warps != 0 {
             wt = self.fx_tune.warps.min(wmax);
         }
-        let mut ks = (wmax / wt).clamp(1, bpr);
+        // The split costs two 128-bit shared stores and loads per block
+        // (+24 % at 16 tiles per SM, where the SM is already busy): only
+        // matrices that leave an SM mostly idle take it.
+        let mut ks = if wt <= 8 { (wmax / wt).clamp(1, bpr) } else { 1 };
         if self.fx_tune.ksplit != 0 {
             ks = self.fx_tune.ksplit.clamp(1, wmax / wt);
         }
