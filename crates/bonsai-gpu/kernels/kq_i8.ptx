@@ -49,6 +49,7 @@
 #include "common.inc"
 
 #def KQI_NCOP 2
+#def KQI_PROBE 0
 // bytes of a record per fragment: 8 sub-blocks x (256 code bytes + 64 of scales)
 #def KQI_FREC 2560
 #def KQI_ENT $(8 * KQI_FREC)
@@ -454,8 +455,10 @@ L_wait$(UID):
     #KQI_SCMIN $(j), b
 #endif
 #rep f 0 8
+#if KQI_PROBE != 5
     setp.le.u32 %p, %nfrag, $(f);
     @%p bra L_j$(j)_$(UID);
+#endif
     ld.shared.v2.u32 {%b0, %b1}, [%rd + $((f * 8 + j) * 256)];
 #if FMT == 6
     ld.shared.v2.f32 {%s0, %s1}, [%sc + $((f * 8 + j) * 64)];
@@ -478,20 +481,34 @@ L_wait$(UID):
     fma.rn.f32 %c$(4*f+v), %fv, %m$(v), %c$(4*f+v);
 #endrep
 #else
+#if KQI_PROBE != 6
     ld.shared.v4.f32 {%s0, %s1, %s2, %s3}, [%sc + $((f * 8 + j) * 64)];
+#endif
     mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%i0, %i1, %i2, %i3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%zr, %zr, %zr, %zr};
+#if KQI_PROBE != 4
     mul.f32 %m0, %fsa, %s0;
     mul.f32 %m1, %fsa, %s1;
     mul.f32 %m2, %fsb, %s0;
     mul.f32 %m3, %fsb, %s1;
+#endif
 #rep v 0 4
+#if KQI_PROBE == 3
+    mov.b32 %fv, %i$(v);
+#else
     cvt.rn.f32.s32 %fv, %i$(v);
+#endif
+#if KQI_PROBE == 7
+    add.f32 %c$(4*f+v), %fv, %c$(4*f+v);
+#else
     fma.rn.f32 %c$(4*f+v), %fv, %m$(v), %c$(4*f+v);
+#endif
 #endrep
+#if KQI_PROBE != 2
     fma.rn.f32 %c$(4*f), %fma, %s2, %c$(4*f);
     fma.rn.f32 %c$(4*f+1), %fma, %s3, %c$(4*f+1);
     fma.rn.f32 %c$(4*f+2), %fmb, %s2, %c$(4*f+2);
     fma.rn.f32 %c$(4*f+3), %fmb, %s3, %c$(4*f+3);
+#endif
 #endif
 #endrep
 L_j$(j)_$(UID):

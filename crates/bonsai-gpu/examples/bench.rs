@@ -855,6 +855,47 @@ fn kq_sweep(filter: &str) {
     }
 }
 
+/// The integer batch kernel (`linear_kquant_q8`, block 32) by CTA geometry
+/// and batch size, for the kinds whose name contains `filter`: the
+/// activation kernel alone, then ms per call per (compute warps, fragments).
+fn kq_i8_sweep(filter: &str, n_toks: &[usize]) {
+    use bonsai_gpu::nv::kquant::KqI8Tune;
+    let mut nv = NvBackend::new().expect("NVIDIA backend");
+    let rep = Report { recs: Vec::new(), quick: false, only: Vec::new() };
+    let mut rng = Rng(123);
+    for &(kind, fmt, rows, cols, _) in GEMMA_MATS {
+        let name = format!("kq{}/{}", fmt.digit(), kind);
+        if !name.contains(filter) || rows > 100000 {
+            continue;
+        }
+        let data = kq::random_matrix(&mut rng, fmt, rows, cols);
+        let w = nv.load_kquant(&data, fmt.ggml_type(), rows, cols).unwrap();
+        let nmax = n_toks.iter().copied().max().unwrap_or(256);
+        let x = rand_buf(&mut nv, &mut rng, nmax * cols, 1.0);
+        let y = nv.alloc(nmax * rows * 4).unwrap();
+        for &n_tok in n_toks {
+            nv.set_kq_i8_tune(KqI8Tune { probe: 1, ..Default::default() });
+            let act = rep.time(&mut nv, 5, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), n_tok, 32).unwrap());
+            nv.set_kq_i8_tune(KqI8Tune::default());
+            let def = rep.time(&mut nv, 5, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), n_tok, 32).unwrap());
+            println!("{} n_tok {}: default {:.3} ms = {:.1} TMAC/s; activation kernel {:.3} ms", name, n_tok, def * 1e3, (rows * cols * n_tok) as f64 / def / 1e12, act * 1e3);
+            for nfrag in [8usize, 4, 2] {
+                let mut line = format!("  nfrag {nfrag}:");
+                for warps in [2usize, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22] {
+                    nv.set_kq_i8_tune(KqI8Tune { warps, nfrag, probe: 2 });
+                    let s = rep.time(&mut nv, 5, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), n_tok, 32).unwrap());
+                    line += &format!(" w{warps} {:.3}", s * 1e3);
+                }
+                println!("{line}");
+            }
+            nv.set_kq_i8_tune(KqI8Tune::default());
+        }
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
 /// Exact mat-vec path vs tensor-core kernel by batch size (where
 /// `kq_mma_min_tokens` should sit), for the kinds whose name contains `filter`.
 fn kq_cross(filter: &str) {
@@ -1161,6 +1202,12 @@ fn main() {
     }
     if has("kqcross") {
         kq_cross(args.iter().skip_while(|a| *a != "kqcross").nth(1).map(|s| s.as_str()).unwrap_or(""));
+        return;
+    }
+    if has("kqi8") {
+        let rest: Vec<&String> = args.iter().skip_while(|a| *a != "kqi8").skip(1).collect();
+        let n_toks: Vec<usize> = rest.iter().skip(1).filter_map(|s| s.parse().ok()).collect();
+        kq_i8_sweep(rest.first().map(|s| s.as_str()).unwrap_or(""), if n_toks.is_empty() { &[256] } else { &n_toks });
         return;
     }
     if has("kqsweep") {

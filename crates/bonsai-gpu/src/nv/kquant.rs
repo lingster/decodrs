@@ -34,6 +34,9 @@ pub struct KqI8Tune {
     pub warps: usize,
     /// 8-token fragments per CTA (1..=8)
     pub nfrag: usize,
+    /// bench only: 1 = only the activation kernel, 2 = only the matrix
+    /// kernel (on whatever records the scratch buffer holds)
+    pub probe: u32,
 }
 
 /// Copier warps of `kq*_i8` (`KQI_NCOP` in `kernels/kq_i8.ptx`).
@@ -250,7 +253,12 @@ impl NvBackend {
         let rec = tok_tiles * nb * nfrag * KQI_FREC;
         let records = self.scratch("kq_i8_rec", rec)?;
         let prec = self.ptr(records.into(), rec)?;
-        self.launch_1d("kq8_act", n_tok * nb * 8 * 32, 256, &[Arg::Ptr(px), Arg::Ptr(prec), Arg::U32(n_tok as u32), Arg::U32(nb as u32), Arg::U32(nfrag as u32), Arg::U32(1)])?;
+        if self.kq_i8_tune.probe != 2 {
+            self.launch_1d("kq8_act", n_tok * nb * 8 * 32, 256, &[Arg::Ptr(px), Arg::Ptr(prec), Arg::U32(n_tok as u32), Arg::U32(nb as u32), Arg::U32(nfrag as u32), Arg::U32(1)])?;
+        }
+        if self.kq_i8_tune.probe == 1 {
+            return Ok(());
+        }
         let warps = self.kq_i8_warps(w.fmt, rows, tok_tiles);
         let row_tiles = rows.div_ceil(16 * warps);
         // ring: two records of 8 fragments, counters

@@ -521,8 +521,7 @@ fn i8_batch_geometry_sweep() {
     for fmt in KqFormat::ALL {
         for warps in [1usize, 2, 3, 5, 8, 13, 16] {
             for nfrag in [1usize, 2, 3, 5, 8] {
-                nv.set_kq_i8_tune(KqI8Tune { warps, nfrag });
-                eprintln!("{:?} W={warps} nfrag={nfrag}", fmt);
+                nv.set_kq_i8_tune(KqI8Tune { warps, nfrag, probe: 0 });
                 for n_tok in [9usize, 100] {
                     q8_case(&mut nv, fmt, rows, cols, n_tok, 9, &format!("i8 W={warps} nfrag={nfrag}"));
                 }
