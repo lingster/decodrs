@@ -19,15 +19,25 @@
 //   h    = x * rsqrt(mean(x^2) + eps) * w2          if h != 0
 // Threads stride the row; warps reduce by butterfly shuffle and meet in
 // shared memory, exactly as group_norm does with the same block size.
+//
+// In decode this kernel runs 96 times per token and is latency-bound: x,
+// w1 and w2 are cold (megabytes of weights went through the caches since
+// they were last used), and three passes that each start with loads are
+// three memory round trips. When a thread has at most four elements
+// (dim <= 4 * ntid: every launch of the forward pass) it therefore
+// requests all of them, from all four arrays, before the first pass and
+// keeps them in registers: one round trip. The arithmetic and its order
+// are those of the loops (kept for wider rows).
 // ---------------------------------------------------------------------
 .visible .entry g4_tail(
     .param .u64 p_t, .param .u64 p_x, .param .u64 p_h, .param .u64 p_w1, .param .u64 p_w2,
     .param .u32 p_dim, .param .f32 p_eps, .param .f32 p_s)
 {
-    .reg .pred %p, %hash;
+    .reg .pred %p, %hash, %e<4>, %eh<4>;
     .reg .b32 %me, %T, %dim, %g, %i, %r, %t, %nw;
     .reg .b64 %pt, %px, %ph, %w1, %w2, %off, %row, %a, %b, %c, %step;
     .reg .f32 %ss, %f, %ft, %eps, %sc, %fw, %fs, %fx, %fdim;
+    .reg .f32 %vt<4>, %vx<4>, %va<4>, %vb<4>;
 
     ld.param.u64 %pt, [p_t];
     ld.param.u64 %px, [p_x];
@@ -50,7 +60,103 @@
     mul.wide.u32 %off, %me, 4;       // my first element
     cvt.rn.f32.u32 %fdim, %dim;
     shr.u32 %nw, %T, 5;
+    shl.b32 %t, %T, 2;
+    setp.gt.u32 %p, %dim, %t;
+    @%p bra L_wide;
 
+    // ==== at most four elements per thread: everything requested at once ====
+    add.u64 %a, %pt, %off;
+    add.u64 %b, %px, %off;
+    add.u64 %c, %w1, %off;
+    add.u64 %row, %w2, %off;
+    mov.u32 %i, %me;
+#rep j 0 4
+    setp.lt.u32 %e$(j), %i, %dim;
+    and.pred %eh$(j), %e$(j), %hash;
+    mov.f32 %vt$(j), 0f00000000;
+    mov.f32 %vx$(j), 0f00000000;
+    mov.f32 %va$(j), 0f00000000;
+    mov.f32 %vb$(j), 0f00000000;
+    @%e$(j) ld.global.f32 %vt$(j), [%a];
+    @%e$(j) ld.global.f32 %vx$(j), [%b];
+    @%e$(j) ld.global.f32 %va$(j), [%c];
+    @%eh$(j) ld.global.f32 %vb$(j), [%row];
+    add.u64 %a, %a, %step;
+    add.u64 %b, %b, %step;
+    add.u64 %c, %c, %step;
+    add.u64 %row, %row, %step;
+    add.u32 %i, %i, %T;
+#endrep
+    // ---- sum of squares of t over my slice
+    mov.f32 %ss, 0f00000000;
+#rep j 0 4
+    @%e$(j) fma.rn.f32 %ss, %vt$(j), %vt$(j), %ss;
+#endrep
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, g4t_sm;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, 0;
+Lf1_ws:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra Lf1_ws;
+    div.rn.f32 %ss, %ss, %fdim;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+    // ---- x = (x + t * sc * w1) * s, and the sum of squares of the new x
+    mov.f32 %ss, 0f00000000;
+    add.u64 %b, %px, %off;
+#rep j 0 4
+    mul.rn.f32 %f, %vt$(j), %sc;
+    mul.rn.f32 %f, %f, %va$(j);
+    add.rn.f32 %vx$(j), %vx$(j), %f;
+    mul.rn.f32 %vx$(j), %vx$(j), %fs;
+    @%e$(j) st.global.f32 [%b], %vx$(j);
+    @%e$(j) fma.rn.f32 %ss, %vx$(j), %vx$(j), %ss;
+    add.u64 %b, %b, %step;
+#endrep
+    @!%hash bra L_done;
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, g4t_sm;
+    add.u32 %r, %r, 128;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, 0;
+Lf2_ws:
+    ld.shared.f32 %f, [%r];
+    add.f32 %ss, %ss, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra Lf2_ws;
+    div.rn.f32 %ss, %ss, %fdim;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+    // ---- h = x * sc * w2
+    add.u64 %b, %ph, %off;
+#rep j 0 4
+    mul.rn.f32 %f, %vx$(j), %sc;
+    mul.rn.f32 %f, %f, %vb$(j);
+    @%e$(j) st.global.f32 [%b], %f;
+    add.u64 %b, %b, %step;
+#endrep
+    ret;
+
+L_wide:
     // ---- sum of squares of t over my slice
     mov.f32 %ss, 0f00000000;
     mov.u32 %i, %me;

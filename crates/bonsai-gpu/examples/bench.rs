@@ -922,6 +922,26 @@ fn kq_rows_sweep(filter: &str) {
             nv.free(b).unwrap();
         }
     }
+    // the residual tail after a product, as in decode (its inputs are cold
+    // by then): product alone, tail alone (inputs hot), both
+    for (name, fmt, rows, cols) in [("tail/attn_out 4096->3840", kq::KqFormat::Q5K, 3840usize, 4096usize), ("tail/ffn_down 15360->3840", kq::KqFormat::Q4K, 3840, 15360)] {
+        if !name.contains(filter) {
+            continue;
+        }
+        let w = nv.load_kquant(&kq::random_matrix(&mut rng, fmt, rows, cols), fmt.ggml_type(), rows, cols).unwrap();
+        let x = rand_buf(&mut nv, &mut rng, cols, 1.0);
+        let (t, res, h, w1, w2) = (nv.alloc(rows * 4).unwrap(), rand_buf(&mut nv, &mut rng, rows, 1.0), nv.alloc(rows * 4).unwrap(), rand_buf(&mut nv, &mut rng, rows, 1.0), rand_buf(&mut nv, &mut rng, rows, 1.0));
+        let t_lin = rep.time(&mut nv, 200, |nv| nv.linear_kquant_q8(&w, x.into(), t.into(), 1, 32).unwrap());
+        let t_nan = rep.time(&mut nv, 200, |nv| nv.norm_add_norm(t.into(), w1.into(), res.into(), 0.999, Some((w2.into(), h.into())), 1, rows, 1e-6).unwrap());
+        let t_seq = rep.time(&mut nv, 200, |nv| {
+            nv.linear_kquant_q8(&w, x.into(), t.into(), 1, 32).unwrap();
+            nv.norm_add_norm(t.into(), w1.into(), res.into(), 0.999, Some((w2.into(), h.into())), 1, rows, 1e-6).unwrap();
+        });
+        println!("{:<28} product {:.1} us, norm_add_norm alone {:.1}, product + norm_add_norm {:.1} (the tail costs {:.1})", name, t_lin * 1e6, t_nan * 1e6, t_seq * 1e6, (t_seq - t_lin) * 1e6);
+        for b in [w.buf, x, t, res, h, w1, w2] {
+            nv.free(b).unwrap();
+        }
+    }
     if "geglu/ffn_gate|up 3840->2x15360".contains(filter) {
         let (dim, cols) = (15360usize, 3840usize);
         let w = nv.load_kquant(&kq::random_matrix(&mut rng, kq::KqFormat::Q4K, 2 * dim, cols), 12, 2 * dim, cols).unwrap();
