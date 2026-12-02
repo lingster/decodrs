@@ -105,6 +105,7 @@ mod spec;
 // multi-sequence serving
 pub mod rows;
 mod rows_glue;
+pub mod fx;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};

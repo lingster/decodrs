@@ -40,7 +40,7 @@ pub fn profile(nv: &mut NvBackend, rep: &Report, only: Option<&str>) {
         println!("{} ({:.1} MB, {} k-blocks)", name, bytes as f64 / 1e6, bpr);
         println!("  {:>5} {:>9} {:>9} {:>9} {:>11} {:>8} {:>8} {:>8} {:>8} {:>8}", "n_tok", "both", "act only", "mma only", "own weights", "w=4", "w=8", "w=12", "w=16", "w=22");
         for &n in NS {
-            let mut t = |nv: &mut NvBackend, tune: FxTune, warps: usize| {
+            let t = |nv: &mut NvBackend, tune: FxTune, warps: usize| {
                 nv.set_fx_tune(tune);
                 nv.set_s4_warps(warps);
                 let r = if n >= 64 { reps.div_ceil(4) } else { reps };
@@ -64,4 +64,79 @@ pub fn profile(nv: &mut NvBackend, rep: &Report, only: Option<&str>) {
         }
     }
     *nv.options_mut() = saved;
+}
+
+/// `bench -- fx`: per ternary matrix shape and R, us per call of the exact
+/// multi-row path, the batch fixed-point kernel and the small-row
+/// fixed-point kernel; and a 64-layer sum of the linears of a pass.
+/// Record names: `fx_exact/<shape>`, `fx_old/<shape>`, `fx_new/<shape>`,
+/// `fx_new_pass/linears` (n_tok = R, us for 48 GDN + 16 attention layers'
+/// linears and the head).
+pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usize], modes: &str) {
+    let saved = nv.options().clone();
+    println!("== ternary linears against rows per call (us; best of 5 batches); host load {} ==", load_avg());
+    // per mode, per R: sum over the pass
+    let mut pass = vec![vec![0f64; rs.len()]; 3];
+    let mut complete = true;
+    for &(name, rows, cols) in SHAPES {
+        // per-pass multiplicity of this shape (GDN layers 48, attention 16)
+        let mult = match name {
+            n if n.starts_with("ffn_up+gate") => 64.0,
+            n if n.starts_with("ffn_down") => 64.0,
+            n if n.starts_with("gdn qkv") => 48.0,
+            n if n.starts_with("ssm_out") => 64.0,
+            n if n.starts_with("attn q+k+v") => 16.0,
+            n if n.starts_with("lm_head") => 1.0,
+            _ => 0.0,
+        };
+        if mult == 0.0 {
+            continue;
+        }
+        if !wanted(only, name) {
+            complete = false;
+            continue;
+        }
+        let (w, bytes) = rand_mat(nv, rows, cols);
+        let mut rng = Rng(5);
+        let x = rand_buf(nv, &mut rng, 16 * cols, 1.0);
+        let y = nv.alloc(16 * rows * 4).unwrap();
+        let reps = if rows > 100000 { 10 } else { 100 };
+        println!("{} ({:.1} MB)", name, bytes as f64 / 1e6);
+        for (mi, tag) in ["fx_exact", "fx_old", "fx_new"].into_iter().enumerate() {
+            if !modes.contains(&tag[3..]) {
+                continue;
+            }
+            let o = nv.options_mut();
+            o.fixed_point = mi > 0;
+            o.fx_max_rows = if mi == 2 { 16 } else { 0 };
+            o.mma_min_tokens = usize::MAX;
+            let mut line = format!("  {:<9}", tag);
+            for (ri, &r) in rs.iter().enumerate() {
+                let s = rep.time(nv, reps, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), r).unwrap());
+                rep.add(&format!("{}/{}", tag, name), r, s);
+                pass[mi][ri] += mult * s;
+                line += &format!(" {:>8.1}", s * 1e6);
+            }
+            println!("{}", line);
+            *nv.options_mut() = saved.clone();
+        }
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+    if complete {
+        println!("ternary linears of a 64-layer pass + head (ms):");
+        for (mi, tag) in ["fx_exact", "fx_old", "fx_new"].into_iter().enumerate() {
+            if !modes.contains(&tag[3..]) {
+                continue;
+            }
+            let mut line = format!("  {:<9}", tag);
+            for (ri, &r) in rs.iter().enumerate() {
+                rep.add(&format!("{}_pass/linears", tag), r, pass[mi][ri]);
+                line += &format!(" {:>8.2}", pass[mi][ri] * 1e3);
+            }
+            println!("{}", line);
+        }
+    }
+    println!("R = {:?}; host load at the end {}", rs, load_avg());
 }

@@ -129,6 +129,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("argmax_rows_part", 42, 512),
     ("argmax_rows_final", 42, 512),
     ("select_ge_rows", 42, 0),
+    // fixed-point small-row linear (shared memory is dynamic: 448 bytes per
+    // warp and the staged plane records, up to 99 KiB, so one CTA per SM).
+    // The registers bound the warps of that CTA: <= 64 lets a one-fragment
+    // CTA have the full 32 warps (ffn_up+gate is then one wave of 68 CTAs),
+    // <= 80 lets a two-fragment CTA have 25.
+    ("ptq_fx_f1", 64, 0),
+    ("ptq_fx_f2", 80, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

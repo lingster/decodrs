@@ -64,6 +64,10 @@ impl NvBackend {
     /// `add != 0` (single segment): `y = add + W x`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn linear_s4(&mut self, pw: u64, px: u64, py: [u64; 3], seg: (usize, usize), rows: usize, bpr: usize, row_stride: u64, blk_stride: u64, n_tok: usize, add: u64) -> Result<()> {
+        // multi-sequence serving: 1..16 rows take the small-row kernel (same results)
+        if self.fx_applies(pw, rows, row_stride, blk_stride, n_tok) {
+            return self.linear_fx(pw, px, py, seg, rows, bpr, blk_stride, n_tok, add);
+        }
         let planes = self.opts.act_planes as usize;
         let (act, mma) = match planes {
             3 => ("act_s4_p3", "ptq_s4_p3"),
