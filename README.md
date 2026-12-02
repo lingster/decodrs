@@ -1,13 +1,20 @@
 # bonsai-rs
 
-Rust inference server for Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights),
-a from-scratch replacement for the `bonsai2` llama.cpp fork's server path on an RTX 3080.
+Rust inference server with hand-written PTX kernels for an RTX 3080, a from-scratch replacement
+for the llama.cpp server path. It runs two models:
+
+- Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights)
+- Gemma 4 12B (GGUF arch `gemma4`, Q4_K_M: Q4_K / Q5_K / Q6_K weights), text only
+
+The server picks the forward pass from the file's `general.architecture`.
 
 Crates (`crates/*`):
 - `bonsai-api`    shared `Engine` trait
-- `bonsai-gguf`   GGUF reader, dequantisers, tokenizer
+- `bonsai-gguf`   GGUF reader, dequantisers
+- `bonsai-tok`    tokenizers (gpt2-style BPE for qwen35, `gemma4`)
+- `bonsai-engine` sampler, prompt cache, generation loop
 - `bonsai-gpu`    thin GPU adapter trait + NVIDIA sm_86 backend (PTX -> SASS cubin, driver API only)
-- `bonsai-model`  qwen35 forward pass (CPU reference + GPU)
+- `bonsai-model`  forward passes (CPU reference + GPU) for qwen35 and gemma4
 - `bonsai-chat`   chat template, tool-call/reasoning parsing
 - `bonsai-server` OpenAI-compatible HTTP server
 
@@ -24,21 +31,47 @@ cargo build --release -p bonsai-server
 The llama-server flags used by the original launch scripts are accepted. `--backend cpu` runs the
 slow CPU reference; `--mock` runs without a model.
 
-## Status (RTX 3080 10 GB, 2026-12-01)
+## Status: Ternary-Bonsai-2-27B (RTX 3080 10 GB, 2026-12-01)
 
 - Greedy output matches the original llama.cpp fork token for token on the prompts tested.
-- Measured through the server: decode 62–70 tok/s, prefill about 530–700 tok/s
-  (original fork: 85–100 and about 1100).
+- Prefill at prompts of 83 / 2066 / 8210 tokens: 850 / 1262 / 1241 tok/s
+  (original fork: 366–454 / 1107–1160 / 1131–1177).
 - One sequence only (`-np` > 1 is not supported); no grammar-constrained output.
 - MTP speculative drafting (`--spec-type draft-mtp`, on by default when the model has an MTP block;
   `--spec-type none` / `--no-draft` turns it off): one token drafted and verified per pass, same output.
   Decode with it, 200 tokens after prompts of 83 / 2066 / 8210 tokens: 93 / 92 / 89 tok/s greedy
   (original fork with `--spec-draft-n-max 1`: 91 / 89 / 86).
 
+## Status: Gemma 4 12B Q4_K_M (RTX 3080 10 GB, 2026-12-02)
+
+Measured through the server with `bench_openai.py` (200 generated tokens, temperature 0), against
+the llama.cpp fork's server on the same card:
+
+| prompt tokens | decode tok/s | reference | prefill tok/s | reference |
+|---|---|---|---|---|
+| 92 | 75.3 | 72.7 | 702 | 530 |
+| 2076 | 73.9 | 68.7 | 1337 | 1846 |
+| 8220 | 72.2 | 67.8 | 1506 | 2302 |
+
+- Decode is ahead of the reference; prefill of long prompts is behind (the batch matrix kernels
+  are the limit and are being reworked).
+- Loads in about 3 s; the largest context that fits on this card is about 53,000 tokens. The 40
+  sliding-window layers keep only a compacted window of key/value rows.
+- Numerics: this model is very sensitive to rounding, and the reference's own CPU and GPU builds
+  disagree with each other (up to 0.76 nats on a top-1 log-probability on the test prompts), so
+  generated text does not match the reference token for token. In exact arithmetic the model goes
+  wrong on a long-context test case; the reference rounds every matrix input to 8 bits, and doing
+  the same reproduces its answer there. That rounding is therefore the default
+  (`BONSAI_GEMMA_ACT_Q8=0` turns it off). See `crates/bonsai-model/src/gemma4/mod.rs`.
+- Checked against the reference: tokenizer (3,824 of 3,824 captured cases), chat template (34 of
+  34), output parser (reasoning channel and tool calls), prompt token counts, next-token
+  log-probabilities within the reference's own CPU-versus-GPU band.
+- Not supported: images and audio, a draft head, more than one sequence, grammar-constrained output.
+
 ## Porting another GGUF
 
-Other models do not load yet: each needs a forward pass for its architecture and kernels for its
-weight formats. The `gguf-port` skill in `.claude/skills/` walks Claude Code through that. Open
+Gemma 4 was ported with the workflow below. Any other model still needs a forward pass for its architecture and kernels for its
+weight formats (K-quant kernels for Q4_K / Q5_K / Q6_K now exist). The `gguf-port` skill in `.claude/skills/` walks Claude Code through that. Open
 Claude Code in this repo and run `/gguf-port path/to/model.gguf llama.cpp` (or `vllm`). It
 inspects the file and sizes the job, records the reference server's speed and outputs, builds the
 CPU and GPU forward passes with plain kernels checked against that reference, then tunes one
