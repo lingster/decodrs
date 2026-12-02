@@ -37,6 +37,9 @@ pub struct KqI8Tune {
     /// bench only: 1 = only the activation kernel, 2 = only the matrix
     /// kernel (on whatever records the scratch buffer holds)
     pub probe: u32,
+    /// also write the rounded activations back to `x` (what the default
+    /// body of `linear_kquant_q8` does; tests compare them with the oracle)
+    pub write_back: bool,
 }
 
 /// Copier warps of `kq*_i8` (`KQI_NCOP` in `kernels/kq_i8.ptx`).
@@ -206,11 +209,16 @@ impl NvBackend {
         self.kq_i8_tune = t;
     }
 
+    /// The current overrides of the integer batch kernel.
+    pub fn kq_i8_tune(&self) -> KqI8Tune {
+        self.kq_i8_tune
+    }
+
     /// Compute warps per CTA of `kq*_i8` for a matrix of `rows` rows and
     /// `tok_tiles` token tiles: one CTA per SM (see `s4_warps`).
     pub(crate) fn kq_i8_warps(&self, fmt: KqFormat, rows: usize, tok_tiles: usize) -> usize {
         // the register file: (warps + copiers) * 32 threads * registers
-        let wmax = if fmt == KqFormat::Q5K { 14 } else { KQI_WMAX };
+        let wmax = if fmt == KqFormat::Q6K { 12 } else { KQI_WMAX };
         if self.kq_i8_tune.warps != 0 {
             return self.kq_i8_tune.warps.min(wmax);
         }
@@ -254,15 +262,15 @@ impl NvBackend {
         let records = self.scratch("kq_i8_rec", rec)?;
         let prec = self.ptr(records.into(), rec)?;
         if self.kq_i8_tune.probe != 2 {
-            self.launch_1d("kq8_act", n_tok * nb * 8 * 32, 256, &[Arg::Ptr(px), Arg::Ptr(prec), Arg::U32(n_tok as u32), Arg::U32(nb as u32), Arg::U32(nfrag as u32), Arg::U32(1)])?;
+            self.launch_1d("kq8_act", n_tok * nb * 8, 256, &[Arg::Ptr(px), Arg::Ptr(prec), Arg::U32(n_tok as u32), Arg::U32(nb as u32), Arg::U32(nfrag as u32), Arg::U32(self.kq_i8_tune.write_back as u32)])?;
         }
         if self.kq_i8_tune.probe == 1 {
             return Ok(());
         }
         let warps = self.kq_i8_warps(w.fmt, rows, tok_tiles);
         let row_tiles = rows.div_ceil(16 * warps);
-        // ring: two records of 8 fragments, counters
-        let smem = (2 * 8 * KQI_FREC + 16) as u32;
+        // ring: two entries (record of 8 fragments, row scales of 16 warps), counters
+        let smem = (2 * (8 * KQI_FREC + 16 * 1024) + 16) as u32;
         let kernel = match w.fmt {
             KqFormat::Q4K => "kq4_i8",
             KqFormat::Q5K => "kq5_i8",

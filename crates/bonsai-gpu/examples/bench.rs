@@ -884,7 +884,7 @@ fn kq_i8_sweep(filter: &str, n_toks: &[usize]) {
             for nfrag in [8usize, 4, 2] {
                 let mut line = format!("  nfrag {nfrag}:");
                 for warps in [2usize, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22] {
-                    nv.set_kq_i8_tune(KqI8Tune { warps, nfrag, probe: 2 });
+                    nv.set_kq_i8_tune(KqI8Tune { warps, nfrag, probe: 2, write_back: false });
                     let s = rep.time(&mut nv, 5, |nv| nv.linear_kquant_q8(&w, x.into(), y.into(), n_tok, 32).unwrap());
                     line += &format!(" w{warps} {:.3}", s * 1e3);
                 }

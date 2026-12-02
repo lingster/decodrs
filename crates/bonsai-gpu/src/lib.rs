@@ -659,10 +659,15 @@ pub trait Backend {
     }
 
     /// [`Backend::round_q8`] of the input, then [`Backend::linear_kquant`]:
-    /// `x: [n_tok, cols]` is rounded in place to 8 bits per `block` values
-    /// (`cols % block == 0`) and `y[t, r] = sum_c W[r, c] * x[t, c]` of the
-    /// rounded values. This is the mat-mul of the reference llama.cpp
-    /// backends (`block` 32: its CUDA backend). That body is the definition.
+    /// `y[t, r] = sum_c W[r, c] * x'[t, c]` with `x'` the activations
+    /// `x: [n_tok, cols]` rounded to 8 bits per `block` values
+    /// (`cols % block == 0`). This is the mat-mul of the reference llama.cpp
+    /// backends (`block` 32: its CUDA backend). That body is the definition
+    /// of `y`. `x` is clobbered: afterwards it holds either its values or
+    /// their rounding (a backend that keeps the codes elsewhere does not
+    /// write them back; rounding is idempotent up to one ulp of the block
+    /// scale, so feeding `x` to a second `linear_kquant_q8` is fine either
+    /// way). Use `round_q8` when the rounded values themselves are needed.
     ///
     /// Accuracy contract: a backend may compute the product of the weight
     /// codes and the 8-bit activation codes in integers and apply the

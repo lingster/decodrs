@@ -410,8 +410,8 @@ fn q8_acts(rng: &mut Rng, n_tok: usize, cols: usize) -> Vec<f32> {
 
 /// The integer kernel against the definition (`round_q8(32)`, then the
 /// exact dot product), three ways:
-///  * the rounded activations left in `x` are bit-identical to the
-///    oracle's `round_q8`;
+///  * the rounded activations (written back to `x` on request) are
+///    bit-identical to the oracle's `round_q8`;
 ///  * for a subset of the tokens (tile and fragment edges), every row
 ///    against `CpuBackend::linear_kquant_q8`;
 ///  * for every token, a sample of rows against an f64 dot product of the
@@ -438,13 +438,21 @@ fn q8_case(nv: &mut NvBackend, fmt: KqFormat, rows: usize, cols: usize, n_tok: u
     let mut rng = Rng(seed);
     let wq = kq::random_matrix(&mut rng, fmt, rows, cols);
     let x = q8_acts(&mut rng, n_tok, cols);
-    // device
+    // device: once as used (x is not written), once with the rounded
+    // activations written back; the outputs must not depend on it
     let w = nv.load_kquant(&wq, fmt.ggml_type(), rows, cols).unwrap();
     let bx = nv.alloc_f32(&x).unwrap();
     let by = nv.alloc(n_tok * rows * 4).unwrap();
+    let tune = nv.kq_i8_tune();
     nv.linear_kquant_q8(&w, bx.into(), by.into(), n_tok, 32).unwrap();
+    let g0 = nv.download_f32(by.into(), n_tok * rows).unwrap();
+    nv.upload_f32(by.into(), &vec![f32::NAN; n_tok * rows]).unwrap();
+    nv.set_kq_i8_tune(KqI8Tune { write_back: true, ..tune });
+    nv.linear_kquant_q8(&w, bx.into(), by.into(), n_tok, 32).unwrap();
+    nv.set_kq_i8_tune(tune);
     let g = nv.download_f32(by.into(), n_tok * rows).unwrap();
     let gx = nv.download_f32(bx.into(), n_tok * cols).unwrap();
+    assert!(g.iter().zip(&g0).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: outputs differ with the rounded activations written back");
     for b in [w.buf, bx, by] {
         nv.free(b).unwrap();
     }
@@ -521,7 +529,7 @@ fn i8_batch_geometry_sweep() {
     for fmt in KqFormat::ALL {
         for warps in [1usize, 2, 3, 5, 8, 13, 16] {
             for nfrag in [1usize, 2, 3, 5, 8] {
-                nv.set_kq_i8_tune(KqI8Tune { warps, nfrag, probe: 0 });
+                nv.set_kq_i8_tune(KqI8Tune { warps, nfrag, ..Default::default() });
                 for n_tok in [9usize, 100] {
                     q8_case(&mut nv, fmt, rows, cols, n_tok, 9, &format!("i8 W={warps} nfrag={nfrag}"));
                 }
@@ -569,8 +577,11 @@ fn q8_linear_below_threshold_and_other_blocks() {
                 (y, xr)
             });
             assert!(c.1.iter().zip(&g.1).all(|(a, b)| a.to_bits() == b.to_bits()), "{:?} n_tok={} block={}: rounded activations differ", fmt, n_tok, block);
-            let a = abs_scale(fmt, &wq, rows, cols, &c.1, n_tok);
-            check_exact(&format!("q8 {:?} n_tok={} block={}", fmt, n_tok, block), &c.0, &g.0, a);
+            for t in 0..n_tok {
+                // per token: the magnitudes of q8_acts differ by token
+                let a = abs_scale(fmt, &wq, rows, cols, &c.1[t * cols..(t + 1) * cols], 1);
+                check_exact(&format!("q8 {:?} n_tok={} block={} token {}", fmt, n_tok, block, t), &c.0[t * rows..(t + 1) * rows], &g.0[t * rows..(t + 1) * rows], a);
+            }
         }
     }
 }

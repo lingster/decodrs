@@ -130,6 +130,15 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("kq4_mma", 127, 32768),
     ("kq5_mma", 127, 32768),
     ("kq6_mma", 127, 32768),
+    // K-quant integer tensor-core batch kernel (linear_kquant_q8): one CTA
+    // per SM (its ring is dynamic shared memory, 72 KiB) of 16 compute
+    // warps + 2 copiers = 576 threads, launchable up to 96 regs (at 101 the
+    // launch is refused); Q6_K (two code banks of 12 words) runs 12 + 2
+    // warps = 448 threads, <= 112 regs
+    ("kq4_i8", 96, 0),
+    ("kq5_i8", 96, 0),
+    ("kq6_i8", 112, 0),
+    ("kq8_act", 64, 0),
     ("embed_kq", 42, 0),
     ("gelu_mul", 42, 0),
     ("scale_f32", 42, 0),
