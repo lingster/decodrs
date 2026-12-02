@@ -102,6 +102,29 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("store_f16", 42, 0),
     ("regroup_heads", 42, 0),
     ("rope", 42, 0),
+    // --- Gemma 4 (K-quant) ---
+    // K-quant decode mat-vec, one row per thread, CTAs of up to 256 threads
+    // (shared memory is dynamic: two activation buffers, 2 KiB per column).
+    // Q4_K and Q6_K at one and two columns stay at full occupancy (48 warps
+    // per SM: <= 42 regs); Q5_K also holds the block's 8 high-bit words and
+    // gets the next step (40 warps per SM: <= 51 regs)
+    ("kq4_matvec1", 42, 0),
+    ("kq4_matvec2", 42, 0),
+    ("kq5_matvec1", 51, 0),
+    ("kq5_matvec2", 51, 0),
+    ("kq6_matvec1", 42, 0),
+    ("kq6_matvec2", 42, 0),
+    // 8 columns (the exact path on batches) is compute bound: 32 warps per
+    // SM need <= 64 regs
+    ("kq4_matvec8", 64, 0),
+    ("kq5_matvec8", 64, 0),
+    ("kq6_matvec8", 64, 0),
+    ("embed_kq", 42, 0),
+    ("gelu_mul", 42, 0),
+    ("scale_f32", 42, 0),
+    // attention for head dims up to 512: 512-thread CTAs, 3 per SM (full
+    // occupancy) need <= 42 regs
+    ("attention_h512", 42, 2112),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

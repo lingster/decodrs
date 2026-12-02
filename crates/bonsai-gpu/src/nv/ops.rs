@@ -611,6 +611,11 @@ impl Backend for NvBackend {
         self.embed_kquant_impl(table, ids, y)
     }
 
+    fn attention_window(&mut self, a: &AttnArgs, window: usize) -> Result<()> {
+        self.enter()?;
+        self.attention_window_impl(a, window)
+    }
+
     fn gelu_mul(&mut self, gate: View, x: View, y: View, n: usize) -> Result<()> {
         self.enter()?;
         let args = [Arg::Ptr(self.ptr_f32(gate, n)?), Arg::Ptr(self.ptr_f32(x, n)?), Arg::Ptr(self.ptr_f32(y, n)?), Arg::U32(n as u32)];

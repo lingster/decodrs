@@ -156,14 +156,16 @@ pub fn rope_table(pos: &[i32], n_rot: usize, freq_base: f32, freq_factors: Optio
     out
 }
 
-/// ggml's tanh-approximated GELU (`ggml_cuda_op_gelu_single`), evaluated in
-/// f64: `0.5 x (1 + tanh(sqrt(2/pi) x (1 + 0.044715 x^2)))`. The f32
-/// reference loses up to ~1e-3 relative accuracy to cancellation in
-/// `1 + tanh` for very negative `x` (where the value itself is < 1e-4);
-/// this is the function it approximates.
+/// ggml's tanh-approximated GELU (`ggml_cuda_op_gelu_single`),
+/// `0.5 x (1 + tanh(z))` with `z = sqrt(2/pi) x (1 + 0.044715 x^2)`,
+/// evaluated in f64 in the algebraically identical form `x / (1 + exp(-2z))`.
+/// The literal form cancels in `1 + tanh(z)` at very negative `z` (the f32
+/// reference is off by up to `|x| * 2^-24` there, where the value itself is
+/// below 1e-4); this is the function it approximates.
 pub fn gelu(x: f32) -> f32 {
     let x = x as f64;
-    (0.5 * x * (1.0 + (0.797_884_560_802_865_4 * x * (1.0 + 0.044715 * x * x)).tanh())) as f32
+    let z = 0.797_884_560_802_865_4 * x * (1.0 + 0.044715 * x * x);
+    (x / (1.0 + (-2.0 * z).exp())) as f32
 }
 
 /// Gemma's final logit soft-cap `cap * tanh(x / cap)` (host side: it is
