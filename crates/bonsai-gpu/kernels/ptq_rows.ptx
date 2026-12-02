@@ -12,8 +12,7 @@
 //
 // and forms T = A[m][hi(b)] + B[m][lo(b)] for every weight byte b itself:
 // two shared loads and two adds per byte and column instead of one and one,
-// but 3.7 KiB of shared memory per column instead of 26.6. Columns are kept
-// four to an entry (16 bytes), so one 128-bit load serves four columns.
+// but 3.7 KiB of shared memory per column instead of 26.6.
 //
 // Bit-exactness contract (tests/rows.rs checks it against one-column
 // launches): per column the values and their order are exactly ptq_matvec's:
@@ -27,17 +26,30 @@
 // lo = (9 ((27 b) & 255)) >> 8 for every byte value, canonical or not.
 //
 // Shared memory, per group g of four columns (GSZ = 14976 bytes):
-//     A at g*GSZ + m*432 + hi*16 (+ 4 * column in group)
-//     B at g*GSZ + 11232 + m*144 + lo*16
-// A table spans 27 x 4 words, i.e. at most 4 distinct addresses per bank:
-// data-dependent lookups cost no more passes than a conflict-free 128-bit
-// load.
+//     A, column q of the group, at g*GSZ + q*2808 + m*108 + hi*4   (27 words)
+//     B, all four columns,      at g*GSZ + 11232 + m*144 + lo*16   (9 x 16 bytes)
+// What this layout is for (measured on ffn_up+gate, us per group of four
+// columns; the kernel is bound by shared-memory traffic, not by DRAM and
+// not by the adds):
+//   * A and B both four columns to a 16-byte entry, two 128-bit loads: 163.
+//     An A table then spans 108 words, up to 4 addresses per bank, and a
+//     128-bit load of distinct addresses is four passes anyway.
+//   * A and B both one word per entry and column, eight conflict-free
+//     32-bit loads: 175. Four such loads cost 14, the next four 71.
+//   * A as four conflict-free word loads (27 consecutive words lie in 27
+//     banks), B as one 128-bit load (9 entries, so most lanes share an
+//     address): this layout.
 //
-// Work split as in ptq_matvec: grid.x = k-chunk (kc k-blocks), grid.y = row
-// chunk (nj * ntid rows); a thread owns nj rows and keeps nj * NC partial
-// sums in registers. Per k-block: issue the first row's weight loads, barrier
-// (every lookup of the previous block is done), stage A/B (78 jobs per
-// group), barrier, then the rows, each row's weights requested one row ahead.
+// Work split: grid.x = k-chunk (kc k-blocks), grid.y = row chunk (ntid
+// rows); a thread owns ONE matrix row and keeps its NC partial sums in
+// registers. Registers decide how many warps an SM holds, and this kernel is
+// bound by arithmetic, not by DRAM: the four columns of a group are finished
+// before the next group starts (4 block sums and 8 lookups live instead of
+// NC and 2 NC), and the walk over a row's bytes is a real loop over its
+// words so that ptxas cannot hoist 26 index pairs into registers.
+// Per k-block: barrier (every lookup of the previous block is done), stage
+// A/B (78 jobs per group), barrier, request the NEXT block's row (its DRAM
+// latency hides behind this block's arithmetic), then the groups.
 //
 //   x:    column c at p_x + c * p_xstride (bytes)
 //   part: column c at p_part + c * p_pstride (bytes), [kchunk][row] each
@@ -49,105 +61,117 @@
 
 #include "common.inc"
 
-#def RW_AM 432
+#def RW_AM 108
+#def RW_ACOL 2808
 #def RW_BM 144
 #def RW_OFFB 11232
 #def RW_GSZ 14976
 
 .extern .shared .align 16 .b8 rows_sm[];
 
-// issue the 7 word loads of row slot j into %w(7*(j % 2)) ..
-#macro RW_LOADROW j
-    setp.le.u32 %p, %nj, $(j);
-    @%p bra L_rl_$(UID);
-    mad.lo.u32 %e, %T, $(j), %row0;
-    add.u32 %u, %rows, -1;
-    min.u32 %e, %e, %u;
-    cvt.u64.u32 %off, %e;
-    ld.param.u64 %a, [p_row_stride];
+// issue the 7 word loads of this thread's row of k-block kreg into dst0..6
+#macro RW_LOADROW dst, kreg
+    cvt.u64.u32 %off, $(kreg);
+    ld.param.u64 %a, [p_blk_stride];
     mul.lo.u64 %off, %off, %a;
-    add.u64 %a, %blk, %off;
+    add.u64 %a, %wrow, %off;
 #rep i 0 7
-    ld.global.nc.u32 %w$((j % 2) * 7 + i), [%a + $(4 * i)];
+    ld.global.nc.u32 $(dst)$(i), [%a + $(4 * i)];
 #endrep
-L_rl_$(UID):
 #endmacro
 
-// (oa, ob) = shared addresses of A[.][hi(b)], B[.][lo(b)] of group 0, table
-// 0, for byte bi of word wreg
-#macro RW_INDEX wreg, bi
+// byte bi of %w0 (table bi of the current word; %ma / %mb point at the
+// word's first A / B table of the group): T = A + B for the group's four
+// columns, added to the block sums. hi = (27 b) >> 8,
+// lo = (9 ((27 b) & 255)) >> 8, as byte offsets of 4- and 16-byte entries.
+#macro RW_BYTE bi
 #if bi == 0
-    and.b32 %t, $(wreg), 255;
+    and.b32 %t, %w0, 255;
 #else
-    shr.u32 %t, $(wreg), $(8 * bi);
+    shr.u32 %t, %w0, $(8 * bi);
 #if bi < 3
     and.b32 %t, %t, 255;
 #endif
 #endif
     mul.lo.u32 %t, %t, 27;
-    shr.u32 %oa, %t, 4;
-    and.b32 %oa, %oa, 0x1f0;
+    shr.u32 %oa, %t, 6;
+    and.b32 %oa, %oa, 0x7c;
     and.b32 %t, %t, 255;
     mul.lo.u32 %t, %t, 9;
     shr.u32 %ob, %t, 4;
     and.b32 %ob, %ob, 0xf0;
-    add.u32 %oa, %oa, %base;
-    add.u32 %ob, %ob, %base;
-#endmacro
-
-// one weight byte (table m) for the four columns of group g
-#macro RW_BYTE m, g
-    ld.shared.v4.f32 {%ta0, %ta1, %ta2, %ta3}, [%oa + $(g * RW_GSZ + m * RW_AM)];
-    ld.shared.v4.f32 {%tb0, %tb1, %tb2, %tb3}, [%ob + $(g * RW_GSZ + RW_OFFB + m * RW_BM)];
+    add.u32 %oa, %oa, %ma;
+    add.u32 %ob, %ob, %mb;
+#rep i 0 4
+    ld.shared.f32 %ta$(i), [%oa + $(i * RW_ACOL + bi * RW_AM)];
+#endrep
+    ld.shared.v4.f32 {%tb0, %tb1, %tb2, %tb3}, [%ob + $(bi * RW_BM)];
 #rep i 0 4
     add.f32 %ta$(i), %ta$(i), %tb$(i);
 #endrep
 #rep i 0 4
-    add.f32 %s$(g * 4 + i), %s$(g * 4 + i), %ta$(i);
+    add.f32 %s$(i), %s$(i), %ta$(i);
 #endrep
 #endmacro
 
-// 26 bytes + scale for row slot j, NC columns
-#macro RW_SUMROW j, NC
-    setp.le.u32 %p, %nj, $(j);
-    @%p bra L_summed;
-#rep c 0 $(NC)
-    mov.f32 %s$(c), 0f00000000;
+// rotate the row's words: w0 <- w1 <- .. <- w6 <- w0
+#macro RW_ROT
+    mov.b32 %t, %w0;
+#rep i 0 6
+    mov.b32 %w$(i), %w$(i + 1);
 #endrep
-#rep m 0 26
-    #RW_INDEX %w$((j % 2) * 7 + m / 4), $(m % 4)
-#rep g 0 $(NC / 4)
-    #RW_BYTE $(m), $(g)
+    mov.b32 %w6, %t;
+#endmacro
+
+// one group of four columns over the 26 bytes of the row in %w0..6
+#macro RW_GROUP g, NC
+#rep i 0 4
+    mov.f32 %s$(i), 0f00000000;
 #endrep
+    add.u32 %ma, %base, $(g * RW_GSZ);
+    add.u32 %mb, %base, $(g * RW_GSZ + RW_OFFB);
+    mov.u32 %i, 0;
+L_word_$(UID):
+#rep bi 0 4
+    #RW_BYTE $(bi)
 #endrep
-    shr.u32 %t, %w$((j % 2) * 7 + 6), 16;
+    #RW_ROT
+    add.u32 %ma, %ma, $(4 * RW_AM);
+    add.u32 %mb, %mb, $(4 * RW_BM);
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, 6;
+    @%p bra L_word_$(UID);
+    // tables 24, 25 (the qh bytes) and the block scale: the last word
+    #RW_BYTE 0
+    #RW_BYTE 1
+    shr.u32 %t, %w0, 16;
     cvt.u16.u32 %h, %t;
     cvt.f32.f16 %fd, %h;
-#rep c 0 $(NC)
-    fma.rn.f32 %acc$(j * NC + c), %fd, %s$(c), %acc$(j * NC + c);
+    #RW_ROT
+#rep i 0 4
+    fma.rn.f32 %acc$(g * 4 + i), %fd, %s$(i), %acc$(g * 4 + i);
 #endrep
 #endmacro
 
-#macro PTQ_ROWS NAME, NC, NJMAX
+#macro PTQ_ROWS NAME, NC
 .visible .entry $(NAME)(
     .param .u64 p_w, .param .u64 p_x, .param .u64 p_part,
     .param .u32 p_rows, .param .u32 p_bpr,
     .param .u64 p_row_stride, .param .u64 p_blk_stride,
-    .param .u32 p_kc, .param .u32 p_nj,
+    .param .u32 p_kc,
     .param .u64 p_xstride, .param .u64 p_pstride, .param .u32 p_ncol)
 {
     .reg .pred %p, %q, %q24, %np;
-    .reg .b32 %me, %T, %rows, %nj, %k, %kend, %row0, %ncol, %nc1;
-    .reg .b32 %t, %u, %m, %e, %r, %jid, %g, %col, %oa, %ob;
+    .reg .b32 %me, %T, %rows, %k, %kn, %kend, %row0, %ncol, %nc1;
+    .reg .b32 %t, %u, %m, %e, %r, %jid, %g, %col, %oa, %ob, %ma, %mb, %i;
     .reg .b32 %pa, %pb, %base;
-    .reg .b32 %w<14>;
-    .reg .b64 %blk, %xblk, %a, %off, %xs, %xe, %us;
-    .reg .f32 %acc<$(NJMAX * NC)>, %s<$(NC)>, %ta<4>, %tb<4>;
+    .reg .b32 %w<7>, %v<7>;
+    .reg .b64 %wrow, %xblk, %a, %off, %xs, %xe, %us;
+    .reg .f32 %acc<$(NC)>, %s<4>, %ta<4>, %tb<4>;
     .reg .f32 %f, %fd, %cf, %x0, %x1, %x2, %x3, %x4, %c0, %c1;
     .reg .b16 %h;
 
     ld.param.u32 %rows, [p_rows];
-    ld.param.u32 %nj, [p_nj];
     ld.param.u32 %ncol, [p_ncol];
     add.u32 %nc1, %ncol, -1;
     ld.param.u64 %xs, [p_xstride];
@@ -155,10 +179,17 @@ L_rl_$(UID):
     mov.u32 %T, %ntid.x;
     mov.u32 %base, rows_sm;
 
+    // this thread's row (clamped for addressing; clamped rows are never stored)
     mov.u32 %t, %ctaid.y;
-    mul.lo.u32 %t, %t, %nj;
     mad.lo.u32 %row0, %t, %T, %me;
-#rep j 0 $(NJMAX * NC)
+    add.u32 %u, %rows, -1;
+    min.u32 %e, %row0, %u;
+    cvt.u64.u32 %off, %e;
+    ld.param.u64 %a, [p_row_stride];
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %wrow, [p_w];
+    add.u64 %wrow, %wrow, %off;
+#rep j 0 $(NC)
     mov.f32 %acc$(j), 0f00000000;
 #endrep
 
@@ -169,25 +200,20 @@ L_rl_$(UID):
     ld.param.u32 %t, [p_bpr];
     min.u32 %kend, %kend, %t;
 
+    // the first k-block's row
+    #RW_LOADROW %v, %k
+
 L_kloop:
     ld.param.u64 %xblk, [p_x];
     mul.wide.u32 %off, %k, 512;
     add.u64 %xblk, %xblk, %off;
-    cvt.u64.u32 %off, %k;
-    ld.param.u64 %a, [p_blk_stride];
-    mul.lo.u64 %off, %off, %a;
-    ld.param.u64 %blk, [p_w];
-    add.u64 %blk, %blk, %off;
-
-    // ---- first row: issue the weight loads now ----------------------------
-    #RW_LOADROW 0
 
     // every lookup of the previous k-block is done before A/B are rewritten
     bar.sync 0;
 
     // ---- staging: job (g = jid / 78, c = (jid % 78) / 26, m = jid % 26)
     // writes the 9 A entries with trit0 = c and the 3 B entries with
-    // trit3 = c of table m for the four columns of group g; the arithmetic
+    // trit3 = c of table m for the four columns 4g..4g+3; the arithmetic
     // per column is ptq_matvec's phase 1
     mov.u32 %jid, %me;
     setp.ge.u32 %p, %jid, $(NC / 4 * 78);
@@ -210,14 +236,14 @@ L_stage:
     mul.wide.u32 %off, %e, 4;
     add.u64 %xe, %xblk, %off;
     mul.wide.u32 %us, %u, 4;
-    // pa -> A[m][9c] of group g, pb -> B[m][3c]
+    // pa -> A[m][9c] of the group's first column, pb -> B[m][3c]
     mul.lo.u32 %pa, %g, $(RW_GSZ);
     add.u32 %pa, %pa, %base;
     mul.lo.u32 %pb, %m, $(RW_BM);
     mad.lo.u32 %pb, %r, 48, %pb;
     add.u32 %pb, %pb, %pa;
     mad.lo.u32 %pa, %m, $(RW_AM), %pa;
-    mad.lo.u32 %pa, %r, 144, %pa;
+    mad.lo.u32 %pa, %r, 36, %pa;
     add.s32 %t, %r, -1;
     cvt.rn.f32.s32 %cf, %t;          // c - 1 in {-1, 0, 1}
     shl.b32 %g, %g, 2;
@@ -251,9 +277,9 @@ L_stage:
 #endif
     sub.f32 %c0, %f, %x2;
     add.f32 %c1, %f, %x2;
-    st.shared.f32 [%pa + $((t1 * 3 + 0) * 16 + qc * 4)], %c0;
-    st.shared.f32 [%pa + $((t1 * 3 + 1) * 16 + qc * 4)], %f;
-    st.shared.f32 [%pa + $((t1 * 3 + 2) * 16 + qc * 4)], %c1;
+    st.shared.f32 [%pa + $((t1 * 3 + 0) * 4 + qc * RW_ACOL)], %c0;
+    st.shared.f32 [%pa + $((t1 * 3 + 1) * 4 + qc * RW_ACOL)], %f;
+    st.shared.f32 [%pa + $((t1 * 3 + 2) * 4 + qc * RW_ACOL)], %c1;
 #endrep
     sub.f32 %c0, %x3, %x4;
     add.f32 %c1, %x3, %x4;
@@ -267,44 +293,45 @@ L_stage:
 L_staged:
     bar.sync 0;
 
-    // ---- rows: request the next row's weights, then sum this one ----------
-#rep j 0 $(NJMAX)
-#if j + 1 < NJMAX
-    #RW_LOADROW $(j + 1)
-#endif
-    #RW_SUMROW $(j), $(NC)
+    // ---- this block's row into %w, request the next block's ---------------
+#rep i 0 7
+    mov.b32 %w$(i), %v$(i);
 #endrep
-L_summed:
+    add.u32 %kn, %k, 1;
+    setp.ge.u32 %p, %kn, %kend;
+    @%p bra L_noload;
+    #RW_LOADROW %v, %kn
+L_noload:
+#rep g 0 $(NC / 4)
+    #RW_GROUP $(g), $(NC)
+#endrep
     add.u32 %k, %k, 1;
     setp.lt.u32 %p, %k, %kend;
     @%p bra L_kloop;
 
-    // ---- store the partial sums: part_c[ctaid.x*rows + row_j] -------------
-    mov.u32 %t, %ctaid.x;
-    mul.lo.u32 %t, %t, %rows;
-    ld.param.u64 %blk, [p_part];
-    ld.param.u64 %xblk, [p_pstride];
-#rep j 0 $(NJMAX)
-    setp.le.u32 %p, %nj, $(j);
+    // ---- store the partial sums: part_c[ctaid.x*rows + row] ---------------
+    setp.ge.u32 %p, %row0, %rows;
     @%p bra L_end;
-    mad.lo.u32 %e, %T, $(j), %row0;
-    setp.lt.u32 %np, %e, %rows;
-    add.u32 %u, %t, %e;
+    mov.u32 %t, %ctaid.x;
+    mad.lo.u32 %u, %t, %rows, %row0;
     mul.wide.u32 %off, %u, 4;
-    add.u64 %a, %blk, %off;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    ld.param.u64 %xblk, [p_pstride];
 #rep c 0 $(NC)
-    setp.gt.u32 %q, %ncol, $(c);
-    and.pred %q, %q, %np;
-    @%q st.global.f32 [%a], %acc$(j * NC + c);
+#if c > 0
+    setp.le.u32 %q, %ncol, $(c);
+    @%q bra L_end;
     add.u64 %a, %a, %xblk;
-#endrep
+#endif
+    st.global.f32 [%a], %acc$(c);
 #endrep
 L_end:
     ret;
 }
 #endmacro
 
-#PTQ_ROWS ptq_rows4, 4, 12
-#PTQ_ROWS ptq_rows8, 8, 6
-#PTQ_ROWS ptq_rows12, 12, 4
-#PTQ_ROWS ptq_rows16, 16, 3
+#PTQ_ROWS ptq_rows4, 4
+#PTQ_ROWS ptq_rows8, 8
+#PTQ_ROWS ptq_rows12, 12
+#PTQ_ROWS ptq_rows16, 16

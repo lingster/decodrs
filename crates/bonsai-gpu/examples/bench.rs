@@ -846,6 +846,10 @@ fn main() {
     let mut rep = Report { recs: Vec::new(), quick: has("--quick") };
     // ---- multi-sequence serving: `bench -- rows [--only SUBSTR] [--json F]`
     // times only the rows-per-pass entries whose name contains SUBSTR
+    if has("rowsweep") {
+        serving_rows::sweep_rows(&mut nv, &rep, val("--only").as_deref());
+        return;
+    }
     if has("rows") {
         serving_rows::bench_rows(&mut nv, &mut rep, val("--only").as_deref());
         if let Some(path) = val("--json") {

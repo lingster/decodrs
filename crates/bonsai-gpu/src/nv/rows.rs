@@ -13,52 +13,32 @@ use crate::Result;
 
 /// Most rows one launch of the multi-row kernel takes.
 pub const ROWS_MAX: usize = 16;
-/// Shared memory per group of four columns (`RW_GSZ` in the kernel).
+/// Shared memory per group of four columns (4 x `RW_CSZ` in the kernel).
 const ROWS_GSZ: u32 = 14976;
 
-/// The kernel variant for `n` (1..=16) rows: (name, columns, most rows per
-/// thread `NJMAX`).
-fn variant(n: usize) -> (&'static str, usize, usize) {
+/// The kernel variant for `n` (1..=16) rows: (name, columns).
+fn variant(n: usize) -> (&'static str, usize) {
     match n {
-        0..=4 => ("ptq_rows4", 4, 12),
-        5..=8 => ("ptq_rows8", 8, 6),
-        9..=12 => ("ptq_rows12", 12, 4),
-        _ => ("ptq_rows16", 16, 3),
+        0..=4 => ("ptq_rows4", 4),
+        5..=8 => ("ptq_rows8", 8),
+        9..=12 => ("ptq_rows12", 12),
+        _ => ("ptq_rows16", 16),
     }
 }
 
 impl NvBackend {
     /// Launch geometry of the multi-row mat-vec for `n` rows of a
-    /// `rows x (128*bpr)` matrix. `kc` is always the one-column plan's (it
-    /// fixes the summation order, see `plan_matvec2`); threads per CTA and
-    /// matrix rows per thread are free.
+    /// `rows x (128*bpr)` matrix: a thread owns one matrix row (`nj == 1`).
+    /// `kc` is always the one-column plan's (it fixes the summation order,
+    /// see `plan_matvec2`); the threads per CTA are free.
     pub fn plan_rows(&self, rows: usize, bpr: usize, n: usize) -> MatvecPlan {
         let kc = self.plan_matvec(rows, bpr).kc;
-        let (_, _, njmax) = variant(n);
+        let _ = n;
         let tune = self.rows_tune;
-        let threads = if tune.threads != 0 { tune.threads } else { 256 };
-        let t = threads as usize;
-        let nj = if tune.nj != 0 {
-            (tune.nj as usize).min(njmax)
-        } else {
-            // as many matrix rows per thread as possible (amortises the
-            // staging), unless that wastes more than a fifth of the launch
-            let mut best = 1;
-            let mut best_waste = usize::MAX;
-            for nj in (1..=njmax).rev() {
-                let waste = rows.div_ceil(t * nj) * t * nj - rows;
-                if waste * 5 <= rows {
-                    best = nj;
-                    break;
-                }
-                if waste < best_waste {
-                    best_waste = waste;
-                    best = nj;
-                }
-            }
-            best
-        };
-        MatvecPlan { threads, nj: nj as u32, kc }
+        // 512 threads: measured best for every group count (bench -- rowsweep);
+        // the kernel saturates an SM from about 16 warps
+        let threads = if tune.threads != 0 { tune.threads } else { (rows.div_ceil(32) as u32 * 32).min(512) };
+        MatvecPlan { threads, nj: 1, kc }
     }
 
     /// Override the multi-row mat-vec geometry (bench / tuning only; `kc` is
@@ -82,7 +62,7 @@ impl NvBackend {
         let mut t = 0;
         while t < n_tok {
             let n = (n_tok - t).min(ROWS_MAX);
-            let (name, nc, _) = variant(n);
+            let (name, nc) = variant(n);
             let plan = self.plan_rows(rows, bpr, n);
             let smem = (nc as u32 / 4) * ROWS_GSZ;
             if smem > 48 * 1024 && !self.rows_smem_set {
@@ -91,7 +71,7 @@ impl NvBackend {
             }
             self.launch(
                 name,
-                (n_kc as u32, rows.div_ceil((plan.threads * plan.nj) as usize) as u32),
+                (n_kc as u32, rows.div_ceil(plan.threads as usize) as u32),
                 plan.threads,
                 smem,
                 &[
@@ -103,7 +83,6 @@ impl NvBackend {
                     Arg::Ptr(row_stride),
                     Arg::Ptr(blk_stride),
                     Arg::U32(plan.kc),
-                    Arg::U32(plan.nj),
                     Arg::Ptr((cols * 4) as u64),
                     Arg::Ptr(pstride as u64),
                     Arg::U32(n as u32),

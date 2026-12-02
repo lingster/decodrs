@@ -163,3 +163,53 @@ pub fn write_json(path: &str, recs: &[Rec]) {
     std::fs::write(path, s).unwrap_or_else(|e| panic!("write {}: {}", path, e));
     println!("\nwrote {}", path);
 }
+
+/// `bench -- rowsweep`: the multi-row kernel over threads per CTA, per shape
+/// and row count (us per call).
+pub fn sweep_rows(nv: &mut NvBackend, rep: &Report, only: Option<&str>) {
+    use bonsai_gpu::nv::linear::MatvecTune;
+    let saved = nv.options().clone();
+    Mode::Exact.set(nv);
+    const TS: &[u32] = &[128, 192, 256, 320, 384, 512, 640, 768, 1024];
+    println!("== multi-row mat-vec: us per call against threads per CTA ==");
+    for &(name, rows, cols) in SHAPES {
+        if !wanted(only, name) {
+            continue;
+        }
+        let (w, _) = rand_mat(nv, rows, cols);
+        let mut rng = Rng(5);
+        let x = rand_buf(nv, &mut rng, 16 * cols, 1.0);
+        let y = nv.alloc(16 * rows * 4).unwrap();
+        println!("{}   T = {:?}", name, TS);
+        for r in [3usize, 4, 8, 12, 16] {
+            let mut line = format!("  R={:<2}", r);
+            let mut best = (f64::MAX, 0);
+            for &threads in TS {
+                nv.set_rows_tune(MatvecTune { threads, nj: 0, kc: 0, skip: 0 });
+                let s = rep.time(nv, if rows > 100000 { 5 } else { 40 }, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), r).unwrap());
+                line += &format!(" {:>7.1}", s * 1e6);
+                if s < best.0 {
+                    best = (s, threads);
+                }
+            }
+            // where the time goes at the best T: 3 = every row reads one block
+            // (no DRAM, no bank conflicts), 4 = every k-block reads the first
+            // one's rows (weights from L2, real bank conflicts)
+            nv.set_rows_tune(MatvecTune { threads: best.1, nj: 0, kc: 0, skip: 0 });
+            let mut parts = String::new();
+            for skip in [3u32, 4] {
+                let p1 = nv.plan_matvec(rows, cols / 128);
+                nv.set_matvec_tune(MatvecTune { threads: p1.threads, nj: p1.nj, kc: p1.kc, skip });
+                let s = rep.time(nv, if rows > 100000 { 5 } else { 40 }, |nv| nv.linear_ptq1_0(&w, x.into(), y.into(), r).unwrap());
+                parts += &format!(" skip{}={:.1}", skip, s * 1e6);
+            }
+            nv.set_matvec_tune(MatvecTune::default());
+            println!("{}   best T={} {}", line, best.1, parts);
+        }
+        nv.set_rows_tune(MatvecTune::default());
+        for b in [w.buf, x, y] {
+            nv.free(b).unwrap();
+        }
+    }
+    *nv.options_mut() = saved;
+}

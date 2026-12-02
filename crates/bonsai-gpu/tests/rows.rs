@@ -116,12 +116,10 @@ fn rows_geometry_sweep_bitwise() {
     for kc in [1u32, 5, 12] {
         // kc belongs to the one-column plan; the multi-row kernel follows it
         nv.set_matvec_tune(MatvecTune { threads: 256, nj: 4, kc, skip: 0 });
-        for threads in [64u32, 256, 512, 1024] {
-            for nj in [1u32, 2, 3, 5, 12] {
-                nv.set_rows_tune(MatvecTune { threads, nj, kc: 0, skip: 0 });
-                for n in [3usize, 6, 9, 16] {
-                    check(&mut nv, &format!("T={threads} nj={nj} kc={kc}"), rows, cols, n, &[rows], false, 7);
-                }
+        for threads in [32u32, 64, 96, 256, 320, 512, 1024] {
+            nv.set_rows_tune(MatvecTune { threads, nj: 0, kc: 0, skip: 0 });
+            for n in [3usize, 6, 9, 16] {
+                check(&mut nv, &format!("T={threads} kc={kc}"), rows, cols, n, &[rows], false, 7);
             }
         }
     }
