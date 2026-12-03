@@ -22,7 +22,8 @@ pub trait InklingOps: Backend {
 
     /// `y[i][j] = beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta)` with
     /// `g = gu[i][j]`, `u = gu[i][nff + j]`: `gu: [n][2 nff]`, `y: [n][nff]`
-    /// (`n` = rows x slots of an expert gate/up product).
+    /// (`n` = rows x slots of an expert gate/up product). `lbeta <= 0`: no
+    /// `tanh` on `u` (`y = beta tanh(g / beta) sigmoid(g) * u`).
     #[allow(clippy::too_many_arguments)]
     fn ink_situ(&mut self, gu: View, y: View, n: usize, nff: usize, beta: f32, lbeta: f32) -> Result<()>;
 

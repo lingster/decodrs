@@ -211,8 +211,9 @@ pub struct InkAttn<'a> {
 /// [`InklingOps::ink_mix`]: attention over depth (spec 5.1), per row:
 /// `s_i = rms(states[i][t])` (eps `eps`, no weight),
 /// `p = softmax_i(<query[q], s_i> / sqrt(n))`, `m_q = sum_i p_i s_i` (in the
-/// order of `states`), then `out[t][q] = post ? norm_{post[q]}(m_q) : m_q`
-/// (weighted RMS norm, eps `post_eps`).
+/// order of `states`), then `out[q][t] = post ? norm_{post[q]}(m_q) : m_q`
+/// (weighted RMS norm, eps `post_eps`). The output is **query-major**: one
+/// contiguous `[R][n]` plane per query, ready to feed a linear.
 #[derive(Clone, Copy, Debug)]
 pub struct InkMix<'a> {
     pub n_rows: usize,
@@ -222,7 +223,7 @@ pub struct InkMix<'a> {
     /// f32 `[n_q][n]`.
     pub query: View,
     pub n_q: usize,
-    /// `[R][n_q][n]`.
+    /// `[n_q][R][n]`.
     pub out: View,
     pub eps: f32,
     /// One `[n]` weight per query, or `None`.
