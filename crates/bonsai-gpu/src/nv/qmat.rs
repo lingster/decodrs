@@ -23,7 +23,7 @@ pub enum QKernels {
 /// Groups (128 columns) per warp of the few-row kernel.
 const MV_GROUPS_PER_WARP: usize = 2;
 /// Pairs per pass over a matrix's weights in the few-row kernel.
-const MV_CHUNK: usize = 16;
+const MV_CHUNK: usize = 16; // at most 18: the staging covers 6 passes of 3 pairs
 
 /// A call's (activation row, matrix) pairs, as the kernels read them.
 pub(crate) struct Pairs {
@@ -110,7 +110,7 @@ impl NvBackend {
         let ng = w.cols / qmat::GROUP;
         let warps = ng.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
         let nt = pairs.n.min(MV_CHUNK);
-        let smem = warps * 256 + ng * nt * 128;
+        let smem = warps * (256 + nt * 144) + ng * nt * 128;
         let name = match w.fmt {
             QFmt::Q8_0 => "q8_mv",
             QFmt::Nvfp4 => "fp4_mv",

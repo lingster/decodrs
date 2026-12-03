@@ -17,8 +17,9 @@
 //  * After a barrier, warp w adds the group sums of pairs w, w + S, ... in
 //    group order, scales, stores (one 128-byte line per warp).
 //
-// Dynamic shared memory: S * 256 (two lists of 32 u32 per warp) +
-// ng * p_nt * 128 (group sums).
+// Dynamic shared memory: S * (256 + 144 * p_nt) (per warp: two lists of
+// 32 u32, the staged activations of one group) + ng * p_nt * 128 (group
+// sums).
 .version 8.0
 .target sm_86
 .address_size 64
@@ -55,7 +56,9 @@ L_u$(UID)_done:
     .reg .pred %p, %m, %dense;
     .reg .b32 %t, %u, %v, %warp, %lane, %S, %tile, %e, %nm1, %np, %nt, %ng, %cols, %rows;
     .reg .b32 %xdiv, %cur, %L, %q, %bal, %rank, %need, %g, %tk, %lst, %lsx, %part, %pair, %xr;
-    .reg .b64 %a, %off, %ids, %wbase, %wp, %xq, %xd, %xqa, %xda, %ya;
+    .reg .b32 %stg, %lt, %lc, %xs, %dst;
+    .reg .pred %ps;
+    .reg .b64 %a, %off, %ids, %wbase, %wp, %xq, %xd;
     .reg .f32 %acc, %tot, %fi, %pr, %fs;
 
     mov.u32 %t, %tid.x;
@@ -109,13 +112,16 @@ L_owner:
     ld.param.u64 %xq, [p_xq];
     ld.param.u64 %xd, [p_xd];
     // shared: lists of this warp, group sums
+    mad.lo.u32 %u, %nt, 144, 256;
     mov.u32 %lst, qmv_sm;
-    shl.b32 %t, %warp, 8;
-    add.u32 %lst, %lst, %t;
+    mad.lo.u32 %lst, %warp, %u, %lst;
     add.u32 %lsx, %lst, 128;
+    add.u32 %stg, %lst, 256;
     mov.u32 %part, qmv_sm;
-    shl.b32 %t, %S, 8;
-    add.u32 %part, %part, %t;
+    mad.lo.u32 %part, %S, %u, %part;
+    // staging lanes: pair lane / 9 of a pass of three, 16-byte piece lane % 9
+    div.u32 %lt, %lane, 9;
+    rem.u32 %lc, %lane, 9;
 
 L_chunk:
     // gather up to nt pairs from %cur on into the list (pair, x row * cols)
@@ -219,24 +225,46 @@ L_exit:
     ret;
 #endmacro
 
-// group g's pair loop: %xqa / %xda = the pair's activations of group g,
+// group g's pair loop: %xs = the pair's staged activations of group g,
 // the group sum goes to part[(g * nt + tk) * 32 + lane]
 #macro TOK_HEAD
-    mov.u32 %tk, 0;
-L_tok:
+    // stage group g's activations of the chunk's pairs (128 code bytes and
+    // 4 scales = 9 x 16 bytes each) in this warp's area, all in flight at
+    // once, then run the pairs from shared memory
+#rep i 0 6
+    add.u32 %tk, %lt, $(3 * i);
+    setp.lt.u32 %ps, %tk, %L;
+    setp.lt.and.u32 %ps, %lt, 3, %ps;
+    @!%ps bra L_stg$(i);
     shl.b32 %t, %tk, 2;
     add.u32 %t, %t, %lsx;
     ld.shared.u32 %xr, [%t];
+    mad.lo.u32 %dst, %tk, 144, %stg;
+    shl.b32 %t, %lc, 4;
+    add.u32 %dst, %dst, %t;
+    setp.lt.u32 %ps, %lc, 8;
     cvt.u64.u32 %off, %xr;
-    add.u64 %xqa, %xq, %off;
+    @%ps bra L_sq$(i);
     shr.u64 %off, %off, 3;
-    add.u64 %xda, %xd, %off;
-    shl.b32 %t, %g, 7;
-    cvt.u64.u32 %off, %t;
-    add.u64 %xqa, %xqa, %off;
     shl.b32 %t, %g, 4;
+    add.u64 %a, %xd, %off;
+    bra.uni L_sa$(i);
+L_sq$(i):
+    shl.b32 %t, %g, 7;
+    shl.b32 %v, %lc, 4;
+    add.u32 %t, %t, %v;
+    add.u64 %a, %xq, %off;
+L_sa$(i):
     cvt.u64.u32 %off, %t;
-    add.u64 %xda, %xda, %off;
+    add.u64 %a, %a, %off;
+    cp.async.ca.shared.global [%dst], [%a], 16;
+L_stg$(i):
+#endrep
+    cp.async.wait_all;
+    bar.warp.sync 0xffffffff;
+    mov.u32 %tk, 0;
+L_tok:
+    mad.lo.u32 %xs, %tk, 144, %stg;
 #endmacro
 
 #macro TOK_TAIL
@@ -272,12 +300,12 @@ L_tok:
     cvt.f32.f16 %dw$(b), %h$(b);
 #endrep
     #TOK_HEAD
-    ld.global.nc.v4.f32 {%dx0, %dx1, %dx2, %dx3}, [%xda];
+    ld.shared.v4.f32 {%dx0, %dx1, %dx2, %dx3}, [%xs + 128];
     mov.f32 %acc, 0f00000000;
 #rep b 0 4
     mov.u32 %I, 0;
 #rep h 0 2
-    ld.global.nc.v4.u32 {%x0, %x1, %x2, %x3}, [%xqa + $((2 * b + h) * 16)];
+    ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%xs + $((2 * b + h) * 16)];
 #rep j 0 4
     dp4a.s32.s32 %I, %w$((2 * b + h) * 4 + j), %x$(j), %I;
 #endrep
@@ -315,11 +343,11 @@ L_tok:
     #UE4M3 %ws$(s), %sb, %t, %fs, %pz, %pe
 #endrep
     #TOK_HEAD
-    ld.global.nc.v4.f32 {%dx0, %dx1, %dx2, %dx3}, [%xda];
+    ld.shared.v4.f32 {%dx0, %dx1, %dx2, %dx3}, [%xs + 128];
     mov.f32 %acc, 0f00000000;
 #rep pl 0 4
-    ld.global.nc.v4.u32 {%x0, %x1, %x2, %x3}, [%xqa + $(pl * 32)];
-    ld.global.nc.v4.u32 {%x4, %x5, %x6, %x7}, [%xqa + $(pl * 32 + 16)];
+    ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%xs + $(pl * 32)];
+    ld.shared.v4.u32 {%x4, %x5, %x6, %x7}, [%xs + $(pl * 32 + 16)];
 #rep h 0 2
     mov.u32 %I, 0;
     dp4a.s32.s32 %I, %dl$(pl * 4 + 2 * h), %x$(4 * h), %I;
