@@ -8,6 +8,7 @@
 #include "common.inc"
 #include "inkg_math.inc"
 #include "inkg_dot.inc"
+#include "inkg_dot2.inc"
 
 // ---------------------------------------------------------------------
 // inkg_router(x, w, bias, cols, n_exp, k, scale, nrows, prob, cnt, ids, wts)
@@ -27,7 +28,12 @@
     .param .u32 p_nexp, .param .u32 p_k, .param .f32 p_scale, .param .u32 p_nrows,
     .param .u64 p_prob, .param .u64 p_cnt, .param .u64 p_ids, .param .u64 p_wts)
 {
+#if WIDE
+    #DOT2_REGS
+    .reg .pred %isbf;
+#else
     #DOT_REGS
+#endif
     .reg .pred %hb, %take;
     .reg .b32 %ne, %k, %kk, %r, %t, %idx, %taken, %bi, %oi, %m, %myid, %u, %red, %nw;
     .reg .f32 %res;
@@ -46,6 +52,38 @@
     mul.lo.u32 %t0, %c, $(RT);
     ld.param.u64 %wp, [p_w];
     #SLICE_GEOM
+#if WIDE
+    // OW experts x RT rows per warp
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %o, %c, $(WPC), %warp;
+    mul.lo.u32 %o, %o, $(OW);
+    setp.ge.u32 %q, %o, %ne;
+    @%q bra L_counted;
+#rep o 0 OW
+    add.u32 %c, %o, $(o);
+    setp.lt.u32 %po$(o), %c, %ne;
+#endrep
+    shl.b32 %c, %cols, 2;
+    cvt.u64.u32 %wrow, %c;
+    cvt.u64.u32 %wa, %o;
+    mul.lo.u64 %wa, %wa, %wrow;
+    add.u64 %wp, %wp, %wa;
+    #ROW_PREDS %cols
+    #DOT_BIG2 L_r, 0
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_counted;
+#rep r 0 RT
+    add.u32 %c, %t0, $(r);
+    mad.lo.u32 %c, %c, %ne, %o;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %prob, %wa;
+#rep o 0 OW
+    #SIGMOID %tot$(o * RT + r), %tot$(o * RT + r), %ft
+    and.pred %q, %pr$(r), %po$(o);
+    @%q st.global.cg.f32 [%wa + $(4 * o)], %tot$(o * RT + r);
+#endrep
+#endrep
+#else
 #if SMALL
     // one expert per CTA, warp = slice
     mov.u32 %o, %ctaid.x;
@@ -90,6 +128,7 @@
     @%pr$(r) st.global.cg.f32 [%wa], %tot$(r);
     add.u64 %wa, %wa, %xa;
 #endrep
+#endif
 #endif
 L_counted:
     membar.gl;
@@ -224,6 +263,7 @@ L_done:
 // inkg_router: big variant, tiles of 8 rows; inkg_router_s (few rows):
 // small variant, tiles of 2 rows, one expert per CTA of NSL warps. Same
 // logits bit for bit (inkg_dot.inc).
+#def WIDE 0
 #def SMALL 0
 #def RT 8
 #def U 1
@@ -233,3 +273,10 @@ L_done:
 #def RT 2
 #def U 3
 #ROUTER_KERNEL inkg_router_s
+
+// inkg_router_w (many rows): OW experts x RT rows per warp (inkg_dot2.inc)
+#def WIDE 1
+#def RT 4
+#def OW 4
+#def U 1
+#ROUTER_KERNEL inkg_router_w

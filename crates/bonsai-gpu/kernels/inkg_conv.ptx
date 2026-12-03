@@ -10,7 +10,9 @@
 //   y = (res or 0) + (x + s) * scale
 // The input x of a row is x[t][c], or (wts != 0) the MoE sum
 // ((0 + src[t][0][c] w[t][0]) + src[t][1][c] w[t][1]) + ... over k slots.
-// Only the chunk-0 thread of (s, c) reads and then rewrites the state:
+// A thread takes chunks m, m + mch, ... so any max_seq_rows hint is correct
+// (a small one only costs parallelism). Only the chunk-0 thread of (s, c)
+// reads and then rewrites the state:
 // no other thread touches it, so there is no race. Bit-identical to the CPU.
 .version 8.0
 .target sm_86
@@ -78,9 +80,6 @@ Ld_$(UID):
     mul.lo.u32 %r0, %m, $(CH);
     setp.ge.u32 %p, %r0, %n;
     @%p bra L_done;
-    sub.u32 %cnt, %n, %r0;
-    min.u32 %cnt, %cnt, $(CH);
-    add.u32 %tb, %f, %r0;
     ld.param.u64 %x, [p_x];
     ld.param.u64 %wts, [p_wts];
     setp.ne.u64 %wtd, %wts, 0;
@@ -94,9 +93,16 @@ Ld_$(UID):
     mul.wide.u32 %off, %c, 16;
     add.u64 %a, %a, %off;
     ld.global.nc.v4.f32 {%t0, %t1, %t2, %t3}, [%a];
-    // ---- window
     setp.eq.u32 %c0, %m, 0;
-    @!%c0 bra L_win_call;
+    // ---- chunks m, m + mch, m + 2 mch, ... of the sequence (more than one
+    // only if max_seq_rows was smaller than the span)
+L_chunk:
+    sub.u32 %cnt, %n, %r0;
+    min.u32 %cnt, %cnt, $(CH);
+    add.u32 %tb, %f, %r0;
+    // ---- window: the state for chunk 0, else rows of the call
+    setp.ne.u32 %p, %r0, 0;
+    @%p bra L_win_call;
     ld.param.u64 %a, [p_blocks];
     mul.wide.u32 %off, %s, 4;
     add.u64 %a, %a, %off;
@@ -153,6 +159,9 @@ L_row:
     add.u32 %j, %j, 1;
     setp.lt.u32 %p, %j, %cnt;
     @%p bra L_row;
+    mad.lo.u32 %r0, %mch, $(CH), %r0;
+    setp.lt.u32 %p, %r0, %n;
+    @%p bra L_chunk;
     // ---- the chunk-0 thread rewrites the state: the last 3 inputs
     @!%c0 bra L_done;
     setp.le.u32 %p, %n, $(CH);

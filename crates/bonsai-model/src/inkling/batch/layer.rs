@@ -65,7 +65,7 @@ impl<B: InklingOps> Pass<'_, B> {
             post: Some(post),
             post_eps: self.hp.f_norm_rms_eps,
         };
-        self.be.ink_control(&a).map_err(dev)
+        self.be.ink_control(&[a]).map_err(dev)
     }
 
     /// The normed q, k and v inputs of layer `il`.
