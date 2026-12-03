@@ -286,11 +286,82 @@ sliding layers, both per slot) and a recurrent cache of `n_embd_r = 3 * 6656` fl
 
 ## 9. Verification of the CPU reference
 
-See `crates/bonsai-model/tests/inkling_*.rs` and the report that accompanies this document for the
-measured numbers.
+Tests (all skipped unless `BONSAI_INKLING_MODEL` points at the GGUF):
 
-* `inkling_dequant.rs` (gate a): Q8_0, NVFP4 and BF16 rows decoded by the forward pass's own
-  decoder equal llama.cpp gguf-py's dequantisation bit for bit (sums, extrema and 256 sampled
-  values per case; 12 cases incl. experts 64 and 127, rows past the unpadded vocabulary).
-* `inkling_reference.rs` (gates b, c): top-20 next-token log-probabilities and greedy
-  continuations against the reference llama-server.
+* `tests/inkling_dequant.rs` (gate a): Q8_0, NVFP4 and BF16 rows decoded by the forward pass's own
+  row decoder equal llama.cpp gguf-py's dequantisation exactly (sums, extrema and 256 sampled
+  values per case; 12 cases incl. NVFP4 experts 0, 1, 64, 127, Q8_0 experts, rows past the
+  unpadded vocabulary). Reference numbers: `tools/inkling_dequant_fixture.py`.
+* `tests/inkling_state.rs`: a 1,100-token prompt evaluated in one call and as 700 + 1 + 299 + 100
+  gives bit-identical logits; sliding slots hold exactly 1,023 rows and full slots 1,100 afterwards;
+  `Forward::snapshot` / `restore` at 700 reproduces the same logits bit for bit.
+* `tests/inkling_reference.rs` (gates b, c): against the oracle llama-server (GPU, `-fa on`, f16
+  cache), fixtures in `tests/fixtures/inkling2/reference.json`.
+
+**The reference is noisy, and in this model the noise is large.** In tensor dumps
+(`llama-eval-callback -ngl 0` vs `examples/inkling_trace --ggml-cpu`, which rounds activations to
+Q8_0 like ggml's CPU backend) layer 0's q, k, v and r agree to 2e-5 and its attention output to
+2e-4, but from there the 8-bit activation rounding of the reference flips the 8th of 128 experts
+on near-tied tokens (seen directly in the `ffn_moe_topk` dumps of layers 6, 11 and 12) and the
+hidden states drift to 5-15 % by the coda. llama.cpp's own CPU backend therefore disagrees with its
+GPU oracle by tenths of a logprob; that is the floor any implementation can reach, and the
+tolerances are set from it:
+
+| prompt | tokens | llama.cpp CPU vs GPU: head max / mean | this CPU reference vs GPU: head max / mean |
+|---|---|---|---|
+| `p1_one_token` | 1 | 0.024 / 0.009 | 0.038 / 0.012 |
+| `p10_english` | 10 | 0.168 / 0.109 | 0.115 / 0.052 |
+| `p100_prose` | 100 | 0.406 / 0.090 | 0.256 / 0.066 |
+| `p100_code` | 100 | 0.105 / 0.069 | 0.567 / 0.479 |
+| `p700_prose` | 700 | 0.067 / 0.076 | 0.206 / 0.122 |
+| `p1500_prose` | 1,500 | 0.344 / 0.103 | 0.177 / 0.074 |
+| `p5000_prose` | 5,000 | 0.611 / 0.321 | 0.343 / 0.140 |
+| `p10000_prose` | 10,000 | 0.366 / 0.190, **argmax differs** (oracle top-2 gap 0.02) | 0.469 / 0.141 |
+| `p700_chat`, `p1500_code`, `p10000_chat` | 711, 1,500, 10,011 | 0 / 0 | 0 / 0 |
+
+Head = reference top-20 tokens with logprob > -6; mean over those > -10 (below that the backends
+differ by whole units: 1.4 mean on `p10000_chat`). On the last row the top token has logprob
+~0 and every other is below -10, so there is nothing to compare. Argmax equals the oracle's on
+every prompt. Limits: head 0.8, mean 0.6, argmax equal unless the oracle's top-2 gap is under 0.5.
+
+`p100_code` is the one prompt where we are further from the oracle than llama.cpp's CPU backend
+is: our tail tokens (-5.6 .. -8.9) sit 0.5-0.8 lower. With the CPU backend's rounding emulated
+(`inkling_eval --ggml-cpu`) they move 0.3-0.5 towards the oracle (-5.82 / -7.94 / -8.10 / -9.11
+against -5.63 / -7.63 / -7.82 / -8.88), which points to amplified rounding rather than different
+arithmetic; it is not a proof.
+
+Greedy (gate c), teacher-forced over the oracle's 300-token continuations (`gen`), 1,500 steps on
+5 prompts (10 to 10,011 tokens): 39 steps pick a different token, every one at a near-tie (the
+oracle's own top-2 gap at most 0.31, our gap between the two tokens at most 0.60); at most 11 of 300
+per prompt. Free-running greedy decoding first parts from the oracle at step 9-49.
+
+**Resolving power.** Deliberate bugs make the gate fail by far: swapped controller gain/forget,
+reversed dynamic-conv lags, reversed relative-bias distances, a sign error on the sink, GQA head
+mapping `h % 8` instead of `h / 3` all give head errors of 2 to 19 on 10-100-token prompts. Two
+hardly stand out from the noise: rotating the q/k/v message columns (0.2-0.5, would pass) and
+putting the prelude block in the loop bank (up to 1.2, fails one prompt of three). Those two rest
+on reading upstream and vLLM, which agree, and on upstream's converter
+(`conversion/inkling2.py`: message queries are stacked `[q[2i], kv[2i], kv[2i+1], q[2i+1]]` =
+q, k, v, ffn; it also de-interleaves vLLM's gate/up rows into halves and flips the static conv taps
+so that tap 3 is the current token).
+
+**Where upstream and vLLM differ** (none changes the math for this file): vLLM keeps the residual
+blocks, the conv output, the mixed inputs and q/r before `tau` in bf16 and quantises MoE
+activations to NVFP4/MXFP8; upstream is f32 with 8-bit activations. vLLM's clip is
+`x * min(t / (||x|| + 1e-6), 1)` against upstream's `x / max(||x||, t) * t`. vLLM normalises the
+routing weights without the `1e-20`. vLLM's code defaults (`log_scale_floor` 128000, 384 experts,
+softcaps off, interleaved gate/up columns) are overridden by the checkpoint config / converter; the
+GGUF values (8192, 128, betas 4 / 25, gate rows first) are what the oracle runs and what this
+implementation uses.
+
+**Checking a device version.** End to end, a correct device pass will sit as far from the oracle
+and from this CPU reference as the table shows, so end-to-end logprobs cannot catch small bugs.
+Check it per layer visit instead: give the device layer the CPU reference's input for that visit
+(the `l_out` of the previous slot, from `eval_traced`) and the same conv history, and compare that
+layer's outputs. Within one layer the only discontinuity is expert selection; compare with the
+CPU's expert ids forced, or skip tokens whose 8th and 9th biased scores are within 1e-3.
+
+**Speed of the CPU reference** (Ryzen 9 5950X, 32 threads): prefill about 9 tokens/s (1,100
+tokens in 116 s, 10,000 in 19 min), decode 0.36 s per token on a short context and 0.64 s at
+10,000. Weights stay packed in the mmap and rows are decoded on use (nothing is dequantised up
+front, resident memory is the 16.4 GB of mapped file); a state is 411 MB at 1,100 tokens (f32).
