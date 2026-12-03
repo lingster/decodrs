@@ -1,0 +1,168 @@
+// Inkling-2 glue, element-wise ops (host side: src/nv/ink_glue.rs).
+//
+//   inkg_softcap   y[t][i] = cap tanh(x[t * x_stride + i] / cap)
+//   inkg_situ      y[r][j] = beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta)
+//   inkg_rownorm   y[t] = y[t] / sqrt(mean(y[t]^2) + eps) * w, in place (the
+//                  controller's post norm, src/nv/ink_glue_mix.rs)
+//
+// One thread per output element (rownorm: one CTA per row); a row's results
+// never depend on other rows.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+
+// ---------------------------------------------------------------------
+// inkg_softcap(x, x_stride, y, n, total, cap, inv): element e of [rows][n]
+// ---------------------------------------------------------------------
+.visible .entry inkg_softcap(
+    .param .u64 p_x, .param .u32 p_xs, .param .u64 p_y, .param .u32 p_n,
+    .param .u32 p_total, .param .f32 p_cap, .param .f32 p_inv)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %i, %t, %n, %row, %col;
+    .reg .b64 %a, %off;
+    .reg .f32 %x, %y, %cap, %inv, %fa, %fe, %ft, %fu;
+    #GIDX %i, %t
+    ld.param.u32 %t, [p_total];
+    setp.ge.u32 %p, %i, %t;
+    @%p bra L_done;
+    ld.param.u32 %n, [p_n];
+    div.u32 %row, %i, %n;
+    rem.u32 %col, %i, %n;
+    ld.param.u32 %t, [p_xs];
+    mad.lo.u32 %t, %row, %t, %col;
+    ld.param.u64 %a, [p_x];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %x, [%a];
+    ld.param.f32 %cap, [p_cap];
+    ld.param.f32 %inv, [p_inv];
+    #SOFTCAP %y, %x, %inv, %cap, %fa, %fe, %ft, %fu, %q
+    ld.param.u64 %a, [p_y];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %y;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// inkg_situ(gu, y, nff, total, beta, ibeta, lbeta, ilbeta): element e of
+// y [n][nff]; gu [n][2 nff] (gate half, then up half).
+// cpu: softcap(g, beta) * sigmoid(g) * softcap(u, lbeta)
+// ---------------------------------------------------------------------
+.visible .entry inkg_situ(
+    .param .u64 p_gu, .param .u64 p_y, .param .u32 p_nff, .param .u32 p_total,
+    .param .f32 p_beta, .param .f32 p_ibeta, .param .f32 p_lbeta, .param .f32 p_ilbeta)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %i, %t, %n, %row, %col;
+    .reg .b64 %a, %off;
+    .reg .f32 %g, %u, %y, %s, %c, %ic, %fa, %fe, %ft, %fu;
+    #GIDX %i, %t
+    ld.param.u32 %t, [p_total];
+    setp.ge.u32 %p, %i, %t;
+    @%p bra L_done;
+    ld.param.u32 %n, [p_nff];
+    div.u32 %row, %i, %n;
+    rem.u32 %col, %i, %n;
+    shl.b32 %t, %n, 1;
+    mad.lo.u32 %t, %row, %t, %col;
+    ld.param.u64 %a, [p_gu];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %off, %n, 4;
+    add.u64 %off, %a, %off;
+    ld.global.nc.f32 %g, [%a];
+    ld.global.nc.f32 %u, [%off];
+    ld.param.f32 %c, [p_beta];
+    ld.param.f32 %ic, [p_ibeta];
+    #SOFTCAP %y, %g, %ic, %c, %fa, %fe, %ft, %fu, %q
+    #SIGMOID %s, %g, %fe
+    mul.rn.f32 %y, %y, %s;
+    ld.param.f32 %c, [p_lbeta];
+    ld.param.f32 %ic, [p_ilbeta];
+    #SOFTCAP %s, %u, %ic, %c, %fa, %fe, %ft, %fu, %q
+    mul.rn.f32 %y, %y, %s;
+    ld.param.u64 %a, [p_y];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %y;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// inkg_rownorm(y, n, w, eps): one CTA per row, thread j owns elements
+// 4j .. 4j+3 (n <= 4096, n % 4 == 0); cpu rms_inplace: (v * scale) * w.
+// ---------------------------------------------------------------------
+.shared .align 16 .f32 rn_red[32];
+
+.visible .entry inkg_rownorm(.param .u64 p_y, .param .u32 p_n, .param .u64 p_w, .param .f32 p_eps)
+{
+    .reg .pred %p, %act;
+    .reg .b32 %me, %lane, %warp, %nw, %n, %c, %i, %a, %r;
+    .reg .b64 %y, %off, %pw;
+    .reg .f32 %x<4>, %w<4>, %f, %ft, %v;
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %nw, %ntid.x;
+    shr.u32 %nw, %nw, 5;
+    ld.param.u32 %n, [p_n];
+    shl.b32 %c, %me, 2;
+    setp.lt.u32 %act, %c, %n;
+    mov.u32 %a, %ctaid.x;
+    mul.wide.u32 %off, %a, %n;
+    cvt.u64.u32 %y, %c;
+    add.u64 %off, %off, %y;
+    shl.b64 %off, %off, 2;
+    ld.param.u64 %y, [p_y];
+    add.u64 %y, %y, %off;
+#rep j 0 4
+    mov.f32 %x$(j), 0f00000000;
+#endrep
+    @%act ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%y];
+    mul.rn.f32 %f, %x0, %x0;
+    fma.rn.f32 %f, %x1, %x1, %f;
+    fma.rn.f32 %f, %x2, %x2, %f;
+    fma.rn.f32 %f, %x3, %x3, %f;
+    #BFLY_SUM %f, %r, %ft
+    shl.b32 %a, %warp, 2;
+    mov.u32 %r, rn_red;
+    add.u32 %a, %a, %r;
+    setp.eq.u32 %p, %lane, 0;
+    @%p st.shared.f32 [%a], %f;
+    bar.sync 0;
+    // every thread sums the warps' partials in warp order
+    mov.f32 %v, 0f00000000;
+    mov.u32 %i, 0;
+L_w:
+    ld.shared.f32 %f, [%r];
+    add.rn.f32 %v, %v, %f;
+    add.u32 %r, %r, 4;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nw;
+    @%p bra L_w;
+    @!%act bra L_done;
+    cvt.rn.f32.u32 %f, %n;
+    div.rn.f32 %v, %v, %f;
+    ld.param.f32 %f, [p_eps];
+    add.rn.f32 %v, %v, %f;
+    sqrt.rn.f32 %v, %v;
+    rcp.rn.f32 %v, %v;
+    ld.param.u64 %pw, [p_w];
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %pw, %pw, %off;
+    ld.global.nc.v4.f32 {%w0, %w1, %w2, %w3}, [%pw];
+#rep j 0 4
+    mul.rn.f32 %x$(j), %x$(j), %v;
+    mul.rn.f32 %x$(j), %x$(j), %w$(j);
+#endrep
+    st.global.v4.f32 [%y], {%x0, %x1, %x2, %x3};
+L_done:
+    ret;
+}

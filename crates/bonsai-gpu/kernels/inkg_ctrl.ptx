@@ -1,0 +1,254 @@
+// Inkling-2 glue: the loop controller (ink_control; host side src/nv/ink_glue_mix.rs).
+//
+//   inkg_ctrl_down   g[t] = down [rms(cur_t); rms(msg_t)]          [rank]
+//   inkg_ctrl_up     y[t] = (cur - tanh(forget g) cur) + tanh(gain g) msg
+//   (the post norm is inkg_rownorm, inkg_elem.ptx)
+//
+// Fixed per-row summation orders (as in inkg_dense / inkg_mix); a row's
+// result never depends on the other rows of the call.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+
+#def RT 8
+#def WPC 4
+
+// ---------------------------------------------------------------------
+// inkg_ctrl_down(cur, cs, msg, ms, down, n, rank, eps, nrows, g)
+// grid (rank / WPC, rows / RT), 4 warps. The CTA first takes the 2 RT
+// norms of its rows (warp w: vectors w, w + 4, ...; vector v = row v / 2,
+// cur if v even else msg), then warp o: g[t][o] = <down[o], [cur sc; msg sm]>,
+// lane l over columns 4l + 128 i of the 2n.
+// ---------------------------------------------------------------------
+.shared .align 16 .f32 cd_sc[$(2 * RT)];
+
+.visible .entry inkg_ctrl_down(
+    .param .u64 p_cur, .param .u32 p_cs, .param .u64 p_msg, .param .u32 p_ms,
+    .param .u64 p_down, .param .u32 p_n, .param .u32 p_rank, .param .f32 p_eps,
+    .param .u32 p_nrows, .param .u64 p_g)
+{
+    .reg .pred %p, %q, %pr<$(RT)>;
+    .reg .b32 %lane, %warp, %n, %rank, %nr, %t0, %v, %t, %c, %c2, %o, %r, %st;
+    .reg .b64 %a, %off, %cur, %msg, %wp, %base;
+    .reg .f32 %acc<$(RT)>, %xv<4>, %w<4>, %f, %ft, %sc;
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %rank, [p_rank];
+    ld.param.u32 %nr, [p_nrows];
+    ld.param.u64 %cur, [p_cur];
+    ld.param.u64 %msg, [p_msg];
+    mov.u32 %c, %ctaid.y;
+    mul.lo.u32 %t0, %c, $(RT);
+#rep r 0 RT
+    add.u32 %c, %t0, $(r);
+    setp.lt.u32 %pr$(r), %c, %nr;
+#endrep
+    // ---- norms of the tile's rows
+    mov.u32 %v, %warp;
+L_vec:
+    shr.u32 %t, %v, 1;
+    add.u32 %t, %t, %t0;
+    setp.ge.u32 %p, %t, %nr;
+    @%p bra L_vec_next;
+    and.b32 %c, %v, 1;
+    setp.eq.u32 %q, %c, 0;
+    ld.param.u32 %st, [p_cs];
+    @!%q ld.param.u32 %st, [p_ms];
+    selp.b64 %base, %cur, %msg, %q;
+    mul.wide.u32 %off, %t, %st;
+    shl.b64 %off, %off, 2;
+    add.u64 %base, %base, %off;
+    mov.f32 %f, 0f00000000;
+    shl.b32 %c, %lane, 2;
+L_sq:
+    setp.ge.u32 %p, %c, %n;
+    @%p bra L_sq_end;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %a, %base, %off;
+    ld.global.nc.v4.f32 {%xv0, %xv1, %xv2, %xv3}, [%a];
+    fma.rn.f32 %f, %xv0, %xv0, %f;
+    fma.rn.f32 %f, %xv1, %xv1, %f;
+    fma.rn.f32 %f, %xv2, %xv2, %f;
+    fma.rn.f32 %f, %xv3, %xv3, %f;
+    add.u32 %c, %c, 128;
+    bra L_sq;
+L_sq_end:
+    #BFLY_SUM %f, %r, %ft
+    cvt.rn.f32.u32 %ft, %n;
+    div.rn.f32 %f, %f, %ft;
+    ld.param.f32 %ft, [p_eps];
+    add.rn.f32 %f, %f, %ft;
+    sqrt.rn.f32 %f, %f;
+    rcp.rn.f32 %f, %f;
+    shl.b32 %c, %v, 2;
+    mov.u32 %r, cd_sc;
+    add.u32 %c, %c, %r;
+    st.shared.f32 [%c], %f;
+L_vec_next:
+    add.u32 %v, %v, $(WPC);
+    setp.lt.u32 %p, %v, $(2 * RT);
+    @%p bra L_vec;
+    bar.sync 0;
+    // ---- warp o
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %o, %c, $(WPC), %warp;
+    setp.ge.u32 %p, %o, %rank;
+    @%p bra L_done;
+    shl.b32 %c2, %n, 1;
+    mul.wide.u32 %off, %o, %c2;
+    shl.b64 %off, %off, 2;
+    ld.param.u64 %wp, [p_down];
+    add.u64 %wp, %wp, %off;
+#rep r 0 RT
+    mov.f32 %acc$(r), 0f00000000;
+#endrep
+    shl.b32 %c, %lane, 2;
+L_col:
+    setp.ge.u32 %p, %c, %c2;
+    @%p bra L_col_end;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %a, %wp, %off;
+    ld.global.nc.v4.f32 {%w0, %w1, %w2, %w3}, [%a];
+    // source half: cur (c < n) or msg
+    setp.lt.u32 %q, %c, %n;
+    selp.b64 %base, %cur, %msg, %q;
+    ld.param.u32 %st, [p_cs];
+    @!%q ld.param.u32 %st, [p_ms];
+    mov.u32 %v, %c;
+    @!%q sub.u32 %v, %c, %n;
+    selp.u32 %r, 0, 4, %q;
+#rep r 0 RT
+    @!%pr$(r) bra L_skip$(r);
+    add.u32 %t, %t0, $(r);
+    mad.lo.u32 %t, %t, %st, %v;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %base, %off;
+    ld.global.nc.v4.f32 {%xv0, %xv1, %xv2, %xv3}, [%a];
+    mov.u32 %t, cd_sc;
+    add.u32 %t, %t, %r;
+    ld.shared.f32 %sc, [%t + $(8 * r)];
+    mul.rn.f32 %xv0, %xv0, %sc;
+    mul.rn.f32 %xv1, %xv1, %sc;
+    mul.rn.f32 %xv2, %xv2, %sc;
+    mul.rn.f32 %xv3, %xv3, %sc;
+    fma.rn.f32 %acc$(r), %w0, %xv0, %acc$(r);
+    fma.rn.f32 %acc$(r), %w1, %xv1, %acc$(r);
+    fma.rn.f32 %acc$(r), %w2, %xv2, %acc$(r);
+    fma.rn.f32 %acc$(r), %w3, %xv3, %acc$(r);
+L_skip$(r):
+#endrep
+    add.u32 %c, %c, 128;
+    bra L_col;
+L_col_end:
+#rep r 0 RT
+    #BFLY_SUM %acc$(r), %v, %ft
+#endrep
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    ld.param.u64 %a, [p_g];
+    mad.lo.u32 %c, %t0, %rank, %o;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %off, %rank, 4;
+#rep r 0 RT
+    @%pr$(r) st.global.f32 [%a], %acc$(r);
+    add.u64 %a, %a, %off;
+#endrep
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// inkg_ctrl_up(cur, cs, msg, ms, gain, forget, g, n, rank, out)
+// grid (n / 128, rows), thread = channel i of row ctaid.y; rank <= 128,
+// rank % 4 == 0. gn, fg: fma chains over k ascending.
+// cpu: (cur - tanh(fg) * cur) + tanh(gn) * msg
+// ---------------------------------------------------------------------
+.shared .align 16 .f32 cu_g[128];
+
+.visible .entry inkg_ctrl_up(
+    .param .u64 p_cur, .param .u32 p_cs, .param .u64 p_msg, .param .u32 p_ms,
+    .param .u64 p_gain, .param .u64 p_forget, .param .u64 p_g, .param .u32 p_n,
+    .param .u32 p_rank, .param .u64 p_out)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %me, %i, %t, %n, %rank, %k, %c, %s;
+    .reg .b64 %a, %b, %off, %gb;
+    .reg .f32 %gn, %fg, %g<4>, %wa<4>, %wb<4>, %x, %m, %f, %fa, %fe, %ft, %fu;
+    mov.u32 %me, %tid.x;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %rank, [p_rank];
+    mov.u32 %t, %ctaid.y;
+    setp.ge.u32 %p, %me, %rank;
+    @%p bra L_gl;
+    mad.lo.u32 %c, %t, %rank, %me;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %a, [p_g];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %f, [%a];
+    shl.b32 %c, %me, 2;
+    mov.u32 %s, cu_g;
+    add.u32 %c, %c, %s;
+    st.shared.f32 [%c], %f;
+L_gl:
+    bar.sync 0;
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %i, %c, 128, %me;
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    mul.wide.u32 %off, %i, %rank;
+    shl.b64 %off, %off, 2;
+    ld.param.u64 %a, [p_gain];
+    add.u64 %a, %a, %off;
+    ld.param.u64 %b, [p_forget];
+    add.u64 %b, %b, %off;
+    mov.f32 %gn, 0f00000000;
+    mov.f32 %fg, 0f00000000;
+    mov.u32 %k, 0;
+    mov.u32 %s, cu_g;
+L_k:
+    ld.global.nc.v4.f32 {%wa0, %wa1, %wa2, %wa3}, [%a];
+    ld.global.nc.v4.f32 {%wb0, %wb1, %wb2, %wb3}, [%b];
+    ld.shared.v4.f32 {%g0, %g1, %g2, %g3}, [%s];
+#rep j 0 4
+    fma.rn.f32 %gn, %wa$(j), %g$(j), %gn;
+    fma.rn.f32 %fg, %wb$(j), %g$(j), %fg;
+#endrep
+    add.u64 %a, %a, 16;
+    add.u64 %b, %b, 16;
+    add.u32 %s, %s, 16;
+    add.u32 %k, %k, 4;
+    setp.lt.u32 %p, %k, %rank;
+    @%p bra L_k;
+    // cur, msg
+    ld.param.u32 %c, [p_cs];
+    mad.lo.u32 %c, %t, %c, %i;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %a, [p_cur];
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %x, [%a];
+    ld.param.u32 %c, [p_ms];
+    mad.lo.u32 %c, %t, %c, %i;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %a, [p_msg];
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %m, [%a];
+    #TANH %fg, %fg, %fa, %fe, %ft, %fu, %q
+    #TANH %gn, %gn, %fa, %fe, %ft, %fu, %q
+    mul.rn.f32 %fg, %fg, %x;
+    sub.rn.f32 %fg, %x, %fg;
+    mul.rn.f32 %gn, %gn, %m;
+    add.rn.f32 %f, %fg, %gn;
+    mad.lo.u32 %c, %t, %n, %i;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %a, [p_out];
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %f;
+L_done:
+    ret;
+}

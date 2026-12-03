@@ -180,6 +180,20 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("fp4_mma_j4", 136, 0),
     // the expert sort: one 1024-thread CTA, dynamic shared memory
     ("moe_sort", 32, 0),
+    // --- Inkling-2 glue (kernels/inkg_*.ptx) ---
+    // element-wise and the conv: full occupancy
+    ("inkg_softcap", 42, 0),
+    ("inkg_situ", 42, 0),
+    ("inkg_conv", 42, 0),
+    ("inkg_rownorm", 42, 128),
+    // 128-thread CTAs holding 8 rows' accumulators and activations: <= 80
+    // keeps six CTAs (24 warps) per SM
+    ("inkg_dense", 80, 0),
+    ("inkg_router", 80, 64),
+    ("inkg_ctrl_down", 64, 64),
+    ("inkg_ctrl_up", 64, 512),
+    // one CTA per row, up to 1024 threads holding 8 states x 4 elements
+    ("inkg_mix", 64, 4224 + 64),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),
