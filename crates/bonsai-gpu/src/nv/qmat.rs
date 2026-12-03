@@ -66,16 +66,26 @@ impl NvBackend {
         check_qmat_load(fmt, data, rows, cols, n_mat, scale)?;
         let dev = qmat::to_device(fmt, data, rows, cols, n_mat);
         let buf = self.alloc_weights(dev.len())?;
-        self.upload_impl(buf.into(), &dev)?;
+        let what = format!("{} ({:?} {} x {} x {}, device image)", self.upload_label, fmt, rows, cols, n_mat);
+        self.upload_weights(buf.into(), &dev, &what)?;
         let scale = match scale {
             Some(s) => {
                 let b = self.alloc_weights(s.len() * 4)?;
-                self.upload_impl(b.into(), crate::host::f32_bytes(s))?;
+                self.upload_weights(b.into(), crate::host::f32_bytes(s), &format!("{} (scales)", self.upload_label))?;
                 Some(b)
             }
             None => None,
         };
         Ok(QMat { fmt, buf, rows, cols, n_mat, scale })
+    }
+
+    /// A weight upload, verified when [`crate::Backend::set_verify_uploads`] is on.
+    fn upload_weights(&mut self, dst: View, data: &[u8], what: &str) -> Result<()> {
+        if self.verify_uploads {
+            crate::verify::upload_verified(self, dst, data, what)
+        } else {
+            self.upload_impl(dst, data)
+        }
     }
 
     /// The kernel family for a call of `rows` rows on a matrix of `m_rows`.

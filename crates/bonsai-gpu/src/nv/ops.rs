@@ -578,6 +578,14 @@ impl Backend for NvBackend {
         self.linear_q6k_impl(w, x, outs, n_tok, add)
     }
 
+    fn set_verify_uploads(&mut self, on: bool) {
+        self.verify_uploads = on;
+    }
+
+    fn set_upload_label(&mut self, label: &str) {
+        self.upload_label = label.to_string();
+    }
+
     fn load_qmat(&mut self, fmt: crate::qmat::QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat> {
         self.enter()?;
         self.load_qmat_impl(fmt, data, rows, cols, n_mat, scale)
