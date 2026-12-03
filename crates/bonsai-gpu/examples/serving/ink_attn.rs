@@ -138,6 +138,7 @@ fn attn(nv: &mut NvBackend, c: &Case) {
         hd: HD,
         n_rel: NREL,
         scale: 1.0 / (HD as f32).sqrt(),
+        shared_keys: 0,
     })
     .unwrap();
 }

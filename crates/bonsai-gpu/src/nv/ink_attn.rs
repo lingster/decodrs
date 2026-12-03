@@ -6,6 +6,19 @@
 //! Chunks are fixed blocks of absolute positions ([`INK_CHUNK_SLIDE`] or
 //! [`INK_CHUNK_FULL`] keys), so a row's output depends on its own query,
 //! position and window only: bitwise independent of the other rows.
+//!
+//! Measured choices (ledger: `kloop-ink-attn/ledger.tsv`, RTX 3090):
+//! * The relative bias `<r, rel_bias[d]>` is computed in the chunk's CTA,
+//!   once per (row, head, key); removing it entirely saves <= 2.4% on decode
+//!   and ~6% on prompts, the ceiling of what a precomputed table could gain.
+//! * Larger prompt tiles (8 rows, 8 or 16 warps) were slower than 4: the
+//!   per-sub-block phases, not key/value bytes, bound prompts.
+//! * Shared prefixes on full slots are not read once per group of sequences
+//!   (yet): [`InkAttn`] does not say which rows share pages. Rows of different
+//!   sequences reading the same blocks could join a tile without changing
+//!   any row's bits; it pays when several sequences share a long prefix.
+//! * `ptxas` sinks global loads to their first use; a `fence.cta` after a
+//!   batch of loads keeps them one round trip (the K rows).
 
 use super::{Arg, NvBackend};
 use crate::ink::{InkAttn, KvPages};

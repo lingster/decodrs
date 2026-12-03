@@ -206,6 +206,12 @@ pub struct InkAttn<'a> {
     pub hd: usize,
     pub n_rel: usize,
     pub scale: f32,
+    /// Leading positions (a multiple of `kv.page_rows`) whose pages are the
+    /// same blocks for every sequence of the call, so their keys and values
+    /// may be read once for all rows; 0 = no sharing. A hint only: results
+    /// are bitwise the same for any valid value (the CPU ignores it). Used on
+    /// full-attention slots (`window == 0`).
+    pub shared_keys: usize,
 }
 
 /// [`InklingOps::ink_mix`]: attention over depth (spec 5.1), per row:

@@ -169,6 +169,7 @@ impl<B: InklingOps> Pass<'_, B> {
             hd: hp.head_dim,
             n_rel: hp.n_relative,
             scale: 1.0 / (hp.head_dim as f32).sqrt(),
+            shared_keys: 0,
         };
         self.be.ink_attention(&att).map_err(dev)?;
         self.tick(if lw.swa { "attention (sliding)" } else { "attention (full)" })?;
