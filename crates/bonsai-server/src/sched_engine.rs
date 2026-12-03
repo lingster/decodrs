@@ -50,7 +50,7 @@ pub enum Route {
 /// tokens it would have to evaluate elsewhere (about a third of a second).
 const BUSY_TOKENS: usize = 300;
 
-struct Tok {
+pub(crate) struct Tok {
     tok: bonsai_tok::Tokenizer,
     meta: ChatMeta,
 }
@@ -76,7 +76,13 @@ impl Vocab for Tok {
     }
 }
 
-fn vocab(path: &str) -> Result<Tok, String> {
+impl Tok {
+    pub(crate) fn eog_ids(&self) -> Vec<u32> {
+        self.tok.eog_ids().to_vec()
+    }
+}
+
+pub(crate) fn vocab(path: &str) -> Result<Tok, String> {
     let g = bonsai_gguf::GgufFile::open(std::path::Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
     let (tok, meta) = tokenizer_from_gguf(&g)?;
     Ok(Tok { tok, meta })
@@ -84,6 +90,9 @@ fn vocab(path: &str) -> Result<Tok, String> {
 
 /// One replica: the model on `device`, every byte the card has left as the pool.
 fn replica(a: &SchedArgs, device: i32) -> Result<Arc<dyn Engine>, String> {
+    if crate::sched_ink::is_inkling(a.path) {
+        return crate::sched_ink::nv_replica(a, device);
+    }
     let be = NvBackend::with_options(NvOptions { device, ..NvOptions::default() }).map_err(|e| e.to_string())?;
     // the model keeps no context of its own: sequences live in the pool
     let model = GpuModel::load_with(a.path, be, GpuOptions { mtp: false, rope_ctx: a.n_ctx, ..GpuOptions::new(16) }).map_err(|e| e.to_string())?;

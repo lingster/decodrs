@@ -13,6 +13,7 @@ use bonsai_server::mock::MockEngine;
 use bonsai_server::{router, ServerConfig};
 
 mod sched_engine;
+mod sched_ink;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -232,10 +233,16 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     let Some(path) = &args.model else {
         return Err("--model <gguf> is required (or use --mock)".into());
     };
-    if args.parallel > 1 && args.backend != "cpu" {
+    // Inkling-2 has no single-request engine: every -np goes through the scheduler
+    let inkling = sched_ink::is_inkling(path);
+    if (args.parallel > 1 || inkling) && args.backend != "cpu" {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[bonsai_gpu::nv::NvOptions::default().device] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
         return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows });
+    }
+    if inkling {
+        let devices: &[i32] = &[];
+        return sched_ink::cpu_replica(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows });
     }
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
@@ -282,7 +289,8 @@ fn default_params(args: &Args) -> GenParams {
 async fn main() {
     let args = Args::parse_from(normalize_args(std::env::args()));
 
-    if args.parallel > 1 && (args.backend == "cpu" || args.mock) {
+    let inkling = args.model.as_deref().is_some_and(sched_ink::is_inkling);
+    if args.parallel > 1 && (args.backend == "cpu" || args.mock) && !(inkling && !args.mock) {
         eprintln!("srv  llama_server: warning: -np {} requested but this backend has 1 slot; using 1", args.parallel);
     }
     let _ignored = (

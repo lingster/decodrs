@@ -57,7 +57,7 @@ fn check_top(name: &str, logits: &[f32], c: &Value) -> (f64, f64) {
 }
 
 fn options(n_ctx: usize) -> InkBatchOptions {
-    InkBatchOptions { n_ctx, page_rows: 256, max_rows: 256, max_seq_rows: 256, max_seqs: 8, budget_bytes: 0 }
+    InkBatchOptions { n_ctx, page_rows: 256, max_rows: 256, max_seq_rows: 256, max_seqs: 8, budget_bytes: 0, keep_free: 0 }
 }
 
 /// Evaluate each named prompt as its own sequence, `together` in shared
@@ -130,4 +130,90 @@ fn next_token_all_prompts_on_device() {
     let names: Vec<String> = f["next_token"]["cases"].as_object().unwrap().keys().cloned().collect();
     let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     gate(&path, bonsai_gpu::nv::NvBackend::new().unwrap(), &names, true);
+}
+
+/// Greedy continuations of the fixture prompts, all sequences decoding in
+/// the same passes (`together`) or one at a time: equal to the reference's,
+/// or diverging only where the reference's top-2 gap was below `TIE`.
+/// Returns per prompt `(steps equal, Some((step, reference gap)) at a divergence)`.
+fn greedy<B: InklingOps>(path: &str, be: B, names: &[&str], together: bool) -> Vec<(usize, Option<(usize, f64)>)> {
+    let f = fixtures();
+    let cases: Vec<&Value> = names.iter().map(|n| &f["greedy"]["cases"][*n]).collect();
+    let prompts: Vec<Vec<u32>> = cases.iter().map(|c| ids(&c["tokens"])).collect();
+    let want: Vec<Vec<u32>> = cases.iter().map(|c| ids(&c["gen"])).collect();
+    let n_ctx = prompts.iter().zip(&want).map(|(p, w)| p.len() + w.len()).max().unwrap().next_multiple_of(256);
+    let mut o = options(n_ctx);
+    o.budget_bytes = names.len() * (27 + n_ctx / 256) * (8 << 20);
+    let mut d = Driver::new(InklingBatch::load(path, be, &o).unwrap());
+    let mut seqs: Vec<_> = (0..names.len()).map(|i| d.open(i as u32)).collect();
+    let mut res = vec![(0usize, None); names.len()];
+    let mut done = vec![false; names.len()];
+    let order: Vec<Vec<usize>> = if together { vec![(0..names.len()).collect()] } else { (0..names.len()).map(|i| vec![i]).collect() };
+    let t0 = std::time::Instant::now();
+    for group in order {
+        for &i in &group {
+            for ch in prompts[i].chunks(256) {
+                d.pass(&mut [(&mut seqs[i], ch)]);
+            }
+        }
+        loop {
+            let mut next = Vec::new();
+            for &i in &group {
+                if done[i] {
+                    continue;
+                }
+                let step = res[i].0;
+                let logits = &d.out[&(i as u32, seqs[i].pos)];
+                let got = argmax(logits);
+                if got != want[i][step] {
+                    let r = cases[i]["top2"][step].as_array().unwrap();
+                    let gap = r[0][1].as_f64().unwrap() - r[1][1].as_f64().unwrap();
+                    eprintln!("{}: step {step}: mine {got}, reference {} (reference top-2 {r:?}, gap {gap:.4})", names[i], want[i][step]);
+                    res[i].1 = Some((step, gap));
+                    done[i] = true;
+                    continue;
+                }
+                res[i].0 += 1;
+                if res[i].0 == want[i].len() {
+                    done[i] = true;
+                    continue;
+                }
+                next.push((i, [got]));
+            }
+            if next.is_empty() {
+                break;
+            }
+            let toks: std::collections::HashMap<usize, [u32; 1]> = next.into_iter().collect();
+            let mut work: Vec<_> = seqs.iter_mut().enumerate().filter_map(|(i, s)| toks.get(&i).map(|t| (s, &t[..]))).collect();
+            d.pass(&mut work);
+        }
+    }
+    eprintln!("greedy, {} prompts ({}): {:.1} s", names.len(), if together { "together" } else { "one at a time" }, t0.elapsed().as_secs_f64());
+    for (n, r) in names.iter().zip(&res) {
+        eprintln!("{n}: {} steps equal{}", r.0, r.1.map_or(String::new(), |(s, g)| format!(", diverged at step {s} (reference gap {g:.4})")));
+        if let Some((_, gap)) = r.1 {
+            assert!(gap < TIE, "{n}: greedy diverges without a near-tie in the reference");
+        }
+    }
+    res
+}
+
+fn greedy_names() -> Vec<String> {
+    fixtures()["greedy"]["cases"].as_object().unwrap().keys().cloned().collect()
+}
+
+/// Greedy 300-token continuations on the device: one sequence at a time,
+/// then all of them in the same passes.
+#[test]
+fn greedy_on_device() {
+    let Some(path) = model_path() else { return };
+    if !on_nv() {
+        eprintln!("BONSAI_INK_BACKEND is not nv; skipping");
+        return;
+    }
+    let names = greedy_names();
+    let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let alone = greedy(&path, bonsai_gpu::nv::NvBackend::new().unwrap(), &names, false);
+    let together = greedy(&path, bonsai_gpu::nv::NvBackend::new().unwrap(), &names, true);
+    assert_eq!(alone, together, "a sequence's tokens depend on what else is in the pass");
 }
