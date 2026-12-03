@@ -9,6 +9,9 @@ use bonsai_gpu::host::{f16_to_f32, f32_to_f16};
 use bonsai_gpu::ink::{ConvState, InkAttn, InkAttnPrep, InkRows, InklingOps, KvPages};
 use bonsai_gpu::{Backend, View};
 
+mod rng;
+pub use rng::Rng;
+
 pub const NH: usize = 24;
 pub const NKV: usize = 8;
 pub const HD: usize = 128;
@@ -19,22 +22,6 @@ const KVW: usize = NKV * HD;
 const ROW: usize = KVW * 2;
 /// f16 NaN in every byte pair
 pub const POISON: u8 = 0x7e;
-
-pub struct Rng(pub u64);
-impl Rng {
-    pub fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    pub fn normals(&mut self, n: usize, scale: f32) -> Vec<f32> {
-        (0..n).map(|_| ((0..6).map(|_| (self.next() % 2001) as f32 / 1000.0 - 1.0).sum::<f32>()) * scale * 0.7).collect()
-    }
-    fn around_one(&mut self, n: usize) -> Vec<f32> {
-        (0..n).map(|_| 0.5 + (self.next() % 1001) as f32 / 1000.0).collect()
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Cfg {
@@ -49,14 +36,17 @@ pub struct Cfg {
     /// the cache already holds the call's own rows (attention without prep)
     pub prefill_rows: bool,
     pub seed: u64,
+    /// leading positions whose blocks are sequence 0's for every sequence
+    /// (`InkAttn::shared_keys`, a multiple of `page_rows`)
+    pub shared: usize,
 }
 
 impl Cfg {
     pub fn sliding() -> Cfg {
-        Cfg { window: 1024, page_rows: 256, ring: true, dyn_taps: false, tau: None, gate: true, prefill_rows: true, seed: 7 }
+        Cfg { window: 1024, page_rows: 256, ring: true, dyn_taps: false, tau: None, gate: true, prefill_rows: true, seed: 7, shared: 0 }
     }
     pub fn full() -> Cfg {
-        Cfg { window: 0, page_rows: 256, ring: false, dyn_taps: true, tau: Some((8192, 0.1)), gate: true, prefill_rows: true, seed: 11 }
+        Cfg { window: 0, page_rows: 256, ring: false, dyn_taps: true, tau: Some((8192, 0.1)), gate: true, prefill_rows: true, seed: 11, shared: 0 }
     }
 }
 
@@ -118,7 +108,12 @@ impl Host {
         let block_bytes = v_off + pr * ROW + 16;
         let ids = scrambled(seqs.len() * stride);
         let mut pool = vec![POISON; (2 * seqs.len() * stride + 1) * block_bytes];
-        let table = ids.clone();
+        let mut table = ids.clone();
+        for i in 0..seqs.len() * stride {
+            if i % stride < cfg.shared / pr {
+                table[i] = ids[i % stride];
+            }
+        }
         let (cr, cb) = ((NCONV - 1) * KVW * 4, (NCONV - 1) * KVW * 4 + 256);
         let conv_ids = scrambled(2 * seqs.len());
         let (kblk, vblk): (Vec<u32>, Vec<u32>) = (0..seqs.len()).map(|s| (conv_ids[2 * s], conv_ids[2 * s + 1])).unzip();
@@ -188,7 +183,8 @@ impl Host {
     }
 
     pub fn rows_hint(&self) -> (usize, usize) {
-        (self.seqs.iter().map(|s| s.0 + s.1).max().unwrap_or(0), self.seqs.iter().map(|s| s.1).max().unwrap_or(0))
+        let m = |f: fn(&(usize, usize)) -> usize| self.seqs.iter().map(f).max().unwrap_or(0);
+        (m(|s| s.0 + s.1), m(|s| s.1))
     }
 }
 
@@ -288,7 +284,7 @@ pub fn attention<B: InklingOps>(be: &mut B, h: &Host, d: &Dev) -> bonsai_gpu::Re
         hd: HD,
         n_rel: NREL,
         scale: 1.0 / (HD as f32).sqrt(),
-        shared_keys: 0,
+        shared_keys: h.cfg.shared,
     })
 }
 

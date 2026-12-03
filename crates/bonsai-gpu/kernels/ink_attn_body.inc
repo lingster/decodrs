@@ -19,7 +19,7 @@
 #def STL_OFF $(STM_OFF + NV * 4)
 #def RED_OFF $((STL_OFF + NV * 4 + 15) / 16 * 16)
 #def FL_OFF $(RED_OFF + NV * HD * 4)
-#def SM_BYTES $(FL_OFF + 16)
+#def SM_BYTES $(FL_OFF + 4 * RT + 16)
 
 .shared .align 16 .b8 ink_attn_sm[$(SM_BYTES)];
 
@@ -30,7 +30,8 @@
     .param .u32 p_tstride, .param .u32 p_wrap, .param .u32 p_prows, .param .u64 p_bb,
     .param .u64 p_pos, .param .u64 p_span, .param .u32 p_nseq,
     .param .u64 p_part, .param .u64 p_cnt, .param .u64 p_gate, .param .u64 p_out,
-    .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale, .param .u32 p_maxch, .param .u32 p_ck)
+    .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale, .param .u32 p_maxch, .param .u32 p_ck,
+    .param .u64 p_seq, .param .u32 p_nrows, .param .u32 p_ntn, .param .u32 p_sc)
 {
     .reg .pred %p, %q, %inr, %wr, %rv<$(RT)>;
     .reg .b32 %me, %lane, %warp, %y, %g, %nkv, %nh, %tile, %s, %ns, %f0, %n, %t0, %nrow, %p0, %plast;
@@ -52,6 +53,14 @@
     rem.u32 %g, %y, %nkv;
     div.u32 %tile, %y, %nkv;
 
+    ld.param.u32 %win, [p_window];
+    setp.ne.u32 %q, %win, 0;
+    ld.param.u32 %ck, [p_ck];
+    ld.param.u32 %u, [p_ntn];
+    setp.lt.u32 %p, %tile, %u;
+    @%p bra L_normal;
+#include "ink_attn_shared.inc"
+L_normal:
     // the tile: the tile-th group of RT rows, groups cut from each span's start
     ld.param.u64 %a, [p_span];
     ld.param.u32 %ns, [p_nseq];
@@ -78,8 +87,6 @@ L_found:
     mul.wide.u32 %off, %t0, 4;
     add.u64 %a, %a, %off;
     ld.global.u32 %p0, [%a];
-    ld.param.u32 %win, [p_window];
-    setp.ne.u32 %q, %win, 0;
 #rep i 0 RT
     add.u32 %pos$(i), %p0, $(i);
     setp.gt.u32 %rv$(i), %nrow, $(i);
@@ -91,9 +98,11 @@ L_found:
 #endrep
     add.u32 %plast, %p0, %nrow;
     add.u32 %plast, %plast, -1;
-    // this CTA's chunk and the tile's keys in it, [ja, jb]
-    ld.param.u32 %ck, [p_ck];
+    // this CTA's chunk and the tile's keys in it, [ja, jb]; the chunks
+    // below p_sc are the shared tiles' (kernels/ink_attn_shared.inc)
     div.u32 %cf, %lo0, %ck;
+    ld.param.u32 %u, [p_sc];
+    max.u32 %cf, %cf, %u;
     div.u32 %cl, %plast, %ck;
     mov.u32 %u, %ctaid.x;
     add.u32 %c, %cf, %u;
@@ -104,6 +113,7 @@ L_found:
     add.u32 %jb, %cs, %ck;
     add.u32 %jb, %jb, -1;
     min.u32 %jb, %jb, %plast;
+L_tile_ready:
 
 #include "ink_attn_load.inc"
 

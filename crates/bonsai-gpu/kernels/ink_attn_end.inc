@@ -61,20 +61,66 @@ L_rec_$(i):
 L_rec_done:
     membar.gl;
     bar.sync 0;
+#if RT == 1
+    // one row: its chunks are the tile's, [cf, cl] (no shared tiles with RT 1)
     setp.ne.u32 %p, %me, 0;
     @%p bra L_cnt_done;
     ld.param.u64 %a, [p_cnt];
-    mul.wide.u32 %off, %y, 4;
+    mad.lo.u32 %d, %t0, %nkv, %g;
+    mul.wide.u32 %off, %d, 4;
     add.u64 %a, %a, %off;
-    atom.global.add.u32 %e, [%a], 1;
+    atom.global.add.u32 %d, [%a], 1;
     sub.u32 %u, %cl, %cf;
-    setp.eq.u32 %q, %e, %u;
-    selp.u32 %e, 1, 0, %q;
+    setp.eq.u32 %p, %d, %u;
+    selp.u32 %e, 1, 0, %p;
+    @%p st.global.u32 [%a], 0;       // the last: reset for the next call
     st.shared.u32 [%base + $(FL_OFF)], %e;
-    @%q st.global.u32 [%a], 0;       // the last: reset for the next call
+#else
+    // thread i < nrow: row t0 + i's counter (per row and KV head), if this
+    // chunk is one of the row's; the CTA that completes a row merges it
+    setp.ge.u32 %p, %me, %nrow;
+    @%p bra L_cnt_done;
+    mov.u32 %e, 0;
+    add.u32 %d, %t0, %me;
+    // the row's position from the registers every thread holds
+    mov.u32 %j, %pos0;
+#rep i 1 RT
+    setp.eq.u32 %p, %me, $(i);
+    selp.b32 %j, %pos$(i), %j, %p;
+#endrep
+    add.u32 %u, %j, 1;
+    sub.u32 %jc, %u, %win;
+    setp.gt.u32 %p, %u, %win;
+    setp.ne.u32 %inr, %win, 0;
+    and.pred %p, %p, %inr;
+    selp.b32 %jc, %jc, 0, %p;
+    div.u32 %jc, %jc, %ck;           // the row's first chunk
+    div.u32 %u, %j, %ck;             // and last
+    setp.lt.u32 %p, %c, %jc;
+    setp.gt.u32 %inr, %c, %u;
+    or.pred %p, %p, %inr;
+    @%p bra L_cnt_put;
+    sub.u32 %u, %u, %jc;             // chunks - 1
+    ld.param.u64 %a, [p_cnt];
+    mad.lo.u32 %d, %d, %nkv, %g;
+    mul.wide.u32 %off, %d, 4;
+    add.u64 %a, %a, %off;
+    atom.global.add.u32 %d, [%a], 1;
+    setp.eq.u32 %p, %d, %u;
+    selp.u32 %e, 1, 0, %p;
+    @%p st.global.u32 [%a], 0;       // the last: reset for the next call
+L_cnt_put:
+    shl.b32 %d, %me, 2;
+    add.u32 %d, %d, %base;
+    st.shared.u32 [%d + $(FL_OFF)], %e;
+#endif
 L_cnt_done:
     bar.sync 0;
-    ld.shared.u32 %e, [%base + $(FL_OFF)];
+    mov.u32 %e, 0;
+#rep i 0 RT
+    ld.shared.u32 %u, [%base + $(FL_OFF + 4 * i)];
+    @%rv$(i) or.b32 %e, %e, %u;
+#endrep
     setp.eq.u32 %p, %e, 0;
     @%p bra L_exit;
     membar.gl;

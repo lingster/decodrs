@@ -10,11 +10,20 @@
     div.u32 %d, %u, $(G);            // row in the tile
     setp.ge.u32 %p, %d, %nrow;
     @%p bra L_mg_$(z);
+    shl.b32 %e, %d, 2;
+    add.u32 %e, %e, %base;
+    ld.shared.u32 %e, [%e + $(FL_OFF)];
+    setp.eq.u32 %p, %e, 0;           // completed by another CTA
+    @%p bra L_mg_$(z);
     rem.u32 %e, %u, $(G);
     mad.lo.u32 %e, %d, %nh, %e;
     add.u32 %e, %e, %rh0;            // row * n_head + head
     mov.u32 %k, %e;
-    add.u32 %j, %p0, %d;             // the row's position, its chunks
+    mov.u32 %j, %pos0;               // the row's position, its chunks
+#rep i 1 RT
+    setp.eq.u32 %p, %d, $(i);
+    selp.b32 %j, %pos$(i), %j, %p;
+#endrep
     add.u32 %u, %j, 1;
     sub.u32 %jc, %u, %win;
     setp.gt.u32 %p, %u, %win;

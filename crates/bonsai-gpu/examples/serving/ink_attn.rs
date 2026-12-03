@@ -23,6 +23,7 @@ struct Case {
     rows: InkRows,
     kv: KvPages,
     window: usize,
+    shared: usize,
     q: View,
     r: View,
     k: View,
@@ -55,8 +56,9 @@ fn u32s(nv: &mut NvBackend, bufs: &mut Vec<bonsai_gpu::Buf>, x: &[u32]) -> View 
 }
 
 /// `seqs`: (first position, rows) per sequence; `window` 0 = full (page
-/// table), else a ring of blocks.
-fn case(nv: &mut NvBackend, seqs: &[(usize, usize)], window: usize) -> Case {
+/// table), else a ring of blocks. The first `shared` positions of every
+/// sequence are sequence 0's blocks (`InkAttn::shared_keys`).
+fn case(nv: &mut NvBackend, seqs: &[(usize, usize)], window: usize, shared: usize) -> Case {
     let mut rng = Rng(seqs.len() as u64 * 977 + window as u64);
     let mut bufs = Vec::new();
     let nr: usize = seqs.iter().map(|s| s.1).sum();
@@ -79,7 +81,7 @@ fn case(nv: &mut NvBackend, seqs: &[(usize, usize)], window: usize) -> Case {
     }
     nv.free(src).unwrap();
     bufs.push(pool);
-    let table: Vec<u32> = (0..n_blocks as u32).collect();
+    let table: Vec<u32> = (0..n_blocks).map(|i| if i % stride < shared / PR { i % stride } else { i } as u32).collect();
     let (mut pos, mut seq, mut span) = (Vec::new(), Vec::new(), Vec::new());
     for (s, &(start, n)) in seqs.iter().enumerate() {
         span.extend([pos.len() as u32, n as u32]);
@@ -104,6 +106,7 @@ fn case(nv: &mut NvBackend, seqs: &[(usize, usize)], window: usize) -> Case {
         rows,
         kv,
         window,
+        shared,
         q: f32s(nv, &mut bufs, &mut rng, nr * NH * HD, 2.0),
         r: f32s(nv, &mut bufs, &mut rng, nr * NH * NREL, 1.0),
         k: f32s(nv, &mut bufs, &mut rng, nr * NKV * HD, 1.0),
@@ -138,7 +141,7 @@ fn attn(nv: &mut NvBackend, c: &Case) {
         hd: HD,
         n_rel: NREL,
         scale: 1.0 / (HD as f32).sqrt(),
-        shared_keys: 0,
+        shared_keys: c.shared,
     })
     .unwrap();
 }
@@ -174,34 +177,43 @@ fn prep(nv: &mut NvBackend, c: &Case) {
     .unwrap();
 }
 
-/// (name, sequences as (first position, rows), window)
-fn cases() -> Vec<(String, Vec<(usize, usize)>, usize)> {
+/// (name, sequences as (first position, rows), window, shared positions)
+fn cases() -> Vec<(String, Vec<(usize, usize)>, usize, usize)> {
     let mut v = Vec::new();
     for r in [1usize, 4, 16] {
-        v.push((format!("slide dec keys 1024 R={r}"), (0..r).map(|i| (5000 + 37 * i, 1)).collect(), 1024));
+        v.push((format!("slide dec keys 1024 R={r}"), (0..r).map(|i| (5000 + 37 * i, 1)).collect(), 1024, 0));
     }
-    v.push(("slide dec keys 300 R=16".into(), (0..16).map(|i| (299 + i % 2, 1)).collect(), 1024));
+    v.push(("slide dec keys 300 R=16".into(), (0..16).map(|i| (299 + i % 2, 1)).collect(), 1024, 0));
     for (keys, rs) in [(4096usize, &[1usize, 16][..]), (16384, &[1, 4, 16]), (65536, &[1, 4])] {
         for &r in rs {
-            v.push((format!("full dec keys {}K R={r}", keys / 1024), (0..r).map(|_| (keys - 1, 1)).collect(), 0));
+            v.push((format!("full dec keys {}K R={r}", keys / 1024), (0..r).map(|_| (keys - 1, 1)).collect(), 0, 0));
         }
     }
-    v.push(("slide prompt 256 at 4096 +3 dec".into(), vec![(4096, 256), (3000, 1), (7000, 1), (9000, 1)], 1024));
-    v.push(("full prompt 256 at 0".into(), vec![(0, 256)], 0));
-    v.push(("full prompt 256 at 8192 +3 dec".into(), vec![(8192, 256), (3000, 1), (7000, 1), (9000, 1)], 0));
+    v.push(("slide prompt 256 at 4096 +3 dec".into(), vec![(4096, 256), (3000, 1), (7000, 1), (9000, 1)], 1024, 0));
+    v.push(("full prompt 256 at 0".into(), vec![(0, 256)], 0, 0));
+    v.push(("full prompt 256 at 8192 +3 dec".into(), vec![(8192, 256), (3000, 1), (7000, 1), (9000, 1)], 0, 0));
+    // many sequences on one long prefix (decode): without and with the hint
+    for (keys, shared, r) in [(16384usize, 12288usize, 16usize), (65536, 49152, 4)] {
+        let seqs: Vec<(usize, usize)> = (0..r).map(|_| (keys - 1, 1)).collect();
+        for hint in [0, shared] {
+            v.push((format!("shared dec keys {}K R={r} prefix {}K hint {}K", keys / 1024, shared / 1024, hint / 1024), seqs.clone(), 0, hint));
+        }
+    }
     v
 }
 
 pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>) {
     println!("== Inkling attention: us per call (launches per call) ==");
-    for (name, seqs, window) in cases() {
+    for (name, seqs, window, shared) in cases() {
         for (op, is_attn) in [("ink_attn", true), ("ink_prep", false)] {
             let full = format!("{op}/{name}");
             // `--only A|B`: any of the substrings
             if only.is_some_and(|o| !o.split('|').any(|x| full.contains(x))) {
                 continue;
             }
-            let c = case(nv, &seqs, window);
+            // the pages are shared in both runs of a pair; only the hint differs
+            let c = case(nv, &seqs, window, if name.contains("prefix") { (seqs[0].0 + 1) * 3 / 4 } else { shared });
+            let c = Case { shared, ..c };
             let l0 = nv.launch_count();
             if is_attn { attn(nv, &c) } else { prep(nv, &c) }
             let launches = nv.launch_count() - l0;
