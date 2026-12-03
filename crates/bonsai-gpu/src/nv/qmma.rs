@@ -27,6 +27,7 @@ impl NvBackend {
         let nj = match per {
             0..=6 => 1,
             7..=12 => 2,
+            13..=18 => 3,
             _ => 4,
         };
         let tn = 8 * nj;
@@ -51,9 +52,11 @@ impl NvBackend {
         let name = match (w.fmt, nj) {
             (crate::qmat::QFmt::Q8_0, 1) => "q8_mma_j1",
             (crate::qmat::QFmt::Q8_0, 2) => "q8_mma_j2",
+            (crate::qmat::QFmt::Q8_0, 3) => "q8_mma_j3",
             (crate::qmat::QFmt::Q8_0, _) => "q8_mma_j4",
             (crate::qmat::QFmt::Nvfp4, 1) => "fp4_mma_j1",
             (crate::qmat::QFmt::Nvfp4, 2) => "fp4_mma_j2",
+            (crate::qmat::QFmt::Nvfp4, 3) => "fp4_mma_j3",
             (crate::qmat::QFmt::Nvfp4, _) => "fp4_mma_j4",
         };
         // two stages of (two weight cells, tn x 144 activation bytes), the

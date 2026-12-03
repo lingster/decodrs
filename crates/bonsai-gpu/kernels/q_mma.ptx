@@ -6,8 +6,8 @@
 // CTA = 64 matrix rows (two 32-row device tiles, ctaid.x) x up to TN = 8 NJ
 // pairs (ctaid.y: dense, pairs TN y..; grouped, tile y of the table
 // moe_sort wrote: one expert, a run of its pairs). 4 warps; warp w owns
-// rows 16w..16w+15 and all TN pairs (NJ n8 sub-tiles, NJ = 1, 2, 4: entry
-// points *_j1, *_j2, *_j4, so that a tile of an expert call is mostly full
+// rows 16w..16w+15 and all TN pairs (NJ n8 sub-tiles, NJ = 1..4: entry
+// points *_j1 .. *_j4, so that a tile of an expert call is mostly full
 // and no sub-tile is branched over).
 //
 // Per 128-column group, double-buffered with cp.async: the two cells of
@@ -358,6 +358,11 @@ L_exit:
     #Q8_MMA_BODY 2
 }
 
+#MMA_PARAMS q8_mma_j3
+{
+    #Q8_MMA_BODY 3
+}
+
 #MMA_PARAMS q8_mma_j4
 {
     #Q8_MMA_BODY 4
@@ -457,6 +462,11 @@ L_exit:
 #MMA_PARAMS fp4_mma_j2
 {
     #FP4_MMA_BODY 2
+}
+
+#MMA_PARAMS fp4_mma_j3
+{
+    #FP4_MMA_BODY 3
 }
 
 #MMA_PARAMS fp4_mma_j4
