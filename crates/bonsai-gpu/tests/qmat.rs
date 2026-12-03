@@ -59,7 +59,7 @@ fn dense_awkward_shapes() {
     let Some(mut nv) = NvBackend::try_new() else { return };
     let mut rng = Rng(2);
     for fmt in FMTS {
-        for &(rows, cols, n) in &[(1usize, 128usize, 1usize), (70, 384, 5), (33, 256, 17), (100, 1152, 2)] {
+        for &(rows, cols, n) in &[(1usize, 128usize, 1usize), (70, 384, 5), (33, 256, 17), (100, 1152, 2), (64, 640, 9)] {
             let w = random_matrix(fmt, &mut rng, rows, cols, 1);
             let x = x_for(&mut rng, n, cols);
             let sc = [0.37f32];

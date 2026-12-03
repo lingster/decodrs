@@ -58,7 +58,8 @@ impl NvBackend {
         };
         // two stages of (two weight cells, tn x 144 activation bytes), the
         // pair ids and x offsets
-        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256;
+        // (NVFP4: + the 256-entry ue4m3 table)
+        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256 + if w.fmt == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 };
         self.launch(
             name,
             (w.rows.div_ceil(64) as u32, grid_y as u32),

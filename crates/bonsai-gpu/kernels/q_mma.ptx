@@ -373,6 +373,18 @@ L_exit:
     mov.f32 %tot$(j * 4 + i), 0f00000000;
 #endrep
 #endrep
+    // ue4m3 -> f32 table (256 entries after the pair lists), two per thread
+    .reg .b32 %lut;
+    mov.u32 %lut, qmma_sm;
+    add.u32 %lut, %lut, $(2 * (2 * 2304 + 8 * NJ * 144) + 256);
+#rep h 0 2
+    mov.u32 %sb, %tid.x;
+    add.u32 %sb, %sb, $(128 * h);
+    #UE4M3 %ws0, %sb, %c0, %ws1, %pz, %pe
+    shl.b32 %c1, %sb, 2;
+    add.u32 %c1, %c1, %lut;
+    st.shared.f32 [%c1], %ws0;
+#endrep
     #MMA_PROLOGUE 2304, 3, $(8 * NJ)
     // scale bytes of rows row0 + r4 and + 8 (8 sub-blocks each)
 #rep r 0 2
@@ -404,7 +416,10 @@ L_exit:
     prmt.b32 %d1, %tb2, %tb3, %sel;
     prmt.b32 %a$(r), %d0, %d1, %hs;
     shr.u32 %sb, %sc$(r * 2 + s / 4), $((s % 4) * 8);
-    #UE4M3 %ws$(r), %sb, %t, %fs, %pz, %pe
+    and.b32 %sb, %sb, 255;
+    shl.b32 %sb, %sb, 2;
+    add.u32 %sb, %sb, %lut;
+    ld.shared.f32 %ws$(r), [%sb];
 #endrep
 #rep j 0 NJ
     // B: pair 8j + r4, columns 2 q4, 2 q4 + 8, 2 q4 + 1, 2 q4 + 9 of sub-block s
