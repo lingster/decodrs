@@ -58,3 +58,10 @@ pub fn inkling_tokenizer() -> Option<Tokenizer> {
     let path = std::env::var("DECODRS_INKLING_MODEL").ok()?;
     Some(load_tokenizer(&path))
 }
+
+/// The Qwen3.8-Flash-Next tokenizer when `DECODRS_QWEN4_MODEL` (first shard) is set.
+/// Opening the shard maps the file but reads only the header and metadata.
+pub fn qwen4_tokenizer() -> Option<Tokenizer> {
+    let path = std::env::var("DECODRS_QWEN4_MODEL").ok()?;
+    Some(load_tokenizer(&path))
+}
