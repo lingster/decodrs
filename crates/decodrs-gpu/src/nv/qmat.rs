@@ -221,7 +221,7 @@ impl NvBackend {
         let gated = pairs.epi != Epi::None;
         let ngl = if gated { 2 * ng } else { ng };
         // (SITU: three groups per warp, so that two 12-warp CTAs fit an SM)
-        let per_warp = if gated { if w.fmt == QFmt::Q2_0 { 5 } else { 3 } } else { MV_GROUPS_PER_WARP };
+        let per_warp = if gated { gated_groups_per_warp(w.fmt) } else { MV_GROUPS_PER_WARP };
         let warps = ngl.div_ceil(per_warp).clamp(1, 16);
         // an expert rarely gets more than a few of the rows: a small chunk
         // keeps the shared memory (and so the CTAs per SM) of expert calls
@@ -316,5 +316,15 @@ impl NvBackend {
             0,
             &[Arg::Ptr(pw), Arg::Ptr(pid), Arg::Ptr(psc), Arg::Ptr(py), Arg::U32(w.cols as u32)],
         )
+    }
+}
+
+/// Groups per warp of the gate/up (SITU, GLU) few-row kernels: fewer warps
+/// per CTA let more CTAs share an SM, so that a one-row expert call (10
+/// experts x 20 tiles) runs in one wave.
+fn gated_groups_per_warp(fmt: QFmt) -> usize {
+    match fmt {
+        QFmt::Q2_0 | QFmt::Iq3Xxs | QFmt::Iq2S | QFmt::Iq3S => 5,
+        _ => 3,
     }
 }
