@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end speed check through an OpenAI-compatible server (bonsai-server or llama-server).
+"""End-to-end speed check through an OpenAI-compatible server (decodrs-server or llama-server).
 
 usage: python3 bench/qbench.py http://127.0.0.1:8899 [prompt-text-file]
 

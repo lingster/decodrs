@@ -1,0 +1,16 @@
+[package]
+name = "decodrs-model"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Hparams and a plain-Rust CPU reference forward pass for qwen35 (Ternary-Bonsai-2-27B)"
+
+[dependencies]
+decodrs-api = { path = "../decodrs-api" }
+decodrs-gguf = { path = "../decodrs-gguf" }
+decodrs-gpu = { path = "../decodrs-gpu" }
+rayon = "1"
+
+[dev-dependencies]
+decodrs-tok = { path = "../decodrs-tok" }
+serde_json = "1"

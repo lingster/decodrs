@@ -1,4 +1,4 @@
-# Agentic serving for bonsai-rs: batched passes, a scheduler and a shared prefix cache
+# Agentic serving for decodrs: batched passes, a scheduler and a shared prefix cache
 
 Status: design, 2026-12-02. Target model: Ternary-Bonsai-2-27B (`qwen35`) on the RTX 3080 (10 GB).
 Sections 1-9 are the design as written for the 3080; section 10 is what was then built and
@@ -37,7 +37,7 @@ correctness, more than one GPU, and other models (section 8 says what carries ov
 
 ## 3. The memory budget decides the design
 
-From `crates/bonsai-model/src/gpu.rs` (measured to about 1 MiB on this card):
+From `crates/decodrs-model/src/gpu.rs` (measured to about 1 MiB on this card):
 
 | Item | Size |
 |---|---|
@@ -175,7 +175,7 @@ bandwidth cost no kernel removes), attention 4.3 (one launch per sequence and la
 contexts here), the dense gate projections 2.8, norms and folds 2.5.
 
 So the rule above stays, with one change: **the regime is a property of the server, not of the
-row count.** `Backend::set_fixed_point` / `BONSAI_FIXED_POINT=1` selects it; prefill is
+row count.** `Backend::set_fixed_point` / `DECODRS_FIXED_POINT=1` selects it; prefill is
 unchanged in both.
 
 ## 5. Item 2: the scheduler
@@ -244,8 +244,8 @@ table, so the same tree works with far more nodes.
 | Phase | Work | Needs the GPU kernels? | When |
 |---|---|---|---|
 | 0 | Workload benchmark (`bench/agentbench.py`): replay a multi-subagent session against any OpenAI-compatible server | No | Now |
-| 0 | `crates/bonsai-sched`: page allocator, prefix tree, scheduler, `BatchForward`, all tested against a fake model | No | Now |
-| 0 | Baselines: today's bonsai-server and the original server with `-np N` on the workload; pass time against row count for the existing kernels | Measurement only | When the GPU is free |
+| 0 | `crates/decodrs-sched`: page allocator, prefix tree, scheduler, `BatchForward`, all tested against a fake model | No | Now |
+| 0 | Baselines: today's decodrs-server and the original server with `-np N` on the workload; pass time against row count for the existing kernels | Measurement only | When the GPU is free |
 | 1 | Batched pass in `GpuModel`: exact 3-16 column linears, per-sequence state, per-row RoPE and sampling | Yes | After the Gemma port |
 | 2 | Paged attention; `GpuModel` implements `BatchForward`; the server uses the scheduler | Yes | After phase 1 |
 | 3 | Draft policy tuned on the workload; 8-bit or 4-bit cache; grammar-constrained tool calls | Partly | Later |
@@ -295,11 +295,11 @@ machine with the real model; host load 2-6 from other work. The branch also carr
 | Piece | Where | State |
 |---|---|---|
 | Attention through a page table | `kernels/attn2.inc`, `attn_mma.inc` (shared source, `_pg` entries), `nv/paged.rs`, `Backend::attention_paged` | Bit-identical to the contiguous kernels; the original entries expand to the same PTX |
-| Pool of pages and state slots, page tables, forks | `bonsai-model/src/gpu/batch.rs`, `batch_seq.rs` | Any mix of pages and slots within the budget fits |
+| Pool of pages and state slots, page tables, forks | `decodrs-model/src/gpu/batch.rs`, `batch_seq.rs` | Any mix of pages and slots within the budget fits |
 | The pass over rows of several sequences | `gpu/batch_pass.rs` | Decode rows batched (`*_rows` kernels), prompt entries per sequence |
 | Attention that reads a shared prefix once | `kernels/attn_mma.inc` (`attn_mma_ck`), `attn_chunk.ptx`, `Backend::attention_shared` | On by default in the server (`--no-shared-attention` turns it off) |
-| `BatchForward` on the device | `bonsai-sched/src/gpu.rs` (`GpuBatch`) | No drafting yet (`BatchCaps::draft` false) |
-| Server on the scheduler | `bonsai-server -np N` (`src/sched_engine.rs`) | `-np 1` is today's single-request engine, unchanged |
+| `BatchForward` on the device | `decodrs-sched/src/gpu.rs` (`GpuBatch`) | No drafting yet (`BatchCaps::draft` false) |
+| Server on the scheduler | `decodrs-server -np N` (`src/sched_engine.rs`) | `-np 1` is today's single-request engine, unchanged |
 | Two cards | `--backend gpu2 -np N`: a replica and a scheduler per card, a router, prefix mirroring | See "Two cards" |
 | Server switches | `--route balance\|affinity`, `--no-mirror`, `--mixed-rows N` (default 128), `--no-shared-attention` | |
 
@@ -317,10 +317,10 @@ launch for all of them: the keys and values of a shared prefix are read once per
 once per sequence. A chunk's record depends on the row's query and the chunk's keys only,
 so the row's bits do not depend on who shared the launch (`tests/paged.rs`: rows sharing
 0, 1 and 3 chunks against the same rows alone). Checked: mixed passes equal sequences alone bit for bit, forks
-included (CPU and NVIDIA backends, `bonsai-model/tests/gpu_batch.rs`); the scheduler over
+included (CPU and NVIDIA backends, `decodrs-model/tests/gpu_batch.rs`); the scheduler over
 the adapter gives every request the tokens it gets alone (tiny model on the CPU backend,
 where it also equals the single-stream `Session`; real model on the device with eight
-overlapping requests on a 700-token shared prefix, `bonsai-sched/tests/gpu.rs`).
+overlapping requests on a 700-token shared prefix, `decodrs-sched/tests/gpu.rs`).
 
 Against the single-request server (exact regime, exact-score decode attention, drafting):
 16 prompts of about 600 to 1,800 tokens, 200 greedy tokens each. All 3,215 generated tokens
@@ -481,7 +481,7 @@ are indicative and nothing here is a mean.
 Server, both cards, built from `serving/agentic-3090`:
 
 ```
-bonsai-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf --backend gpu2 --parallel 8 \
+decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf --backend gpu2 --parallel 8 \
     -c 32768 -a bonsai-27b            # run 1; run 2 used -c 65536
 ```
 

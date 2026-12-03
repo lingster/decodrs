@@ -6,18 +6,18 @@ Read the code named here before writing; it changes, and this file may lag it.
 
 | Piece | Where | Reusable for another model? |
 |---|---|---|
-| GGUF reader | `crates/bonsai-gguf/src/lib.rs` | Yes |
-| Host dequantisers: F32, F16, BF16, PTQ1_0, PQ2_0, Q8_0, Q4_K, Q6_K | `crates/bonsai-gguf/src/quant.rs` | Yes; add other formats here first |
-| Hyper-parameters, rejects any `general.architecture` but `qwen35` | `crates/bonsai-model/src/hparams.rs` | Extend: one loader per architecture |
-| CPU reference forward pass | `crates/bonsai-model/src/cpu.rs`, `ops.rs` | Pattern to copy; ops are reusable |
-| Device forward pass | `crates/bonsai-model/src/gpu.rs`, `gpu/draft.rs` | Pattern to copy |
-| Device operations | `Backend` in `crates/bonsai-gpu/src/lib.rs` | Yes, see below |
-| NVIDIA backend: host wrappers | `crates/bonsai-gpu/src/nv/*.rs` | Yes |
-| Kernels | `crates/bonsai-gpu/kernels/*.ptx`, macro layer in `build.rs` | Per op, see below |
-| Tokenizer (gpt2-style BPE, verified on one vocabulary) | `crates/bonsai-tok` | Check against the reference on real text |
-| Chat template (minijinja, template read from the file) | `crates/bonsai-chat` | Probably; the tool-call parser is model-specific |
-| Sampler, prompt cache, draft-and-verify loop | `crates/bonsai-engine` | Yes |
-| Server | `crates/bonsai-server` | Yes |
+| GGUF reader | `crates/decodrs-gguf/src/lib.rs` | Yes |
+| Host dequantisers: F32, F16, BF16, PTQ1_0, PQ2_0, Q8_0, Q4_K, Q6_K | `crates/decodrs-gguf/src/quant.rs` | Yes; add other formats here first |
+| Hyper-parameters, rejects any `general.architecture` but `qwen35` | `crates/decodrs-model/src/hparams.rs` | Extend: one loader per architecture |
+| CPU reference forward pass | `crates/decodrs-model/src/cpu.rs`, `ops.rs` | Pattern to copy; ops are reusable |
+| Device forward pass | `crates/decodrs-model/src/gpu.rs`, `gpu/draft.rs` | Pattern to copy |
+| Device operations | `Backend` in `crates/decodrs-gpu/src/lib.rs` | Yes, see below |
+| NVIDIA backend: host wrappers | `crates/decodrs-gpu/src/nv/*.rs` | Yes |
+| Kernels | `crates/decodrs-gpu/kernels/*.ptx`, macro layer in `build.rs` | Per op, see below |
+| Tokenizer (gpt2-style BPE, verified on one vocabulary) | `crates/decodrs-tok` | Check against the reference on real text |
+| Chat template (minijinja, template read from the file) | `crates/decodrs-chat` | Probably; the tool-call parser is model-specific |
+| Sampler, prompt cache, draft-and-verify loop | `crates/decodrs-engine` | Yes |
+| Server | `crates/decodrs-server` | Yes |
 
 ## `Backend` operations by how general they are
 
@@ -31,7 +31,7 @@ Read the code named here before writing; it changes, and this file may lag it.
 2. A handle type and `load_<fmt>` / `linear_<fmt>` on `Backend`. Copy the shape of `PtqMat` and `linear_ptq1_0`: weights uploaded once, `x: [n_tok, cols]`, `y: [n_tok, rows]`.
 3. `CpuBackend` implementation by dequantising. This is the definition of correct.
 4. `NvBackend`: a kernel file in `kernels/`, a wrapper in `src/nv/`, registered in `MODULES`. Start with the plain version.
-5. A test in `crates/bonsai-gpu/tests/` against `CpuBackend`; a budget line in `tests/resources.rs`; an entry in `examples/bench.rs` on real shapes.
+5. A test in `crates/decodrs-gpu/tests/` against `CpuBackend`; a budget line in `tests/resources.rs`; an entry in `examples/bench.rs` on real shapes.
 
 Decide early whether the weights stay packed on the device. For the first model they stay at their on-disk size, because decode is limited by bytes read; expanding them would have made every token slower. For a format with more bits per weight the same reasoning applies with a smaller margin: measure the plain packed kernel against the bandwidth ceiling before designing anything else.
 
@@ -44,7 +44,7 @@ Two regimes need two kernels, and they have different limits:
 
 1. Per-architecture hyper-parameters in `hparams.rs`. Read keys the way llama.cpp's loader for that architecture reads them; wrong defaults give plausible, wrong output.
 2. CPU forward pass from dequantised weights. Get tensor orientation right first (GGUF dims are fastest-first: a `[cols, rows]` matrix).
-3. Match the reference: top-20 next-token log-probabilities for a few prompts, then greedy continuations. The fixtures and tolerances in `crates/bonsai-model/tests/reference.rs` show the form. Explain any tolerance you set: for the first model it is the reference's own 8-bit activation quantisation.
+3. Match the reference: top-20 next-token log-probabilities for a few prompts, then greedy continuations. The fixtures and tolerances in `crates/decodrs-model/tests/reference.rs` show the form. Explain any tolerance you set: for the first model it is the reference's own 8-bit activation quantisation.
 4. Device forward pass as a sequence of `Backend` ops, tested against the CPU pass on a tiny synthetic model (`tests/gpu_synthetic.rs`) and on the real file (`tests/gpu_reference.rs`).
 5. `Forward` semantics the engine relies on: `eval` appends at `n_past`, `snapshot` / restore for the prompt cache. A pure attention model can truncate its cache to any position; the first model cannot, because it has recurrent layers, which is why the trait is built on snapshots.
 6. Drafting (`eval_k`, the `*_spec` ops) is optional. Leave it out until the plain path is correct and measured.

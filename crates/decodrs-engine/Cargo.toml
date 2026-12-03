@@ -1,0 +1,15 @@
+[package]
+name = "decodrs-engine"
+description = "ModelEngine: decodrs_api::Engine over a Forward (prompt cache with recurrent-state snapshots, llama.cpp-compatible sampler, GGUF tokenizer glue)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+decodrs-api = { path = "../decodrs-api" }
+decodrs-gguf = { path = "../decodrs-gguf" }
+decodrs-model = { path = "../decodrs-model" }
+decodrs-tok = { path = "../decodrs-tok" }
+
+[dev-dependencies]
+decodrs-gpu = { path = "../decodrs-gpu" }

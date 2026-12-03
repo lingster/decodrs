@@ -3,7 +3,7 @@
 **Status: postponed (2026-12-01).** Not implemented. The work resumes when a
 server with more GPUs is available, because the training step does not fit
 comfortably on the single RTX 3080 that also has to hold the model. Until then
-bonsai-rs drafts one token per pass with the model's shipped MTP head.
+decodrs drafts one token per pass with the model's shipped MTP head.
 
 ## What EAGLE-3 is
 
@@ -38,7 +38,7 @@ Measured on this card with the original server: 62–68 tok/s without drafting,
 
 The GGUF contains a trained draft block, `blk.64` (the MTP / NextN head). It
 is the same kind of component as an EAGLE head, trained for one step ahead.
-bonsai-rs uses it for single-token drafting (`--spec-type draft-mtp
+decodrs uses it for single-token drafting (`--spec-type draft-mtp
 --spec-draft-n-max 1`).
 
 ## Constraints specific to this model

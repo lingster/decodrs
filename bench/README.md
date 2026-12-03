@@ -6,8 +6,8 @@
 
 ```
 python3 bench/agentbench.py gen --out trace.json --server http://127.0.0.1:8080   # 15K-token prefix, 6 subagents
-python3 bench/agentbench.py run http://127.0.0.1:8080 --trace trace.json --label bonsai --out bonsai.json
-python3 bench/agentbench.py compare llama.json bonsai.json
+python3 bench/agentbench.py run http://127.0.0.1:8080 --trace trace.json --label decodrs --out decodrs.json
+python3 bench/agentbench.py compare llama.json decodrs.json
 ```
 
 Without `--server`, `gen` assumes 4 characters per token; with it, the ratio is measured via `/tokenize` or one chat request. Either way the run reports the server's real token counts.

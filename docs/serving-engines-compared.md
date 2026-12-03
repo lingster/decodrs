@@ -1,7 +1,7 @@
 # vLLM, SGLang and llama.cpp compared
 
 A short reference for choosing an inference server, and for understanding
-where bonsai-rs sits. vLLM and SGLang are both moving quickly; treat the
+where decodrs sits. vLLM and SGLang are both moving quickly; treat the
 relative claims as a snapshot and benchmark on your own workload before
 committing.
 
@@ -68,12 +68,12 @@ throughput.
 ## Why neither server engine applies here
 
 - The model's weights are in a ternary format (ggml type 143) that only the
-  llama.cpp fork and bonsai-rs can read.
+  llama.cpp fork and decodrs can read.
 - Converted to fp16 the 27B model needs about 54 GB, against 10 GB of VRAM.
 
-## Where bonsai-rs sits
+## Where decodrs sits
 
-bonsai-rs follows the llama.cpp side of the trade: packed ternary weights and
+decodrs follows the llama.cpp side of the trade: packed ternary weights and
 a single sequence. It borrows one idea from the server engines, prefix reuse,
 adapted to this model's recurrent layers: state can only be rewound to a saved
 snapshot, so the engine snapshots at the end of each prompt, after the system

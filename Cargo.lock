@@ -126,100 +126,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bonsai-api"
-version = "0.1.0"
-
-[[package]]
-name = "bonsai-chat"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "minijinja",
- "minijinja-contrib",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "bonsai-engine"
-version = "0.1.0"
-dependencies = [
- "bonsai-api",
- "bonsai-gguf",
- "bonsai-gpu",
- "bonsai-model",
- "bonsai-tok",
-]
-
-[[package]]
-name = "bonsai-gguf"
-version = "0.1.0"
-dependencies = [
- "memmap2",
-]
-
-[[package]]
-name = "bonsai-gpu"
-version = "0.1.0"
-dependencies = [
- "bonsai-gguf",
-]
-
-[[package]]
-name = "bonsai-model"
-version = "0.1.0"
-dependencies = [
- "bonsai-api",
- "bonsai-gguf",
- "bonsai-gpu",
- "bonsai-tok",
- "rayon",
- "serde_json",
-]
-
-[[package]]
-name = "bonsai-sched"
-version = "0.1.0"
-dependencies = [
- "bonsai-api",
- "bonsai-engine",
- "bonsai-gguf",
- "bonsai-gpu",
- "bonsai-model",
- "bonsai-tok",
-]
-
-[[package]]
-name = "bonsai-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bonsai-api",
- "bonsai-chat",
- "bonsai-engine",
- "bonsai-gguf",
- "bonsai-gpu",
- "bonsai-model",
- "bonsai-sched",
- "bonsai-tok",
- "bytes",
- "clap",
- "futures-util",
- "http-body-util",
- "serde_json",
- "tokio",
- "tower",
-]
-
-[[package]]
-name = "bonsai-tok"
-version = "0.1.0"
-dependencies = [
- "bonsai-gguf",
- "serde_json",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -334,6 +240,100 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
+name = "decodrs-api"
+version = "0.1.0"
+
+[[package]]
+name = "decodrs-chat"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "minijinja",
+ "minijinja-contrib",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "decodrs-engine"
+version = "0.1.0"
+dependencies = [
+ "decodrs-api",
+ "decodrs-gguf",
+ "decodrs-gpu",
+ "decodrs-model",
+ "decodrs-tok",
+]
+
+[[package]]
+name = "decodrs-gguf"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+]
+
+[[package]]
+name = "decodrs-gpu"
+version = "0.1.0"
+dependencies = [
+ "decodrs-gguf",
+]
+
+[[package]]
+name = "decodrs-model"
+version = "0.1.0"
+dependencies = [
+ "decodrs-api",
+ "decodrs-gguf",
+ "decodrs-gpu",
+ "decodrs-tok",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
+name = "decodrs-sched"
+version = "0.1.0"
+dependencies = [
+ "decodrs-api",
+ "decodrs-engine",
+ "decodrs-gguf",
+ "decodrs-gpu",
+ "decodrs-model",
+ "decodrs-tok",
+]
+
+[[package]]
+name = "decodrs-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "clap",
+ "decodrs-api",
+ "decodrs-chat",
+ "decodrs-engine",
+ "decodrs-gguf",
+ "decodrs-gpu",
+ "decodrs-model",
+ "decodrs-sched",
+ "decodrs-tok",
+ "futures-util",
+ "http-body-util",
+ "serde_json",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "decodrs-tok"
+version = "0.1.0"
+dependencies = [
+ "decodrs-gguf",
+ "serde_json",
+]
 
 [[package]]
 name = "either"

@@ -6,7 +6,7 @@ upstream llama.cpp (`/data/cache/bonsai/ref/llama.cpp-up`: `src/models/inkling2.
 `build_inp_mem_hybrid_iswa_rel`, `src/llama-kv-cache.cpp` `set_input_relative_pos`,
 `ggml/src/ggml-cpu/ops.cpp`), checked against the vLLM implementation
 (`vllm/models/inkling2/nvidia/`), and implemented in plain f32 in
-`crates/bonsai-model/src/inkling/` (the CPU reference, `InklingModel`). Section 9 says how the CPU
+`crates/decodrs-model/src/inkling/` (the CPU reference, `InklingModel`). Section 9 says how the CPU
 reference was verified against the reference server.
 
 File: `Inkling-2-Mini-UD-Q4_K_XL.gguf`, `general.architecture = inkling2_loop`.
@@ -84,7 +84,7 @@ Model level: `token_embd` [2304, 201024] Q8_0, `token_embd_norm` [2304], `output
 Q8_0, `output_norm` [2304], `output_res_query` [2304].
 
 NVFP4 (ggml type 40) is 36-byte blocks of 64 weights: 4 UE4M3 scale bytes (one per 16), then 32
-bytes of E2M1 nibbles; `crates/bonsai-gguf/src/nvfp4.rs`. A weight's real value is
+bytes of E2M1 nibbles; `crates/decodrs-gguf/src/nvfp4.rs`. A weight's real value is
 `nvfp4 * scale[e]` where `scale` is the `.scale` tensor; ggml applies it to the matmul output.
 
 ## 4. Layer visits and cache slots
@@ -261,7 +261,7 @@ sliding layers, both per slot) and a recurrent cache of `n_embd_r = 3 * 6656` fl
   the full-attention rows, the retained sliding rows and the conv state. `restore` replaces the
   state; the snapshot stays valid. That is the reference behaviour, not a design for the device.
 
-## 8. Operations a device version needs that `bonsai_gpu::Backend` does not have today
+## 8. Operations a device version needs that `decodrs_gpu::Backend` does not have today
 
 1. **Q8_0 linear** (weights of every attention matrix, the embedding and `output`, experts of
    layers 20-23); today there are PTQ1_0 and Q6_K linears only.
@@ -286,7 +286,7 @@ sliding layers, both per slot) and a recurrent cache of `n_embd_r = 3 * 6656` fl
 
 ## 9. Verification of the CPU reference
 
-Tests (all skipped unless `BONSAI_INKLING_MODEL` points at the GGUF):
+Tests (all skipped unless `DECODRS_INKLING_MODEL` points at the GGUF):
 
 * `tests/inkling_dequant.rs` (gate a): Q8_0, NVFP4 and BF16 rows decoded by the forward pass's own
   row decoder equal llama.cpp gguf-py's dequantisation exactly (sums, extrema and 256 sampled

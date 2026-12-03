@@ -1,15 +1,15 @@
-# bonsai-rs
+# decodrs
 
 Rust inference server for Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights),
 a from-scratch replacement for the `bonsai2` llama.cpp fork's server path on an RTX 3080.
 
 Crates (`crates/*`):
-- `bonsai-api`    shared `Engine` trait
-- `bonsai-gguf`   GGUF reader, dequantisers, tokenizer
-- `bonsai-gpu`    thin GPU adapter trait + NVIDIA sm_86 backend (PTX -> SASS cubin, driver API only)
-- `bonsai-model`  qwen35 forward pass (CPU reference + GPU)
-- `bonsai-chat`   chat template, tool-call/reasoning parsing
-- `bonsai-server` OpenAI-compatible HTTP server
+- `decodrs-api`    shared `Engine` trait
+- `decodrs-gguf`   GGUF reader, dequantisers, tokenizer
+- `decodrs-gpu`    thin GPU adapter trait + NVIDIA sm_86 backend (PTX -> SASS cubin, driver API only)
+- `decodrs-model`  qwen35 forward pass (CPU reference + GPU)
+- `decodrs-chat`   chat template, tool-call/reasoning parsing
+- `decodrs-server` OpenAI-compatible HTTP server
 
 ## Measured speed
 
@@ -41,8 +41,8 @@ Needs Rust, an NVIDIA driver (`libcuda.so.1`), and optionally `ptxas` (set `PTXA
 `/opt/cuda/bin/ptxas`; without it the driver JIT-compiles the PTX). No CUDA runtime libraries are used.
 
 ```bash
-cargo build --release -p bonsai-server
-./target/release/bonsai-server -m MODEL.gguf -c 28672 --snapshots 4 --host 127.0.0.1 --port 8899
+cargo build --release -p decodrs-server
+./target/release/decodrs-server -m MODEL.gguf -c 28672 --snapshots 4 --host 127.0.0.1 --port 8899
 ```
 
 The llama-server flags used by the original launch scripts are accepted. `--backend cpu` runs the
@@ -64,7 +64,7 @@ slow CPU reference; `--mock` runs without a model.
 Serving a coding harness that runs subagents: several sequences per GPU pass, a scheduler, and a
 prefix cache shared between requests. Design: `docs/agentic-serving.md`.
 
-- `crates/bonsai-sched`: page allocator, prefix tree of checkpoints, scheduler, and the
+- `crates/decodrs-sched`: page allocator, prefix tree of checkpoints, scheduler, and the
   `BatchForward` trait they sit on, tested against a fake model (every request must produce the
   tokens it produces alone, under any interleaving). Not wired to the GPU model or the server yet.
 - `bench/agentbench.py`: replays a lead agent and a burst of subagents against any
@@ -73,7 +73,7 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
   one-row kernel, plus per-row RoPE and arg-max. Measured on the real model (RTX 3080, no
   drafting), tokens per second summed over the sequences in a pass: 72 at one sequence, 140 at
   four, 158 at eight, flat beyond. Exact arithmetic therefore tops out near 2.2x one stream.
-- A fixed-point decode regime (`ptq_fx`, selected with `BONSAI_FIXED_POINT=1`; exact stays the
+- A fixed-point decode regime (`ptq_fx`, selected with `DECODRS_FIXED_POINT=1`; exact stays the
   default): 69 at one sequence, 221 at four, 346 at eight, 430 at sixteen, with every row
   bit-identical to the same sequence alone in that regime. Against exact decode it produced the
   same token at all 5,481 teacher-forced steps tested (greedy, contexts up to about 3,400 tokens),
@@ -81,7 +81,7 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
   slower without drafting, about 11% faster with it.
 - On the RTX 3090s (branch `serving/agentic-3090`): attention through a page table (reading a
   prefix that sequences share once per pass), the GPU model behind `BatchForward`, and
-  `bonsai-server -np N` on the scheduler (`--backend gpu2`, a replica per card, is wired but not yet measured). A lead agent and
+  `decodrs-server -np N` on the scheduler (`--backend gpu2`, a replica per card, is wired but not yet measured). A lead agent and
   six subagents on a 12.6K-token shared prefix: 76.5 s on the single-request server, 53 s on one
   card, 44 s on two. Greedy output matched the single-request server token for token
   on the 16 prompts tried. No drafting in this path yet, so `-np 1` keeps the single-request
@@ -93,7 +93,7 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
 
 ## Inkling-2-Mini (2026-12-03)
 
-`bonsai-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -np 8 -c 65536` serves Inkling-2-Mini
+`decodrs-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -np 8 -c 65536` serves Inkling-2-Mini
 (`inkling2_loop`: an NVFP4 / Q8_0 MoE with a looped core of 48 layer visits) through the agentic
 scheduler on one RTX 3090. `--backend gpu2` runs one replica per card.
 
@@ -129,4 +129,4 @@ Every model's measurements side by side, and how to add one: `docs/model-benchma
 
 See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
 For a learner's reference to every PTX kernel and the decode and prefill flows, open
-`docs/ptx-kernels/bonsai-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).
+`docs/ptx-kernels/decodrs-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).

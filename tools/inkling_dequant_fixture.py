@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Reference statistics of dequantised Inkling-2 tensors, from llama.cpp's
-gguf-py (numpy), for crates/bonsai-model/tests/inkling_dequant.rs.
+gguf-py (numpy), for crates/decodrs-model/tests/inkling_dequant.rs.
 
 usage: inkling_dequant_fixture.py MODEL.gguf GGUF_PY_DIR OUT.json
 

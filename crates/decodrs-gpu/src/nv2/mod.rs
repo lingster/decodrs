@@ -1,0 +1,226 @@
+//! Two-device NVIDIA backend: two [`NvBackend`]s (one per card) behind the
+//! one [`Backend`](crate::Backend) trait. Tuned on a pair of RTX 3090s.
+//!
+//! # How the work is split
+//!
+//! * **Weights live on one card each.** The model announces which part
+//!   (layer) it is loading with `place_hint`; the first
+//!   [`Nv2Options::split`] of the parts go to device 0, the rest (with the
+//!   head) to device 1. A linear runs where its matrix is.
+//! * **Every other buffer exists on both cards, lazily**, and a
+//!   [`valid::RangeMap`] per buffer records which card holds the current
+//!   bytes of each range. An op without a matrix runs where its main input
+//!   is current; an input that is current on the other card only is copied
+//!   over first (`cuMemcpyPeer`, after both cards drained).
+//! * So a pass crosses PCIe where the layer split is (the residual stream
+//!   and a few gate rows, ~100 KiB for decode, ~5 MiB for a 256-token
+//!   prefill chunk) and nowhere else, without the model code knowing.
+//!
+//! # What that buys
+//!
+//! * **Prefill** (compute bound): ops are queued, so while device 1 runs the
+//!   upper layers of chunk `i` the host has already queued the lower layers
+//!   of chunk `i + 1` on device 0. Two chunks are in flight: about twice
+//!   the single-card rate once a prompt is several chunks long.
+//! * **Decode** (memory bound, sequential): a pass is the same work as on
+//!   one card, half on each, plus the hand-off. It is not faster; see the
+//!   measurements in `docs/dual-3090.md` for why splitting a matrix's rows
+//!   across the cards does not pay either.
+//!
+//! The arithmetic of every op is the single-card backend's, so results are
+//! bit-identical to [`NvBackend`] whatever the split.
+
+mod ops;
+mod ops_fused;
+mod ops_q;
+mod replica;
+mod route;
+pub(crate) mod valid;
+
+use std::collections::HashMap;
+
+use crate::nv::{DeviceInfo, NvBackend, NvOptions};
+use crate::{Buf, Error, Result};
+use valid::RangeMap;
+
+/// Tunables of the two-device backend.
+#[derive(Clone, Debug)]
+pub struct Nv2Options {
+    /// Device ordinals (`DECODRS_NV2_DEVICES=a,b`, default `0,1`).
+    pub devices: [i32; 2],
+    /// Fraction of the model's parts placed on the first device
+    /// (`DECODRS_NV2_SPLIT`, default 0.5).
+    pub split: f32,
+    /// Options of each single-device backend (`device` is overridden).
+    pub nv: NvOptions,
+    /// Load every PTQ1_0 matrix on both devices (`DECODRS_NV2_REPLICATE=1`):
+    /// twice the weight memory, and [`crate::Backend::on_replica`] can then
+    /// run any op on either device.
+    pub replicate: bool,
+}
+
+impl Default for Nv2Options {
+    fn default() -> Self {
+        let devices = std::env::var("DECODRS_NV2_DEVICES")
+            .ok()
+            .and_then(|s| {
+                let v: Vec<i32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                (v.len() == 2 && v[0] != v[1]).then(|| [v[0], v[1]])
+            })
+            .unwrap_or([0, 1]);
+        let split = std::env::var("DECODRS_NV2_SPLIT").ok().and_then(|s| s.parse().ok()).unwrap_or(0.5);
+        let replicate = std::env::var("DECODRS_NV2_REPLICATE").is_ok_and(|v| v == "1");
+        Nv2Options { devices, split, replicate, nv: NvOptions::default() }
+    }
+}
+
+/// Cross-device traffic since the backend was created (or the last
+/// [`Nv2Backend::take_stats`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Nv2Stats {
+    /// device -> device copies and their bytes
+    pub peer_copies: u64,
+    pub peer_bytes: u64,
+    /// host time spent issuing them, in nanoseconds
+    pub peer_host_ns: u64,
+}
+
+/// A buffer as the model sees it.
+pub(crate) struct Entry {
+    pub size: usize,
+    /// the buffer on each device (allocated on first use there)
+    pub inner: [Option<Buf>; 2],
+    pub valid: RangeMap,
+    /// a weight matrix: on this device only, never mirrored
+    pub home: Option<usize>,
+    /// never written by an op (uploaded parameters): mirrored whole on demand
+    pub param: bool,
+}
+
+/// A range holding an upload, or a value an op derived from one.
+pub(crate) struct Upload {
+    pub buf: u32,
+    pub off: usize,
+    pub len: usize,
+    /// the device it is on
+    pub dev: usize,
+    /// `(buffer, offset)` of the upload it descends from
+    pub key: (u32, usize),
+    pub hops: u8,
+}
+
+/// The two-device implementation of [`crate::Backend`].
+pub struct Nv2Backend {
+    pub(crate) nv: [NvBackend; 2],
+    pub(crate) bufs: Vec<Option<Entry>>,
+    pub(crate) opts: Nv2Options,
+    /// device of the op issued last (ties go here)
+    pub(crate) cur: usize,
+    /// device the model asked for (`on_replica`)
+    pub(crate) hint: Option<usize>,
+    /// device for the weights being loaded (`place_hint`)
+    pub(crate) place: usize,
+    /// `(buffer, offset)` of an upload -> device that read it first last time
+    pub(crate) affinity: HashMap<(u32, usize), usize>,
+    /// uploads (and values computed from them on the same device) that no
+    /// op has needed on the other device yet
+    pub(crate) unread: Vec<Upload>,
+    /// the op being issued reads an upload: `(its key, hops so far)`
+    pub(crate) taint: Option<((u32, usize), u8)>,
+    pub(crate) last_was_wr: bool,
+    pub(crate) stats: Nv2Stats,
+    pub(crate) segs: Vec<(usize, usize, valid::Mask)>,
+    /// print every cross-device copy and what it waited for (`DECODRS_NV2_TRACE=1`)
+    pub(crate) trace: bool,
+    /// queue cross-device copies behind events instead of draining both
+    /// devices for each (`DECODRS_NV2_SYNC_COPY=1` turns it off)
+    pub(crate) async_copy: bool,
+    /// ranges a queued copy still reads on its source device:
+    /// `(device, buffer, lo, hi, event that fires after the copy)` (the
+    /// event handle as an integer, so the backend stays `Send`)
+    pub(crate) busy: Vec<(usize, u32, usize, usize, usize)>,
+    /// trace only: time and target of the previous output declaration
+    pub(crate) last: (std::time::Instant, u32, usize, usize, usize),
+}
+
+impl Nv2Backend {
+    /// Open two devices with default options.
+    pub fn new() -> Result<Nv2Backend> {
+        Self::with_options(Nv2Options::default())
+    }
+
+    /// `Some(backend)`, or `None` (reason on stderr) when two usable NVIDIA
+    /// devices are not present. Tests use this to skip.
+    pub fn try_new() -> Option<Nv2Backend> {
+        match Self::new() {
+            Ok(b) => Some(b),
+            Err(e) => {
+                eprintln!("decodrs-gpu: two-device NVIDIA backend not available, skipping: {}", e);
+                None
+            }
+        }
+    }
+
+    pub fn with_options(opts: Nv2Options) -> Result<Nv2Backend> {
+        let open = |device: i32| NvBackend::with_options(NvOptions { device, ..opts.nv.clone() });
+        let mut a = open(opts.devices[0])?;
+        let mut b = open(opts.devices[1])?;
+        if !std::env::var("DECODRS_NV2_NO_P2P").is_ok_and(|v| v == "1") {
+            let direct = a.enable_peer(b.raw_ctx())? & b.enable_peer(a.raw_ctx())?;
+            if std::env::var("DECODRS_NV2_TRACE").is_ok_and(|v| v == "1") {
+                eprintln!("nv2: direct device-to-device copies: {direct}");
+            }
+        }
+        if !(0.0..=1.0).contains(&opts.split) {
+            return Err(Error::Shape(format!("nv2: split {} is not a fraction", opts.split)));
+        }
+        Ok(Nv2Backend { nv: [a, b], bufs: Vec::new(), opts, cur: 0, hint: None, place: 0, affinity: HashMap::new(), unread: Vec::new(), taint: None, last_was_wr: false, stats: Nv2Stats::default(), segs: Vec::new(), trace: std::env::var("DECODRS_NV2_TRACE").is_ok_and(|v| v == "1"), async_copy: !std::env::var("DECODRS_NV2_SYNC_COPY").is_ok_and(|v| v == "1"), busy: Vec::new(), last: (std::time::Instant::now(), 0, 0, 0, 0) })
+    }
+
+    /// Static facts about device `d` (0 or 1).
+    pub fn info(&self, d: usize) -> &DeviceInfo {
+        self.nv[d].info()
+    }
+    pub fn options(&self) -> &Nv2Options {
+        &self.opts
+    }
+    /// The single-device backend of device `d` (statistics, tuning knobs).
+    pub fn device(&self, d: usize) -> &NvBackend {
+        &self.nv[d]
+    }
+    pub fn device_mut(&mut self, d: usize) -> &mut NvBackend {
+        &mut self.nv[d]
+    }
+    /// Cross-device traffic since the last call.
+    pub fn take_stats(&mut self) -> Nv2Stats {
+        std::mem::take(&mut self.stats)
+    }
+    /// Kernel launches issued so far on both devices.
+    pub fn launch_count(&self) -> u64 {
+        self.nv[0].launch_count() + self.nv[1].launch_count()
+    }
+    /// Bytes requested from each driver and not freed.
+    pub fn allocated_bytes(&self) -> [usize; 2] {
+        [self.nv[0].allocated_bytes(), self.nv[1].allocated_bytes()]
+    }
+
+    pub(crate) fn entry(&self, b: Buf) -> Result<&Entry> {
+        self.bufs.get(b.0 as usize).and_then(|o| o.as_ref()).ok_or_else(|| Error::Shape(format!("unknown buffer {:?}", b)))
+    }
+    pub(crate) fn entry_mut(&mut self, b: Buf) -> Result<&mut Entry> {
+        self.bufs.get_mut(b.0 as usize).and_then(|o| o.as_mut()).ok_or_else(|| Error::Shape(format!("unknown buffer {:?}", b)))
+    }
+
+    pub(crate) fn register(&mut self, e: Entry) -> Buf {
+        match self.bufs.iter().position(|b| b.is_none()) {
+            Some(i) => {
+                self.bufs[i] = Some(e);
+                Buf(i as u32)
+            }
+            None => {
+                self.bufs.push(Some(e));
+                Buf(self.bufs.len() as u32 - 1)
+            }
+        }
+    }
+}

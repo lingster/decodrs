@@ -199,7 +199,7 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(a0["tools"], [{"x": 1}])
 
     def test_converter_on_repo_fixture(self):
-        f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "bonsai-chat", "tests",
+        f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates", "decodrs-chat", "tests",
                          "fixtures", "opencode_request.json")
         if not os.path.exists(f):
             self.skipTest("fixture not present")

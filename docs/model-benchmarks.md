@@ -1,4 +1,4 @@
-# Model benchmarks: every model served by bonsai-rs, side by side
+# Model benchmarks: every model served by decodrs, side by side
 
 One record per model ported to this engine, measured the same way, so a new model can be put
 next to the others. Numbers are copied from the per-model reports named in each section; a cell
@@ -6,7 +6,7 @@ that was not measured says so. Nothing here is estimated unless it is marked as 
 
 Hardware for everything below: two RTX 3090 (GA102, 82 SMs, 24 GB, no ECC), PCIe Gen 4 x8 each
 under load, Ryzen 5950X, 62 GB of host RAM. Measured read ceiling: 828 GB/s per card
-(`cargo run --release -p bonsai-gpu --example bench -- ceiling`).
+(`cargo run --release -p decodrs-gpu --example bench -- ceiling`).
 
 ## 1. How each number is measured
 
@@ -53,7 +53,7 @@ and 6, and name the report the numbers come from:
 
 ### Single stream, one card (tok/s at short / 2K / 8K prompts)
 
-| | Bonsai, base (fork, MTP drafting) | Bonsai, bonsai-rs (drafting) | Bonsai, bonsai-rs `--no-draft` | Inkling, base (llama.cpp) | Inkling, bonsai-rs |
+| | Bonsai, base (fork, MTP drafting) | Bonsai, decodrs (drafting) | Bonsai, decodrs `--no-draft` | Inkling, base (llama.cpp) | Inkling, decodrs |
 |---|---|---|---|---|---|
 | Prompt sizes (tokens) | 83 / 2,066 / 8,210 | same | same | 91 / 2,075 / 8,219 | same |
 | Prefill | 574 / 1,193 / 1,200 | 865 / 1,288 / 1,248 | 890 / 1,325 / 1,285 | 373 / 1,386 / 1,558 | 1,260 / 2,064 / 1,900 |
@@ -79,13 +79,13 @@ Inkling's single stream above already goes through its scheduler path.
 | Server | Wall time | Time to first token p50 / p95 | Decode p50 per stream | Prompt tokens evaluated |
 |---|---|---|---|---|
 | **Bonsai** (2026-12-02), single-request server, one card, drafting, one run | 76.5 s | 7.02 / 13.22 s | 89.3 tok/s | 45,832 |
-| Bonsai, bonsai-rs one card, `-np 8` | 52.8 s, 53.0 s | 1.20 / 2.45 s | 28.2 tok/s | 27,205 |
-| Bonsai, bonsai-rs two cards, `--backend gpu2 -np 8` | 43.9 s, 44.2 s | 0.76 / 1.39 s | 43.6 tok/s | 26,557 |
+| Bonsai, decodrs one card, `-np 8` | 52.8 s, 53.0 s | 1.20 / 2.45 s | 28.2 tok/s | 27,205 |
+| Bonsai, decodrs two cards, `--backend gpu2 -np 8` | 43.9 s, 44.2 s | 0.76 / 1.39 s | 43.6 tok/s | 26,557 |
 | Bonsai, original fork with `-np 6` | not measured | | | |
 | **Inkling** (2026-12-03), llama.cpp one card, `-np 8` (8 x 20,480) | 103.3 s, 100.6 s | 4.9 / 41.3 s, 3.9 / 42.0 s | 27.3 tok/s | 86,332 |
 | Inkling, llama.cpp two cards (layers split), `-np 8` | 454.3 s, 453.9 s | 9.05 / 104.6 s | 1.6 tok/s | 86,362 |
-| Inkling, bonsai-rs one card, `-np 8 -c 65536` | 40.5 s, 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6, 39.6 tok/s | 34,775, 65,075 |
-| Inkling, bonsai-rs two cards, `--backend gpu2` | 31.4 s, 36.4 s | 0.49 / 2.49 s, 0.48 / 6.83 s | 75.6, 74.3 tok/s | 34,020, 38,925 |
+| Inkling, decodrs one card, `-np 8 -c 65536` | 40.5 s, 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6, 39.6 tok/s | 34,775, 65,075 |
+| Inkling, decodrs two cards, `--backend gpu2` | 31.4 s, 36.4 s | 0.49 / 2.49 s, 0.48 / 6.83 s | 75.6, 74.3 tok/s | 34,020, 38,925 |
 
 Bonsai's base row is its own single-request server, not llama.cpp with slots, so it is not the
 same kind of base as Inkling's. About 12 s of every run is tool time on the critical path.
@@ -94,13 +94,13 @@ same kind of base as Inkling's. About 12 s of every run is tool time on the crit
 
 | Server | Wall time | Requests | Tokens generated | Prompt tokens evaluated | Decode per request, min / median / max | Outcome |
 |---|---|---|---|---|---|---|
-| **Bonsai** (2026-12-02), bonsai-rs two cards, opencode output cap 4,096, context 32,768 | 1,325 s | 95 | 154,371 | 161,731 | 10.5 / 42.2 / 61.9 tok/s | failed: 4 of 6 files, 20 requests hit the cap |
-| Bonsai, bonsai-rs two cards, cap 16,384, context 65,536 | 2,771 s | 87 | 190,157 | 134,353 | 6.9 / 50.1 / 58.6 | complete; canvas not sized until a window resize; 4 requests hit the cap |
+| **Bonsai** (2026-12-02), decodrs two cards, opencode output cap 4,096, context 32,768 | 1,325 s | 95 | 154,371 | 161,731 | 10.5 / 42.2 / 61.9 tok/s | failed: 4 of 6 files, 20 requests hit the cap |
+| Bonsai, decodrs two cards, cap 16,384, context 65,536 | 2,771 s | 87 | 190,157 | 134,353 | 6.9 / 50.1 / 58.6 | complete; canvas not sized until a window resize; 4 requests hit the cap |
 | Bonsai, base server | not measured | | | | | |
-| Bonsai, bonsai-rs one card | not measured | | | | | |
+| Bonsai, decodrs one card | not measured | | | | | |
 | **Inkling** (2026-12-03), llama.cpp one card, `-np 4` (40,960 per slot) | 1,567 s | 82 | 98,719 | 245,634 | 12.0 / 48.8 / 67.5 | complete; one request hit the cap |
-| Inkling, bonsai-rs one card, `-np 8 -c 65536` | 381 s | 47 | 39,577 | 50,604 | 18.9 / 64.5 / 106.3 | complete |
-| Inkling, bonsai-rs two cards, `--backend gpu2 -np 8 -c 65536` | 238 s | 43 | 29,098 | 45,204 | 30.4 / 81.8 / 107.8 | complete |
+| Inkling, decodrs one card, `-np 8 -c 65536` | 381 s | 47 | 39,577 | 50,604 | 18.9 / 64.5 / 106.3 | complete |
+| Inkling, decodrs two cards, `--backend gpu2 -np 8 -c 65536` | 238 s | 43 | 29,098 | 45,204 | 30.4 / 81.8 / 107.8 | complete |
 
 Generated tokens per second over the whole run: Bonsai 117 (failed run) and 69; Inkling 103.9 on
 one card and 122.5 on two. In every run most of the time has one request in flight (the lead
@@ -159,14 +159,14 @@ Reports: `docs/dual-3090.md`, `docs/agentic-serving.md` (sections 10 and 11),
 
 - **Single runs.** Every opencode row is one run, and the agents take different paths, so the
   work differs between rows: the llama.cpp Inkling run generated 2.5 times the tokens of the
-  bonsai-rs one-card run. Wall-time ratios between servers overstate per-token differences.
+  decodrs one-card run. Wall-time ratios between servers overstate per-token differences.
   Agentbench rows are two runs on one generated trace.
 - **Models are not compared on quality.** One small game each says little about which model
   writes better code. No game was viewed or played in a browser; the Inkling games ran 20,000
   frames under a stubbed canvas without an exception.
 - **Bonsai spends far more tokens thinking** at the server's default effort (190,157 generated
   for the game against 29,098 to 39,577 for Inkling). No other reasoning effort was tried.
-- **Second runs.** Each bonsai-rs Inkling server's second agentbench run started with the first
+- **Second runs.** Each decodrs Inkling server's second agentbench run started with the first
   run's cache in the pool and was slower; on one card it evaluated nearly twice the prompt
   tokens. Eviction under memory pressure costs prefix reuse. Not investigated.
 - **llama.cpp on two cards** was one untuned setting.

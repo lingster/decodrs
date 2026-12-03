@@ -11,7 +11,7 @@ Runs every --check command (correctness and resource tests); if one fails the
 change is logged as FAIL and nothing is measured, because a fast wrong kernel
 is not a result. Then runs the --bench command --reps times ({json} is replaced
 by a temporary path) and keeps the fastest time of every kernel whose name
-contains --match. The bench JSON is the format bonsai-gpu's `bench --json`
+contains --match. The bench JSON is the format decodrs-gpu's `bench --json`
 writes: {"kernels": [{"name": ..., "n_tok": ..., "us": ...}]}.
 
 The verdict compares the summed time of the matched kernels with the best KEEP
@@ -23,10 +23,10 @@ The first run for a --match is the BASE. Nothing is committed or reverted for
 you. The ledger (DIR/ledger.tsv) is the record of what was tried, including the
 failures; quote it in the final report.
 
-Example (in the bonsai-rs checkout):
+Example (in the decodrs checkout):
   kloop.py --ledger target/kloop --name "q4k: 2 CTAs/SM" --match q4k_matvec \
-    --check 'cargo test --release -p bonsai-gpu --test linear --test resources' \
-    --bench 'cargo run --release -p bonsai-gpu --example bench -- --json {json}'
+    --check 'cargo test --release -p decodrs-gpu --test linear --test resources' \
+    --bench 'cargo run --release -p decodrs-gpu --example bench -- --json {json}'
 """
 import json, os, subprocess, sys, tempfile, time
 
