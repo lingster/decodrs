@@ -468,3 +468,124 @@ of the prefix, which no policy here shortens (splitting the layers would).
 - Eviction and admission under memory pressure on the device (the pool was never full;
   the tiny-model test exercises both).
 - The 3080: none of this was run there. The paged kernels do not depend on the SM count.
+
+## 11. A real agent run: opencode writing a game (2026-12-02)
+
+Section 10 measures a generated trace. This is one real coding agent, opencode 2.4.3, driving
+the same server: a lead agent that has to write a contract, launch four subagents in one
+message, integrate their files and verify. It was run twice, once per setting, so the numbers
+are indicative and nothing here is a mean.
+
+### Setup
+
+Server, both cards, built from `serving/agentic-3090`:
+
+```
+bonsai-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf --backend gpu2 --parallel 8 \
+    -c 32768 -a bonsai-27b            # run 1; run 2 used -c 65536
+```
+
+Reasoning effort was left at the server default (medium). opencode reads
+`~/.config/opencode/opencode.json`:
+
+```json
+{
+  "provider": {
+    "decodr": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local" },
+      "models": {
+        "bonsai-27b": {
+          "tool_call": true,
+          "reasoning": true,
+          "limit": { "context": 65536, "output": 16384 }
+        }
+      }
+    }
+  },
+  "model": "decodr/bonsai-27b",
+  "small_model": "decodr/bonsai-27b"
+}
+```
+
+Run 1 had `"limit": { "context": 32768, "output": 4096 }`. opencode 2.4.3 marks the `provider`
+key as deprecated but accepts it; its background service has to be restarted
+(`opencode service restart`) to pick up a changed file.
+
+The task is `bench/opencode_game/PROMPT.md`: an original canvas game, "Tidewarden", in plain
+ES modules. The lead writes `CONTRACT.md`, launches four General subagents in parallel (one
+file each: `state.js`, `update.js`, `render.js`, `input.js`, under 200 lines), writes
+`index.html` and `main.js` itself, then runs `node --check` on everything. It was started
+with `opencode run --auto --thinking` (`bench/opencode_game/run.sh`).
+
+The server logs each request's timings when it completes, without a timestamp.
+`bench/opencode_game/tslog.py` follows the log and adds one; `stats.py` rebuilds each
+request's start from its completion time minus its total time, which gives the number of
+requests in flight over the run.
+
+### Measured
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Context, output cap (opencode) | 32,768, 4,096 | 65,536, 16,384 |
+| Outcome | failed: 4 of 6 files written | completed: 6 files |
+| Wall time | 1,325 s (22 min) | 2,771 s (46 min) |
+| Requests | 95 | 87 |
+| Tokens generated | 154,371 | 190,157 |
+| Prompt tokens evaluated (not cached) | 161,731 | 134,353 |
+| Generated tok/s over the run, all streams | 117 | 69 |
+| Decode per request, min / median / max (tok/s) | 10.5 / 42.2 / 61.9 | 6.9 / 50.1 / 58.6 |
+| Prompt evaluation, median (tok/s) | 754 | 735 |
+| Requests that hit the output cap | 20 | 4 |
+| Seconds with 1 request in flight | 457 (34%) | 1,855 (67%) |
+| Seconds with 2 or 3 in flight | 303 | 761 |
+| Seconds with 4 or more in flight | 565 (43%) | 153 (6%) |
+
+opencode's own system prompt and tool definitions came to about 9,900 tokens on the first
+request. The server's log line does not carry the cached-token count, so the cached share
+of the prompts is not in the table; the evaluated count averages about 1,500-1,700 tokens
+per request against prompts of 10K and more, so most of each prompt was served from the
+cache.
+
+### What happened
+
+- **Run 1 failed because of the client's output cap, not the server.** With 4,096 output
+  tokens, 20 requests stopped mid-reasoning or mid-tool-call. opencode reported "The tool
+  call was not executed because the output token limit was reached" four times, the lead
+  relaunched its subagents, and the run ended on "Compaction summary reached the output
+  token limit" with `index.html` and `main.js` unwritten.
+- **Run 2 completed.** `CONTRACT.md` (58 lines), `index.html` (16) and five modules, 597
+  lines of JavaScript, each under 200. opencode rejected two tool calls for invalid
+  arguments (`write` and `question`, once each); the model recovered both times. The lead
+  found and fixed one cross-file bug itself (`state.harbour` against `state.harbor`).
+- **The result has a display bug the model's summary did not report.** `main.js` sets the
+  canvas size only inside a `resize` handler that is never called at start-up, so the
+  canvas keeps the default 300 by 150 buffer while the game draws in window coordinates.
+  Calling `resize()` once would fix it; the output was left as written.
+- **Checks made here:** `node --check` passes on all five files, and `main.js` ran 20,000
+  frames under a stubbed canvas and DOM in node with no exception.
+
+### What it says about the serving path
+
+- **The lead agent is mostly serial.** In run 2 one request was in flight for 67% of the
+  wall time (writing, verifying, fixing). Batching does nothing for that part, and it is
+  the path that has no drafting: 50-58 tok/s for one stream through the scheduler against
+  89-100 through the single-request engine. Drafting in the scheduler path is the change
+  this workload would notice most.
+- **Parallel phases do use the batch.** Run 1 spent 43% of its time with four or more
+  requests in flight and generated 117 tok/s summed over the whole run.
+- **Reasoning tokens dominate.** Run 2 generated 190K tokens to deliver about 700 lines;
+  four requests still reached 16,384 tokens. `--reasoning-effort low` was not tried.
+- **Give the client room.** An output cap below what one reasoning-plus-tool-call turn
+  needs turns into retries and a failed run; 32K of context leaves about 22K after
+  opencode's own prompt.
+
+### Not measured
+
+- The game in a browser: headless Chromium had no display in the session, so it was never
+  seen rendering and never played.
+- Any repeat: one run per setting, and the two runs differ in two settings at once
+  (context and output cap), so the wall times are not a comparison of either.
+- The same task on the single-request server, on one card, or on the original server.
+- Lower reasoning effort, time to first token, and the cached prompt-token counts.
+- Contexts beyond what the runs reached; the 64K setting was not otherwise exercised.

@@ -62,6 +62,10 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
   card, 44 s on two. Greedy output matched the single-request server token for token
   on the 16 prompts tried. No drafting in this path yet, so `-np 1` keeps the single-request
   engine. Section 10 of `docs/agentic-serving.md` has the numbers and what was not measured.
+- A real agent on that server (opencode 2.4.3, a lead and four subagents writing a small canvas
+  game, `bench/opencode_game/`): completed in 46 minutes with a 16K output cap after failing with
+  a 4K one; 67% of that time had one request in flight, at 50-58 tok/s. One run per setting;
+  section 11 has the numbers, the bug in the result and what was not checked.
 
 ## Porting another GGUF
 
