@@ -2,37 +2,61 @@
 //! products of the same few rows in one launch of the few-row kernel
 //! (`q8_mv_many` / `fp4_mv_many`): the CTAs of product j are the tiles
 //! `[end_{j-1}, end_j)` of the grid, its pointers are launch parameters (no
-//! upload per call). Each result is the bits `linear_q` gives.
+//! upload per call). Each result is the bits `linear_q` gives. With
+//! dense products (`ink_linear_q_many_small`): `*_many_d`, whose CTAs past
+//! the tiles compute them with `ink_linear_small`'s arithmetic.
 
 use super::qmat::{QKernels, MV_CHUNK, MV_FUSED_MAX, MV_GROUPS_PER_WARP};
 use super::{Arg, NvBackend};
 use crate::qmat::{QFmt, GROUP, TILE};
-use crate::{QLinear, Result, View};
+use crate::ink::InkDense;
+use crate::{DType, QLinear, Result, View};
 
 /// Products per launch.
 const MANY_MAX: usize = 5;
+/// Dense (F32 / BF16) products a `*_many_d` launch adds.
+const DENSE_MAX: usize = 3;
 
 impl NvBackend {
     pub(crate) fn linear_q_many_impl(&mut self, ops: &[QLinear], n_rows: usize) -> Result<()> {
         if n_rows == 0 || ops.is_empty() {
             return Ok(());
         }
-        let first = &ops[0].w;
-        let fits = ops.iter().all(|o| o.w.n_mat == 1 && o.w.scale.is_none() && o.w.fmt == first.fmt && o.w.cols == first.cols)
-            && ops.iter().all(|o| self.q_kind(o.w.rows, false, n_rows) == QKernels::Mv);
-        if !fits {
+        if !self.many_fits(ops, n_rows) {
             for o in ops {
                 self.linear_q_impl(&o.w, o.x, o.y, n_rows)?;
             }
             return Ok(());
         }
         for chunk in ops.chunks(MANY_MAX) {
-            self.q_many_launch(chunk, n_rows)?;
+            self.q_many_launch(chunk, &[], n_rows)?;
         }
         Ok(())
     }
 
-    fn q_many_launch(&mut self, ops: &[QLinear], n_rows: usize) -> Result<()> {
+    /// The products can share one few-row launch.
+    fn many_fits(&self, ops: &[QLinear], n_rows: usize) -> bool {
+        let first = &ops[0].w;
+        ops.iter().all(|o| o.w.n_mat == 1 && o.w.scale.is_none() && o.w.fmt == first.fmt && o.w.cols == first.cols)
+            && ops.iter().all(|o| self.q_kind(o.w.rows, false, n_rows) == QKernels::Mv)
+    }
+
+    /// `linear_q_many` + `ink_linear_small` in one launch when both fit
+    /// (`*_many_d`: the dense products run `inkg_dot.inc`'s arithmetic in
+    /// CTAs after the quantized products' tiles), else the two calls.
+    pub(crate) fn linear_q_many_small_impl(&mut self, ops: &[QLinear], small: &[InkDense], n_rows: usize) -> Result<()> {
+        let dense_ok = |o: &InkDense| o.cols % 4 == 0 && matches!(o.dtype, DType::F32 | DType::BF16);
+        if n_rows == 0 {
+            return Ok(());
+        }
+        if ops.is_empty() || small.is_empty() || ops.len() > MANY_MAX || small.len() > DENSE_MAX || !small.iter().all(dense_ok) || !self.many_fits(ops, n_rows) {
+            self.linear_q_many_impl(ops, n_rows)?;
+            return self.ink_linear_small_impl(small, n_rows);
+        }
+        self.q_many_launch(ops, small, n_rows)
+    }
+
+    fn q_many_launch(&mut self, ops: &[QLinear], small: &[InkDense], n_rows: usize) -> Result<()> {
         let (fmt, cols) = (ops[0].w.fmt, ops[0].w.cols);
         // activations: f32 rows (rounded in the kernel) or int8 per distinct input
         let fused = n_rows <= MV_FUSED_MAX;
@@ -62,18 +86,40 @@ impl NvBackend {
         }
         let ng = cols / GROUP;
         let warps = ng.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
+        let mut dend = 0usize;
+        // dense products: one warp per output, the grid's first CTAs
+        for j in 0..if small.is_empty() { 0 } else { DENSE_MAX } {
+            match small.get(j) {
+                Some(o) => {
+                    let (pw, bf) = match o.dtype {
+                        DType::BF16 => (self.ptr(o.w, o.rows * o.cols * 2)?, true),
+                        _ => (self.ptr_f32(o.w, o.rows * o.cols)?, false),
+                    };
+                    let px = self.ptr_f32(o.x, n_rows * o.cols)?;
+                    if pw % if bf { 8 } else { 16 } != 0 || px % 16 != 0 {
+                        return Err(crate::Error::Shape("ink_linear_q_many_small: dense weights 16-byte (F32) / 8-byte (BF16) and inputs 16-byte aligned".into()));
+                    }
+                    let py = self.ptr_f32(o.y, n_rows * o.rows)?;
+                    dend += o.rows.div_ceil(warps);
+                    args.extend([Arg::Ptr(dend as u64 | (o.rows as u64) << 32), Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::Ptr(o.cols as u64 | (bf as u64) << 32)]);
+                }
+                None => args.extend([Arg::Ptr(dend as u64), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0)]),
+            }
+        }
         let nt = n_rows.min(MV_CHUNK);
         let smem = warps * (256 + nt * 144) + ng * nt * 128;
-        let name = match fmt {
-            QFmt::Q8_0 => "q8_mv_many",
-            QFmt::Nvfp4 => "fp4_mv_many",
+        let name = match (fmt, small.is_empty()) {
+            (QFmt::Q8_0, true) => "q8_mv_many",
+            (QFmt::Nvfp4, true) => "fp4_mv_many",
+            (QFmt::Q8_0, false) => "q8_mv_many_d",
+            (QFmt::Nvfp4, false) => "fp4_mv_many_d",
         };
         if !self.q_mv_many_smem_set {
-            for n in ["q8_mv_many", "fp4_mv_many"] {
+            for n in ["q8_mv_many", "fp4_mv_many", "q8_mv_many_d", "fp4_mv_many_d"] {
                 self.set_max_smem(n, 96 * 1024)?;
             }
             self.q_mv_many_smem_set = true;
         }
-        self.launch(name, (end as u32, 1), (warps * 32) as u32, smem as u32, &args)
+        self.launch(name, ((dend + end) as u32, 1), (warps * 32) as u32, smem as u32, &args)
     }
 }

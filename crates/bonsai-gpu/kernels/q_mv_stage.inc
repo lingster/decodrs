@@ -16,7 +16,7 @@ L_fq:
     shl.b32 %t, %tk, 2;
     add.u32 %t, %t, %lsx;
     ld.shared.u32 %xr, [%t];
-    shl.b32 %t, %g, 7;
+    shl.b32 %t, %ga, 7;
     add.u32 %t, %t, %xr;
     mad.lo.u32 %t, %lane, 4, %t;
     mul.wide.u32 %off, %t, 4;
@@ -78,11 +78,11 @@ L_stage:
     cvt.u64.u32 %off, %xr;
     @%ps bra L_sq$(i);
     shr.u64 %off, %off, 3;
-    shl.b32 %t, %g, 4;
+    shl.b32 %t, %ga, 4;
     add.u64 %a, %xd, %off;
     bra.uni L_sa$(i);
 L_sq$(i):
-    shl.b32 %t, %g, 7;
+    shl.b32 %t, %ga, 7;
     shl.b32 %v, %lc, 4;
     add.u32 %t, %t, %v;
     add.u64 %a, %xq, %off;
