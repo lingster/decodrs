@@ -117,14 +117,38 @@ gap < 0.1 in the reference's distribution or ours), then diverges; identical alo
 sequences decoding in the same passes. At 9e17ce3: p700_chat step 37, p1500_prose 30, p100_code
 40, p10_english 49, p10000_chat 78.
 
-**Reproducibility.** Logit fingerprints (FNV over the f32 bits of the 11 dense rows) of one
-binary at 11:12 and 12:13: identical. Kernel merges that should not change bits were checked the
-same way (kern 6fa3feb, attn 941e76c: identical; glue b5e6d07 changed all 11, within the band).
-One unexplained event: before about 09:45 the same build gave a different, internally stable
-result set (p100_prose head 0.64 instead of 0.51; greedy p100_code diverging at step 82 instead of
-14). Ruled out: rebuilt binaries, environment knobs, pool size and contents, host thread count,
-the model file, JIT, `top_candidates` (the gates read dense rows). No traces of the first period
-were kept, so the op that moved is not known.
+**Reproducibility and sensitivity.** What holds:
+
+* For a given build, results are bit-reproducible: logit fingerprints (FNV over the f32 bits of
+  the 11 dense rows) of one binary at 11:12 and 12:13 are identical.
+* A row does not depend on its pass. The same prompts give the same bits evaluated 11 together,
+  2 together or alone, and cut into chunks of 256, 16, 7 or 1 rows. Tiny-model forks are
+  bit-identical to sequences alone.
+
+What does not hold is invariance to rounding. This model is very sensitive to the last bit:
+
+* Glue b5e6d07 changed only how the depth mix applies 1/n (a host-computed reciprocal times
+  the sum, instead of a division). That changed all 11 fingerprints, p1_one_token included.
+* The top-20 log-probabilities moved by 0.1-0.2, p10000_prose's top token flipped at a
+  near-tie, and every greedy divergence step moved (p100_code from step 14 to 40).
+* The cause is near-tied 8th experts flipping in the router and the change propagating through
+  48 layer visits.
+
+So any kernel change that alters rounding moves outputs within the stated band, exactly as
+llama.cpp's CPU and GPU backends differ from each other. Merges that should not change bits are
+checked by fingerprint: kern 6fa3feb and attn 941e76c gave identical fingerprints.
+
+One event is not explained. Before about 09:45 the device gave a different, internally stable
+result set: p100_prose head 0.64 instead of 0.51, and greedy p100_code diverging at step 82
+instead of 14. The sensitivity above makes a one-ulp change anywhere a sufficient cause, but the
+observed facts do not point at a merged commit:
+
+* no source changed;
+* a binary built at 09:08, before the shift, gives the new set when run after it.
+
+Also ruled out: environment knobs, pool size and contents, host thread count, the model file,
+JIT, and `top_candidates` (the gates read dense rows). No traces of the first period were kept,
+so the op that moved is not known.
 
 ## 3. Performance (one RTX 3090)
 
