@@ -53,11 +53,13 @@ against the reference server.
 
 | Model | Server | Wall time | Change | Time to first token p50 / p95 | Decode per stream p50 |
 |---|---|---|---|---|---|
-| Ternary Bonsai 2 27B | reference with slots | not measured | | | |
-| | decodrs single-request, one card | 76.5 s | | 7.02 / 13.22 s | 89.3 tok/s |
-| | decodrs agentic, one card | 52.8 s | -31% vs single-request | 1.20 / 2.45 s | 28.2 tok/s |
-| | decodrs agentic, a replica per card | 43.9 s | -43% vs single-request | 0.76 / 1.39 s | 43.6 tok/s |
+| Ternary Bonsai 2 27B | reference: llama.cpp fork `-np 8`, one card, no drafting | 130.0 s | | 5.26 / 51.71 s | 18.0 tok/s |
+| | reference with MTP drafting | 147.2 s | | 8.61 / 54.91 s | 21.1 tok/s |
+| | decodrs single-request, one card | 76.5 s | -41% | 7.02 / 13.22 s | 89.3 tok/s |
+| | decodrs agentic, one card | 52.8 s | -59% | 1.20 / 2.45 s | 28.2 tok/s |
+| | decodrs agentic, a replica per card | 43.9 s | -66% | 0.76 / 1.39 s | 43.6 tok/s |
 | Inkling-2-Mini | reference: llama.cpp `-np 8`, one card | 100.6 s | | 3.86 / 42.0 s | 27.3 tok/s |
+| | decodrs single-request, one card | 69.8 s | -31% | 6.87 / 14.05 s | 106.8 tok/s |
 | | decodrs agentic, one card | 40.5 s | -60% | 1.21 / 2.78 s | 42.6 tok/s |
 | | decodrs agentic, a replica per card | 31.4 s | -69% | 0.49 / 2.49 s | 75.6 tok/s |
 | Qwen3.8-Flash-Next | reference: llama.cpp `-np 8`, split over two cards | 68.2 s | | 2.10 / 21.35 s | 33.8 tok/s |
@@ -67,9 +69,10 @@ against the reference server.
 
 ![Wall time of the agent benchmark per model and server](docs/agentic.svg)
 
-Bonsai has no llama.cpp row because its fork was not run with slots on this trace, so its change
-is against decodrs's own single-request server; Inkling's single-request decodrs server was not
-run on the trace. The traces are generated per tokenizer, so wall times compare servers on one
+The change is against each model's faster reference run (for Bonsai the fork without drafting,
+130.0 s; with MTP drafting and eight slots it took 147.2 s). A second run on a server whose cache
+is already full can be much slower: Inkling's single-request server took 136.5 s on its second
+run, evaluating three times the prompt tokens. The traces are generated per tokenizer, so wall times compare servers on one
 model better than they compare models. Everything else measured (several sequences per pass, the
 opencode game, two-card serving, how each number was taken, what was not measured) is in
 [`docs/model-benchmarks.md`](docs/model-benchmarks.md). Regenerate the charts with

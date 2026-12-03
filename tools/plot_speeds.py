@@ -27,10 +27,10 @@ SINGLE = [
 ]
 # (model, sub-label, note, {series: wall seconds}); best of two runs where two were made
 AGENTIC = [
-    ("Ternary Bonsai 2 27B (PTQ1_0)", "RTX 3090s · reference with slots not measured", "not measured",
-     {REF: None, ONE: 76.5, AG1: 52.8, AG2: 43.9}),
+    ("Ternary Bonsai 2 27B (PTQ1_0)", "RTX 3090s · vs llama.cpp fork -np 8, one card", "not measured",
+     {REF: 130.0, ONE: 76.5, AG1: 52.8, AG2: 43.9}),
     ("Inkling-2-Mini (UD-Q4_K_XL)", "RTX 3090s · vs llama.cpp -np 8, one card", "not measured",
-     {REF: 100.6, ONE: None, AG1: 40.5, AG2: 31.4}),
+     {REF: 100.6, ONE: 69.8, AG1: 40.5, AG2: 31.4}),
     ("Qwen3.8-Flash-Next (GSQ-RCO Q2_0)", "vs llama.cpp -np 8, split over two cards", "port in progress",
      {REF: 68.2, ONE: None, AG1: None, AG2: None}),
     ("Qwen3.8-Flash-Next Coder (256 experts)", "vs llama.cpp -np 8, split over two cards", "port in progress",
@@ -121,7 +121,7 @@ def main(out_dir):
     four = [REF, ONE, AG1, AG2]
     write(f"{out_dir}/agentic.svg", "Agent benchmark: a lead agent and six subagents, 34 requests",
           "Wall time of the agent benchmark for each model and server", four,
-          [("Wall time, seconds (lower is better)", AGENTIC, four, lambda v: v, 125, [0, 25, 50, 75, 100, 125])])
+          [("Wall time, seconds (lower is better)", AGENTIC, four, lambda v: v, 150, [0, 25, 50, 75, 100, 125, 150])])
 
 
 if __name__ == "__main__":
