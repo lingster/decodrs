@@ -118,6 +118,7 @@ pub mod fx;
 mod rows_rec;
 mod paged;
 pub mod qmat;
+mod qmma;
 mod stage;
 mod tuned;
 

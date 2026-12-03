@@ -1047,9 +1047,11 @@ fn main() {
         return;
     }
     if has("q") {
-        // bench -- q [--only SUBSTR] [--rs 1,4,16,256] [--plain] [--json F]
+        // bench -- q [--only SUBSTR] [--rs 1,4,16,256] [--plain | --mv | --mma] [--json F]
         let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,2,4,8,16,64,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
-        serving_qmat::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, has("--plain"));
+        use bonsai_gpu::nv::qmat::QKernels;
+        let k = if has("--plain") { QKernels::Plain } else if has("--mv") { QKernels::Mv } else if has("--mma") { QKernels::Mma } else { QKernels::Auto };
+        serving_qmat::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, k);
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
         }

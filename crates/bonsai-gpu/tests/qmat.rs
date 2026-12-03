@@ -17,7 +17,7 @@ const FMTS: [QFmt; 2] = [QFmt::Q8_0, QFmt::Nvfp4];
 /// the rounding bound.
 fn check(nv: &mut NvBackend, c: &Case, what: &str) {
     let want = c.reference();
-    for k in [QKernels::Plain, QKernels::Auto] {
+    for k in [QKernels::Plain, QKernels::Mv, QKernels::Mma, QKernels::Auto] {
         nv.set_q_kernels(k);
         let got = c.run(nv);
         same_bits(&format!("{what} {k:?}"), &got, &want);
@@ -175,4 +175,27 @@ fn embedding_rows_are_exact() {
     };
     let want = run(&mut CpuBackend::new());
     same_bits("embed", &run(&mut nv), &want);
+}
+
+/// An expert call of more pairs than one device sort takes (2048): the
+/// tensor-core path cuts it into slices of rows; the bits do not change.
+#[test]
+fn large_expert_call_is_sliced() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(8);
+    for fmt in FMTS {
+        let (rows, cols, n_mat, n_rows, k) = (64usize, 256usize, 16usize, 300usize, 8usize);
+        let w = random_matrix(fmt, &mut rng, rows, cols, n_mat);
+        let ids = route(&mut rng, n_rows, k, n_mat);
+        for per_slot in [false, true] {
+            let x = x_for(&mut rng, if per_slot { n_rows * k } else { n_rows }, cols);
+            let c = Case { fmt, w: &w, rows, cols, n_mat, scale: None, x: &x, n_rows, experts: Some((&ids, k, per_slot)) };
+            let want = c.reference();
+            for kk in [QKernels::Mma, QKernels::Auto] {
+                nv.set_q_kernels(kk);
+                same_bits(&format!("{fmt:?} {n_rows} rows per_slot={per_slot} {kk:?}"), &c.run(&mut nv), &want);
+            }
+            nv.set_q_kernels(QKernels::Auto);
+        }
+    }
 }

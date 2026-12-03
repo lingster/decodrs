@@ -4,6 +4,7 @@
 //! of kernel for a call. Every kernel computes the arithmetic of
 //! [`crate::qmat::arith`] bit for bit.
 
+use super::qmma::SORT_MAX;
 use super::{Arg, NvBackend};
 use crate::cpu::check_qmat_load;
 use crate::qmat::{self, QFmt};
@@ -13,22 +14,32 @@ use crate::{Error, QMat, Result, View};
 /// one; the results are the same bits whichever runs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QKernels {
-    /// the tuned kernels for the call's shape
+    /// by the call's row count: few rows `q_mv`, many rows `q_mma`
     #[default]
     Auto,
     /// one thread per output (`q8_plain`, `fp4_plain`)
     Plain,
+    /// the few-row kernel at every row count
+    Mv,
+    /// the tensor-core kernel at every row count
+    Mma,
 }
 
 /// Groups (128 columns) per warp of the few-row kernel.
 const MV_GROUPS_PER_WARP: usize = 2;
-/// Pairs per pass over a matrix's weights in the few-row kernel.
 /// Calls of up to this many rows round their activations inside the
 /// few-row kernel instead of launching `q8_act`.
 const MV_FUSED_MAX: usize = 2;
+/// Pairs per pass over a dense matrix's weights in the few-row kernel (at
+/// most 18: the staging covers 6 passes of 3 pairs).
 const MV_CHUNK: usize = 16;
 /// Pairs per pass of an expert call (more pairs on one expert: more passes).
-const MV_CHUNK_EXPERT: usize = 4; // at most 18: the staging covers 6 passes of 3 pairs
+const MV_CHUNK_EXPERT: usize = 4;
+/// From this many rows a dense call takes the tensor-core kernel.
+const MMA_MIN_ROWS: usize = 24;
+/// From this many rows an expert call takes the (grouped) tensor-core
+/// kernel: below it an expert gets too few rows for a tile to pay.
+const MMA_MIN_ROWS_EXPERTS: usize = 48;
 
 /// A call's (activation row, matrix) pairs, as the kernels read them.
 pub(crate) struct Pairs {
@@ -76,8 +87,13 @@ impl NvBackend {
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
     /// `n_x` rows.
     fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
+        let kind = match self.q_kernels {
+            QKernels::Auto if pairs.rows >= if pairs.ids == 0 { MMA_MIN_ROWS } else { MMA_MIN_ROWS_EXPERTS } => QKernels::Mma,
+            QKernels::Auto => QKernels::Mv,
+            k => k,
+        };
         // few rows: the kernel rounds the activations itself (no launch)
-        let fused = self.q_kernels == QKernels::Auto && pairs.rows <= MV_FUSED_MAX;
+        let fused = kind == QKernels::Mv && pairs.rows <= MV_FUSED_MAX;
         let (xq, xd) = if fused { (0, self.ptr_f32(x, n_x * w.cols)?) } else { self.q_act(x, n_x, w.cols)? };
         let mb = w.fmt.device_mat_bytes(w.rows, w.cols);
         let pw = self.ptr(w.buf.into(), w.n_mat * mb)?;
@@ -85,8 +101,24 @@ impl NvBackend {
             Some(b) => self.ptr(b.into(), w.n_mat * 4)?,
             None => 0,
         };
-        if self.q_kernels == QKernels::Auto {
-            return self.q_mv(w, pw, mb, psc, xq, xd, pairs, py);
+        match kind {
+            QKernels::Mv => return self.q_mv(w, pw, mb, psc, xq, xd, pairs, py),
+            QKernels::Mma => {
+                // an expert call sorts at most SORT_MAX pairs at a time: slices of rows
+                let k = pairs.n / pairs.rows;
+                let per = if pairs.ids == 0 { pairs.rows } else { (SORT_MAX / k).max(1) };
+                let mut r0 = 0;
+                while r0 < pairs.rows {
+                    let r = per.min(pairs.rows - r0);
+                    let x_row0 = r0 * k / pairs.xdiv;
+                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r };
+                    let (q0, d0) = ((x_row0 * w.cols) as u64, (x_row0 * w.cols / 8) as u64);
+                    self.q_mma(w, pw, mb, psc, xq + q0, xd + d0, &sl, py + (r0 * k * w.rows * 4) as u64)?;
+                    r0 += r;
+                }
+                return Ok(());
+            }
+            _ => {}
         }
         let name = match w.fmt {
             QFmt::Q8_0 => "q8_plain",

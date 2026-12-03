@@ -161,6 +161,14 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // the decoded NVFP4 codes (32 words) are what costs registers
     ("q8_mv", 80, 0),
     ("fp4_mv", 80, 0),
+    // many-row tensor-core linears: 128-thread CTAs with 26 / 18 KiB of
+    // dynamic shared memory (two stages of weights and activations), so
+    // three / five per SM; <= 96 registers (48 accumulators, the staging
+    // pointers) keep five resident
+    ("q8_mma", 96, 0),
+    ("fp4_mma", 96, 0),
+    // the expert sort: one 1024-thread CTA, dynamic shared memory
+    ("moe_sort", 32, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

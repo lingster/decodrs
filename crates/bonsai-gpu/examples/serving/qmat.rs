@@ -1,4 +1,4 @@
-//! `bench -- q [--only SUBSTR] [--rs 1,4,16,256] [--plain] [--json F]`: the
+//! `bench -- q [--only SUBSTR] [--rs 1,4,16,256] [--plain | --mv | --mma] [--json F]`: the
 //! Q8_0 / NVFP4 products of Inkling-2-Mini on its real shapes (random
 //! weights in the real formats), per row count. Expert products route each
 //! row to 8 random distinct experts of 128; their bytes are those of the
@@ -40,10 +40,10 @@ fn route(rng: &mut Rng, n: usize, n_mat: usize) -> Vec<u32> {
     ids
 }
 
-pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usize], plain: bool) {
+pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usize], kernels: QKernels) {
     let ceiling = 828.0; // GB/s, `bench -- ceiling` on this card
-    nv.set_q_kernels(if plain { QKernels::Plain } else { QKernels::Auto });
-    println!("== Q8_0 / NVFP4 products ({} kernels), ceiling {ceiling} GB/s ==", if plain { "plain" } else { "tuned" });
+    nv.set_q_kernels(kernels);
+    println!("== Q8_0 / NVFP4 products ({kernels:?} kernels), ceiling {ceiling} GB/s ==");
     println!("{:<32} {:>5} {:>10} {:>9} {:>7} {:>6} {:>9}", "product", "rows", "us/call", "MB read", "GB/s", "% ceil", "GFLOP/s");
     for &(name, fmt, rows, cols, n_mat, per_slot) in SHAPES {
         if only.is_some_and(|o| !name.contains(o)) {
