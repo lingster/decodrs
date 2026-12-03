@@ -29,20 +29,38 @@
 
 #include "common.inc"
 #include "qmat.inc"
+#include "inkg_math.inc"
+#def SMALL 0
+#def RT 8
+#def U 1
+#include "inkg_dot.inc"
 
 .extern .shared .align 16 .b8 qmv_sm[];
 
 #include "q_mv.inc"
 #include "q_mv_stage.inc"
 
-#macro Q8_MV_BODY MANY
+// %wp = this lane's weights of group %g (MANY 2: groups ng.. are the up
+// tile's), %ga = the activation group
+#macro GROUP_BASE CELL
+    mov.u32 %ga, %g;
+    mov.u64 %wp, %wbase;
+    setp.lt.u32 %p, %g, %ng;
+    @%p bra L_gb$(UID);
+    sub.u32 %ga, %g, %ng;
+    mov.u64 %wp, %wbase2;
+L_gb$(UID):
+    mul.wide.u32 %off, %ga, $(CELL);
+    add.u64 %wp, %wp, %off;
+#endmacro
+
+#macro Q8_MV_BODY MANY, DENSE
     .reg .b32 %w<32>, %sc<2>, %x<4>, %I;
     .reg .f32 %dw<4>, %dx<4>;
     .reg .b16 %h<4>;
-    #MV_PROLOGUE 4352, $(MANY)
+    #MV_PROLOGUE 4352, $(MANY), $(DENSE)
     // the group's weights: 8 planes of 16 bytes, 4 f16 scales
-    mul.wide.u32 %off, %g, 4352;
-    add.u64 %wp, %wbase, %off;
+    #GROUP_BASE 4352
 #rep pl 0 8
     ld.global.nc.v4.u32 {%w$(pl * 4), %w$(pl * 4 + 1), %w$(pl * 4 + 2), %w$(pl * 4 + 3)}, [%wp + $(pl * 512)];
 #endrep
@@ -71,28 +89,40 @@
     fma.rn.f32 %acc, %fi, %pr, %acc;
 #endrep
     #TOK_TAIL
-    #MV_EPILOGUE
+    #MV_EPILOGUE $(MANY)
+#if DENSE
+    #MV_DENSE
+#endif
 #endmacro
 
 #MV_PARAMS q8_mv
 {
-    #Q8_MV_BODY 0
+    #Q8_MV_BODY 0, 0
 }
 
 #MV_MANY_PARAMS q8_mv_many
 {
-    #Q8_MV_BODY 1
+    #Q8_MV_BODY 1, 0
 }
 
-#macro FP4_MV_BODY MANY
+#MV_SITU_PARAMS q8_mv_situ
+{
+    #Q8_MV_BODY 2, 0
+}
+
+#MV_MANY_D_PARAMS q8_mv_many_d
+{
+    #Q8_MV_BODY 1, 1
+}
+
+#macro FP4_MV_BODY MANY, DENSE
     .reg .pred %pz, %pe;
     .reg .b32 %w<16>, %sc<2>, %x<8>, %I, %sb;
     .reg .b32 %dl<16>, %dh<16>, %tb<4>, %sel, %hs, %ta, %tbb, %tc;
     .reg .f32 %ws<8>, %dx<4>;
     #FP4_TABLE
-    #MV_PROLOGUE 2304, $(MANY)
-    mul.wide.u32 %off, %g, 2304;
-    add.u64 %wp, %wbase, %off;
+    #MV_PROLOGUE 2304, $(MANY), $(DENSE)
+    #GROUP_BASE 2304
 #rep pl 0 4
     ld.global.nc.v4.u32 {%w$(pl * 4), %w$(pl * 4 + 1), %w$(pl * 4 + 2), %w$(pl * 4 + 3)}, [%wp + $(pl * 512)];
 #endrep
@@ -125,15 +155,28 @@
 #endrep
 #endrep
     #TOK_TAIL
-    #MV_EPILOGUE
+    #MV_EPILOGUE $(MANY)
+#if DENSE
+    #MV_DENSE
+#endif
 #endmacro
 
 #MV_PARAMS fp4_mv
 {
-    #FP4_MV_BODY 0
+    #FP4_MV_BODY 0, 0
 }
 
 #MV_MANY_PARAMS fp4_mv_many
 {
-    #FP4_MV_BODY 1
+    #FP4_MV_BODY 1, 0
+}
+
+#MV_SITU_PARAMS fp4_mv_situ
+{
+    #FP4_MV_BODY 2, 0
+}
+
+#MV_MANY_D_PARAMS fp4_mv_many_d
+{
+    #FP4_MV_BODY 1, 1
 }

@@ -1,0 +1,97 @@
+// Inkling-2 glue, element-wise ops (host side: src/nv/ink_glue.rs).
+//
+//   inkg_softcap   y[t][i] = cap tanh(x[t * x_stride + i] / cap)
+//   inkg_situ      y[r][j] = beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta)
+//                  (lbeta <= 0: * u)
+//
+// One thread per output element; a row's results never depend on other rows.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+
+// ---------------------------------------------------------------------
+// inkg_softcap(x, x_stride, y, n, total, cap, inv): element e of [rows][n]
+// ---------------------------------------------------------------------
+.visible .entry inkg_softcap(
+    .param .u64 p_x, .param .u32 p_xs, .param .u64 p_y, .param .u32 p_n,
+    .param .u32 p_total, .param .f32 p_cap, .param .f32 p_inv)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %i, %t, %n, %row, %col;
+    .reg .b64 %a, %off;
+    .reg .f32 %x, %y, %cap, %inv, %fa, %fe, %ft, %fu;
+    #GIDX %i, %t
+    ld.param.u32 %t, [p_total];
+    setp.ge.u32 %p, %i, %t;
+    @%p bra L_done;
+    ld.param.u32 %n, [p_n];
+    div.u32 %row, %i, %n;
+    rem.u32 %col, %i, %n;
+    ld.param.u32 %t, [p_xs];
+    mad.lo.u32 %t, %row, %t, %col;
+    ld.param.u64 %a, [p_x];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %x, [%a];
+    ld.param.f32 %cap, [p_cap];
+    ld.param.f32 %inv, [p_inv];
+    #SOFTCAP %y, %x, %inv, %cap, %fa, %fe, %ft, %fu, %q
+    ld.param.u64 %a, [p_y];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %y;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// inkg_situ(gu, y, nff, total, beta, ibeta, lbeta, ilbeta): element e of
+// y [n][nff]; gu [n][2 nff] (gate half, then up half).
+// cpu: softcap(g, beta) * sigmoid(g) * softcap(u, lbeta)
+// ---------------------------------------------------------------------
+.visible .entry inkg_situ(
+    .param .u64 p_gu, .param .u64 p_y, .param .u32 p_nff, .param .u32 p_total,
+    .param .f32 p_beta, .param .f32 p_ibeta, .param .f32 p_lbeta, .param .f32 p_ilbeta)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %i, %t, %n, %row, %col;
+    .reg .b64 %a, %off;
+    .reg .f32 %g, %u, %y, %s, %c, %ic, %fa, %fe, %ft, %fu;
+    #GIDX %i, %t
+    ld.param.u32 %t, [p_total];
+    setp.ge.u32 %p, %i, %t;
+    @%p bra L_done;
+    ld.param.u32 %n, [p_nff];
+    div.u32 %row, %i, %n;
+    rem.u32 %col, %i, %n;
+    shl.b32 %t, %n, 1;
+    mad.lo.u32 %t, %row, %t, %col;
+    ld.param.u64 %a, [p_gu];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %off, %n, 4;
+    add.u64 %off, %a, %off;
+    ld.global.nc.f32 %g, [%a];
+    ld.global.nc.f32 %u, [%off];
+    ld.param.f32 %c, [p_beta];
+    ld.param.f32 %ic, [p_ibeta];
+    #SOFTCAP %y, %g, %ic, %c, %fa, %fe, %ft, %fu, %q
+    #SIGMOID %s, %g, %fe
+    mul.rn.f32 %y, %y, %s;
+    ld.param.f32 %c, [p_lbeta];
+    ld.param.f32 %ic, [p_ilbeta];
+    #SOFTCAP %s, %u, %ic, %c, %fa, %fe, %ft, %fu, %q
+    // lbeta <= 0: no tanh on the up half
+    setp.gt.f32 %q, %c, 0f00000000;
+    @!%q mov.f32 %s, %u;
+    mul.rn.f32 %y, %y, %s;
+    ld.param.u64 %a, [p_y];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %y;
+L_done:
+    ret;
+}

@@ -1,11 +1,13 @@
 //! Evaluate token ids with the Inkling-2 CPU reference and print the top-k
 //! next-token log-probabilities and timings.
 //!
-//! `cargo run --release -p bonsai-model --example inkling_eval -- MODEL.gguf ID [ID ...] [--greedy N]`
+//! `cargo run --release -p bonsai-model --example inkling_eval -- MODEL.gguf ID [ID ...] [--greedy N] [--ggml-cpu]`
+//!
+//! `--ggml-cpu` rounds like ggml's CPU backend ([`Numerics::GgmlCpu`]).
 
 use std::time::Instant;
 
-use bonsai_model::inkling::InklingModel;
+use bonsai_model::inkling::{InklingModel, Numerics};
 
 fn log_softmax(l: &[f32]) -> Vec<f64> {
     let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -24,17 +26,20 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let path = &args[0];
     let mut greedy = 0usize;
+    let mut numerics = Numerics::Exact;
     let mut ids = Vec::new();
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
-        if a == "--greedy" {
+        if a == "--ggml-cpu" {
+            numerics = Numerics::GgmlCpu;
+        } else if a == "--greedy" {
             greedy = it.next().expect("--greedy N").parse().unwrap();
         } else {
             ids.push(a.parse::<u32>().expect("token id"));
         }
     }
     let t0 = Instant::now();
-    let model = InklingModel::load(path).expect("load");
+    let model = InklingModel::load_with(path, numerics).expect("load");
     eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
     let mut st = model.new_state();
     let t0 = Instant::now();

@@ -55,3 +55,35 @@ fn generations_parse_like_reference() {
         }
     }
 }
+
+/// The effort line a prompt carries.
+fn effort_line(prompt: &str) -> &str {
+    let i = prompt.find("Thinking effort level: ").expect("effort line");
+    prompt[i..].split("<|end_message|>").next().unwrap()
+}
+
+/// Server-side reasoning controls (`--reasoning off`, `--reasoning-effort`)
+/// on top of the per-request `reasoning_effort`, which the reference fixtures
+/// above already cover. `--reasoning off` means level 0 (`none`): the only
+/// off switch this template has.
+#[test]
+fn server_reasoning_controls() {
+    let user = serde_json::json!({"messages": [{"role": "user", "content": "Hi"}]});
+    let with = |d: ChatDefaults, req: &Value| ChatFormatter::new(TEMPLATE, "", "<|content_model_end_sampling|>", d).unwrap().prepare(req).unwrap().prompt;
+    let off = || {
+        let mut d = ChatDefaults::default();
+        d.enable_thinking = false;
+        d.template_kwargs.insert("enable_thinking".into(), false.into());
+        d
+    };
+    assert_eq!(effort_line(&with(ChatDefaults::default(), &user)), "Thinking effort level: 0.9");
+    assert_eq!(effort_line(&with(ChatDefaults::with_reasoning_effort("low"), &user)), "Thinking effort level: 0.2");
+    assert_eq!(effort_line(&with(ChatDefaults::with_reasoning_effort("max"), &user)), "Thinking effort level: 0.99");
+    assert_eq!(effort_line(&with(off(), &user)), "Thinking effort level: 0");
+    // a request's own effort wins over the server's off switch
+    let high = serde_json::json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "high"});
+    assert_eq!(effort_line(&with(off(), &high)), "Thinking effort level: 0.9");
+    // and the request can switch thinking off itself
+    let kw = serde_json::json!({"messages": [{"role": "user", "content": "Hi"}], "chat_template_kwargs": {"enable_thinking": false}});
+    assert_eq!(effort_line(&with(ChatDefaults::default(), &kw)), "Thinking effort level: 0");
+}

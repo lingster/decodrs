@@ -65,6 +65,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("attn_mma_pg", 255, 0),
     ("attn_mma_ck", 255, 0),
     ("attn_merge_ns", 42, 0),
+    // Inkling attention (128-thread CTAs, 20 KiB of shared memory: 4 per
+    // SM by shared memory) at <= 168 regs runs 3 per SM; the prep
+    // (one CTA per 8 rows and KV head) runs 6 CTAs per SM at <= 80
+    ("ink_attn", 168, 21 * 1024),
+    // its one-row tiles (decode): 6 KiB of shared memory, 5 CTAs per SM at <= 96 regs
+    ("ink_attn_r1", 96, 6 * 1024),
+    ("ink_prep", 96, 256),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),
@@ -164,6 +171,14 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // the same kernels taking up to five products from their parameters
     ("q8_mv_many", 80, 0),
     ("fp4_mv_many", 80, 0),
+    // ... and with the SITU epilogue (gate and up tile per CTA, 12 warps:
+    // two CTAs per SM need <= 80)
+    ("q8_mv_situ", 80, 0),
+    ("fp4_mv_situ", 80, 0),
+    // ... with dense (F32 / BF16) products in their first CTAs: the dense
+    // path (inkg_dot.inc's big variant) holds 8 rows of x; NVFP4 <= 96
+    ("q8_mv_many_d", 80, 0),
+    ("fp4_mv_many_d", 96, 0),
     // many-row tensor-core linears, 128-thread CTAs, 8 / 16 / 24 / 32 pairs
     // per tile (j1 .. j4): dynamic shared memory of two stages of weights
     // and activations (Q8_0 20-27 KiB, NVFP4 12-19 KiB). j1, j2 <= 96
@@ -180,6 +195,38 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("fp4_mma_j4", 136, 0),
     // the expert sort: one 1024-thread CTA, dynamic shared memory
     ("moe_sort", 32, 0),
+    // --- Inkling-2 glue (kernels/inkg_*.ptx) ---
+    // element-wise and the conv: full occupancy
+    ("inkg_softcap", 42, 0),
+    ("inkg_situ", 42, 0),
+    ("inkg_conv", 42, 0),
+    // small dot variants (kernels/inkg_dot.inc): CTAs of 8 (ctrl_down: 16)
+    // warps, one output, 2 rows x 3 steps of loads in flight; <= 64 keeps 4
+    // such CTAs per SM. Shared: the slices' lane partials.
+    ("inkg_dense_s", 64, 2048),
+    ("inkg_router_s", 64, 2048 + 64),
+    ("inkg_ctrl_down_s", 64, 8192),
+    // ctrl_up_s also holds the selected controller's pointers: <= 80
+    ("inkg_ctrl_up_s", 80, 4 * 1024 + 192),
+    // big variants: 128-thread CTAs, a warp per output and 8 rows'
+    // accumulators (ctrl_down: dots, squares and totals of both halves;
+    // ctrl_up: gain and forget of 8 rows); <= 96 keeps five CTAs per SM
+    ("inkg_dense", 80, 0),
+    ("inkg_router", 80, 64),
+    ("inkg_ctrl_down", 96, 0),
+    // wide variants (kernels/inkg_dot2.inc): 4 outputs x 4 (router) or 8
+    // (ctrl_down, with the cur half's results) rows per warp, their sums,
+    // slice chains and both loads in registers. router <= 128: four
+    // 128-thread CTAs per SM; ctrl_down: one 256-thread CTA per SM (its
+    // 256-row grid is 64 CTAs anyway)
+    ("inkg_ctrl_down_w", 255, 0),
+    ("inkg_router_w", 128, 64),
+    // ctrl_up: plus the selected controller's pointers; <= 112 keeps four CTAs per SM
+    ("inkg_ctrl_up", 112, 4 * 1024 + 192),
+    // one CTA per row (576 threads at the model's width) holding 8 states,
+    // 4 queries and 4 outputs x 4 elements; <= 96 allows rows of 2560.
+    // Shared: 40 partial slots x 32 warps, 48 scalars
+    ("inkg_mix", 96, 40 * 128 + 192),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

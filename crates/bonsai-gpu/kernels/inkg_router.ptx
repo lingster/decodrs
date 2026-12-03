@@ -1,0 +1,282 @@
+// Inkling-2 glue: the MoE router (ink_router; host side src/nv/ink_glue.rs):
+// y = sigmoid(W x) (W F32 [n_exp][cols]), biased top-k, normalised weights,
+// in one launch. Row tiling and summation order of the logits: inkg_dot.inc.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "inkg_dot.inc"
+#include "inkg_dot2.inc"
+
+// ---------------------------------------------------------------------
+// inkg_router(x, w, bias, cols, n_exp, k, scale, nrows, prob, cnt, ids, wts)
+// Phase 1 (every CTA): prob[t][o] = sigmoid(<W[o], x[t]>) for its outputs.
+// Phase 2 (the last CTA of the row tile to finish, by an atomic count that
+// it resets to 0): per row (one warp each), k rounds of a warp arg-max of
+// prob + bias over the unpicked experts (ties to the lower id), then
+// w_j = p_j / (sum_j p_j + 1e-20) * scale with the sum in pick order.
+// Requires n_exp <= 128, k <= 32.
+// ---------------------------------------------------------------------
+.shared .u32 rt_last;
+.shared .align 16 .f32 rt_red[$(2 * NSL * 32)];
+
+#macro ROUTER_KERNEL NAME
+.visible .entry $(NAME)(
+    .param .u64 p_x, .param .u64 p_w, .param .u64 p_bias, .param .u32 p_cols,
+    .param .u32 p_nexp, .param .u32 p_k, .param .f32 p_scale, .param .u32 p_nrows,
+    .param .u64 p_prob, .param .u64 p_cnt, .param .u64 p_ids, .param .u64 p_wts)
+{
+#if WIDE
+    #DOT2_REGS
+    .reg .pred %isbf;
+#else
+    #DOT_REGS
+#endif
+    .reg .pred %hb, %take;
+    .reg .b32 %ne, %k, %kk, %r, %t, %idx, %taken, %bi, %oi, %m, %myid, %u, %red, %nw;
+    .reg .f32 %res;
+    .reg .b64 %prob, %pa, %bias;
+    .reg .f32 %s<4>, %pv<4>, %bs, %os, %pw, %sum, %myp, %f;
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    ld.param.u32 %cols, [p_cols];
+    ld.param.u32 %ne, [p_nexp];
+    ld.param.u32 %nr, [p_nrows];
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %prob, [p_prob];
+    setp.ne.u32 %isbf, %lane, %lane;
+    mov.u32 %c, %ctaid.y;
+    mul.lo.u32 %t0, %c, $(RT);
+    ld.param.u64 %wp, [p_w];
+    #SLICE_GEOM
+#if WIDE
+    // OW experts x RT rows per warp
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %o, %c, $(WPC), %warp;
+    mul.lo.u32 %o, %o, $(OW);
+    setp.ge.u32 %q, %o, %ne;
+    @%q bra L_counted;
+#rep o 0 OW
+    add.u32 %c, %o, $(o);
+    setp.lt.u32 %po$(o), %c, %ne;
+#endrep
+    shl.b32 %c, %cols, 2;
+    cvt.u64.u32 %wrow, %c;
+    cvt.u64.u32 %wa, %o;
+    mul.lo.u64 %wa, %wa, %wrow;
+    add.u64 %wp, %wp, %wa;
+    #ROW_PREDS %cols
+    #DOT_BIG2 L_r, 0
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_counted;
+#rep r 0 RT
+    add.u32 %c, %t0, $(r);
+    mad.lo.u32 %c, %c, %ne, %o;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %prob, %wa;
+#rep o 0 OW
+    #SIGMOID %tot$(o * RT + r), %tot$(o * RT + r), %ft
+    and.pred %q, %pr$(r), %po$(o);
+    @%q st.global.cg.f32 [%wa + $(4 * o)], %tot$(o * RT + r);
+#endrep
+#endrep
+#else
+#if SMALL
+    // one expert per CTA, warp = slice
+    mov.u32 %o, %ctaid.x;
+    mov.u32 %s, %warp;
+    mul.wide.u32 %wa, %o, %cols;
+    shl.b64 %wa, %wa, 2;
+    add.u64 %wp, %wp, %wa;
+    #ROW_PREDS %cols
+    mov.u32 %red, rt_red;
+    #DOT_SMALL_SLICE L_r, 0, %red
+    bar.sync 0;
+    add.u32 %t, %t0, %warp;
+    setp.ge.u32 %p, %warp, $(RT);
+    setp.ge.or.u32 %p, %t, %nr, %p;
+    @%p bra L_counted;
+    #DOT_SMALL_ROW %res, %red, 0
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_counted;
+    #SIGMOID %res, %res, %ft
+    mad.lo.u32 %c, %t, %ne, %o;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %prob, %wa;
+    st.global.cg.f32 [%wa], %res;
+#else
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %o, %c, $(WPC), %warp;
+    setp.ge.u32 %q, %o, %ne;
+    @%q bra L_counted;
+    mul.wide.u32 %wa, %o, %cols;
+    shl.b64 %wa, %wa, 2;
+    add.u64 %wp, %wp, %wa;
+    #ROW_PREDS %cols
+    #DOT_BIG L_r, 0
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_counted;
+    mad.lo.u32 %c, %t0, %ne, %o;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %prob, %wa;
+    mul.wide.u32 %xa, %ne, 4;
+#rep r 0 RT
+    #SIGMOID %tot$(r), %tot$(r), %ft
+    @%pr$(r) st.global.cg.f32 [%wa], %tot$(r);
+    add.u64 %wa, %wa, %xa;
+#endrep
+#endif
+#endif
+L_counted:
+    membar.gl;
+    bar.sync 0;
+    mov.u32 %c, %tid.x;
+    setp.ne.u32 %p, %c, 0;
+    @%p bra L_wait;
+    ld.param.u64 %pa, [p_cnt];
+    mov.u32 %c, %ctaid.y;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %pa, %pa, %wa;
+    atom.global.add.u32 %u, [%pa], 1;
+    mov.u32 %c, %nctaid.x;
+    sub.u32 %c, %c, 1;
+    setp.eq.u32 %q, %u, %c;
+    selp.u32 %c, 1, 0, %q;
+    st.shared.u32 [rt_last], %c;
+    @%q st.global.u32 [%pa], 0;
+L_wait:
+    bar.sync 0;
+    ld.shared.u32 %c, [rt_last];
+    setp.eq.u32 %p, %c, 0;
+    @%p bra L_done;
+    membar.gl;
+    // ---- phase 2: rows t0 + warp, t0 + warp + WPC, ...
+    ld.param.u32 %k, [p_k];
+    ld.param.u64 %bias, [p_bias];
+    setp.ne.u64 %hb, %bias, 0;
+    mov.u32 %r, %warp;
+L_row:
+    setp.ge.u32 %p, %r, $(RT);
+    @%p bra L_done;
+    add.u32 %t, %t0, %r;
+    setp.ge.u32 %p, %t, %nr;
+    @%p bra L_done;
+    // lane's experts: lane + 32 m
+    mov.u32 %taken, 0;
+#rep m 0 4
+    add.u32 %idx, %lane, $(32 * m);
+    setp.lt.u32 %q, %idx, %ne;
+    @!%q or.b32 %taken, %taken, $(1 << m);
+    mov.f32 %pv$(m), 0f00000000;
+    mov.f32 %s$(m), 0f00000000;
+    mad.lo.u32 %c, %t, %ne, %idx;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %prob, %wa;
+    @%q ld.global.cg.f32 %pv$(m), [%wa];
+    mov.f32 %s$(m), %pv$(m);
+    mul.wide.u32 %wa, %idx, 4;
+    add.u64 %wa, %bias, %wa;
+    and.pred %take, %q, %hb;
+    @%take ld.global.nc.f32 %f, [%wa];
+    @%take add.rn.f32 %s$(m), %pv$(m), %f;
+#endrep
+    mov.f32 %sum, 0f80000000;
+    mov.u32 %kk, 0;
+L_pick:
+    // lane's best unpicked (bi = 0xffffffff: none)
+    mov.u32 %bi, 0xffffffff;
+    mov.f32 %bs, 0f00000000;
+#rep m 0 4
+    and.b32 %c, %taken, $(1 << m);
+    setp.eq.u32 %take, %c, 0;
+    setp.gt.f32 %q, %s$(m), %bs;
+    setp.eq.or.u32 %q, %bi, 0xffffffff, %q;
+    and.pred %take, %take, %q;
+    @%take mov.f32 %bs, %s$(m);
+    @%take add.u32 %bi, %lane, $(32 * m);
+#endrep
+    // warp arg-max: higher score, then lower id; none loses
+#rep st 0 5
+    mov.b32 %c, %bs;
+    shfl.sync.bfly.b32 %c, %c, $(16 >> st), 31, 0xffffffff;
+    mov.b32 %os, %c;
+    shfl.sync.bfly.b32 %oi, %bi, $(16 >> st), 31, 0xffffffff;
+    setp.gt.f32 %q, %os, %bs;
+    setp.eq.f32 %take, %os, %bs;
+    setp.lt.and.u32 %take, %oi, %bi, %take;
+    or.pred %q, %q, %take;
+    setp.eq.or.u32 %q, %bi, 0xffffffff, %q;
+    setp.ne.and.u32 %q, %oi, 0xffffffff, %q;
+    @%q mov.f32 %bs, %os;
+    @%q mov.u32 %bi, %oi;
+#endrep
+    // the winner's probability, from its lane
+    shr.u32 %m, %bi, 5;
+    mov.f32 %pw, %pv0;
+    setp.eq.u32 %q, %m, 1;
+    @%q mov.f32 %pw, %pv1;
+    setp.eq.u32 %q, %m, 2;
+    @%q mov.f32 %pw, %pv2;
+    setp.eq.u32 %q, %m, 3;
+    @%q mov.f32 %pw, %pv3;
+    and.b32 %u, %bi, 31;
+    mov.b32 %c, %pw;
+    shfl.sync.idx.b32 %c, %c, %u, 31, 0xffffffff;
+    mov.b32 %pw, %c;
+    setp.eq.u32 %q, %u, %lane;
+    shl.b32 %c, 1, %m;
+    @%q or.b32 %taken, %taken, %c;
+    add.rn.f32 %sum, %sum, %pw;
+    setp.eq.u32 %q, %kk, %lane;
+    @%q mov.u32 %myid, %bi;
+    @%q mov.f32 %myp, %pw;
+    add.u32 %kk, %kk, 1;
+    setp.lt.u32 %q, %kk, %k;
+    @%q bra L_pick;
+    add.rn.f32 %sum, %sum, 0f1E3CE508;
+    setp.ge.u32 %p, %lane, %k;
+    @%p bra L_next;
+    div.rn.f32 %myp, %myp, %sum;
+    ld.param.f32 %f, [p_scale];
+    mul.rn.f32 %myp, %myp, %f;
+    mad.lo.u32 %c, %t, %k, %lane;
+    mul.wide.u32 %wa, %c, 4;
+    ld.param.u64 %pa, [p_ids];
+    add.u64 %pa, %pa, %wa;
+    st.global.u32 [%pa], %myid;
+    ld.param.u64 %pa, [p_wts];
+    add.u64 %pa, %pa, %wa;
+    st.global.f32 [%pa], %myp;
+L_next:
+    mov.u32 %nw, %ntid.x;
+    shr.u32 %nw, %nw, 5;
+    add.u32 %r, %r, %nw;
+    bra L_row;
+L_done:
+    ret;
+}
+#endmacro
+
+// inkg_router: big variant, tiles of 8 rows; inkg_router_s (few rows):
+// small variant, tiles of 2 rows, one expert per CTA of NSL warps. Same
+// logits bit for bit (inkg_dot.inc).
+#def WIDE 0
+#def SMALL 0
+#def RT 8
+#def U 1
+#ROUTER_KERNEL inkg_router
+
+#def SMALL 1
+#def RT 2
+#def U 3
+#ROUTER_KERNEL inkg_router_s
+
+// inkg_router_w (many rows): OW experts x RT rows per warp (inkg_dot2.inc)
+#def WIDE 1
+#def RT 4
+#def OW 4
+#def U 1
+#ROUTER_KERNEL inkg_router_w

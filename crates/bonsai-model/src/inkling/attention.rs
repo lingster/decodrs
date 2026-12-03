@@ -65,6 +65,9 @@ pub fn attention(
         round_f16_inplace(&mut k);
         round_f16_inplace(&mut v);
         round_f16_inplace(&mut q);
+    } else if numerics == Numerics::F16Cache {
+        round_f16_inplace(&mut k);
+        round_f16_inplace(&mut v);
     }
     slot_state.k.extend_from_slice(&k);
     slot_state.v.extend_from_slice(&v);

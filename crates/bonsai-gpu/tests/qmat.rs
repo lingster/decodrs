@@ -16,15 +16,25 @@ const FMTS: [QFmt; 2] = [QFmt::Q8_0, QFmt::Nvfp4];
 /// Check one case on every kernel choice: device == host bits, CPU within
 /// the rounding bound.
 fn check(nv: &mut NvBackend, c: &Case, what: &str) {
-    let want = c.reference();
+    let mut first = None;
     for k in [QKernels::Plain, QKernels::Mv, QKernels::Mma, QKernels::Auto] {
         nv.set_q_kernels(k);
         let got = c.run(nv);
-        same_bits(&format!("{what} {k:?}"), &got, &want);
+        match &first {
+            // every kernel gives the bits of the first, which match the host
+            None => {
+                c.check_bits(&format!("{what} {k:?}"), &got);
+                first = Some(got);
+            }
+            Some(f) => same_bits(&format!("{what} {k:?}"), &got, f),
+        }
     }
     nv.set_q_kernels(QKernels::Auto);
+    if cfg!(debug_assertions) && c.rows * c.cols * c.n_rows > 4_000_000 {
+        return; // the exact-f32 comparison of large shapes runs in release
+    }
     let cpu = c.run(&mut CpuBackend::new());
-    within(&format!("{what} cpu"), &want, &cpu, &c.bounds());
+    within(&format!("{what} cpu"), first.as_ref().unwrap(), &cpu, &c.bounds());
 }
 
 fn x_for(rng: &mut Rng, n: usize, cols: usize) -> Vec<f32> {
@@ -125,9 +135,7 @@ fn experts_real_shapes() {
                 let ids = route(&mut rng, n_rows, 8, n_mat);
                 let x = x_for(&mut rng, if per_slot { n_rows * 8 } else { n_rows }, cols);
                 let c = Case { fmt, w: &w, rows, cols, n_mat, scale: Some(&scale), x: &x, n_rows, experts: Some((&ids, 8, per_slot)) };
-                let want = c.reference();
-                let got = c.run(&mut nv);
-                same_bits(&format!("{fmt:?} {rows}x{cols} n={n_rows}"), &got, &want);
+                c.check_bits(&format!("{fmt:?} {rows}x{cols} n={n_rows}"), &c.run(&mut nv));
             }
         }
     }

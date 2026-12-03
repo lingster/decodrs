@@ -36,6 +36,12 @@ mod serving_fx;
 // Inkling-2-Mini's Q8_0 / NVFP4 products (`bench -- q`)
 #[path = "serving/qmat.rs"]
 mod serving_qmat;
+// Inkling-2-Mini's glue ops (`bench -- ink`)
+#[path = "serving/ink_glue.rs"]
+mod serving_ink;
+// Inkling-2-Mini's attention ops (`bench -- ink-attn`)
+#[path = "serving/ink_attn.rs"]
+mod serving_ink_attn;
 
 const N_EMBD: usize = 5120;
 const N_FF: usize = 17408;
@@ -1032,6 +1038,14 @@ fn main() {
         serving_fx::profile(&mut nv, &rep, val("--only").as_deref());
         return;
     }
+    if has("ink-attn") {
+        // bench -- ink-attn [--only SUBSTR] [--json F]
+        serving_ink_attn::bench(&mut nv, &mut rep, val("--only").as_deref());
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
     if has("fx") {
         // bench -- fx [--only SUBSTR] [--rs 1,2,4,8,16] [--modes exact,old,new] [--warps W] [--json F]
         let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,2,4,8,16".into()).split(',').map(|s| s.parse().expect("row count")).collect();
@@ -1052,6 +1066,15 @@ fn main() {
         use bonsai_gpu::nv::qmat::QKernels;
         let k = if has("--plain") { QKernels::Plain } else if has("--mv") { QKernels::Mv } else if has("--mma") { QKernels::Mma } else { QKernels::Auto };
         serving_qmat::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, k);
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
+    if has("ink") {
+        // bench -- ink [--only SUBSTR] [--rs 1,8,256] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,8,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        serving_ink::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs);
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
         }

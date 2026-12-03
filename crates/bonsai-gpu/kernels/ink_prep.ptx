@@ -1,0 +1,271 @@
+// Inkling-2 attention prep (InklingOps::ink_attn_prep, crate::ink::InkAttnPrep):
+// K/V short conv (4 taps, optional dynamic taps, per-sequence history),
+// K clip and V RMS per head, q and r pre-scale and clip, tau, and the f16
+// K/V append into the paged cache, in one launch.
+//
+// grid (row t, kv head g), 128 threads (thread = channel g * 128 + tid of
+// K and V). A CTA serves rows t .. t + 7 of a sequence when t is a multiple
+// of 8 rows into it (other CTAs exit), so the CTA of a sequence's first rows
+// is the only reader of its conv history; it writes the new history last,
+// each thread its own channel, after reading it. Arithmetic follows the CPU
+// definition operation by operation (mul then add, no fma) except the sums
+// of squares, which are in f32 over a fixed tree instead of f64.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "ink_prep_row.inc"
+
+#def G 3
+#def HD 128
+#def NREL 16
+#def RCH 8
+// reduction slots: [2 buffers][4 warps][NSUM]
+#def NSUM $(2 + G)
+.shared .align 16 .b8 ink_prep_sm[$(2 * 4 * NSUM * 4)];
+
+.visible .entry ink_prep(
+    .param .u64 p_q, .param .u64 p_r, .param .u64 p_k, .param .u64 p_v,
+    .param .u64 p_kdyn, .param .u64 p_vdyn, .param .u64 p_qs, .param .u64 p_rs,
+    .param .u64 p_ktaps, .param .u64 p_vtaps,
+    .param .u64 p_ksb, .param .u64 p_ksblk, .param .u64 p_ksbb,
+    .param .u64 p_vsb, .param .u64 p_vsblk, .param .u64 p_vsbb,
+    .param .u64 p_kbase, .param .u64 p_vbase, .param .u64 p_table,
+    .param .u32 p_tstride, .param .u32 p_wrap, .param .u32 p_prows, .param .u64 p_bb,
+    .param .u64 p_pos, .param .u64 p_seq, .param .u64 p_span,
+    .param .f32 p_rfloor, .param .f32 p_alpha, .param .u32 p_nh,
+    .param .f32 p_qkclip, .param .f32 p_relclip, .param .f32 p_eps)
+{
+    .reg .pred %p, %q, %kd, %vd, %first, %rl, %l0;
+    .reg .b32 %me, %lane, %warp, %t, %g, %nkv, %kvw, %c, %s, %f0, %n, %i0, %nr, %r, %tr, %e, %u, %w, %nh, %pos, %pos0, %buf, %h0, %idx, %blk, %kbk, %vbk;
+    .reg .b64 %a, %b, %rp, %qa, %off, %ksp, %vsp, %kx, %vx, %tbl;
+    .reg .f32 %kt<4>, %vt<4>, %wk<3>, %wv<3>, %hk<3>, %hv<3>, %dk<4>, %dv<4>;
+    .reg .f32 %xk, %xv, %sk, %sv, %f, %x, %ksc, %vsc, %qsc<$(G)>, %qv<$(G)>, %rsc, %rv, %ps<$(NSUM)>, %pr;
+    .reg .f32 %ta, %clip, %rclip, %eps;
+    .reg .b16 %h;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %t, %ctaid.x;
+    mov.u32 %g, %ctaid.y;
+    mov.u32 %nkv, %nctaid.y;
+    shl.b32 %kvw, %nkv, 7;           // K / V channels
+    shl.b32 %c, %g, 7;
+    add.u32 %c, %c, %me;
+    ld.param.u32 %nh, [p_nh];
+    mul.lo.u32 %h0, %g, $(G);        // first query head
+    setp.lt.u32 %rl, %me, $(G * NREL);
+    ld.param.u64 %a, [p_kdyn];
+    setp.ne.u64 %kd, %a, 0;
+    ld.param.u64 %a, [p_vdyn];
+    setp.ne.u64 %vd, %a, 0;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %kx, [p_k];
+    add.u64 %kx, %kx, %off;          // raw K / V of channel c at row 0
+    ld.param.u64 %vx, [p_v];
+    add.u64 %vx, %vx, %off;
+    mul.wide.u32 %b, %kvw, 4;        // one row further
+
+    // ---- batch 1, by row index only: sequence, position, taps, pre-scales,
+    // row t's inputs
+    ld.param.u64 %a, [p_seq];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %s, [%a];
+    ld.param.u64 %a, [p_pos];
+    add.u64 %a, %a, %off;
+    ld.global.u32 %pos0, [%a];
+    mul.wide.u32 %off, %c, 16;
+    ld.param.u64 %a, [p_ktaps];
+    add.u64 %a, %a, %off;
+#rep k 0 4
+    ld.global.f32 %kt$(k), [%a + $(4 * k)];
+#endrep
+    ld.param.u64 %a, [p_vtaps];
+    add.u64 %a, %a, %off;
+#rep k 0 4
+    ld.global.f32 %vt$(k), [%a + $(4 * k)];
+#endrep
+    mul.lo.u32 %e, %h0, $(HD);
+    add.u32 %e, %e, %me;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_qs];
+    add.u64 %a, %a, %off;
+#rep i 0 G
+    ld.global.f32 %qsc$(i), [%a + $(i * HD * 4)];
+#endrep
+    mov.f32 %rsc, 0f00000000;
+    mul.lo.u32 %e, %h0, $(NREL);
+    add.u32 %e, %e, %me;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_rs];
+    add.u64 %a, %a, %off;
+    @%rl ld.global.f32 %rsc, [%a];
+    mov.u32 %tr, %t;
+    #ROWLOAD
+    fence.cta;
+
+    // ---- batch 2, by sequence: span, history blocks, row t's block id
+    ld.param.u64 %a, [p_span];
+    mul.wide.u32 %off, %s, 8;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %f0, [%a];
+    ld.global.u32 %n, [%a + 4];
+    mul.wide.u32 %off, %s, 4;
+    ld.param.u64 %a, [p_ksblk];
+    add.u64 %a, %a, %off;
+    ld.global.u32 %kbk, [%a];
+    ld.param.u64 %a, [p_vsblk];
+    add.u64 %a, %a, %off;
+    ld.global.u32 %vbk, [%a];
+    ld.param.u64 %tbl, [p_table];
+    ld.param.u32 %e, [p_tstride];
+    mul.lo.u32 %e, %e, %s;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %tbl, %tbl, %off;        // the sequence's block ids
+    mov.u32 %pos, %pos0;
+    #TBLOAD
+    fence.cta;
+    sub.u32 %i0, %t, %f0;
+    and.b32 %e, %i0, $(RCH - 1);
+    setp.ne.u32 %p, %e, 0;
+    @%p bra L_exit;
+    sub.u32 %nr, %n, %i0;
+    min.u32 %nr, %nr, $(RCH);
+    setp.eq.u32 %first, %i0, 0;
+
+    // ---- batch 3: the window, the 3 previous raw inputs, from the history
+    // (a span's first rows) or from the rows before t
+    @!%first bra L_win_rows;
+    cvt.u64.u32 %off, %kbk;
+    ld.param.u64 %a, [p_ksbb];
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %ksp, [p_ksb];
+    add.u64 %ksp, %ksp, %off;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %ksp, %ksp, %off;        // history of channel c, oldest first
+    cvt.u64.u32 %off, %vbk;
+    ld.param.u64 %a, [p_vsbb];
+    mul.lo.u64 %off, %off, %a;
+    ld.param.u64 %vsp, [p_vsb];
+    add.u64 %vsp, %vsp, %off;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %vsp, %vsp, %off;
+    mov.u64 %a, %ksp;
+    mov.u64 %off, %vsp;
+#rep h 0 3
+    ld.global.f32 %wk$(h), [%a];
+    ld.global.f32 %wv$(h), [%off];
+    add.u64 %a, %a, %b;
+    add.u64 %off, %off, %b;
+#endrep
+#rep h 0 3
+    mov.f32 %hk$(h), %wk$(h);
+    mov.f32 %hv$(h), %wv$(h);
+#endrep
+    bra L_win_done;
+L_win_rows:
+    add.u32 %e, %t, -3;
+    mul.lo.u32 %e, %e, %kvw;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %kx, %off;
+    add.u64 %off, %vx, %off;
+#rep h 0 3
+    ld.global.f32 %wk$(h), [%a];
+    ld.global.f32 %wv$(h), [%off];
+    add.u64 %a, %a, %b;
+    add.u64 %off, %off, %b;
+#endrep
+L_win_done:
+
+    // conv output scales: 1 / sqrt(n_conv + 1) or 1 / sqrt(2 n_conv + 1)
+    mov.f32 %f, 0f40A00000;          // 5
+    mov.f32 %x, 0f41100000;          // 9
+    selp.f32 %ksc, %x, %f, %kd;
+    sqrt.rn.f32 %ksc, %ksc;
+    rcp.rn.f32 %ksc, %ksc;
+    selp.f32 %vsc, %x, %f, %vd;
+    sqrt.rn.f32 %vsc, %vsc;
+    rcp.rn.f32 %vsc, %vsc;
+    ld.param.f32 %clip, [p_qkclip];
+    ld.param.f32 %rclip, [p_relclip];
+    ld.param.f32 %eps, [p_eps];
+    setp.eq.u32 %l0, %lane, 0;
+    mov.u32 %buf, 0;
+    mov.u32 %r, 0;
+L_row:
+#include "ink_prep_conv.inc"
+    // ---- pre-scaled q and r (raw values from ROWLOAD)
+#rep i 0 G
+    mul.f32 %qv$(i), %qv$(i), %qsc$(i);
+#endrep
+    mul.f32 %rv, %rv, %rsc;
+
+    // ---- sums of squares: K, V, the G query heads (block), r (16 lanes)
+    mul.f32 %ps0, %sk, %sk;
+    mul.f32 %ps1, %sv, %sv;
+#rep i 0 G
+    mul.f32 %ps$(2 + i), %qv$(i), %qv$(i);
+#endrep
+    mul.f32 %pr, %rv, %rv;
+#rep z 0 4
+    mov.b32 %e, %pr;
+    shfl.sync.bfly.b32 %e, %e, $(8 >> z), 31, 0xffffffff;
+    mov.b32 %f, %e;
+    add.f32 %pr, %pr, %f;
+#endrep
+    mul.lo.u32 %w, %warp, $(NSUM * 4);
+    mad.lo.u32 %u, %buf, $(4 * NSUM * 4), %w;
+    mov.u32 %w, ink_prep_sm;
+    add.u32 %w, %w, %u;
+#rep z 0 NSUM
+    #WARPSUM %ps$(z), %e, %f
+    @%l0 st.shared.f32 [%w + $(4 * z)], %ps$(z);
+#endrep
+    bar.sync 0;
+    mov.u32 %w, ink_prep_sm;
+    mad.lo.u32 %w, %buf, $(4 * NSUM * 4), %w;
+#rep z 0 NSUM
+    ld.shared.f32 %ps$(z), [%w + $(4 * z)];
+#rep v 1 4
+    ld.shared.f32 %f, [%w + $(v * NSUM * 4 + 4 * z)];
+    add.f32 %ps$(z), %ps$(z), %f;
+#endrep
+#endrep
+    xor.b32 %buf, %buf, 1;
+
+#include "ink_prep_norm.inc"
+    // ---- append K, V (f16) at pos (block id from TBLOAD)
+    cvt.u64.u32 %off, %blk;
+    ld.param.u64 %b, [p_bb];
+    mul.lo.u64 %off, %off, %b;
+    mul.lo.u32 %e, %idx, %kvw;
+    add.u32 %e, %e, %c;
+    mul.wide.u32 %b, %e, 2;
+    add.u64 %off, %off, %b;
+    ld.param.u64 %b, [p_kbase];
+    add.u64 %b, %b, %off;
+    cvt.rn.f16.f32 %h, %sk;
+    st.global.u16 [%b], %h;
+    ld.param.u64 %b, [p_vbase];
+    add.u64 %b, %b, %off;
+    cvt.rn.f16.f32 %h, %sv;
+    st.global.u16 [%b], %h;
+
+    add.u32 %r, %r, 1;
+    setp.ge.u32 %p, %r, %nr;
+    @%p bra L_rows_done;
+    add.u32 %tr, %t, %r;
+    #ROWLOAD
+    add.u32 %pos, %pos0, %r;
+    #TBLOAD
+    bra L_row;
+L_rows_done:
+    mul.wide.u32 %b, %kvw, 4;        // one row further (the history below)
+
+#include "ink_prep_hist.inc"
+L_exit:
+    ret;
+}

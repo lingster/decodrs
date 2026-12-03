@@ -1,0 +1,292 @@
+// Inkling-2 glue: attention over depth (ink_mix; host side src/nv/ink_glue_mix.rs).
+//
+// inkg_mix(n, ns, s_0 .. s_7, query, nq, out, eps, post_0 .. post_3, post_eps)
+// One CTA per row, thread j owns elements 4j .. 4j+3 of every state, in
+// registers for the whole kernel (n <= 2560, n % 4 == 0):
+//
+//   sc_i  = 1 / sqrt(mean(x_i^2) + eps)                         i < ns <= 8
+//   p_q   = softmax_i(<query_q, x_i> sc_i / sqrt(n))            q < nq <= 4
+//   m_q   = sum_i p_qi (x_i sc_i)     (mul then add, i ascending, from 0)
+//   out_q = post ? m_q / sqrt(mean(m_q^2) + post_eps) * post_q : m_q
+//   out is query-major: [nq][R][n]
+//
+// (= the CPU's softmax over <query_q, s_i>, s_i = x_i sc_i, with sc_i
+// applied after the dot so that the squares and the dots are one
+// reduction.) Each reduction: per-thread fma chain, warp butterfly, the
+// warps' partials summed in warp order by warp 0. Nothing depends on other
+// rows.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+
+// partial slots: q * 8 + i dots, 32 + i squares (then 0 .. 3: post squares)
+.shared .align 16 .f32 mx_red[$(40 * 32)];
+// 0 .. 31: p_qi, 32 .. 39: sc_i, 40 .. 43: post scales
+.shared .align 16 .f32 mx_val[48];
+
+// v = sum over warps w < nw of mx_red[SLOT * 32 + w], in warp order (8
+// loads in flight at a time). SLOT: a .b32 register.
+#macro WARP_TOTALS SLOT
+    mov.f32 %v, 0f00000000;
+    shl.b32 %a, $(SLOT), 7;
+    mov.u32 %b, mx_red;
+    add.u32 %a, %a, %b;
+#rep h 0 4
+    setp.ge.u32 %p, $(8 * h), %nw;
+    @%p bra Ltot_$(UID);
+#rep w 0 8
+    ld.shared.f32 %tw$(w), [%a + $(4 * (8 * h + w))];
+#endrep
+#rep w 0 8
+    setp.lt.u32 %p, $(8 * h + w), %nw;
+    @%p add.rn.f32 %v, %v, %tw$(w);
+#endrep
+#endrep
+Ltot_$(UID):
+#endmacro
+
+// lane 0 of each warp stores f (already butterflied) at mx_red[slot * 32 + warp]
+#macro PARTIAL f, slot
+    @%l0 st.shared.f32 [%red + $(slot * 128)], $(f);
+#endmacro
+
+// v = 1 / sqrt(v (1 / n) + EPS)   (1 / n, 1 / sqrt(n): f32 from the host)
+#macro RSQ EPS
+    ld.param.f32 %f, [p_invn];
+    mul.rn.f32 %v, %v, %f;
+    add.rn.f32 %v, %v, $(EPS);
+    sqrt.rn.f32 %v, %v;
+    rcp.rn.f32 %v, %v;
+#endmacro
+
+.visible .entry inkg_mix(
+    .param .u32 p_n, .param .u32 p_ns,
+#rep i 0 8
+    .param .u64 p_s$(i),
+#endrep
+    .param .u64 p_q, .param .u32 p_nq, .param .u64 p_out, .param .f32 p_eps,
+#rep q 0 4
+    .param .u64 p_post$(q),
+#endrep
+    .param .f32 p_peps, .param .f32 p_invn, .param .f32 p_isqn)
+{
+    .reg .pred %p, %act, %l0, %w0, %ok;
+    .reg .b32 %me, %lane, %warp, %nw, %n, %ns, %nq, %c, %a, %b, %red, %r, %li;
+    .reg .b64 %off, %pa, %row;
+    .reg .f32 %x<32>, %m<16>, %qv<16>, %f, %v, %ft, %sc, %mx, %e, %eps, %tw<8>;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    setp.eq.u32 %l0, %lane, 0;
+    setp.eq.u32 %w0, %warp, 0;
+    mov.u32 %nw, %ntid.x;
+    shr.u32 %nw, %nw, 5;
+    mov.u32 %red, mx_red;
+    shl.b32 %a, %warp, 2;
+    add.u32 %red, %red, %a;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %ns, [p_ns];
+    ld.param.u32 %nq, [p_nq];
+    shl.b32 %c, %me, 2;
+    setp.lt.u32 %act, %c, %n;
+    mov.u32 %a, %ctaid.x;
+    mul.wide.u32 %row, %a, %n;
+    cvt.u64.u32 %off, %c;
+    add.u64 %off, %off, %row;
+    shl.b64 %off, %off, 2;
+
+    // ---- the queries and the states
+    ld.param.u64 %pa, [p_q];
+    mul.wide.u32 %row, %c, 4;
+    add.u64 %pa, %pa, %row;
+    mul.wide.u32 %row, %n, 4;
+#rep q 0 4
+    setp.lt.and.u32 %p, $(q), %nq, %act;
+    @%p ld.global.nc.v4.f32 {%qv$(4*q), %qv$(4*q+1), %qv$(4*q+2), %qv$(4*q+3)}, [%pa];
+    add.u64 %pa, %pa, %row;
+#endrep
+#rep i 0 8
+    mov.f32 %x$(4*i), 0f00000000;
+    mov.f32 %x$(4*i+1), 0f00000000;
+    mov.f32 %x$(4*i+2), 0f00000000;
+    mov.f32 %x$(4*i+3), 0f00000000;
+    setp.lt.and.u32 %p, $(i), %ns, %act;
+    ld.param.u64 %pa, [p_s$(i)];
+    add.u64 %pa, %pa, %off;
+    @%p ld.global.nc.v4.f32 {%x$(4*i), %x$(4*i+1), %x$(4*i+2), %x$(4*i+3)}, [%pa];
+#endrep
+
+    // ---- one reduction: squares (slot 32 + i) and raw dots (slot q * 8 + i)
+#rep i 0 8
+    setp.ge.u32 %p, $(i), %ns;
+    @%p bra L_r1_end;
+    mul.rn.f32 %f, %x$(4*i), %x$(4*i);
+    fma.rn.f32 %f, %x$(4*i+1), %x$(4*i+1), %f;
+    fma.rn.f32 %f, %x$(4*i+2), %x$(4*i+2), %f;
+    fma.rn.f32 %f, %x$(4*i+3), %x$(4*i+3), %f;
+    #BFLY_SUM %f, %r, %ft
+    #PARTIAL %f, $(32 + i)
+#rep q 0 4
+    setp.ge.u32 %p, $(q), %nq;
+    @%p bra L_r1_i$(i);
+    mul.rn.f32 %f, %qv$(4*q), %x$(4*i);
+    fma.rn.f32 %f, %qv$(4*q+1), %x$(4*i+1), %f;
+    fma.rn.f32 %f, %qv$(4*q+2), %x$(4*i+2), %f;
+    fma.rn.f32 %f, %qv$(4*q+3), %x$(4*i+3), %f;
+    #BFLY_SUM %f, %r, %ft
+    #PARTIAL %f, $(q * 8 + i)
+#endrep
+L_r1_i$(i):
+#endrep
+L_r1_end:
+    bar.sync 0;
+    // ---- warp 0: scales (lanes < 8), then lane q * 8 + i: logit, softmax
+    // over the 8 lanes of q
+    @!%w0 bra L_p_done;
+    mov.f32 %sc, 0f00000000;
+    and.b32 %li, %lane, 7;
+    setp.ge.u32 %p, %li, %ns;
+    @%p bra L_sc_skip;
+    add.u32 %r, %li, 32;
+    #WARP_TOTALS %r
+    ld.param.f32 %eps, [p_eps];
+    #RSQ %eps
+    mov.f32 %sc, %v;
+L_sc_skip:
+    #WARP_TOTALS %lane
+    mov.b32 %r, %sc;
+    shfl.sync.idx.b32 %r, %r, %li, 31, 0xffffffff;
+    mov.b32 %e, %r;
+    mul.rn.f32 %v, %v, %e;
+    ld.param.f32 %f, [p_isqn];
+    mul.rn.f32 %v, %v, %f;
+    shr.u32 %b, %lane, 3;
+    setp.lt.u32 %ok, %li, %ns;
+    setp.lt.and.u32 %ok, %b, %nq, %ok;
+    @!%ok mov.f32 %v, 0fFF800000;
+    mov.f32 %mx, %v;
+#rep s 0 3
+    mov.b32 %r, %mx;
+    shfl.sync.bfly.b32 %r, %r, $(4 >> s), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    max.f32 %mx, %mx, %ft;
+#endrep
+    sub.rn.f32 %v, %v, %mx;
+    #EXP %e, %v
+    @!%ok mov.f32 %e, 0f00000000;
+    mov.f32 %f, %e;
+#rep s 0 3
+    mov.b32 %r, %f;
+    shfl.sync.bfly.b32 %r, %r, $(4 >> s), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.rn.f32 %f, %f, %ft;
+#endrep
+    rcp.rn.f32 %f, %f;
+    mul.rn.f32 %e, %e, %f;
+    shl.b32 %a, %lane, 2;
+    mov.u32 %b, mx_val;
+    add.u32 %a, %a, %b;
+    st.shared.f32 [%a], %e;
+    setp.lt.u32 %p, %lane, 8;
+    @%p st.shared.f32 [%a + 128], %sc;
+L_p_done:
+    bar.sync 0;
+
+    // ---- s_i = x_i sc_i; m_q = sum_i p_qi s_i
+#rep i 0 8
+    ld.shared.f32 %sc, [mx_val + $(4 * (32 + i))];
+#rep j 0 4
+    mul.rn.f32 %x$(4*i+j), %x$(4*i+j), %sc;
+#endrep
+#endrep
+#rep q 0 4
+    mov.f32 %m$(4*q), 0f00000000;
+    mov.f32 %m$(4*q+1), 0f00000000;
+    mov.f32 %m$(4*q+2), 0f00000000;
+    mov.f32 %m$(4*q+3), 0f00000000;
+#endrep
+#rep q 0 4
+    setp.ge.u32 %p, $(q), %nq;
+    @%p bra L_m_end;
+#rep i 0 8
+    setp.ge.u32 %p, $(i), %ns;
+    @%p bra L_m_q$(q);
+    ld.shared.f32 %sc, [mx_val + $(4 * (q * 8 + i))];
+#rep j 0 4
+    mul.rn.f32 %f, %sc, %x$(4*i+j);
+    add.rn.f32 %m$(4*q+j), %m$(4*q+j), %f;
+#endrep
+#endrep
+L_m_q$(q):
+#endrep
+L_m_end:
+    ld.param.u64 %pa, [p_post0];
+    setp.eq.u64 %p, %pa, 0;
+    @%p bra L_store;
+    // ---- post norms: the weights' loads go out first (into qv)
+#rep q 0 4
+    setp.lt.and.u32 %p, $(q), %nq, %act;
+    ld.param.u64 %pa, [p_post$(q)];
+    mul.wide.u32 %row, %c, 4;
+    add.u64 %pa, %pa, %row;
+    @%p ld.global.nc.v4.f32 {%qv$(4*q), %qv$(4*q+1), %qv$(4*q+2), %qv$(4*q+3)}, [%pa];
+#endrep
+#rep q 0 4
+    setp.ge.u32 %p, $(q), %nq;
+    @%p bra L_r3_end;
+    mul.rn.f32 %f, %m$(4*q), %m$(4*q);
+    fma.rn.f32 %f, %m$(4*q+1), %m$(4*q+1), %f;
+    fma.rn.f32 %f, %m$(4*q+2), %m$(4*q+2), %f;
+    fma.rn.f32 %f, %m$(4*q+3), %m$(4*q+3), %f;
+    #BFLY_SUM %f, %r, %ft
+    #PARTIAL %f, $(q)
+#endrep
+L_r3_end:
+    bar.sync 0;
+    @!%w0 bra L_ps_done;
+    setp.ge.u32 %p, %lane, %nq;
+    @%p bra L_ps_done;
+    #WARP_TOTALS %lane
+    ld.param.f32 %eps, [p_peps];
+    #RSQ %eps
+    shl.b32 %a, %lane, 2;
+    mov.u32 %b, mx_val;
+    add.u32 %a, %a, %b;
+    st.shared.f32 [%a + 160], %v;
+L_ps_done:
+    bar.sync 0;
+    @!%act bra L_done;
+#rep q 0 4
+    setp.lt.u32 %p, $(q), %nq;
+    @!%p bra L_store;
+    ld.shared.f32 %sc, [mx_val + $(4 * (40 + q))];
+#rep j 0 4
+    mul.rn.f32 %m$(4*q+j), %m$(4*q+j), %sc;
+    mul.rn.f32 %m$(4*q+j), %m$(4*q+j), %qv$(4*q+j);
+#endrep
+#endrep
+L_store:
+    @!%act bra L_done;
+    // out[(q * R + row) * n + c] (query-major; R = the grid)
+    mov.u32 %a, %ctaid.x;
+    mul.wide.u32 %row, %a, %n;
+    cvt.u64.u32 %off, %c;
+    add.u64 %off, %off, %row;
+    shl.b64 %off, %off, 2;
+    ld.param.u64 %pa, [p_out];
+    add.u64 %pa, %pa, %off;
+    mov.u32 %a, %nctaid.x;
+    mul.wide.u32 %row, %a, %n;
+    shl.b64 %row, %row, 2;
+#rep q 0 4
+    setp.lt.u32 %p, $(q), %nq;
+    @%p st.global.v4.f32 [%pa], {%m$(4*q), %m$(4*q+1), %m$(4*q+2), %m$(4*q+3)};
+    add.u64 %pa, %pa, %row;
+#endrep
+L_done:
+    ret;
+}

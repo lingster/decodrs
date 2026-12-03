@@ -1,0 +1,30 @@
+// Inkling-2 attention (InklingOps::ink_attention, crate::ink::InkAttn), one
+// launch: relative-position bias, a per-head sink, a zero sink logit in the
+// softmax denominator, GQA (G query heads per KV head), head dim 128, keys
+// and values read through a per-sequence page table or ring (KvPages).
+//
+// grid (chunk slot, tile * n_head_kv + kv head g), 128 threads.
+// * A tile is up to RT consecutive rows of one sequence (the sequences' rows
+//   cut into groups of RT from each span's start). Its NV = RT * G query
+//   vectors share every key and value row the CTA reads.
+// * Keys are cut into chunks of p_ck keys at multiples of p_ck (absolute
+//   positions), processed in sub-blocks of SUB = 128 keys (one per thread)
+//   with an online softmax. A chunk's record for a row (m, l, acc[128]) is a
+//   function of the row's query, the chunk's keys and the row's [lo, p]: keys
+//   of the tile outside a row's range get probability exactly 0 and change
+//   nothing, so a row's bits do not depend on the tile or the call.
+// * The CTA that finishes a tile's last chunk (a counter per tile and KV
+//   head) merges each row's records in chunk order: M = max(0, m_c),
+//   o = sum_c acc_c e_c / (exp(-M) + sum_c l_c e_c), e_c = exp(m_c - M),
+//   then the optional sigmoid gate, and resets the counter.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// tiles of 4 rows (prompts); ink_attn_r1.ptx: one row (decode)
+#def RT 4
+#def ENTRY ink_attn
+#include "ink_attn_body.inc"
+

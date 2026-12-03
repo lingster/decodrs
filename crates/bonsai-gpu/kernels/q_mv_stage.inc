@@ -5,6 +5,10 @@
 // group g's pair loop: %xs = the pair's staged activations of group g,
 // the group sum goes to part[(g * nt + tk) * 32 + lane]
 #macro TOK_HEAD
+    // every lane is done reading the previous group's staged activations
+    // before any lane overwrites them (lanes need not run in step: WAR
+    // hazard reported by compute-sanitizer racecheck without this)
+    bar.warp.sync 0xffffffff;
     setp.eq.u64 %ps, %xq, 0;
     @!%ps bra L_stage;
     // p_xq == 0: p_xd is the f32 rows; round group g of each pair here, as
@@ -16,7 +20,7 @@ L_fq:
     shl.b32 %t, %tk, 2;
     add.u32 %t, %t, %lsx;
     ld.shared.u32 %xr, [%t];
-    shl.b32 %t, %g, 7;
+    shl.b32 %t, %ga, 7;
     add.u32 %t, %t, %xr;
     mad.lo.u32 %t, %lane, 4, %t;
     mul.wide.u32 %off, %t, 4;
@@ -35,7 +39,7 @@ L_fq:
     mov.b32 %fs, %t;
     max.f32 %am, %am, %fs;
 #endrep
-    div.rn.f32 %fd, %am, 0f42FE0000;
+    div.rn.f32 %fd, %am, $(ACT_QMAX_F32);
     setp.gt.f32 %pq, %am, 0f00000000;
 #rep k 0 4
     div.rn.f32 %fs, %f$(k), %fd;
@@ -78,11 +82,11 @@ L_stage:
     cvt.u64.u32 %off, %xr;
     @%ps bra L_sq$(i);
     shr.u64 %off, %off, 3;
-    shl.b32 %t, %g, 4;
+    shl.b32 %t, %ga, 4;
     add.u64 %a, %xd, %off;
     bra.uni L_sa$(i);
 L_sq$(i):
-    shl.b32 %t, %g, 7;
+    shl.b32 %t, %ga, 7;
     shl.b32 %v, %lc, 4;
     add.u32 %t, %t, %v;
     add.u64 %a, %xq, %off;
