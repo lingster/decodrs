@@ -107,6 +107,11 @@ impl Mat {
         self.info.ggml_type
     }
 
+    /// Raw bytes of the whole tensor (every expert of a 3-D one), as on disk.
+    pub fn tensor_bytes(&self) -> &[u8] {
+        self.gguf.tensor_bytes(&self.info)
+    }
+
     /// Raw bytes of row `r`.
     pub fn row_bytes_of(&self, r: usize) -> &[u8] {
         let all = self.gguf.tensor_bytes(&self.info);

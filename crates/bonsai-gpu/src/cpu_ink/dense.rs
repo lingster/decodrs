@@ -41,7 +41,7 @@ impl CpuBackend {
         let out: Vec<f32> = x
             .chunks_exact(2 * nff)
             .flat_map(|r| (0..nff).map(move |j| (r[j], r[nff + j])))
-            .map(|(g, u)| softcap(g, beta) * sigmoid(g) * softcap(u, lbeta))
+            .map(|(g, u)| softcap(g, beta) * sigmoid(g) * if lbeta > 0.0 { softcap(u, lbeta) } else { u })
             .collect();
         self.wr(y, &out)
     }
@@ -76,7 +76,7 @@ impl CpuBackend {
             for (q, qv) in query.chunks_exact(n).enumerate() {
                 let mut p: Vec<f32> = states.iter().map(|s| dot64(&s[t * n..(t + 1) * n], qv)).collect();
                 softmax_scaled(&mut p, scale);
-                let o = &mut out[(t * a.n_q + q) * n..][..n];
+                let o = &mut out[(q * a.n_rows + t) * n..][..n];
                 for (i, ov) in o.iter_mut().enumerate() {
                     *ov = p.iter().zip(&states).fold(0.0f32, |acc, (pi, s)| acc + pi * s[t * n + i]);
                 }
