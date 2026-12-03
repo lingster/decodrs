@@ -13,14 +13,14 @@
 //!   and ~6% on prompts, the ceiling of what a precomputed table could gain.
 //! * Larger prompt tiles (8 rows, 8 or 16 warps) were slower than 4: the
 //!   per-sub-block phases, not key/value bytes, bound prompts.
-//! * Shared prefixes on full slots are not read once per group of sequences
-//!   (yet): [`InkAttn`] does not say which rows share pages. Rows of different
-//!   sequences reading the same blocks could join a tile without changing
-//!   any row's bits; it pays when several sequences share a long prefix.
+//! * Shared prefixes on full slots ([`InkAttn::shared_keys`]): the whole
+//!   chunks below it are read by extra tiles of 4 consecutive rows of the
+//!   call, of any sequences; a row's records do not change, so neither do
+//!   its bits. Merging is per row: the CTA completing a row's chunks merges it.
 //! * `ptxas` sinks global loads to their first use; a `fence.cta` after a
 //!   batch of loads keeps them one round trip (the K rows).
 
-use super::{Arg, NvBackend};
+use super::{cu, Arg, NvBackend};
 use crate::ink::{InkAttn, KvPages};
 use crate::{Error, Result};
 
@@ -31,7 +31,12 @@ pub const INK_CHUNK_FULL: usize = 512;
 /// `ink_attn`; calls whose sequences all have one row take `ink_attn_r1`
 /// (tiles of one row, the same instructions per row).
 pub const INK_TILE: usize = 4;
-/// Tile counters kept zeroed between calls (one per tile and KV head).
+/// `ink_attn_r1`'s shared-memory carveout, percent of the SM's 100 KiB:
+/// 32 KiB hold 5 CTAs and leave the rest to L1, which merges the K rows'
+/// 16-byte reads (6 CTAs, or a small L1, measured 3-12% slower).
+const INK_R1_CARVEOUT: i32 = 32;
+const CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: i32 = 9;
+/// Counters kept zeroed between calls (one per row and KV head).
 const INK_COUNTERS: usize = 1 << 16;
 /// The shapes the kernels are written for (`G`, `HD`, `NREL` in the kernels).
 pub(crate) const INK_GROUP: usize = 3;
@@ -116,14 +121,23 @@ impl NvBackend {
         }
         let pos = self.ptr(a.rows.pos, nr * 4)?;
         let span = self.ptr(a.rows.span, a.rows.n_seqs * 8)?;
-        // chunks a tile may touch (and a row may have), from the host hint
-        let (entry, rt) = if a.rows.max_seq_rows <= 1 { ("ink_attn_r1", 1) } else { ("ink_attn", INK_TILE) };
-        let ck = if a.window > 0 { INK_CHUNK_SLIDE } else { INK_CHUNK_FULL };
-        let maxch = if a.window > 0 { (a.window.min(a.rows.max_kv) + rt) / ck + 2 } else { a.rows.max_kv.div_ceil(ck).max(1) };
-        let tiles = (nr.div_ceil(rt) + a.rows.n_seqs) * nkv;
-        if tiles > INK_COUNTERS {
-            return Err(Error::Shape(format!("ink_attention: {nr} rows of {} sequences is too many tiles", a.rows.n_seqs)));
+        // whole chunks of the shared prefix (full slots): one group of rows of
+        // any sequences reads them (`ink_attn_shared.inc`)
+        if a.shared_keys % kv.page_rows != 0 || a.shared_keys > a.rows.max_kv {
+            return Err(Error::Shape(format!("ink_attention: shared_keys {} is not a multiple of {} rows within max_kv", a.shared_keys, kv.page_rows)));
         }
+        let sc = if a.window == 0 { a.shared_keys / INK_CHUNK_FULL } else { 0 };
+        // tiles of one row unless rows of a sequence or of the shared prefix can share reads
+        let (entry, rt) = if a.rows.max_seq_rows <= 1 && sc == 0 { ("ink_attn_r1", 1) } else { ("ink_attn", INK_TILE) };
+        let ck = if a.window > 0 { INK_CHUNK_SLIDE } else { INK_CHUNK_FULL };
+        // chunks a tile may touch (and a row may have), from the host hint
+        let maxch = if a.window > 0 { (a.window.min(a.rows.max_kv) + rt) / ck + 2 } else { a.rows.max_kv.div_ceil(ck).max(1) };
+        let normal = nr.div_ceil(rt) + a.rows.n_seqs;
+        let tiles = normal + if sc > 0 { nr.div_ceil(rt) } else { 0 };
+        if nr * nkv > INK_COUNTERS || tiles * nkv > u16::MAX as usize {
+            return Err(Error::Shape(format!("ink_attention: {nr} rows of {} sequences is too many", a.rows.n_seqs)));
+        }
+        let seq = self.ptr(a.rows.seq, nr * 4)?;
         let rec = (INK_HD + 4) * 4;
         let part = self.scratch("ink_attn_part", nr * nh * maxch * rec)?;
         let pp = self.ptr(part.into(), nr * nh * maxch * rec)?;
@@ -133,10 +147,13 @@ impl NvBackend {
             crate::Backend::zero(self, cnt.into(), INK_COUNTERS * 4)?;
         }
         let pc = self.ptr(cnt.into(), INK_COUNTERS * 4)?;
+        if rt == 1 {
+            self.ink_r1_carveout()?;
+        }
         let [tbl, stride, wrap, prows, bb] = kd.args();
         self.launch(
             entry,
-            (maxch as u32, tiles as u32),
+            (maxch.max(sc) as u32, (tiles * nkv) as u32),
             128,
             0,
             &[
@@ -165,7 +182,24 @@ impl NvBackend {
                 Arg::F32(a.scale),
                 Arg::U32(maxch as u32),
                 Arg::U32(ck as u32),
+                Arg::Ptr(seq),
+                Arg::U32(nr as u32),
+                Arg::U32(normal as u32),
+                Arg::U32(sc as u32),
             ],
         )
+    }
+
+    /// Set `ink_attn_r1`'s carveout once per function handle (context).
+    fn ink_r1_carveout(&mut self) -> Result<()> {
+        static DONE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let f = self.func("ink_attn_r1")?;
+        let mut done = DONE.lock().unwrap();
+        if !done.contains(&(f as usize)) {
+            let pct = std::env::var("BONSAI_INK_CARVEOUT").ok().and_then(|v| v.parse().ok()).unwrap_or(INK_R1_CARVEOUT);
+            cu!(self, (self.cu.func_set_attribute)(f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, pct));
+            done.push(f as usize);
+        }
+        Ok(())
     }
 }
