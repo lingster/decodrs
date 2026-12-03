@@ -1,7 +1,11 @@
 # decodrs
 
-Rust inference server for Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights),
-a from-scratch replacement for the `bonsai2` llama.cpp fork's server path on an RTX 3080.
+Rust inference server for GGUF models on NVIDIA cards, with hand-written PTX kernels and no CUDA
+runtime libraries. It began as a from-scratch replacement for the `bonsai2` llama.cpp fork's
+server path on an RTX 3080 and was first called bonsai-rs after that model. Models it runs:
+
+- Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights)
+- Inkling-2-Mini (GGUF arch `inkling2_loop`, NVFP4 and Q8_0 weights)
 
 Crates (`crates/*`):
 - `decodrs-api`    shared `Engine` trait
