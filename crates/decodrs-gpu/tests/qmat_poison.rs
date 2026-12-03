@@ -16,7 +16,7 @@ use decodrs_gpu::{Backend, Buf};
 
 /// Formats whose kernels this file covers (of the existing formats, their
 /// new GLU kernels).
-const FMTS: [QFmt; 8] = [QFmt::Q2_0, QFmt::Q8_0, QFmt::Nvfp4, QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs];
+const FMTS: [QFmt; 11] = decodrs_gpu::qmat::ALL;
 
 fn nan_buf(nv: &mut NvBackend, n: usize) -> Buf {
     nv.alloc_f32(&vec![f32::NAN; n]).unwrap()

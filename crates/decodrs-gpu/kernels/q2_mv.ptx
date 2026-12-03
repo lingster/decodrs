@@ -17,6 +17,7 @@
 
 .extern .shared .align 16 .b8 qmv_sm[];
 
+#def MV_FAST 1
 #include "q_mv.inc"
 #include "q_mv_stage.inc"
 
@@ -46,6 +47,8 @@
     mul.wide.u32 %off, %lane, 12;
     sub.u64 %a, %wp, %off;
     ld.global.nc.u32 %sc, [%a + 1024];
+    // the activations' round trip overlaps the weights'
+    #TOK_STAGE
     mov.b32 {%h0, %h1}, %sc;
     cvt.f32.f16 %dw0, %h0;
     cvt.f32.f16 %dw1, %h1;
@@ -53,7 +56,7 @@
 #rep k 0 8
     #Q2_DEC %w$(4 * k), %w$(4 * k + 1), %w$(4 * k + 2), %w$(4 * k + 3), %c$(k), %lo, %hi
 #endrep
-    #TOK_HEAD
+    #TOK_LOOP
     ld.shared.v4.f32 {%dx0, %dx1, %dx2, %dx3}, [%xs + 128];
     mov.f32 %acc, 0f00000000;
 #rep b 0 4

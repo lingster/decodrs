@@ -1,6 +1,6 @@
 //! GGUF weight matrices for the int8-activation kernels: `Q8_0` and `NVFP4`
-//! (the Inkling port), `Q2_0`, the K family (`Q3_K`, `Q4_K`, `Q5_K`,
-//! `Q6_K`, `IQ4_XS`, [`kquant`]) and `Q4_0` / `Q5_0` / `IQ4_NL` ([`small`]):
+//! (the Inkling port), `Q2_0` ([`small`]), the K family (`Q3_K`, `Q4_K`,
+//! `Q5_K`, `Q6_K`, `IQ4_XS`) and `Q4_0` / `Q5_0` / `IQ4_NL` ([`kquant`]):
 //! the on-disk blocks, the device layout the NVIDIA kernels read
 //! (`kernels/qmat.ptx`, `kernels/q_mv*.ptx`, `kernels/q_mma*.ptx`), and in
 //! [`arith`] the arithmetic every device kernel implements bit for bit.
@@ -33,7 +33,7 @@
 //!                             16 bytes per lane, the on-disk qs      at  (p*32 + l) * 16
 //!                         scales: 8 ue4m3 bytes per lane            at  2048 + l * 8
 //! Q2_0 cell, 1152 bytes:  see [`small`];  K-family cells: see [`kquant`]
-//! Q4_0, Q5_0, IQ4_NL:     converted exactly to Q8_0 cells
+//! Q4_0, Q5_0, IQ4_NL:     code-plane cells as the K family's, see [`kquant`]
 //! ```
 //!
 //! Cells are stored `[matrix][tile][group]`, so one warp streams its rows'
@@ -97,7 +97,7 @@ pub fn decode_row(fmt: QFmt, row: &[u8], codes: &mut [i8], scales: &mut [f32], o
                 }
             }
         }
-        QFmt::Q2_0 | QFmt::Q4_0 | QFmt::Q5_0 | QFmt::Iq4Nl => small::decode(fmt, row, codes, scales),
+        QFmt::Q2_0 => small::decode(fmt, row, codes, scales),
         _ => kquant::decode(fmt, row, codes, scales, offs),
     }
 }
@@ -163,7 +163,6 @@ fn matrix_to_device(fmt: QFmt, data: &[u8], rows: usize, cols: usize, out: &mut 
         let row = &data[r * rb..(r + 1) * rb];
         match fmt {
             QFmt::Q8_0 => q8_write_row(row, r, cols, out),
-            QFmt::Q4_0 | QFmt::Q5_0 | QFmt::Iq4Nl => q8_write_row(&small::to_q8_0(fmt, row), r, cols, out),
             QFmt::Nvfp4 => fp4_write_row(row, r, cols, out),
             QFmt::Q2_0 => small::q2_write_row(row, r, cols, out),
             _ => kquant::write_row(fmt, row, r, cols, out),

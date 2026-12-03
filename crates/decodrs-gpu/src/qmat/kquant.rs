@@ -1,12 +1,15 @@
-//! The K-family formats (`Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`; 256
-//! weights per super-block): unpacking an on-disk row into code indices,
-//! integer sub-scales and mins and the f16 super-block scales exactly as
-//! ggml's `dequantize_row_*` reads them, and the device cell.
+//! The code-plane formats: the K family (`Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`,
+//! `IQ4_XS`; 256 weights per super-block) and the 32-weight `Q4_0`, `Q5_0`,
+//! `IQ4_NL`: unpacking an on-disk row into code indices, integer sub-scales
+//! and mins and the f16 block scales exactly as ggml's `dequantize_row_*`
+//! reads them, and the device cell.
 //!
 //! A weight is `code(idx) * (d * sc) - dmin * m` (the last term only for
 //! `Q4_K` / `Q5_K`), with `code` = `idx - 4` (Q3_K), `idx` (Q4_K, Q5_K),
-//! `idx - 32` (Q6_K) or `IQ4_VALUES[idx]` (IQ4_XS). `d * sc` and `dmin * m`
-//! are exact in f32 (an f16 times an integer below 2^7).
+//! `idx - 32` (Q6_K), `idx - 8` (Q4_0), `idx - 16` (Q5_0) or
+//! `IQ4_VALUES[idx]` (IQ4_XS, IQ4_NL); `sc = 1` for the 32-weight formats.
+//! `d * sc` and `dmin * m` are exact in f32 (an f16 times an integer below
+//! 2^7).
 //!
 //! # Device cell (32 rows x 128 columns; lane = row, sections per lane)
 //!
@@ -17,8 +20,9 @@
 //!     2s..2s+1 = column 16k+4s+b
 //! hi planes (KCell::hi of 16 bytes):  1 bit: word k = columns 32k..32k+31: byte b,
 //!     bit s = column 32k+4s+b;  2 bits: as the 2-bit low planes
-//! meta, 8 bytes:  unit 16: sc[8] i8;  unit 32: sc[4], then m[4] (Q4_K, Q5_K) or 0
-//! d, 4 bytes:     d f16, dmin f16 (0 where unused)
+//! meta, 8 bytes:  unit 16: sc[8] i8;  unit 32: sc[4], then m[4] (Q4_K, Q5_K) or 0;
+//!                 32-weight formats: the four blocks' d (f16)
+//! d, 4 bytes:     d f16, dmin f16 (0 where unused; K formats only)
 //! ```
 //! Section s of lane l starts at `section_off + l * width`.
 
@@ -36,7 +40,7 @@ pub struct KRow {
     pub sc: Vec<i8>,
     /// per unit: integer min (Q4_K, Q5_K; else 0)
     pub m: Vec<u8>,
-    /// per super-block: f16 bits of d and dmin (dmin 0 where unused)
+    /// per block (256 or 32 columns): f16 bits of d and dmin (0 where unused)
     pub d: Vec<u16>,
     pub dmin: Vec<u16>,
 }
@@ -69,12 +73,12 @@ fn f16_at(b: &[u8], o: usize) -> u16 {
 
 /// Unpack one on-disk row of a K-family format.
 pub fn unpack(fmt: QFmt, row: &[u8]) -> KRow {
-    let nsb = row.len() / fmt.block_bytes();
-    let cols = nsb * 256;
+    let (nsb, bw) = (row.len() / fmt.block_bytes(), fmt.block());
+    let cols = nsb * bw;
     let units = cols / fmt.unit();
     let mut k = KRow { idx: vec![0; cols], sc: vec![0; units], m: vec![0; units], d: vec![0; nsb], dmin: vec![0; nsb] };
     for (s, b) in row.chunks_exact(fmt.block_bytes()).enumerate() {
-        let (idx, c0) = (&mut k.idx[s * 256..(s + 1) * 256], s * 256 / fmt.unit());
+        let (idx, c0) = (&mut k.idx[s * bw..(s + 1) * bw], s * bw / fmt.unit());
         match fmt {
             QFmt::Q3K => {
                 let (hm, qs) = (&b[..32], &b[32..96]);
@@ -131,7 +135,17 @@ pub fn unpack(fmt: QFmt, row: &[u8]) -> KRow {
                     idx[c] = (qs[16 * ib + j] >> (4 * h)) & 0xF;
                 }
             }
-            _ => unreachable!("not a K-family format: {fmt:?}"),
+            QFmt::Q4_0 | QFmt::Iq4Nl | QFmt::Q5_0 => {
+                k.d[s] = f16_at(b, 0);
+                k.sc[c0] = 1;
+                let (qh, qs) = if fmt == QFmt::Q5_0 { (Some(u32::from_le_bytes([b[2], b[3], b[4], b[5]])), &b[6..22]) } else { (None, &b[2..18]) };
+                for c in 0..32 {
+                    let lo = (qs[c % 16] >> (4 * (c / 16))) & 0xF;
+                    let hb = qh.map_or(0, |h| ((h >> c) & 1) as u8);
+                    idx[c] = lo | hb << 4;
+                }
+            }
+            _ => unreachable!("not a code-plane format: {fmt:?}"),
         }
     }
     k
@@ -142,7 +156,9 @@ pub fn code(fmt: QFmt, i: u8) -> i8 {
     match fmt {
         QFmt::Q3K => i as i8 - 4,
         QFmt::Q6K => i as i8 - 32,
-        QFmt::Iq4Xs => IQ4_VALUES[i as usize],
+        QFmt::Q4_0 => i as i8 - 8,
+        QFmt::Q5_0 => i as i8 - 16,
+        QFmt::Iq4Xs | QFmt::Iq4Nl => IQ4_VALUES[i as usize],
         _ => i as i8,
     }
 }
@@ -150,7 +166,7 @@ pub fn code(fmt: QFmt, i: u8) -> i8 {
 /// Codes, unit scales and unit offsets (`w = code * scale + off`) of a row.
 pub fn decode(fmt: QFmt, row: &[u8], codes: &mut [i8], scales: &mut [f32], offs: &mut [f32]) {
     let k = unpack(fmt, row);
-    let upb = 256 / fmt.unit();
+    let upb = fmt.block() / fmt.unit();
     for (c, o) in codes.iter_mut().enumerate() {
         *o = code(fmt, k.idx[c]);
     }
@@ -164,7 +180,7 @@ pub fn decode(fmt: QFmt, row: &[u8], codes: &mut [i8], scales: &mut [f32], offs:
 /// Write row `r`'s cells (all groups) of a matrix into `out` (the matrix's
 /// device image, zeroed).
 pub fn write_row(fmt: QFmt, row: &[u8], r: usize, cols: usize, out: &mut [u8]) {
-    let kc = fmt.kcell().expect("K-family format");
+    let kc = fmt.kcell().expect("code-plane format");
     let k = unpack(fmt, row);
     let (ng, cell, unit) = (cols / GROUP, fmt.cell_bytes(), fmt.unit());
     let (t, l) = (r / TILE, r % TILE);
@@ -200,6 +216,13 @@ pub fn write_row(fmt: QFmt, row: &[u8], r: usize, cols: usize, out: &mut [u8]) {
         // meta: sub-scales (and mins)
         let meta = &mut c[kc.meta_off() + l * 8..][..8];
         let u0 = g * GROUP / unit;
+        if !kc.dsec {
+            // the four 32-column blocks' d
+            for i in 0..4 {
+                meta[2 * i..2 * i + 2].copy_from_slice(&k.d[u0 + i].to_le_bytes());
+            }
+            continue;
+        }
         if unit == 16 {
             for i in 0..8 {
                 meta[i] = k.sc[u0 + i] as u8;

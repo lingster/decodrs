@@ -37,6 +37,7 @@
 
 .extern .shared .align 16 .b8 qmv_sm[];
 
+#def MV_FAST 0
 #include "q_mv.inc"
 #include "q_mv_stage.inc"
 

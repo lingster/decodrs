@@ -1,7 +1,8 @@
-// The K-family decode (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS; cell layout in
-// src/qmat/kquant.rs): per lane LO low planes and HI high planes of 16
-// bytes, 8 bytes of sub-scales (and mins), 4 bytes of d / dmin. A format is
-// (LO, HI, UNIT, MIN, BIAS, TABLE): code = lo | hi << LO, minus BIAS per
+// The code-plane decode (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q4_0, Q5_0,
+// IQ4_NL; cell layout in src/qmat/kquant.rs): per lane LO low planes and HI
+// high planes of 16 bytes, 8 bytes of sub-scales (and mins) or (DSEC = 0)
+// four f16 unit scales, then (DSEC) 4 bytes of d / dmin. A format is (LO,
+// HI, UNIT, MIN, BIAS, TABLE, DSEC): code = lo | hi << LO, minus BIAS per
 // byte, or IQ4_VALUES[lo] (TABLE); weight = code * (d * sc) [- dmin * m].
 
 // the IQ4_NL / IQ4_XS values as four prmt words (codes 0-7 in %tb0 | %tb1,
@@ -49,9 +50,18 @@
 
 // unit scales %ws (d * sc) and, MIN, offsets %wo (-(dmin * m)) from the
 // meta words %m0, %m1 and the d word %dd. Scratch %t, %h0, %h1, %kd, %kdm.
-#macro KQ_SCALES UNIT, MIN
+#macro KQ_SCALES UNIT, MIN, DSEC
+#if DSEC
     mov.b32 {%h0, %h1}, %dd;
     cvt.f32.f16 %kd, %h0;
+#else
+    // the 32-weight formats: the four blocks' d as f16 in the meta words
+#rep u 0 4
+    mov.b32 {%h0, %h1}, %m$(u / 2);
+    cvt.f32.f16 %ws$(u), %h$(u % 2);
+#endrep
+#endif
+#if DSEC
 #if UNIT == 16
 #rep u 0 8
     bfe.s32 %t, %m$(u / 4), $(8 * (u % 4)), 8;
@@ -72,6 +82,7 @@
     mul.rn.f32 %wo$(u), %kdm, %wo$(u);
     neg.f32 %wo$(u), %wo$(u);
 #endrep
+#endif
 #endif
 #endif
 #endmacro

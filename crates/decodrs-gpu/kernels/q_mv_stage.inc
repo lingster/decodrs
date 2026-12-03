@@ -5,6 +5,13 @@
 // group g's pair loop: %xs = the pair's staged activations of group g,
 // the group sum goes to part[(g * nt + tk) * 32 + lane]
 #macro TOK_HEAD
+    #TOK_STAGE
+    #TOK_LOOP
+#endmacro
+
+// stage group g's activations of the chunk (a kernel may issue its weight
+// loads before and decode them after, so that the two round trips overlap)
+#macro TOK_STAGE
     // every lane is done reading the previous group's staged activations
     // before any lane overwrites them (lanes need not run in step: WAR
     // hazard reported by compute-sanitizer racecheck without this)
@@ -99,6 +106,10 @@ L_stg$(i):
     cp.async.wait_all;
     bar.warp.sync 0xffffffff;
 L_staged:
+#endmacro
+
+// the head of the pair loop over the staged activations
+#macro TOK_LOOP
     mov.u32 %tk, 0;
 L_tok:
     mad.lo.u32 %xs, %tk, 144, %stg;

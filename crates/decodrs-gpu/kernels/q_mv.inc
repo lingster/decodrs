@@ -61,6 +61,13 @@ L_gb$(UID):
     setp.lt.u32 %m, %q, %np;
     @%dense bra L_u$(UID)_done;
     mov.u32 %t, %e;
+#if MV_FAST
+    // pairs of the first window come from %idl (no load)
+    shfl.sync.idx.b32 %t, %idl, %q, 31, 0xffffffff;
+    setp.lt.u32 %pw, %q, 32;
+    @%pw bra L_u$(UID)_cmp;
+    mov.u32 %t, %e;
+#endif
     @!%m bra L_u$(UID)_cmp;
     mul.wide.u32 %off, %q, 4;
     add.u64 %a, %ids, %off;
@@ -157,10 +164,28 @@ L_u$(UID)_done:
     @%dense bra L_owner;
     // the owner pair, its matrix, and whether a lower pair has it
     mov.u32 %cur, %ctaid.y;
+#if MV_FAST
+    // one load for the first window of ids (pair = lane; past the end: an
+    // id no pair has) serves e, the owner check and the first gather
+    .reg .b32 %idl;
+    .reg .pred %pw;
+    mov.u32 %idl, 0xFFFFFFFF;
+    setp.lt.u32 %p, %lane, %np;
+    mul.wide.u32 %off, %lane, 4;
+    add.u64 %a, %ids, %off;
+    @%p ld.global.nc.u32 %idl, [%a];
+    @%p min.u32 %idl, %idl, %nm1;
+    shfl.sync.idx.b32 %e, %idl, %cur, 31, 0xffffffff;
+    setp.lt.u32 %p, %cur, 32;
+    @%p bra L_e_known;
+#endif
     mul.wide.u32 %off, %cur, 4;
     add.u64 %a, %ids, %off;
     ld.global.nc.u32 %e, [%a];
     min.u32 %e, %e, %nm1;
+#if MV_FAST
+L_e_known:
+#endif
     mov.u32 %u, 0;
 L_lower:
     setp.ge.u32 %p, %u, %cur;

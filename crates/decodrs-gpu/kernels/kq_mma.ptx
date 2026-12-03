@@ -1,4 +1,5 @@
-// K-family products (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS) for many rows: the
+// Code-plane products (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q4_0, Q5_0, IQ4_NL)
+// for many rows: the
 // tensor-core kernel of q_mma.ptx (q_mma.inc) with A fragments decoded
 // from the staged K cells (kq.inc's layout). Units of 32 columns
 // (Q4_K, Q5_K, IQ4_XS) take one m16n8k32 per unit, units of 16 (Q3_K,
@@ -74,14 +75,16 @@
 
 // scales of row R (meta at META + R * 8, d at D + R * 4 of the cell): into
 // %ws$(8 r + u) / %wo$(4 r + u)
-#macro KQ_ROW_SCALES r, R, UNIT, MIN, META
+#macro KQ_ROW_SCALES r, R, UNIT, MIN, META, DSEC
     shl.b32 %t, $(R), 3;
     add.u32 %t, %t, %bsm;
     ld.shared.v2.u32 {%m0, %m1}, [%t + $(META)];
+#if DSEC
     shl.b32 %t, $(R), 2;
     add.u32 %t, %t, %bsm;
     ld.shared.u32 %dd, [%t + $(META + 256)];
-    #KQ_SCALES $(UNIT), $(MIN)
+#endif
+    #KQ_SCALES $(UNIT), $(MIN), $(DSEC)
 #if UNIT == 16
 #rep u 0 8
     mov.f32 %rs$(8 * r + u), %ws$(u);
@@ -98,7 +101,7 @@
 #endif
 #endmacro
 
-#macro KQ_MMA_BODY NJ, LO, HI, UNIT, MIN, BIAS, TABLE
+#macro KQ_MMA_BODY NJ, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
     .reg .b32 %c<4>, %e<4>, %a<4>, %b<2>, %m<2>, %dd, %ra<2>, %qoff, %slo, %shi, %R<2>;
     .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb;
     .reg .f32 %tot<16>, %acc<16>, %ws<8>, %wo<4>, %rs<16>, %ro<8>, %dx<2>, %kd, %kdm;
@@ -111,7 +114,7 @@
     mov.f32 %tot$(j * 4 + i), 0f00000000;
 #endrep
 #endrep
-    #MMA_PROLOGUE $(32 * (16 * (LO + HI) + 12)), $((2 * 32 * (16 * (LO + HI) + 12) / 16 + 127) / 128), $(8 * NJ)
+    #MMA_PROLOGUE $(32 * (16 * (LO + HI) + 8 + 4 * DSEC)), $((2 * 32 * (16 * (LO + HI) + 8 + 4 * DSEC) / 16 + 127) / 128), $(8 * NJ)
     // per-thread decode offsets and shifts (q4)
 #if LO == 4
     shr.u32 %qoff, %q4, 1;
@@ -132,8 +135,8 @@
     add.u32 %R1, %R0, 8;
     mad.lo.u32 %ra0, %R0, 16, %bsm;
     mad.lo.u32 %ra1, %R1, 16, %bsm;
-    #KQ_ROW_SCALES 0, %R0, $(UNIT), $(MIN), $(512 * (LO + HI))
-    #KQ_ROW_SCALES 1, %R1, $(UNIT), $(MIN), $(512 * (LO + HI))
+    #KQ_ROW_SCALES 0, %R0, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
+    #KQ_ROW_SCALES 1, %R1, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
 #rep j 0 NJ
 #rep i 0 4
     mov.f32 %acc$(j * 4 + i), 0f00000000;
@@ -215,18 +218,21 @@
     #MMA_EPILOGUE $(NJ)
 #endmacro
 
-#macro KQ_MMA_ENTRIES name, LO, HI, UNIT, MIN, BIAS, TABLE
+#macro KQ_MMA_ENTRIES name, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
 #rep nj 1 5
 #MMA_PARAMS $(name)_mma_j$(nj)
 {
-    #KQ_MMA_BODY $(nj), $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE)
+    #KQ_MMA_BODY $(nj), $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC)
 }
 
 #endrep
 #endmacro
 
-#KQ_MMA_ENTRIES q3k, 2, 1, 16, 0, 4, 0
-#KQ_MMA_ENTRIES q4k, 4, 0, 32, 1, 0, 0
-#KQ_MMA_ENTRIES q5k, 4, 1, 32, 1, 0, 0
-#KQ_MMA_ENTRIES q6k, 4, 2, 16, 0, 32, 0
-#KQ_MMA_ENTRIES iq4xs, 4, 0, 32, 0, 0, 1
+#KQ_MMA_ENTRIES q3k, 2, 1, 16, 0, 4, 0, 1
+#KQ_MMA_ENTRIES q4k, 4, 0, 32, 1, 0, 0, 1
+#KQ_MMA_ENTRIES q5k, 4, 1, 32, 1, 0, 0, 1
+#KQ_MMA_ENTRIES q6k, 4, 2, 16, 0, 32, 0, 1
+#KQ_MMA_ENTRIES iq4xs, 4, 0, 32, 0, 0, 1, 1
+#KQ_MMA_ENTRIES q4_0, 4, 0, 32, 0, 8, 0, 0
+#KQ_MMA_ENTRIES q5_0, 4, 1, 32, 0, 16, 0, 0
+#KQ_MMA_ENTRIES iq4nl, 4, 0, 32, 0, 0, 1, 0

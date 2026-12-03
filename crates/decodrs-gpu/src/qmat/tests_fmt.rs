@@ -87,7 +87,9 @@ fn read_cell(fmt: QFmt, c: &[u8], l: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
                 // per-byte idx - B without borrows: ((idx | 0x80..) - B) ^ 0x80..
                 QFmt::Q3K => ((idx | 0x8080_8080).wrapping_sub(0x0404_0404)) ^ 0x8080_8080,
                 QFmt::Q6K => ((idx | 0x8080_8080).wrapping_sub(0x2020_2020)) ^ 0x8080_8080,
-                QFmt::Iq4Xs => {
+                QFmt::Q4_0 => ((idx | 0x8080_8080).wrapping_sub(0x0808_0808)) ^ 0x8080_8080,
+                QFmt::Q5_0 => ((idx | 0x8080_8080).wrapping_sub(0x1010_1010)) ^ 0x8080_8080,
+                QFmt::Iq4Xs | QFmt::Iq4Nl => {
                     let t: Vec<u32> = (0..4).map(|i| u32::from_le_bytes(std::array::from_fn(|j| kquant::IQ4_VALUES[4 * i + j] as u8))).collect();
                     // nibble selector: idx bytes -> nibbles, as FP4_DEC does
                     let sel = (idx & 0xF) | (idx >> 4 & 0xF0) | (idx >> 8 & 0xF00) | (idx >> 12 & 0xF000);
@@ -98,6 +100,14 @@ fn read_cell(fmt: QFmt, c: &[u8], l: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
             });
         }
         let meta = &c[kc.meta_off() + l * 8..][..8];
+        if !kc.dsec {
+            for u in 0..4 {
+                sc.push(f16_to_f32(u16::from_le_bytes([meta[2 * u], meta[2 * u + 1]])));
+                off.push(0.0);
+            }
+            let codes = words.iter().flat_map(|w| w.to_le_bytes().map(|b| b as i8)).collect();
+            return (codes, sc, off);
+        }
         let d = f16_to_f32(u16::from_le_bytes([c[kc.d_off() + l * 4], c[kc.d_off() + l * 4 + 1]]));
         let dmin = f16_to_f32(u16::from_le_bytes([c[kc.d_off() + l * 4 + 2], c[kc.d_off() + l * 4 + 3]]));
         let nu = GROUP / fmt.unit();
@@ -113,7 +123,7 @@ fn read_cell(fmt: QFmt, c: &[u8], l: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
 #[test]
 fn device_cells_decode_to_the_on_disk_values() {
     let mut rng = Rng(7);
-    for fmt in [QFmt::Q2_0, QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs] {
+    for fmt in ALL.into_iter().filter(|f| !matches!(f, QFmt::Q8_0 | QFmt::Nvfp4)) {
         let (rows, cols, n_mat) = (40usize, 512usize, 2usize);
         let data = random_matrix(fmt, &mut rng, rows, cols, n_mat);
         let dev = to_device(fmt, &data, rows, cols, n_mat);
@@ -134,21 +144,6 @@ fn device_cells_decode_to_the_on_disk_values() {
                 }
             }
         }
-    }
-}
-
-#[test]
-fn converted_formats_are_their_q8_0_image() {
-    let mut rng = Rng(9);
-    for fmt in [QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl] {
-        let (rows, cols) = (33usize, 256usize);
-        let data = random_matrix(fmt, &mut rng, rows, cols, 1);
-        let q8: Vec<u8> = data.chunks_exact(fmt.row_bytes(cols)).flat_map(|r| small::to_q8_0(fmt, r)).collect();
-        assert_eq!(to_device(fmt, &data, rows, cols, 1), to_device(QFmt::Q8_0, &q8, rows, cols, 1));
-        let (mut a, mut b) = (vec![0f32; cols], vec![0f32; cols]);
-        dequantize_row(fmt, &data[..fmt.row_bytes(cols)], &mut a);
-        dequantize_row(QFmt::Q8_0, &q8[..QFmt::Q8_0.row_bytes(cols)], &mut b);
-        assert_eq!(a, b);
     }
 }
 

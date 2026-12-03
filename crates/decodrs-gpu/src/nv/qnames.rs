@@ -35,7 +35,9 @@ pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
         QFmt::Q5K => ["q5k_mv", "q5k_mv_many", "", "", "q5k_mv_glu", "q5k_mma_j1", "q5k_mma_j2", "q5k_mma_j3", "q5k_mma_j4", ""],
         QFmt::Q6K => ["q6k_mv", "q6k_mv_many", "", "", "q6k_mv_glu", "q6k_mma_j1", "q6k_mma_j2", "q6k_mma_j3", "q6k_mma_j4", ""],
         QFmt::Iq4Xs => ["iq4xs_mv", "iq4xs_mv_many", "", "", "iq4xs_mv_glu", "iq4xs_mma_j1", "iq4xs_mma_j2", "iq4xs_mma_j3", "iq4xs_mma_j4", ""],
-        _ => return None,
+        QFmt::Q4_0 => ["q4_0_mv", "q4_0_mv_many", "", "", "q4_0_mv_glu", "q4_0_mma_j1", "q4_0_mma_j2", "q4_0_mma_j3", "q4_0_mma_j4", ""],
+        QFmt::Q5_0 => ["q5_0_mv", "q5_0_mv_many", "", "", "q5_0_mv_glu", "q5_0_mma_j1", "q5_0_mma_j2", "q5_0_mma_j3", "q5_0_mma_j4", ""],
+        QFmt::Iq4Nl => ["iq4nl_mv", "iq4nl_mv_many", "", "", "iq4nl_mv_glu", "iq4nl_mma_j1", "iq4nl_mma_j2", "iq4nl_mma_j3", "iq4nl_mma_j4", ""],
     };
     let n = match v {
         Mv => names[0],

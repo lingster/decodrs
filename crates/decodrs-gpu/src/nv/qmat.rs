@@ -209,12 +209,14 @@ impl NvBackend {
         let gated = pairs.epi != Epi::None;
         let ngl = if gated { 2 * ng } else { ng };
         // (SITU: three groups per warp, so that two 12-warp CTAs fit an SM)
-        let per_warp = if gated { 3 } else { MV_GROUPS_PER_WARP };
+        let per_warp = if gated { if w.fmt == QFmt::Q2_0 { 5 } else { 3 } } else { MV_GROUPS_PER_WARP };
+        let per_warp = std::env::var(if gated { "QGPW_G" } else { "QGPW" }).ok().and_then(|s| s.parse().ok()).unwrap_or(per_warp);
         let warps = ngl.div_ceil(per_warp).clamp(1, 16);
         // an expert rarely gets more than a few of the rows: a small chunk
         // keeps the shared memory (and so the CTAs per SM) of expert calls
         let nt = if pairs.ids == 0 { pairs.n.min(MV_CHUNK) } else { pairs.rows.clamp(1, MV_CHUNK_EXPERT) };
         let nt = nt.min(mv_chunk_fit(warps, ngl));
+        let nt = std::env::var("QCHUNK").ok().and_then(|s| s.parse().ok()).map_or(nt, |c: usize| nt.min(c));
         let smem = warps * (256 + nt * 144) + ngl * nt * 128;
         let var = match pairs.epi {
             Epi::None => QVar::Mv,

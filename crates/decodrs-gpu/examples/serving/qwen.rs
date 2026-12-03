@@ -32,6 +32,18 @@ const SHAPES: &[(&str, QFmt, usize, usize, usize, Op)] = &[
     ("q2/shexp_down 640->2560", QFmt::Q2_0, 2560, 640, 1, Op::Dense),
     ("q2/ple_key 2560->10240", QFmt::Q2_0, 10240, 2560, 1, Op::Dense),
     ("q2/attn_q 2560->12288", QFmt::Q2_0, 12288, 2560, 1, Op::Dense),
+    ("q3k/attn_qkv 2560->10240", QFmt::Q3K, 10240, 2560, 1, Op::Dense),
+    ("iq4xs/attn_qkv 2560->10240", QFmt::Iq4Xs, 10240, 2560, 1, Op::Dense),
+    ("q4k/attn_qkv 2560->10240", QFmt::Q4K, 10240, 2560, 1, Op::Dense),
+    ("q3k/attn_gate 2560->6144", QFmt::Q3K, 6144, 2560, 1, Op::Dense),
+    ("iq4xs/ssm_out 6144->2560", QFmt::Iq4Xs, 2560, 6144, 1, Op::Dense),
+    ("q4k/ssm_out 6144->2560", QFmt::Q4K, 2560, 6144, 1, Op::Dense),
+    ("q5k/attn_output 6144->2560", QFmt::Q5K, 2560, 6144, 1, Op::Dense),
+    ("q6k/attn_output 6144->2560", QFmt::Q6K, 2560, 6144, 1, Op::Dense),
+    ("q3k/shexp_gate_up+glu 2560->2x640", QFmt::Q3K, 1280, 2560, 1, Op::DenseGlu),
+    ("q4k/attn_k 2560->512", QFmt::Q4K, 512, 2560, 1, Op::Dense),
+    ("q4_0/shexp_down 640->2560", QFmt::Q4_0, 2560, 640, 1, Op::Dense),
+    ("q5k/head 2560->248320", QFmt::Q5K, 248320, 2560, 1, Op::Dense),
 ];
 
 const K: usize = 10;
@@ -72,6 +84,8 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
         let w = load(nv, &mut rng, fmt, rows, cols, n_mat, op);
         let mat_bytes = fmt.device_mat_bytes(rows, cols) as f64;
         for &r in rs {
+            // inputs and routes depend on the shape and row count only
+            let mut rng = Rng(rows as u64 * 7 + cols as u64 + n_mat as u64 + 1000 * r as u64);
             let experts = matches!(op, Op::ExpGlu | Op::ExpDown);
             let pairs = if experts { r * K } else { r };
             let nx = if op == Op::ExpDown { pairs } else { r };

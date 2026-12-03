@@ -14,11 +14,11 @@ pub enum QFmt {
     Nvfp4,
     /// ggml type 42: 64 weights, one f16 scale, 2-bit codes -1..2
     Q2_0,
-    /// ggml type 2 (device image: Q8_0, exact)
+    /// ggml type 2
     Q4_0,
-    /// ggml type 6 (device image: Q8_0, exact)
+    /// ggml type 6
     Q5_0,
-    /// ggml type 20 (device image: Q8_0, exact)
+    /// ggml type 20
     Iq4Nl,
     /// ggml type 11
     Q3K,
@@ -35,15 +35,19 @@ pub enum QFmt {
 /// Every format, for tests and tables.
 pub const ALL: [QFmt; 11] = [QFmt::Q8_0, QFmt::Nvfp4, QFmt::Q2_0, QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl, QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs];
 
-/// Section sizes of a K-family cell, per lane (row): code planes of 16
-/// bytes (low bits, then high bits), then 8 bytes of sub-scales (and
-/// mins), then 4 bytes holding `d` and `dmin` (f16).
+/// Section sizes of a code-plane cell ([`super::kquant`]), per lane (row):
+/// code planes of 16 bytes (low bits, then high bits), then 8 bytes of
+/// sub-scales (and mins) or of four f16 unit scales, then (K formats) 4
+/// bytes holding `d` and `dmin` (f16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KCell {
     /// low-bit planes (2 bits per column: 2 planes, 4 bits: 4)
     pub lo: usize,
     /// high-bit planes (0, 1 or 2)
     pub hi: usize,
+    /// a `d` section follows the meta (K formats: integer sub-scales times
+    /// d); without it the meta holds the unit scales as f16
+    pub dsec: bool,
 }
 
 impl KCell {
@@ -62,7 +66,7 @@ impl KCell {
         self.meta_off() + 8 * TILE
     }
     pub fn cell_bytes(self) -> usize {
-        self.d_off() + 4 * TILE
+        self.d_off() + if self.dsec { 4 * TILE } else { 0 }
     }
 }
 
@@ -125,24 +129,24 @@ impl QFmt {
         matches!(self, QFmt::Q4K | QFmt::Q5K)
     }
 
-    /// The device image the NVIDIA backend keeps: the format itself, or
-    /// `Q8_0` for the 32-column formats it converts exactly.
+    /// The device image the NVIDIA backend keeps (every format has its own
+    /// today; a format converted exactly to another's image would map here).
     pub fn image(self) -> QFmt {
-        match self {
-            QFmt::Q4_0 | QFmt::Q5_0 | QFmt::Iq4Nl => QFmt::Q8_0,
-            f => f,
-        }
+        self
     }
 
-    /// Code planes of a K-family cell (`None`: not a K-family image).
+    /// Sections of a code-plane cell (`None`: another image).
     pub fn kcell(self) -> Option<KCell> {
-        match self {
-            QFmt::Q3K => Some(KCell { lo: 2, hi: 1 }),
-            QFmt::Q4K | QFmt::Iq4Xs => Some(KCell { lo: 4, hi: 0 }),
-            QFmt::Q5K => Some(KCell { lo: 4, hi: 1 }),
-            QFmt::Q6K => Some(KCell { lo: 4, hi: 2 }),
-            _ => None,
-        }
+        let (lo, hi, dsec) = match self {
+            QFmt::Q3K => (2, 1, true),
+            QFmt::Q4K | QFmt::Iq4Xs => (4, 0, true),
+            QFmt::Q5K => (4, 1, true),
+            QFmt::Q6K => (4, 2, true),
+            QFmt::Q4_0 | QFmt::Iq4Nl => (4, 0, false),
+            QFmt::Q5_0 => (4, 1, false),
+            _ => return None,
+        };
+        Some(KCell { lo, hi, dsec })
     }
 
     /// Bytes of one device cell (32 rows x 128 columns) of the image.
@@ -151,7 +155,7 @@ impl QFmt {
             QFmt::Q8_0 => 4352,
             QFmt::Nvfp4 => 2304,
             QFmt::Q2_0 => 1152,
-            f => f.kcell().expect("K-family image").cell_bytes(),
+            f => f.kcell().expect("code-plane image").cell_bytes(),
         }
     }
 
