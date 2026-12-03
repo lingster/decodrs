@@ -91,6 +91,9 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
             nv.free(s).unwrap();
         }
     }
+    if only.is_none_or(|o| "exp_situ".contains(o) || o == "situ") {
+        bench_situ(nv, rep, rs, ceiling);
+    }
     if only.is_none_or(|o| "q8/attn_proj5".contains(o)) {
         bench_proj5(nv, rep, rs, ceiling);
     }
@@ -123,4 +126,43 @@ fn bench_proj5(nv: &mut NvBackend, rep: &mut Report, rs: &[usize], ceiling: f64)
     for m in mats {
         nv.free(m.buf).unwrap();
     }
+}
+
+/// The NVFP4 gate+up product of 8 of 128 experts with SITU: unfused
+/// (`linear_q_experts` + `ink_situ`) against `ink_experts_situ`.
+fn bench_situ(nv: &mut NvBackend, rep: &mut Report, rs: &[usize], ceiling: f64) {
+    use bonsai_gpu::ink::InklingOps;
+    let (rows, cols, n_mat) = (2304usize, 2304usize, 128usize);
+    let mut rng = Rng(91);
+    let scale: Vec<f32> = (0..n_mat).map(|_| 0.5 + rng.uniform()).collect();
+    let w = nv.load_qmat(QFmt::Nvfp4, &random_matrix(QFmt::Nvfp4, &mut rng, rows, cols, n_mat), rows, cols, n_mat, Some(&scale)).unwrap();
+    for &r in rs {
+        let ids = route(&mut rng, r, n_mat);
+        let mut d = ids.clone();
+        d.sort();
+        d.dedup();
+        let mb = QFmt::Nvfp4.mat_bytes(rows, cols, 1) as f64 * d.len() as f64;
+        let bi = nv.alloc(ids.len() * 4).unwrap();
+        nv.upload(bi.into(), &ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let x = nv.alloc_f32(&rng.normals(r * cols, 1.0)).unwrap();
+        let gu = nv.alloc(r * K * rows * 4).unwrap();
+        let act = nv.alloc(r * K * rows / 2 * 4).unwrap();
+        for (name, fused) in [("fp4/exp_gate_up+situ unfused", false), ("fp4/exp_situ fused", true)] {
+            let secs = rep.time(nv, 50, |nv| {
+                if fused {
+                    nv.ink_experts_situ(&w, x.into(), bi.into(), K, act.into(), r, 4.0, 25.0).unwrap();
+                } else {
+                    nv.linear_q_experts(&w, x.into(), false, bi.into(), K, gu.into(), r).unwrap();
+                    nv.ink_situ(gu.into(), act.into(), r * K, rows / 2, 4.0, 25.0).unwrap();
+                }
+            });
+            let gbs = mb / secs / 1e9;
+            println!("{:<32} {:>5} {:>10.1} {:>9.1} {:>7.0} {:>5.0}%", name, r, secs * 1e6, mb / 1e6, gbs, gbs / ceiling * 100.0);
+            rep.recs.push(Rec { name: format!("{name}/r{r}"), n_tok: r, us: secs * 1e6 });
+        }
+        for b in [bi, x, gu, act] {
+            nv.free(b).unwrap();
+        }
+    }
+    nv.free(w.buf).unwrap();
 }

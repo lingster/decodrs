@@ -4,7 +4,7 @@
 //! run them as PTX kernels.
 
 use super::{InkAttn, InkAttnPrep, InkControl, InkConv, InkDense, InkMix, InkRouter};
-use crate::{Backend, Error, Result, View};
+use crate::{Backend, Error, QMat, Result, View};
 
 /// What a backend not (yet) implementing an op returns.
 pub fn unimplemented_on_device(op: &str) -> Error {
@@ -26,6 +26,23 @@ pub trait InklingOps: Backend {
     /// `tanh` on `u` (`y = beta tanh(g / beta) sigmoid(g) * u`).
     #[allow(clippy::too_many_arguments)]
     fn ink_situ(&mut self, gu: View, y: View, n: usize, nff: usize, beta: f32, lbeta: f32) -> Result<()>;
+
+    /// The expert gate+up product with SITU applied: with
+    /// `gu = linear_q_experts(w, x, false, ids, k)` (`[n_rows][k][rows]`),
+    /// `act = ink_situ(gu, n_rows * k, rows / 2, beta, lbeta)`,
+    /// `act: [n_rows][k][rows / 2]`. Bit-identical to that pair of calls,
+    /// which is the default body; a backend may skip `gu`.
+    #[allow(clippy::too_many_arguments)]
+    fn ink_experts_situ(&mut self, w: &QMat, x: View, ids: View, k: usize, act: View, n_rows: usize, beta: f32, lbeta: f32) -> Result<()> {
+        let n = n_rows * k;
+        if n == 0 {
+            return Ok(());
+        }
+        let gu = self.alloc(n * w.rows * 4)?;
+        let r = self.linear_q_experts(w, x, false, ids, k, gu.into(), n_rows).and_then(|_| self.ink_situ(gu.into(), act, n, w.rows / 2, beta, lbeta));
+        self.free(gu)?;
+        r
+    }
 
     /// Several small F32 / BF16 products of the same `n_rows` rows
     /// ([`InkDense`]), possibly in one launch.

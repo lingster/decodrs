@@ -120,6 +120,7 @@ mod paged;
 pub mod qmat;
 mod qmma;
 mod qmany;
+mod qsitu;
 mod stage;
 mod tuned;
 mod ink_stub;
