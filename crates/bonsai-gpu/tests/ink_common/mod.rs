@@ -288,6 +288,7 @@ pub fn attention<B: InklingOps>(be: &mut B, h: &Host, d: &Dev) -> bonsai_gpu::Re
         hd: HD,
         n_rel: NREL,
         scale: 1.0 / (HD as f32).sqrt(),
+        shared_keys: 0,
     })
 }
 
