@@ -62,10 +62,10 @@ fn ink_softcap_matches_cpu() {
     }
 }
 
-fn situ<B: InklingOps>(be: &mut B, gu: &[f32], n: usize, nff: usize) -> Vec<f32> {
+fn situ<B: InklingOps>(be: &mut B, gu: &[f32], n: usize, nff: usize, lbeta: f32) -> Vec<f32> {
     let mut b = Bufs::default();
     let (bg, by) = (b.f32(be, &gu[..n * 2 * nff]), b.zeros(be, n * nff));
-    be.ink_situ(bg, by, n, nff, 4.0, 25.0).unwrap();
+    be.ink_situ(bg, by, n, nff, 4.0, lbeta).unwrap();
     let y = get(be, by, n * nff);
     b.free(be);
     y
@@ -76,15 +76,16 @@ fn ink_situ_matches_cpu() {
     let Some((mut cpu, mut nv)) = ink::backends() else { return };
     let mut rng = Rng(5);
     let nff = 1152;
-    for &r in RS {
+    // lbeta 25 (the model) and 0 (no tanh on the up half)
+    for (&r, lbeta) in RS.iter().flat_map(|r| [(r, 25.0f32), (r, 0.0)]) {
         let n = r * 8;
         let gu = rng.normals(n * 2 * nff, 6.0);
-        let want = situ(&mut cpu, &gu, n, nff);
-        let got = situ(&mut nv, &gu, n, nff);
+        let want = situ(&mut cpu, &gu, n, nff, lbeta);
+        let got = situ(&mut nv, &gu, n, nff, lbeta);
         // two tanh, one sigmoid (|g| <~ 30: 2e-6), four roundings
-        assert_bound(&format!("situ r={r}"), &got, &want, |i| 3e-6 * want[i].abs() + 1e-37);
+        assert_bound(&format!("situ r={r} lbeta={lbeta}"), &got, &want, |i| 3e-6 * want[i].abs() + 1e-37);
         let t = n - 1;
-        assert_eq!(bits(&situ(&mut nv, &gu[t * 2 * nff..], 1, nff)), bits(&got[t * nff..]), "situ row {t} alone");
+        assert_eq!(bits(&situ(&mut nv, &gu[t * 2 * nff..], 1, nff, lbeta)), bits(&got[t * nff..]), "situ row {t} alone");
     }
 }
 

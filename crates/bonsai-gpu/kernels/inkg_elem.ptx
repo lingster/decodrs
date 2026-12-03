@@ -2,6 +2,7 @@
 //
 //   inkg_softcap   y[t][i] = cap tanh(x[t * x_stride + i] / cap)
 //   inkg_situ      y[r][j] = beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta)
+//                  (lbeta <= 0: * u)
 //
 // One thread per output element; a row's results never depend on other rows.
 .version 8.0
@@ -83,6 +84,9 @@ L_done:
     ld.param.f32 %c, [p_lbeta];
     ld.param.f32 %ic, [p_ilbeta];
     #SOFTCAP %s, %u, %ic, %c, %fa, %fe, %ft, %fu, %q
+    // lbeta <= 0: no tanh on the up half
+    setp.gt.f32 %q, %c, 0f00000000;
+    @!%q mov.f32 %s, %u;
     mul.rn.f32 %y, %y, %s;
     ld.param.u64 %a, [p_y];
     mul.wide.u32 %off, %i, 4;

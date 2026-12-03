@@ -58,8 +58,9 @@ fn ink_mix_matches_cpu() {
             let got = mix(&mut nv, &c, r, 0);
             assert_rel(&format!("mix n={n} ns={ns} nq={n_q} post={post} r={r}"), &got, &want, 2e-6);
             let t = r - 1;
-            let w = n_q * n;
-            assert_eq!(bits(&mix(&mut nv, &c, 1, t)), bits(&got[t * w..(t + 1) * w]), "mix row {t} alone");
+            // query-major output: row t of plane q at (q r + t) n
+            let row: Vec<f32> = (0..n_q).flat_map(|q| got[(q * r + t) * n..(q * r + t + 1) * n].to_vec()).collect();
+            assert_eq!(bits(&mix(&mut nv, &c, 1, t)), bits(&row), "mix row {t} alone");
         }
     }
 }

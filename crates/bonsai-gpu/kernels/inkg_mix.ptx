@@ -8,6 +8,7 @@
 //   p_q   = softmax_i(<query_q, x_i> sc_i / sqrt(n))            q < nq <= 4
 //   m_q   = sum_i p_qi (x_i sc_i)     (mul then add, i ascending, from 0)
 //   out_q = post ? m_q / sqrt(mean(m_q^2) + post_eps) * post_q : m_q
+//   out is query-major: [nq][R][n]
 //
 // (= the CPU's softmax over <query_q, s_i>, s_i = x_i sc_i, with sc_i
 // applied after the dot so that the squares and the dots are one
@@ -272,16 +273,17 @@ L_ps_done:
 #endrep
 L_store:
     @!%act bra L_done;
-    // out[(row * nq + q) * n + c]
+    // out[(q * R + row) * n + c] (query-major; R = the grid)
     mov.u32 %a, %ctaid.x;
-    mul.lo.u32 %a, %a, %nq;
     mul.wide.u32 %row, %a, %n;
     cvt.u64.u32 %off, %c;
     add.u64 %off, %off, %row;
     shl.b64 %off, %off, 2;
     ld.param.u64 %pa, [p_out];
     add.u64 %pa, %pa, %off;
-    mul.wide.u32 %row, %n, 4;
+    mov.u32 %a, %nctaid.x;
+    mul.wide.u32 %row, %a, %n;
+    shl.b64 %row, %row, 2;
 #rep q 0 4
     setp.lt.u32 %p, $(q), %nq;
     @%p st.global.v4.f32 [%pa], {%m$(4*q), %m$(4*q+1), %m$(4*q+2), %m$(4*q+3)};

@@ -108,7 +108,7 @@ impl NvBackend {
         }
         let pg = self.ptr_f32(gu, 2 * total)?;
         let py = self.ptr_f32(y, total)?;
-        let args = [Arg::Ptr(pg), Arg::Ptr(py), Arg::U32(nff as u32), Arg::U32(total as u32), Arg::F32(beta), Arg::F32(1.0 / beta), Arg::F32(lbeta), Arg::F32(1.0 / lbeta)];
+        let args = [Arg::Ptr(pg), Arg::Ptr(py), Arg::U32(nff as u32), Arg::U32(total as u32), Arg::F32(beta), Arg::F32(1.0 / beta), Arg::F32(lbeta), Arg::F32(if lbeta > 0.0 { 1.0 / lbeta } else { 0.0 })];
         self.launch_1d("inkg_situ", total, 256, &args)
     }
 
