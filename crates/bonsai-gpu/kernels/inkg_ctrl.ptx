@@ -1,0 +1,158 @@
+// Inkling-2 glue: the loop controller (ink_control; host side src/nv/ink_glue_mix.rs).
+//
+//   inkg_ctrl_down[_s]  g[t] = sc_t (D_l cur_t) + sm_t (D_r msg_t)          [rank]
+//                       sc, sm = 1 / sqrt(mean(x^2) + eps) of cur_t, msg_t
+//                       (= down [rms(cur); rms(msg)], the scales applied after
+//                       the dots; the squares come from the same loads)
+//   inkg_ctrl_up[_s]    y[t] = (cur - tanh(forget g) cur) + tanh(gain g) msg,
+//                       then, with a post weight, y = y / sqrt(mean(y^2) + eps) * w
+//                       by the last CTA of the row tile to finish (inkg_ctrl_up.inc)
+//
+// _s: few rows (inkg_dot.inc's small variant, tiles of 2 rows, a CTA of
+// 2 NSL warps per output: the cur half's slices, then the msg half's);
+// otherwise the big one, tiles of 8. Summation orders are fixed per row
+// (inkg_dot.inc for each half's dot and squares; then for gain / forget,
+// the post norm's squares: warp butterfly, the 4 warps in order, then the
+// CTAs of the row in order), so a row's result is the same bits whatever
+// rows share the call and whichever variant ran it.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "inkg_dot.inc"
+
+// ---------------------------------------------------------------------
+// $(NAME)(cur, cs, msg, ms, down, n, rank, eps, nrows, g)
+// g[t][o] = <D_l[o], cur_t> sc_t + <D_r[o], msg_t> sm_t (fma), each half a
+// dot over n columns in inkg_dot.inc's order, its squares likewise.
+// ---------------------------------------------------------------------
+.shared .align 16 .f32 cd_red[$(2 * 2 * 2 * NSL * 32)];
+
+// f = 1 / sqrt(f / n + eps)
+#macro RSCALE f
+    div.rn.f32 $(f), $(f), %fn;
+    add.rn.f32 $(f), $(f), %eps;
+    sqrt.rn.f32 $(f), $(f);
+    rcp.rn.f32 $(f), $(f);
+#endmacro
+
+#macro CTRL_DOWN NAME
+.visible .entry $(NAME)(
+    .param .u64 p_cur, .param .u32 p_cs, .param .u64 p_msg, .param .u32 p_ms,
+    .param .u64 p_down, .param .u32 p_n, .param .u32 p_rank, .param .f32 p_eps,
+    .param .u32 p_nrows, .param .u64 p_g)
+{
+    #DOT_REGS
+    .reg .b32 %rank, %st, %red, %h;
+    .reg .f32 %ss<$(RT)>, %sst<$(RT)>, %dl<$(RT)>, %f, %eps, %fn, %d1, %d2, %q1, %q2;
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    setp.ne.u32 %isbf, %lane, %lane;
+    ld.param.u32 %rank, [p_rank];
+    ld.param.u32 %cols, [p_n];
+    ld.param.u32 %nr, [p_nrows];
+    ld.param.f32 %eps, [p_eps];
+    cvt.rn.f32.u32 %fn, %cols;
+    mov.u32 %c, %ctaid.y;
+    mul.lo.u32 %t0, %c, $(RT);
+    #SLICE_GEOM
+#if SMALL
+    mov.u32 %o, %ctaid.x;
+    shr.u32 %h, %warp, 3;
+    and.b32 %s, %warp, $(NSL - 1);
+#else
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %o, %c, $(WPC), %warp;
+    setp.ge.u32 %p, %o, %rank;
+    @%p bra L_done;
+#endif
+    shl.b32 %c, %cols, 1;
+    mul.wide.u32 %wa, %o, %c;
+    shl.b64 %wa, %wa, 2;
+    ld.param.u64 %wp, [p_down];
+    add.u64 %wp, %wp, %wa;
+#if SMALL
+    // half h of the row: W from column h n, x = cur or msg
+    ld.param.u64 %x, [p_cur];
+    ld.param.u32 %st, [p_cs];
+    setp.ne.u32 %p, %h, 0;
+    @%p ld.param.u64 %x, [p_msg];
+    @%p ld.param.u32 %st, [p_ms];
+    mul.lo.u32 %c, %h, %cols;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wp, %wp, %wa;
+    #ROW_PREDS %st
+    mov.u32 %red, cd_red;
+    mad.lo.u32 %red, %h, $(2 * RT * NSL * 128), %red;
+    #DOT_SMALL_SLICE L_s, 1, %red
+    bar.sync 0;
+    add.u32 %t0, %t0, %warp;
+    setp.ge.u32 %p, %warp, $(RT);
+    setp.ge.or.u32 %p, %t0, %nr, %p;
+    @%p bra L_done;
+    mov.u32 %red, cd_red;
+    #DOT_SMALL_ROW %d1, %red, 0
+    #DOT_SMALL_ROW %q1, %red, 1
+    add.u32 %red, %red, $(2 * RT * NSL * 128);
+    #DOT_SMALL_ROW %d2, %red, 0
+    #DOT_SMALL_ROW %q2, %red, 1
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    #RSCALE %q1
+    #RSCALE %q2
+    mul.rn.f32 %d1, %d1, %q1;
+    fma.rn.f32 %f, %d2, %q2, %d1;
+    mad.lo.u32 %c, %t0, %rank, %o;
+    mul.wide.u32 %xa, %c, 4;
+    ld.param.u64 %wa, [p_g];
+    add.u64 %wa, %wa, %xa;
+    st.global.f32 [%wa], %f;
+#else
+    // ---- cur half
+    ld.param.u64 %x, [p_cur];
+    ld.param.u32 %st, [p_cs];
+    #ROW_PREDS %st
+    #DOT_BIG L_c, 1
+#rep r 0 RT
+    #RSCALE %sst$(r)
+    mul.rn.f32 %dl$(r), %tot$(r), %sst$(r);
+#endrep
+    // ---- msg half
+    mul.wide.u32 %wa, %cols, 4;
+    add.u64 %wp, %wp, %wa;
+    ld.param.u64 %x, [p_msg];
+    ld.param.u32 %st, [p_ms];
+    #ROW_PREDS %st
+    #DOT_BIG L_m, 1
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    ld.param.u64 %wa, [p_g];
+    mad.lo.u32 %c, %t0, %rank, %o;
+    mul.wide.u32 %xa, %c, 4;
+    add.u64 %wa, %wa, %xa;
+    mul.wide.u32 %xa, %rank, 4;
+#rep r 0 RT
+    #RSCALE %sst$(r)
+    fma.rn.f32 %f, %tot$(r), %sst$(r), %dl$(r);
+    @%pr$(r) st.global.f32 [%wa], %f;
+    add.u64 %wa, %wa, %xa;
+#endrep
+#endif
+L_done:
+    ret;
+}
+#endmacro
+
+#def SMALL 0
+#def RT 8
+#def U 1
+#CTRL_DOWN inkg_ctrl_down
+#def SMALL 1
+#def RT 2
+#def U 3
+#CTRL_DOWN inkg_ctrl_down_s
+
+#include "inkg_ctrl_up.inc"
