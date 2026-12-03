@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generates bonsai-ptx-kernels.html (static, no runtime JS) from body.html and style.css.
+"""Generates decodrs-ptx-kernels.html (static, no runtime JS) from body.html and style.css.
 
 Run: python3 docs/ptx-kernels/gen.py
 """
 import html, os, re
 
 E = html.escape
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bonsai-ptx-kernels.html")
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decodrs-ptx-kernels.html")
 
 # ---------------------------------------------------------------- instructions
 # (group, [(mnemonic, uses, kind, inputs, output, what)])
@@ -123,7 +123,7 @@ k("ptq_mma", "ptq_mma.ptx", "cmpb", "61 / 64", "16,384 B", "x = row tile, y = to
    ("p_rows, p_bpr","u32","in","matrix shape"),("p_row_stride, p_blk_stride","u64","in","layout strides"),("p_ntok","u32","in","tokens in the batch"),
    ("p_nfrag","u32","in","8-token fragments per tile (1–8)"),("p_r0, p_r1","u32","in","row boundaries between the outputs")],
   "Y[token][row] = W × X",
-  "The earlier batch kernel, on the half-precision tensor cores. Kept as a fallback (<code>BONSAI_ACT_PLANES=0</code>); <code>ptq_s4</code> replaced it. Each warp owns 16 rows. It peels trits out of the packed bytes straight into the tensor-core input registers (as f16 −d / 0 / +d), reads the activation tile from shared memory, and runs one <code>mma.sync</code> per 16 columns per 8 tokens. Up to 32 f32 accumulators stay in registers for the whole sweep.")
+  "The earlier batch kernel, on the half-precision tensor cores. Kept as a fallback (<code>DECODRS_ACT_PLANES=0</code>); <code>ptq_s4</code> replaced it. Each warp owns 16 rows. It peels trits out of the packed bytes straight into the tensor-core input registers (as f16 −d / 0 / +d), reads the activation tile from shared memory, and runs one <code>mma.sync</code> per 16 columns per 8 tokens. Up to 32 f32 accumulators stay in registers for the whole sweep.")
 k("xh_prepare", "ptq_mma.ptx", "launch", "8 / 42", "0", "one thread per element",
   [("p_x","u64","in","f32 activations"),("p_y","u64","out","f16 activations"),("p_n","u32","in","element count")],
   "xh[i] = f16(clamp(x[i], ±65504))",

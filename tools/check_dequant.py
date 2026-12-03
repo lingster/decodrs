@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-check bonsai-gguf's Q8_0 / Q4_K / Q6_K dequantisers on the real MTP
+"""Cross-check decodrs-gguf's Q8_0 / Q4_K / Q6_K dequantisers on the real MTP
 tensors against llama.cpp's gguf-py (numpy) implementation.
 
 usage: check_dequant.py MODEL.gguf TENSOR_STATS_BINARY GGUF_PY_DIR [MAX_ROWS]

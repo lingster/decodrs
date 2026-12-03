@@ -1,0 +1,13 @@
+[package]
+name = "decodrs-chat"
+description = "OpenAI chat request -> prompt rendering (Jinja chat template) and model-output parsing for Ternary-Bonsai-2 (Qwen3.5 family)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+minijinja = { version = "3.1", features = ["json", "loop_controls", "preserve_order", "serde"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

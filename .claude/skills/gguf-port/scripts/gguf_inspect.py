@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Read a GGUF and report what bonsai-rs would need in order to run it.
+"""Read a GGUF and report what decodrs would need in order to run it.
 
 usage: gguf_inspect.py MODEL.gguf [--json OUT.json] [--bandwidth GB_PER_S] [--vram GIB]
 
 Standard library only. Prints: architecture and hyper-parameters, tokenizer,
 the weight formats (with bytes and bits per weight measured from the file,
 not from a table), the per-layer tensor layout, a gap list against what
-bonsai-rs implements today, and a decode-speed ceiling from memory bandwidth.
+decodrs implements today, and a decode-speed ceiling from memory bandwidth.
 
 --bandwidth is the card's measured DRAM read rate (RTX 3080: 673, the value
-`bonsai-gpu`'s `bench ceiling` printed). Measure it on the target card.
+`decodrs-gpu`'s `bench ceiling` printed). Measure it on the target card.
 """
 import json, re, struct, sys
 from collections import Counter, defaultdict
@@ -21,11 +21,11 @@ TYPE_NAMES = {
     22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64",
     29: "IQ1_M", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 143: "PTQ1_0",
 }
-# What bonsai-rs can run on the device today (crates/bonsai-gpu/src/lib.rs).
+# What decodrs can run on the device today (crates/decodrs-gpu/src/lib.rs).
 DEVICE_MATRIX_TUNED = {"PTQ1_0"}            # linear_ptq1_0: decode and prefill kernels, tuned
 DEVICE_MATRIX_UNTUNED = {"F32", "F16", "BF16"}  # linear_dense: correct, never a hot path
 DEVICE_DRAFT_ONLY = {"Q6_K"}                # q6_matvec*: one to eight columns, draft head only
-HOST_DEQUANT = {"F32", "F16", "BF16", "PTQ1_0", "Q8_0", "Q4_K", "Q6_K"}  # bonsai-gguf quant.rs
+HOST_DEQUANT = {"F32", "F16", "BF16", "PTQ1_0", "Q8_0", "Q4_K", "Q6_K"}  # decodrs-gguf quant.rs
 ARCH_IMPLEMENTED = {"qwen35"}
 
 SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
@@ -170,7 +170,7 @@ def main():
 
     gaps = []
     if arch not in ARCH_IMPLEMENTED:
-        gaps.append(f"architecture '{arch}': no forward pass (bonsai-model implements {sorted(ARCH_IMPLEMENTED)}); write a new Forward")
+        gaps.append(f"architecture '{arch}': no forward pass (decodrs-model implements {sorted(ARCH_IMPLEMENTED)}); write a new Forward")
     for (tn, mat), (n, b, e) in sorted(by_type.items(), key=lambda x: -x[1][1]):
         if not mat:
             if tn not in ("F32", "F16", "BF16"):
@@ -187,9 +187,9 @@ def main():
             host = "host dequantiser exists" if tn in HOST_DEQUANT else "no host dequantiser either"
             gaps.append(f"{tn} matrices ({n}, {share:.0f}% of bytes): no device kernel ({host}); new Backend method + PTX")
     if meta.get("tokenizer.ggml.model") not in ("gpt2",):
-        gaps.append(f"tokenizer model '{meta.get('tokenizer.ggml.model')}': bonsai-tok was only verified on a gpt2-style BPE vocabulary")
-    print("\n== gaps against bonsai-rs today ==")
-    for g in gaps or ["none found by this script (it does not check ops; compare the layer layout with bonsai-model)"]:
+        gaps.append(f"tokenizer model '{meta.get('tokenizer.ggml.model')}': decodrs-tok was only verified on a gpt2-style BPE vocabulary")
+    print("\n== gaps against decodrs today ==")
+    for g in gaps or ["none found by this script (it does not check ops; compare the layer layout with decodrs-model)"]:
         print(f"  - {g}")
 
     if out:

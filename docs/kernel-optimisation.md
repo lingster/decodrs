@@ -1,6 +1,6 @@
-# Optimising GPU kernels in bonsai-rs
+# Optimising GPU kernels in decodrs
 
-A working guide for an engineer tuning the PTX kernels in `crates/bonsai-gpu`
+A working guide for an engineer tuning the PTX kernels in `crates/decodrs-gpu`
 for the RTX 3080 (Ampere, `sm_86`). The method is general; the numbers are for
 this card and this model (Ternary-Bonsai-2-27B, PTQ1_0 ternary weights).
 
@@ -131,7 +131,7 @@ Only once layout, occupancy and the SASS are sound.
 - **Correctness:** every kernel has a test against the CPU backend of the same
   trait on randomised inputs, including real-format PTQ1_0 blocks. The trit
   decode has only 256 input bytes: test it exhaustively.
-- **Whole-model check:** the CPU reference in `crates/bonsai-model` matches the
+- **Whole-model check:** the CPU reference in `crates/decodrs-model` matches the
   original server to about 1e-2 in log-probability. That is the noise floor of
   the original, not a bug; do not chase agreement tighter than that end to end.
 - **Benchmarking discipline:** warm up, repeat, report the median and spread,
@@ -182,5 +182,5 @@ Only once layout, occupancy and the SASS are sound.
 | `ptxas` | Assemble PTX to an `sm_86` cubin |
 | `nvdisasm` | Disassemble the cubin to SASS |
 | `cuobjdump -res-usage` | Registers, shared memory and stack per kernel |
-| Bench example in `crates/bonsai-gpu` | Timed runs on real shapes |
+| Bench example in `crates/decodrs-gpu` | Timed runs on real shapes |
 | Nsight Compute (not installed) | Hardware counters, if timing alone cannot explain a result |

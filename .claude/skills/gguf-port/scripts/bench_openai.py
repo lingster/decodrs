@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Same end-to-end speed test for any OpenAI-compatible server: bonsai-server,
+"""Same end-to-end speed test for any OpenAI-compatible server: decodrs-server,
 llama.cpp's llama-server, or vLLM.
 
 usage:
@@ -13,7 +13,7 @@ servers are measured the same way:
                   (includes computing that first token)
   decode  tok/s = (generated tokens - 1) / time from the first token to the last
 Token counts come from the server's `usage`. Where the server also reports its
-own timings (llama-server and bonsai-server do), they are stored next to the
+own timings (llama-server and decodrs-server do), they are stored next to the
 client numbers. Each size runs `--runs` times; the median is reported.
 
 Every prompt starts with a short tag, "[<salt>r<i>]" for repeat i, so that the
@@ -98,7 +98,7 @@ def run(a):
         raise SystemExit("run needs --label and --out")
     text_file = opt("--text", "")
     if not text_file:
-        raise SystemExit("run needs --text FILE (use the same file for every server, e.g. bonsai-rs bench/prompt.md)")
+        raise SystemExit("run needs --text FILE (use the same file for every server, e.g. decodrs bench/prompt.md)")
     sizes = [int(s) for s in opt("--sizes", "64,2048,8192").split(",")]
     gen, runs, salt = opt("--gen", 200), opt("--runs", 3), opt("--salt", "")
     model = opt("--model", "")

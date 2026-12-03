@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Workload benchmark for a coding harness that runs subagents, against any
-OpenAI-compatible server (bonsai-server, llama-server, vLLM). Standard library only.
+OpenAI-compatible server (decodrs-server, llama-server, vLLM). Standard library only.
 
   agentbench.py gen     --out TRACE.json [--system-tokens 15000 --subagents 6 --turns 5 ...]
   agentbench.py convert LOG --out TRACE.json

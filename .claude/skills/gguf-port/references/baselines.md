@@ -11,10 +11,10 @@ llama-server -m MODEL.gguf -ngl 99 -fa on -c <ctx> -np 1 --jinja --host 127.0.0.
 ```
 
 - `-ngl 99`: every layer on the GPU. If it does not fit, it is not a comparison of GPU engines.
-- `-np 1`: one sequence, as bonsai-server runs.
-- Match the cache settings to what bonsai-rs does for this model (`-ctk` / `-ctv` quantise the key/value cache), and say in the report what each side used.
+- `-np 1`: one sequence, as decodrs-server runs.
+- Match the cache settings to what decodrs does for this model (`-ctk` / `-ctv` quantise the key/value cache), and say in the report what each side used.
 - Use the same context size on both sides.
-- Speculative drafting: measure with it off first. If the model has a draft head and bonsai-rs uses it, measure the reference both ways and label the rows.
+- Speculative drafting: measure with it off first. If the model has a draft head and decodrs uses it, measure the reference both ways and label the rows.
 - For fixtures, `-ngl 0` gives CPU arithmetic, which is the cleaner oracle for log-probabilities; the GPU build is the speed target.
 
 It has `/tokenize`, `/detokenize`, `/apply-template` and `/completion` with `n_probs`, which is what the fixture tools use.
@@ -28,7 +28,7 @@ vllm serve <hf-model-or-path> --port 8898 --max-model-len <ctx> --gpu-memory-uti
 ```
 
 - It may not fit: 16-bit weights of a model whose GGUF fits in 10 GB usually do not. Then vLLM is not a usable reference on this card; say so and use llama.cpp.
-- vLLM is built for many requests at once. A single-stream number understates what it is for; the comparison here is single-stream because that is what bonsai-server does. State that.
+- vLLM is built for many requests at once. A single-stream number understates what it is for; the comparison here is single-stream because that is what decodrs-server does. State that.
 - It caches prompt prefixes by default. The benchmark script tags every prompt to defeat that inside one invocation; restart vLLM, or pass a new `--salt`, between invocations.
 - This path of `bench_openai.py` (no `/tokenize`, prompt cut by a calibrated characters-per-token ratio) has not been exercised against a real vLLM server. Check the reported prompt token counts are close to the requested sizes the first time.
 

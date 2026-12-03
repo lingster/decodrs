@@ -1,7 +1,7 @@
-# Inkling-2-Mini on bonsai-rs: the port
+# Inkling-2-Mini on decodrs: the port
 
 Status 2026-12-03. Model `Inkling-2-Mini-UD-Q4_K_XL.gguf` (16.4 GiB, `general.architecture =
-inkling2_loop`), served by `bonsai-server` in agentic mode on one RTX 3090 (24 GB), one replica per
+inkling2_loop`), served by `decodrs-server` in agentic mode on one RTX 3090 (24 GB), one replica per
 card on two. The architecture (what is computed) is `docs/inkling2-architecture.md`; this document
 says what was built, how it was checked, what it measures, and what is missing.
 
@@ -9,12 +9,12 @@ says what was built, how it was checked, what it measures, and what is missing.
 
 | piece | where | what |
 |---|---|---|
-| CPU reference | `bonsai-model/src/inkling/` (`InklingModel`) | the spec in plain f32; options `Numerics::GgmlCpu` (int8 activations like ggml's CPU backend) and `F16Cache` (K/V rounded to f16 like the device) |
-| Weight formats | `bonsai-gguf/src/nvfp4.rs`; `bonsai-gpu/src/qmat/`, `nv/qmat.rs`, `nv/qmma.rs`, `nv/qmany.rs` | NVFP4 (ggml type 40) and Q8_0 matrices and expert stacks: `load_qmat`, `linear_q`, `linear_q_many`, `linear_q_experts`, `embed_q`; activations rounded to int8 per 32 (`qmat::arith`) |
-| Model ops | `bonsai-gpu/src/ink/` (trait `InklingOps`), `cpu_ink/` (definition), `nv/ink_*.rs` + `kernels/ink*.ptx` | router, situ, small F32/BF16 linears, depth mix with norms, loop controllers, short conv (residual, MoE weighted sum, history), attention prep (conv with dynamic taps, clips, RMS, tau, f16 K/V append), paged attention with relative bias, sink and gate, soft-cap; fused: `ink_control` over a slice, `ink_experts_situ`, `ink_linear_q_many_small` |
-| The pass | `bonsai-model/src/inkling/batch/` (`InklingBatch`) | rows of many sequences per pass; weights, memory layout, row table, schedule (prelude, 3 loop passes, coda), output head |
-| Serving | `bonsai-sched/src/ink.rs` (`InkBatch: BatchForward`), `bonsai-server/src/sched_ink.rs` | the existing scheduler (prefix tree, checkpoints, admission); the server picks the model by architecture at every `-np` (`--backend gpu`: one card, `gpu2`: a replica per card with the existing router, `cpu`: scalar backend) |
-| Chat | `bonsai-chat` (`InklingFormat`, parser, tool calls) | template rendering bit-equal to the reference server (`templates.json`); reasoning effort levels none/minimal/low/medium/high/max; `--reasoning off` = level none |
+| CPU reference | `decodrs-model/src/inkling/` (`InklingModel`) | the spec in plain f32; options `Numerics::GgmlCpu` (int8 activations like ggml's CPU backend) and `F16Cache` (K/V rounded to f16 like the device) |
+| Weight formats | `decodrs-gguf/src/nvfp4.rs`; `decodrs-gpu/src/qmat/`, `nv/qmat.rs`, `nv/qmma.rs`, `nv/qmany.rs` | NVFP4 (ggml type 40) and Q8_0 matrices and expert stacks: `load_qmat`, `linear_q`, `linear_q_many`, `linear_q_experts`, `embed_q`; activations rounded to int8 per 32 (`qmat::arith`) |
+| Model ops | `decodrs-gpu/src/ink/` (trait `InklingOps`), `cpu_ink/` (definition), `nv/ink_*.rs` + `kernels/ink*.ptx` | router, situ, small F32/BF16 linears, depth mix with norms, loop controllers, short conv (residual, MoE weighted sum, history), attention prep (conv with dynamic taps, clips, RMS, tau, f16 K/V append), paged attention with relative bias, sink and gate, soft-cap; fused: `ink_control` over a slice, `ink_experts_situ`, `ink_linear_q_many_small` |
+| The pass | `decodrs-model/src/inkling/batch/` (`InklingBatch`) | rows of many sequences per pass; weights, memory layout, row table, schedule (prelude, 3 loop passes, coda), output head |
+| Serving | `decodrs-sched/src/ink.rs` (`InkBatch: BatchForward`), `decodrs-server/src/sched_ink.rs` | the existing scheduler (prefix tree, checkpoints, admission); the server picks the model by architecture at every `-np` (`--backend gpu`: one card, `gpu2`: a replica per card with the existing router, `cpu`: scalar backend) |
+| Chat | `decodrs-chat` (`InklingFormat`, parser, tool calls) | template rendering bit-equal to the reference server (`templates.json`); reasoning effort levels none/minimal/low/medium/high/max; `--reasoning off` = level none |
 
 ### Rows
 
@@ -31,7 +31,7 @@ touches only q), so pages are shared between sequences by reference. A **state s
 (208 MiB): the 40 sliding cache slots as per-sequence rings of 1,280 positions (window 1,024 plus
 one pass of up to 256 rows) and the conv history of all 48 slots (3.8 MB). That is exactly the
 scheduler's existing contract (pages + state slots from one budget, checkpoints where requests
-branch, a fork copies a slot and shares pages), so `bonsai-sched` is unchanged.
+branch, a fork copies a slot and shares pages), so `decodrs-sched` is unchanged.
 
 Considered and not built: a separate pool of sliding pages released as the window moves, with a
 conv checkpoint at every page boundary. A fork point needs the last 1,023 sliding rows anyway (4
@@ -64,7 +64,7 @@ op count is what the profiler counts).
 
 ### On the CPU backend (bit for bit where it should be)
 
-`bonsai-model/tests/inkling_batch.rs`, a tiny random `inkling2_loop` GGUF with every feature on
+`decodrs-model/tests/inkling_batch.rs`, a tiny random `inkling2_loop` GGUF with every feature on
 (loop passes, sliding and full slots, more tokens than the window, a relative extent shorter than
 the context, `tau > 1`, static and dynamic conv taps, NVFP4 and Q8_0 experts, BF16 small linears):
 
@@ -74,10 +74,10 @@ the context, `tau > 1`, static and dynamic conv taps, NVFP4 and Q8_0 experts, BF
   boundary chaotically);
 * a row in a mixed pass vs the same sequence alone, cut differently: bit-identical;
 * forks at a page boundary and inside a page vs the sequences alone: bit-identical;
-* the scheduler over `InkBatch` (`bonsai-sched/tests/ink.rs`): every request generates the tokens
+* the scheduler over `InkBatch` (`decodrs-sched/tests/ink.rs`): every request generates the tokens
   it generates alone, with shared prefixes, checkpoints, forks, admission and eviction.
 
-The same tests pass on the device (`BONSAI_INK_BACKEND=nv`): row independence and forks bit for
+The same tests pass on the device (`DECODRS_INK_BACKEND=nv`): row independence and forks bit for
 bit (forks run with `shared_keys` > 0); against the f32 reference the device drifts about 1 % per
 layer on the random model (int8 activations), so that comparison only reports there.
 
@@ -157,7 +157,7 @@ tokens, median of 3, the reference's prompt file (`/data/cache/bonsai/inkling-re
 prompt token counts match. Agentbench: `bench/agentbench.py` on the reference trace (generated for a 12.6K-token
 prefix, about 12.0K by this tokenizer, a lead and 6 subagents, 34 requests), server `-np 8 -c 65536`.
 
-| | llama.cpp (reference) | bonsai, first correct (44faa62) | bonsai, tuned (9e17ce3) | ceiling |
+| | llama.cpp (reference) | decodrs, first correct (44faa62) | decodrs, tuned (9e17ce3) | ceiling |
 |---|---|---|---|---|
 | prefill, 91 tokens | 373 tok/s | 1,186 | 1,260 | |
 | prefill, 2,075 tokens | 1,386 | 2,003 | 2,064 | |
@@ -221,27 +221,27 @@ determinism harness, an attention warp barrier and `gpu_memtest`.
 ### Tests
 
 * `cargo test --workspace`: 365 passed, 0 failed (75 binaries).
-* First-model GPU regression (`BONSAI_MODEL` tests): 242 passed, 0 failed.
-* bonsai-gpu release tests: 128 passed, 0 failed.
+* First-model GPU regression (`DECODRS_MODEL` tests): 242 passed, 0 failed.
+* decodrs-gpu release tests: 128 passed, 0 failed.
 * Inkling device gates: `inkling_batch` 4/4, `inkling_batch_real` 4/4.
   * Run them with `--test-threads=1`.
   * In parallel, each test loads the 16.8 GiB model and they fail with out-of-memory on one card.
 
 ### Agentbench (same trace: a lead and 6 subagents, about 12.0K shared prefix, 34 requests)
 
-Two runs per server. For the bonsai servers the second run started with the first run's cache
+Two runs per server. For the decodrs servers the second run started with the first run's cache
 still in the pool, under a different salt.
 
 | server | wall time | ttft p50 / p95 | decode p50 per stream | prompt tokens evaluated |
 |---|---|---|---|---|
 | llama.cpp, one card, `-np 8` (8 x 20,480) | 103.3 s / 100.6 s | 4.9 / 41.3 s, 3.9 / 42.0 s | 27.3 tok/s | 86,332 |
 | llama.cpp, two cards (layers split), `-np 8 -c 262144` | 454.3 s / 453.9 s | 9.05 / 104.6 s | 1.6 tok/s | 86,362 |
-| bonsai-rs, one card, `-np 8 -c 65536` | 40.5 s / 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6 / 39.6 | 34,775 / 65,075 |
-| bonsai-rs, two cards, `--backend gpu2` | 31.4 s / 36.4 s | 0.49 / 2.49 s, 0.48 / 6.83 s | 75.6 / 74.3 | 34,020 / 38,925 |
+| decodrs, one card, `-np 8 -c 65536` | 40.5 s / 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6 / 39.6 | 34,775 / 65,075 |
+| decodrs, two cards, `--backend gpu2` | 31.4 s / 36.4 s | 0.49 / 2.49 s, 0.48 / 6.83 s | 75.6 / 74.3 | 34,020 / 38,925 |
 
 * **llama.cpp on two cards** was far worse than on one. That configuration was not investigated
   or tuned, so one card is llama.cpp's better base here.
-* **bonsai-rs one card, second run:** it entered with a pool full of the first run's sequences
+* **decodrs one card, second run:** it entered with a pool full of the first run's sequences
   and evaluated nearly twice the prompt tokens (65,075 against 34,775). Eviction under memory
   pressure costs prefix reuse on a 6.1 GiB pool. Not investigated further.
 * Raw files: `/data/cache/bonsai/inkling-ref/agentbench/*.json`.
@@ -254,15 +254,15 @@ The agents take different paths, so the work differs between runs.
 | server | wall time | requests | tokens generated | prompt tokens evaluated | decode per request min / median / max | outcome |
 |---|---|---|---|---|---|---|
 | llama.cpp, one card, `-np 4` (40,960 per slot) | 1,567 s | 82 | 98,719 | 245,634 | 12.0 / 48.8 / 67.5 tok/s | game complete; one completion hit the 16,384 cap |
-| bonsai-rs, one card, `-np 8 -c 65536` | 381 s | 47 | 39,577 | 50,604 | 18.9 / 64.5 / 106.3 tok/s | game complete |
-| bonsai-rs, two cards, `--backend gpu2 -np 8 -c 65536` | 238 s | 43 | 29,098 | 45,204 | 30.4 / 81.8 / 107.8 tok/s | game complete |
+| decodrs, one card, `-np 8 -c 65536` | 381 s | 47 | 39,577 | 50,604 | 18.9 / 64.5 / 106.3 tok/s | game complete |
+| decodrs, two cards, `--backend gpu2 -np 8 -c 65536` | 238 s | 43 | 29,098 | 45,204 | 30.4 / 81.8 / 107.8 tok/s | game complete |
 
-* bonsai-rs generated 103.9 tok/s over the run on one card and 122.5 on two.
+* decodrs generated 103.9 tok/s over the run on one card and 122.5 on two.
 * Seconds with k requests in flight, one card: 0: 18, 1: 248, 2: 62, 3: 16, 4: 25, 5: 12; two cards:
   0: 1, 1: 184, 2: 17, 3: 5, 4: 23, 5: 7. Most of each run has one request in flight (the lead
   agent), so the second card helps mainly while the four subagents run.
 * The games (one per run; `/data/cache/bonsai/gamebench-inkling-1card`, `-2card`, `-llamacpp`):
-  5 modules each, about 500 lines of JS, `node --check` clean; the two bonsai-rs games ran 20,000
+  5 modules each, about 500 lines of JS, `node --check` clean; the two decodrs games ran 20,000
   frames under a stubbed canvas without an exception. None was viewed or played in a browser.
 
 ## 5. Reliability findings
@@ -285,7 +285,7 @@ The agents take different paths, so the work differs between runs.
   * GPU 0 was not tested.
 * **Mitigation built: verified uploads.** Each weight buffer is read back and compared after
   upload, retried, and a mismatch fails loudly.
-  * Costs 3.5 s at load. On by default for Inkling; `BONSAI_VERIFY_UPLOAD=0` turns it off.
+  * Costs 3.5 s at load. On by default for Inkling; `DECODRS_VERIFY_UPLOAD=0` turns it off.
   * It catches a bad transfer, not a flip that happens later. Periodic re-verification of
     resident weights is not built.
 * **The 09:45 shift** (section 2) remains unexplained. One hypothesis fits it and is untested: a

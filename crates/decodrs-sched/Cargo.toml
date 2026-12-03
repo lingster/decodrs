@@ -1,0 +1,18 @@
+[package]
+name = "decodrs-sched"
+description = "Agentic serving logic: page allocator, prefix tree of checkpoints, batch scheduler over the BatchForward trait (tested against a fake model)"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+decodrs-api = { path = "../decodrs-api" }
+# the sampler (Sampler, Rng, SamplingParams) and, in tests, `Session` as the single-sequence reference
+decodrs-engine = { path = "../decodrs-engine" }
+# the device adapter (`gpu`)
+decodrs-model = { path = "../decodrs-model" }
+decodrs-gpu = { path = "../decodrs-gpu" }
+
+[dev-dependencies]
+decodrs-gguf = { path = "../decodrs-gguf" }
+decodrs-tok = { path = "../decodrs-tok" }

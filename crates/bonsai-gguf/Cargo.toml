@@ -1,9 +1,0 @@
-[package]
-name = "bonsai-gguf"
-edition.workspace = true
-version.workspace = true
-license.workspace = true
-description = "GGUF reader and CPU dequantisers (incl. the fork-private PTQ1_0 / PQ2_0 types)"
-
-[dependencies]
-memmap2 = "0.9"

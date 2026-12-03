@@ -1,4 +1,4 @@
-<title>Bonsai PTX Kernels</title>
+<title>decodrs PTX Kernels</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600&display=swap">
 <style>
@@ -6,8 +6,8 @@
 </style>
 <div class="wrap">
 
-<div class="eyebrow">bonsai-rs · crates/bonsai-gpu/kernels · RTX 3080 (sm_86)</div>
-<h1>Bonsai PTX Kernels</h1>
+<div class="eyebrow">decodrs · crates/decodrs-gpu/kernels · RTX 3080 (sm_86)</div>
+<h1>decodrs PTX Kernels</h1>
 <div class="prose">
 <p class="lede">A learner's reference to the hand-written GPU code that runs the Ternary-Bonsai 27B model: the instructions it uses, the 49 kernels built from them, and what happens step by step when the model reads a prompt (prefill) and writes tokens (decode).</p>
 <p>It describes the <code>main</code> branch at commit c89e470 (1 December 2026). Since the first version of this page, two things changed: decode now drafts a second token and checks it in the same pass, and prefill moved to the integer tensor cores. Both are covered below.</p>
@@ -152,7 +152,7 @@ L_end:
 <tr><td>Decode, deep context</td><td>Attention over the cache (<code>attention_g2</code>)</td><td><span class="kind" style="background:var(--wait-bg);color:var(--wait)">Waiting on memory</span></td><td>At 8K context the 16 attention layers read about 0.54 GB of K and V per pass; measured decode drops 4% from short to 8K context (93.7 → 89.7 tok/s), acceptance was also higher on the deeper test prompts</td><td>Sharing each K/V load across 6 query heads and both tokens (done); half-precision cache (done).</td></tr>
 <tr><td>Decode</td><td>Around a thousand small launches per pass</td><td><span class="kind" style="background:var(--launch-bg);color:var(--launch)">Launch overhead</span></td><td>About 1,060 counted for the one-token pass before drafting; not recounted, not separately timed</td><td>Fusing neighbouring steps into one kernel; drafting also helps here, since two tokens share every launch.</td></tr>
 <tr><td>Decode</td><td>Copying scores to the CPU</td><td><span class="kind" style="background:var(--host-bg);color:var(--host)">Host I/O</span></td><td>1 MB per token before; about 1 KB now when the sampler only needs the top candidates</td><td>Shortlisting on the GPU (done).</td></tr>
-<tr><td>Prefill</td><td>Ternary matrix × batch (<code>ptq_s4_p4</code>)</td><td><span class="kind" style="background:var(--cb-bg);color:var(--cb)">Compute-bound</span></td><td>At 1,262 tok/s the kernel streams about 105 GB/s of weights, 16% of the memory ceiling</td><td>Done: 4-bit integer tensor cores (four times the work per instruction of the f16 form), copier warps, no block-wide barrier in the loop. Available: 12-bit activations (<code>BONSAI_ACT_PLANES=3</code>) for a third fewer multiplies at about 3× the rounding noise.</td></tr>
+<tr><td>Prefill</td><td>Ternary matrix × batch (<code>ptq_s4_p4</code>)</td><td><span class="kind" style="background:var(--cb-bg);color:var(--cb)">Compute-bound</span></td><td>At 1,262 tok/s the kernel streams about 105 GB/s of weights, 16% of the memory ceiling</td><td>Done: 4-bit integer tensor cores (four times the work per instruction of the f16 form), copier warps, no block-wide barrier in the loop. Available: 12-bit activations (<code>DECODRS_ACT_PLANES=3</code>) for a third fewer multiplies at about 3× the rounding noise.</td></tr>
 <tr><td>Prefill</td><td>Recurrent memory update (<code>gdn_rows</code>)</td><td><span class="kind" style="background:var(--serial-bg);color:var(--serial)">Serial chain</span></td><td>Structural: token t needs the state left by token t−1</td><td>Done: every memory row is an independent chain, so all 6,144 run at once with their state in registers. The chain over tokens itself cannot be shortened.</td></tr>
 <tr><td>Prefill, deep context</td><td>Attention, tokens × context (<code>attn_mma</code>)</td><td><span class="kind" style="background:var(--cb-bg);color:var(--cb)">Compute-bound</span></td><td>Prefill was 766 → 575 tok/s between 2K and 8K prompts; now 1,262 → 1,241</td><td>Done: tensor cores for scores and value sums, 96 query rows per K/V load. Not measured beyond 8K by the author of this page.</td></tr>
 </tbody></table></div>
