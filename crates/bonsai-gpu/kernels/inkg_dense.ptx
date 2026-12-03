@@ -12,19 +12,26 @@
 #include "inkg_dot.inc"
 
 // ---------------------------------------------------------------------
-// inkg_dense(nrows, {e_j = end_cta | rows << 32, w_j, x_j, y_j,
-//                    c_j = cols | bf16 << 32} for j < 5)
+// $(NAME)(nrows, {e_j = end_cta | rows << 32, w_j, x_j, y_j,
+//                c_j = cols | bf16 << 32} for j < 5)
 // CTAs [end_{j-1}, end_j) of grid.x serve product j.
+// inkg_dense: big variant, tiles of 8 rows, WPC outputs per CTA;
+// inkg_dense_s (few rows): small variant, tiles of 2 rows, one output per
+// CTA of NSL warps. Same summation order (inkg_dot.inc).
 // ---------------------------------------------------------------------
-.visible .entry inkg_dense(.param .u32 p_nrows
+.shared .align 16 .f32 dn_red[$(2 * NSL * 32)];
+
+#macro DENSE_KERNEL NAME
+.visible .entry $(NAME)(.param .u32 p_nrows
 #rep j 0 5
     , .param .u64 p_e$(j), .param .u64 p_w$(j), .param .u64 p_x$(j), .param .u64 p_y$(j), .param .u64 p_c$(j)
 #endrep
     )
 {
     #DOT_REGS
-    .reg .b32 %cx, %start, %end, %rows;
+    .reg .b32 %cx, %start, %end, %rows, %red;
     .reg .b64 %e, %y, %cc;
+    .reg .f32 %res;
     mov.u32 %c, %tid.x;
     and.b32 %lane, %c, 31;
     shr.u32 %warp, %c, 5;
@@ -54,9 +61,13 @@ L_go:
     cvt.u32.u64 %c, %cc;
     setp.ne.u32 %isbf, %c, 0;
     sub.u32 %o, %cx, %start;
+#if SMALL
+    mov.u32 %s, %warp;
+#else
     mad.lo.u32 %o, %o, $(WPC), %warp;
     setp.ge.u32 %p, %o, %rows;
     @%p bra L_done;
+#endif
     // W row o
     mul.wide.u32 %wa, %o, %cols;
     shl.b64 %wa, %wa, 2;
@@ -65,8 +76,26 @@ L_go:
     ld.param.u32 %nr, [p_nrows];
     mov.u32 %c, %ctaid.y;
     mul.lo.u32 %t0, %c, $(RT);
-    #ROW_PREDS
-    #DOT_ROWS L_d
+    #ROW_PREDS %cols
+    #SLICE_GEOM
+#if SMALL
+    mov.u32 %red, dn_red;
+    #DOT_SMALL_SLICE L_d, 0, %red
+    bar.sync 0;
+    setp.ge.u32 %p, %warp, $(RT);
+    @%p bra L_done;
+    add.u32 %t0, %t0, %warp;
+    setp.ge.u32 %p, %t0, %nr;
+    @%p bra L_done;
+    #DOT_SMALL_ROW %res, %red, 0
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    mad.lo.u32 %c, %t0, %rows, %o;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %y, %wa;
+    st.global.f32 [%wa], %res;
+#else
+    #DOT_BIG L_d, 0
     setp.ne.u32 %p, %lane, 0;
     @%p bra L_done;
     // y[(t0 + r) * rows + o]
@@ -75,10 +104,21 @@ L_go:
     add.u64 %wa, %y, %wa;
     mul.wide.u32 %xa, %rows, 4;
 #rep r 0 RT
-    @%pr$(r) st.global.f32 [%wa], %acc$(r);
+    @%pr$(r) st.global.f32 [%wa], %tot$(r);
     add.u64 %wa, %wa, %xa;
 #endrep
+#endif
 L_done:
     ret;
 }
+#endmacro
 
+#def SMALL 0
+#def RT 8
+#def U 1
+#DENSE_KERNEL inkg_dense
+
+#def SMALL 1
+#def RT 2
+#def U 3
+#DENSE_KERNEL inkg_dense_s

@@ -185,15 +185,23 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("inkg_softcap", 42, 0),
     ("inkg_situ", 42, 0),
     ("inkg_conv", 42, 0),
-    ("inkg_rownorm", 42, 128),
-    // 128-thread CTAs holding 8 rows' accumulators and activations: <= 80
-    // keeps six CTAs (24 warps) per SM
+    // small dot variants (kernels/inkg_dot.inc): CTAs of 8 (ctrl_down: 16)
+    // warps, one output, 2 rows x 3 steps of loads in flight; <= 64 keeps 4
+    // such CTAs per SM. Shared: the slices' lane partials.
+    ("inkg_dense_s", 64, 2048),
+    ("inkg_router_s", 64, 2048 + 64),
+    ("inkg_ctrl_down_s", 64, 8192),
+    ("inkg_ctrl_up_s", 64, 4 * 1024 + 192),
+    // big variants: 128-thread CTAs, a warp per output and 8 rows'
+    // accumulators (ctrl_down: dots, squares and totals of both halves;
+    // ctrl_up: gain and forget of 8 rows); <= 96 keeps five CTAs per SM
     ("inkg_dense", 80, 0),
     ("inkg_router", 80, 64),
-    ("inkg_ctrl_down", 64, 64),
-    ("inkg_ctrl_up", 64, 512),
-    // one CTA per row, up to 1024 threads holding 8 states x 4 elements
-    ("inkg_mix", 64, 4224 + 64),
+    ("inkg_ctrl_down", 96, 0),
+    ("inkg_ctrl_up", 96, 4 * 1024 + 192),
+    // one CTA per row (576 threads at the model's width) holding 8 states,
+    // 4 queries and 4 outputs x 4 elements; <= 96 allows rows of 2560
+    ("inkg_mix", 96, 4224 + 64),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

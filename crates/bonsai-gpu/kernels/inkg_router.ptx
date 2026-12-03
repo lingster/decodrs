@@ -19,15 +19,18 @@
 // Requires n_exp <= 128, k <= 32.
 // ---------------------------------------------------------------------
 .shared .u32 rt_last;
+.shared .align 16 .f32 rt_red[$(2 * NSL * 32)];
 
-.visible .entry inkg_router(
+#macro ROUTER_KERNEL NAME
+.visible .entry $(NAME)(
     .param .u64 p_x, .param .u64 p_w, .param .u64 p_bias, .param .u32 p_cols,
     .param .u32 p_nexp, .param .u32 p_k, .param .f32 p_scale, .param .u32 p_nrows,
     .param .u64 p_prob, .param .u64 p_cnt, .param .u64 p_ids, .param .u64 p_wts)
 {
     #DOT_REGS
-    .reg .pred %hb, %q, %take;
-    .reg .b32 %ne, %k, %kk, %r, %t, %idx, %taken, %bi, %oi, %m, %myid, %u;
+    .reg .pred %hb, %take;
+    .reg .b32 %ne, %k, %kk, %r, %t, %idx, %taken, %bi, %oi, %m, %myid, %u, %red, %nw;
+    .reg .f32 %res;
     .reg .b64 %prob, %pa, %bias;
     .reg .f32 %s<4>, %pv<4>, %bs, %os, %pw, %sum, %myp, %f;
     mov.u32 %c, %tid.x;
@@ -41,16 +44,41 @@
     setp.ne.u32 %isbf, %lane, %lane;
     mov.u32 %c, %ctaid.y;
     mul.lo.u32 %t0, %c, $(RT);
+    ld.param.u64 %wp, [p_w];
+    #SLICE_GEOM
+#if SMALL
+    // one expert per CTA, warp = slice
+    mov.u32 %o, %ctaid.x;
+    mov.u32 %s, %warp;
+    mul.wide.u32 %wa, %o, %cols;
+    shl.b64 %wa, %wa, 2;
+    add.u64 %wp, %wp, %wa;
+    #ROW_PREDS %cols
+    mov.u32 %red, rt_red;
+    #DOT_SMALL_SLICE L_r, 0, %red
+    bar.sync 0;
+    add.u32 %t, %t0, %warp;
+    setp.ge.u32 %p, %warp, $(RT);
+    setp.ge.or.u32 %p, %t, %nr, %p;
+    @%p bra L_counted;
+    #DOT_SMALL_ROW %res, %red, 0
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_counted;
+    #SIGMOID %res, %res, %ft
+    mad.lo.u32 %c, %t, %ne, %o;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %prob, %wa;
+    st.global.cg.f32 [%wa], %res;
+#else
     mov.u32 %c, %ctaid.x;
     mad.lo.u32 %o, %c, $(WPC), %warp;
     setp.ge.u32 %q, %o, %ne;
     @%q bra L_counted;
-    ld.param.u64 %wp, [p_w];
     mul.wide.u32 %wa, %o, %cols;
     shl.b64 %wa, %wa, 2;
     add.u64 %wp, %wp, %wa;
-    #ROW_PREDS
-    #DOT_ROWS L_r
+    #ROW_PREDS %cols
+    #DOT_BIG L_r, 0
     setp.ne.u32 %p, %lane, 0;
     @%p bra L_counted;
     mad.lo.u32 %c, %t0, %ne, %o;
@@ -58,10 +86,11 @@
     add.u64 %wa, %prob, %wa;
     mul.wide.u32 %xa, %ne, 4;
 #rep r 0 RT
-    #SIGMOID %acc$(r), %acc$(r), %ft
-    @%pr$(r) st.global.cg.f32 [%wa], %acc$(r);
+    #SIGMOID %tot$(r), %tot$(r), %ft
+    @%pr$(r) st.global.cg.f32 [%wa], %tot$(r);
     add.u64 %wa, %wa, %xa;
 #endrep
+#endif
 L_counted:
     membar.gl;
     bar.sync 0;
@@ -183,8 +212,24 @@ L_pick:
     add.u64 %pa, %pa, %wa;
     st.global.f32 [%pa], %myp;
 L_next:
-    add.u32 %r, %r, $(WPC);
+    mov.u32 %nw, %ntid.x;
+    shr.u32 %nw, %nw, 5;
+    add.u32 %r, %r, %nw;
     bra L_row;
 L_done:
     ret;
 }
+#endmacro
+
+// inkg_router: big variant, tiles of 8 rows; inkg_router_s (few rows):
+// small variant, tiles of 2 rows, one expert per CTA of NSL warps. Same
+// logits bit for bit (inkg_dot.inc).
+#def SMALL 0
+#def RT 8
+#def U 1
+#ROUTER_KERNEL inkg_router
+
+#def SMALL 1
+#def RT 2
+#def U 3
+#ROUTER_KERNEL inkg_router_s

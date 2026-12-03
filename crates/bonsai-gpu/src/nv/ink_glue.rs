@@ -23,11 +23,39 @@ use super::{Arg, NvBackend};
 use crate::ink::{InkDense, InkRouter};
 use crate::{DType, Error, Result, View};
 
-/// Rows per CTA tile and warps per CTA of `inkg_dense` / `inkg_router`.
-pub(super) const RT: usize = 8;
-pub(super) const WPC: usize = 4;
+/// The two shapes of the dense kernels (`kernels/inkg_dot.inc`), which give
+/// the same bits: `big` (a warp per output, tiles of 8 rows, 4 warps per
+/// CTA) and `small` (a CTA of `NSL` warps per output, one slice each, tiles
+/// of 2 rows) for latency at few rows.
+#[derive(Clone, Copy)]
+pub(super) struct Variant {
+    pub name: &'static str,
+    /// rows per tile
+    pub rt: usize,
+    /// outputs per CTA (0: one CTA per output)
+    pub per_cta: usize,
+    pub threads: u32,
+}
+
+/// Slices of a dot (`NSL` in the kernels): warps per output of `small`.
+pub(super) const NSL: usize = 8;
 /// Products per `inkg_dense` launch.
 const DENSE_MAX: usize = 5;
+
+/// Up to this many rows the small variants run (`BONSAI_INK_SMALL_ROWS`).
+pub(super) fn small_rows() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BONSAI_INK_SMALL_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(8))
+}
+
+/// `base` or `base_s` for `n_rows` rows; `warps_small` warps per CTA there.
+pub(super) fn variant(base: &'static str, small: &'static str, n_rows: usize, warps_small: usize) -> Variant {
+    if n_rows <= small_rows() {
+        Variant { name: small, rt: 2, per_cta: 1, threads: (warps_small * 32) as u32 }
+    } else {
+        Variant { name: base, rt: 8, per_cta: 4, threads: 128 }
+    }
+}
 
 fn shape(msg: String) -> Error {
     Error::Shape(msg)
@@ -106,6 +134,7 @@ impl NvBackend {
         if n_rows == 0 {
             return Ok(());
         }
+        let v = variant("inkg_dense", "inkg_dense_s", n_rows, NSL);
         for chunk in ops.chunks(DENSE_MAX) {
             let mut args = vec![Arg::U32(n_rows as u32)];
             let mut end = 0usize;
@@ -115,13 +144,13 @@ impl NvBackend {
                         let (pw, bf) = self.dense_weight(o)?;
                         let px = self.ptr_f32x4(o.x, n_rows * o.cols, "ink_linear_small")?;
                         let py = self.ptr_f32(o.y, n_rows * o.rows)?;
-                        end += o.rows.div_ceil(WPC);
+                        end += o.rows.div_ceil(v.per_cta);
                         args.extend([Arg::Ptr(end as u64 | (o.rows as u64) << 32), Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::Ptr(o.cols as u64 | (bf as u64) << 32)]);
                     }
                     None => args.extend([Arg::Ptr(end as u64), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0)]),
                 }
             }
-            self.launch("inkg_dense", (end as u32, n_rows.div_ceil(RT) as u32), (WPC * 32) as u32, 0, &args)?;
+            self.launch(v.name, (end as u32, n_rows.div_ceil(v.rt) as u32), v.threads, 0, &args)?;
         }
         Ok(())
     }
@@ -144,7 +173,8 @@ impl NvBackend {
         };
         let pi = self.ptr(a.ids, a.n_rows * a.k * 4)?;
         let pt = self.ptr_f32(a.wts, a.n_rows * a.k)?;
-        let tiles = a.n_rows.div_ceil(RT);
+        let v = variant("inkg_router", "inkg_router_s", a.n_rows, NSL);
+        let tiles = a.n_rows.div_ceil(v.rt);
         let prob = self.scratch("inkg_router_prob", a.n_rows * a.n_exp * 4)?;
         let pp = self.ptr(prob.into(), a.n_rows * a.n_exp * 4)?;
         // one arrival count per row tile; the last CTA resets it
@@ -163,6 +193,6 @@ impl NvBackend {
             Arg::Ptr(pi),
             Arg::Ptr(pt),
         ];
-        self.launch("inkg_router", (a.n_exp.div_ceil(WPC) as u32, tiles as u32), (WPC * 32) as u32, 0, &args)
+        self.launch(v.name, (a.n_exp.div_ceil(v.per_cta) as u32, tiles as u32), v.threads, 0, &args)
     }
 }

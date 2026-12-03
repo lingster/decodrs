@@ -1,7 +1,7 @@
 //! [`crate::ink::InklingOps`] glue on the NVIDIA backend: the depth mix
 //! (`kernels/inkg_mix.ptx`, one launch) and the loop controller
-//! (`kernels/inkg_ctrl.ptx`: `inkg_ctrl_down`, `inkg_ctrl_up`, and
-//! `inkg_rownorm` when there is a post norm).
+//! (`kernels/inkg_ctrl.ptx`: `inkg_ctrl_down`, then `inkg_ctrl_up` with the
+//! post norm done by the last CTA of each row tile; two launches).
 //!
 //! Accuracy against `CpuBackend`: the CPU sums squares, dots and the softmax
 //! denominator in f64, the device in f32 (fma chains, warp butterflies, the
@@ -9,15 +9,16 @@
 //! `inkg_math.inc` approximations; observed differences are a few 1e-7
 //! relative (see `tests/ink_glue.rs`).
 
-use super::ink_glue::{RT, WPC};
+use super::ink_glue::{small_rows, variant, NSL};
 use super::{Arg, NvBackend};
 use crate::ink::{InkControl, InkMix, MIX_MAX_STATES};
 use crate::{Error, Result};
 
 /// Queries per mix call the kernel holds.
 const MIX_MAX_Q: usize = 4;
-/// Widest row a CTA of `inkg_mix` / `inkg_rownorm` takes (4 per thread).
-const ROW_MAX: usize = 4096;
+/// Widest row a CTA of `inkg_mix` takes (4 elements per thread; at 85
+/// registers a CTA may have 640 threads).
+const ROW_MAX: usize = 2560;
 
 fn shape(msg: String) -> Error {
     Error::Shape(msg)
@@ -86,24 +87,44 @@ impl NvBackend {
         let g = self.scratch("inkg_ctrl_g", r * rank * 4)?;
         let pgs = self.ptr(g.into(), r * rank * 4)?;
         let (cs, ms) = (Arg::U32(a.cur_stride as u32), Arg::U32(a.msg_stride as u32));
+        // small: a CTA of 2 NSL warps per output (both halves' slices)
+        let v = variant("inkg_ctrl_down", "inkg_ctrl_down_s", r, 2 * NSL);
         self.launch(
-            "inkg_ctrl_down",
-            (rank.div_ceil(WPC) as u32, r.div_ceil(RT) as u32),
-            (WPC * 32) as u32,
+            v.name,
+            (rank.div_ceil(v.per_cta) as u32, r.div_ceil(v.rt) as u32),
+            v.threads,
             0,
             &[Arg::Ptr(pc), cs, Arg::Ptr(pm), ms, Arg::Ptr(pd), Arg::U32(n as u32), Arg::U32(rank as u32), Arg::F32(a.eps), Arg::U32(r as u32), Arg::Ptr(pgs)],
         )?;
-        self.launch(
-            "inkg_ctrl_up",
-            (n.div_ceil(128) as u32, r as u32),
-            128,
-            0,
-            &[Arg::Ptr(pc), cs, Arg::Ptr(pm), ms, Arg::Ptr(pg), Arg::Ptr(pf), Arg::Ptr(pgs), Arg::U32(n as u32), Arg::U32(rank as u32), Arg::Ptr(po)],
-        )?;
-        if let Some(w) = a.post {
-            let pw = self.ptr_f32x4(w, n, what)?;
-            self.launch("inkg_rownorm", (r as u32, 1), row_threads(n), 0, &[Arg::Ptr(po), Arg::U32(n as u32), Arg::Ptr(pw), Arg::F32(a.post_eps)])?;
-        }
+        // the post norm: partial sums per (row, CTA), one arrival count per row tile
+        // 32 channels per CTA
+        let nb = n.div_ceil(32);
+        let pw = match a.post {
+            Some(w) => self.ptr_f32(w, n)?,
+            None => 0,
+        };
+        let part = self.scratch("inkg_ctrl_part", r * nb * 4)?;
+        let pp = self.ptr(part.into(), r * nb * 4)?;
+        let (up, rt) = if r <= small_rows() { ("inkg_ctrl_up_s", 2) } else { ("inkg_ctrl_up", 8) };
+        let pn = self.zeroed_scratch("inkg_ctrl_cnt", r.div_ceil(rt) * 4)?;
+        let args = [
+            Arg::Ptr(pc),
+            cs,
+            Arg::Ptr(pm),
+            ms,
+            Arg::Ptr(pg),
+            Arg::Ptr(pf),
+            Arg::Ptr(pgs),
+            Arg::U32(n as u32),
+            Arg::U32(rank as u32),
+            Arg::Ptr(po),
+            Arg::Ptr(pw),
+            Arg::F32(a.post_eps),
+            Arg::U32(r as u32),
+            Arg::Ptr(pp),
+            Arg::Ptr(pn),
+        ];
+        self.launch(up, (nb as u32, r.div_ceil(rt) as u32), 128, 0, &args)?;
         Ok(())
     }
 }

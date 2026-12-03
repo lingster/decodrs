@@ -43,7 +43,7 @@ fn ink_mix_matches_cpu() {
     let Some((mut cpu, mut nv)) = ink::backends() else { return };
     let mut rng = Rng(13);
     let rmax = 257;
-    for (n, ns, n_q, post) in [(2304usize, 2usize, 1usize, true), (2304, 5, 3, true), (2304, 8, 4, false), (2304, 1, 1, false), (100, 3, 2, true), (4096, 8, 4, true)] {
+    for (n, ns, n_q, post) in [(2304usize, 2usize, 1usize, true), (2304, 5, 3, true), (2304, 8, 4, false), (2304, 1, 1, false), (100, 3, 2, true), (2560, 8, 4, true)] {
         // states of different scales, as residual blocks are
         let states: Vec<Vec<f32>> = (0..ns).map(|i| rng.normals(rmax * n, 0.5 + i as f32)).collect();
         let c = MixCase {
