@@ -89,13 +89,16 @@ impl<B: InklingOps> Pass<'_, B> {
         match msg {
             None => {
                 self.mix(&states, query.into(), n_q, att_in, Some(&norms))?;
+                self.tick("mix + attn norms")?;
                 Ok([0, 1, 2].map(|j| self.plane(att_in, if lw.swa { 0 } else { j })))
             }
             Some(lp) => {
                 self.mix(&states, query.into(), n_q, mixed, None)?;
+                self.tick("mix (attn, looped)")?;
                 for j in 0..3 {
                     let src = self.plane(mixed, if lw.swa { 0 } else { j });
                     self.control(src, self.plane(self.a.msg, j), lp, j, self.plane(att_in, j), norm_of(j))?;
+                    self.tick("control + norm")?;
                 }
                 Ok([0, 1, 2].map(|j| self.plane(att_in, j)))
             }
@@ -110,11 +113,13 @@ impl<B: InklingOps> Pass<'_, B> {
         let ops = [(lw.wq, inp[0], a.q), (lw.wk, inp[1], a.k), (lw.wv, inp[2], a.v), (lw.wgate, inp[0], a.gate), (lw.wrel, inp[0], a.r)];
         let ops: Vec<QLinear> = ops.iter().map(|&(w, x, y)| QLinear { w, x, y }).collect();
         self.be.linear_q_many(&ops, n).map_err(dev)?;
+        self.tick("q8 q,k,v,gate,rel")?;
         let mut small = vec![dense(&lw.sink, inp[0], a.sink)];
         if let (Some(kd), Some(vd)) = (&lw.k_dyn, &lw.v_dyn) {
             small.extend([dense(kd, inp[1], a.k_dyn), dense(vd, inp[2], a.v_dyn)]);
         }
         self.be.ink_linear_small(&small, n).map_err(dev)?;
+        self.tick("small linears")?;
         let rows = &t.rows;
         let kv = t.kv(self.lay, self.pool, slot);
         let full = lw.k_dyn.is_some();
@@ -144,6 +149,7 @@ impl<B: InklingOps> Pass<'_, B> {
             eps: hp.f_norm_rms_eps,
         };
         self.be.ink_attn_prep(&prep).map_err(dev)?;
+        self.tick("attn prep")?;
         self.emit(slot, "attn_norm", inp[0], hp.n_embd)?;
         self.emit(slot, "Qcur", a.q, hp.n_embd_attn())?;
         self.emit(slot, "Rcur", a.r, hp.n_head * hp.n_relative)?;
@@ -165,7 +171,9 @@ impl<B: InklingOps> Pass<'_, B> {
             scale: 1.0 / (hp.head_dim as f32).sqrt(),
         };
         self.be.ink_attention(&att).map_err(dev)?;
-        self.be.linear_q(&lw.wo, a.o, a.proj, n).map_err(dev)
+        self.tick(if lw.swa { "attention (sliding)" } else { "attention (full)" })?;
+        self.be.linear_q(&lw.wo, a.o, a.proj, n).map_err(dev)?;
+        self.tick("q8 attn_output")
     }
 
     /// One layer visit. `in_use`: streams that must survive (blocks, cur,
@@ -185,21 +193,28 @@ impl<B: InklingOps> Pass<'_, B> {
         let rows = &t.rows;
         let conv = |x, taps: View, part, res, y| InkConv { rows, x, taps, state: t.conv(lay, pool, slot, part), res, y, channels: hp.n_embd, n_conv: hp.n_conv };
         self.be.ink_conv(&conv(ConvIn::Plain(a.proj), lw.attn_post_conv.into(), CONV_ATTN, res, new_cur)).map_err(dev)?;
+        self.tick("conv + residual (attn)")?;
         let cur = new_cur;
         self.emit(slot, "ffn_inp", cur, hp.n_embd)?;
 
         let states = Self::states(blocks, cur);
         let ffn_norm: View = lw.ffn_norm.into();
         match msg {
-            None => self.mix(&states, lw.ffn_res_query.into(), 1, a.h, Some(&[ffn_norm]))?,
+            None => {
+                self.mix(&states, lw.ffn_res_query.into(), 1, a.h, Some(&[ffn_norm]))?;
+                self.tick("mix + ffn norm")?;
+            }
             Some(lp) => {
                 self.mix(&states, lw.ffn_res_query.into(), 1, a.h2, None)?;
+                self.tick("mix (ffn, looped)")?;
                 self.control(a.h2, self.plane(a.msg, 3), lp, 3, a.h, ffn_norm)?;
+                self.tick("control + norm")?;
             }
         }
         let k = hp.n_expert_used;
         let route = InkRouter { n_rows: n, x: a.h, w: lw.router.into(), bias: lw.probs_b.map(|b| b.into()), cols: hp.n_embd, n_exp: hp.n_expert, k, scale: if hp.expert_weights_scale != 0.0 { hp.expert_weights_scale } else { 1.0 }, ids: a.ids, wts: a.wts };
         self.be.ink_router(&route).map_err(dev)?;
+        self.tick("router")?;
         if self.trace.is_some() {
             let ids = self.be.download_f32(a.ids, n * k).map_err(dev)?;
             let ids: Vec<f32> = ids.iter().map(|x| x.to_bits() as f32).collect();
@@ -207,10 +222,14 @@ impl<B: InklingOps> Pass<'_, B> {
             self.emit(slot, "ffn_moe_weights_scaled", a.wts, k)?;
         }
         self.be.linear_q_experts(&lw.gate_up, a.h, false, a.ids, k, a.gu, n).map_err(dev)?;
+        self.tick("experts gate_up")?;
         self.be.ink_situ(a.gu, a.act, n * k, hp.n_ff_exp, hp.situ_beta, hp.situ_linear_beta).map_err(dev)?;
+        self.tick("situ")?;
         self.be.linear_q_experts(&lw.down, a.act, true, a.ids, k, a.dn, n).map_err(dev)?;
+        self.tick("experts down")?;
         let x = ConvIn::Weighted { src: a.dn, w: a.wts, k };
         self.be.ink_conv(&conv(x, lw.ffn_post_conv.into(), CONV_FFN, Some(cur), cur)).map_err(dev)?;
+        self.tick("moe sum + conv + residual")?;
         Ok(cur)
     }
 }

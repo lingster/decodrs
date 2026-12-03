@@ -37,7 +37,7 @@ use super::weights::Weights;
 use arena::Arena;
 pub use layout::InkLayout;
 use memory::{dev, PassSeq, Pool, RowTable};
-pub use pass::Tracer;
+pub use pass::{Prof, Tracer};
 use pass::Pass;
 use weights::DevWeights;
 
@@ -86,6 +86,7 @@ pub struct InklingBatch<B: InklingOps> {
     meta: Buf,
     seqs: HashMap<u32, SeqState>,
     trace: Option<Box<Tracer>>,
+    prof: Option<Prof>,
 }
 
 impl<B: InklingOps> InklingBatch<B> {
@@ -107,7 +108,7 @@ impl<B: InklingOps> InklingBatch<B> {
         let lay = InkLayout::new(&hp, o.n_ctx, o.page_rows, o.max_rows, o.max_seq_rows.min(o.max_rows), o.max_seqs, budget)?;
         let meta = be.alloc(lay.meta_words() * 4).map_err(dev)?;
         let pool = Pool::new(&mut be, &lay)?;
-        Ok(InklingBatch { be, hp, w: dw, lay, pool, arena, meta, seqs: HashMap::new(), trace: None })
+        Ok(InklingBatch { be, hp, w: dw, lay, pool, arena, meta, seqs: HashMap::new(), trace: None, prof: None })
     }
 
     pub fn hparams(&self) -> &InklingHparams {
@@ -149,6 +150,16 @@ impl<B: InklingOps> InklingBatch<B> {
             l.n_units / seq_units,
             l.n_units / (4096usize.div_ceil(l.page_rows) + l.units_per_slot),
         )
+    }
+
+    /// Time every op of the following passes (a device sync after each), or stop.
+    pub fn set_profiling(&mut self, on: bool) {
+        self.prof = on.then(Prof::default);
+    }
+
+    /// `(op, seconds, calls)` accumulated since profiling was switched on.
+    pub fn profile(&self) -> Vec<(&'static str, f64, usize)> {
+        self.prof.as_ref().map(|p| p.ops.iter().map(|(k, v)| (*k, v.0, v.1)).collect()).unwrap_or_default()
     }
 
     pub fn free_units(&self) -> usize {
@@ -258,7 +269,7 @@ impl<B: InklingOps> InklingBatch<B> {
                 want.push((row - 1, k));
             }
         }
-        let mut pass = Pass { be: &mut self.be, hp: &self.hp, lay: &self.lay, w: &self.w, a: &self.arena, t: &table, pool: self.pool.buf, n: tokens.len(), trace: self.trace.as_deref_mut() };
+        let mut pass = Pass { be: &mut self.be, hp: &self.hp, lay: &self.lay, w: &self.w, a: &self.arena, t: &table, pool: self.pool.buf, n: tokens.len(), trace: self.trace.as_deref_mut(), prof: self.prof.as_mut() };
         pass.run(&tokens)?;
         let mut logits = pass.head(&want)?.into_iter();
         for e in entries {

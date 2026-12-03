@@ -138,8 +138,11 @@ impl RowTable {
         }
         let b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
         be.upload(meta.into(), &b).map_err(dev)?;
+        // exact: the device kernels plan their grids from these (an understated
+        // max_kv or max_seq_rows silently drops keys or rows)
         let max_kv = seqs.iter().map(|q| q.pos + q.n_rows).max().unwrap_or(0);
         let max_seq_rows = seqs.iter().map(|q| q.n_rows).max().unwrap_or(0);
+        debug_assert!(w[..r].iter().all(|&p| (p as usize) < max_kv));
         let rows = InkRows { n_rows: r, n_seqs: s, pos: meta.at(0), seq: meta.at(4 * r), span: meta.at(8 * r), max_kv, max_seq_rows };
         Ok(RowTable { rows, pages: meta.at(4 * at_pages), ring: meta.at(4 * at_ring), slot: meta.at(4 * at_slot), n_seqs: s })
     }
