@@ -20,6 +20,11 @@ pub enum QKernels {
     Plain,
 }
 
+/// Groups (128 columns) per warp of the few-row kernel.
+const MV_GROUPS_PER_WARP: usize = 2;
+/// Pairs per pass over a matrix's weights in the few-row kernel.
+const MV_CHUNK: usize = 16;
+
 /// A call's (activation row, matrix) pairs, as the kernels read them.
 pub(crate) struct Pairs {
     /// device u32 matrix index per pair, 0 = every pair uses matrix 0
@@ -69,6 +74,9 @@ impl NvBackend {
             Some(b) => self.ptr(b.into(), w.n_mat * 4)?,
             None => 0,
         };
+        if self.q_kernels == QKernels::Auto {
+            return self.q_mv(w, pw, mb, psc, xq, xd, pairs, py);
+        }
         let name = match w.fmt {
             QFmt::Q8_0 => "q8_plain",
             QFmt::Nvfp4 => "fp4_plain",
@@ -90,6 +98,49 @@ impl NvBackend {
                 Arg::Ptr(py),
                 Arg::U32(w.rows as u32),
                 Arg::U32(w.cols as u32),
+            ],
+        )
+    }
+
+    /// The few-row kernel (`kernels/q_mv.ptx`): a CTA per (tile, matrix),
+    /// the groups split over its warps, up to [`MV_CHUNK`] pairs per pass
+    /// over the weights.
+    #[allow(clippy::too_many_arguments)]
+    fn q_mv(&mut self, w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, pairs: &Pairs, py: u64) -> Result<()> {
+        let ng = w.cols / qmat::GROUP;
+        let warps = ng.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
+        let nt = pairs.n.min(MV_CHUNK);
+        let smem = warps * 256 + ng * nt * 128;
+        let name = match w.fmt {
+            QFmt::Q8_0 => "q8_mv",
+            QFmt::Nvfp4 => "fp4_mv",
+        };
+        if !self.q_mv_smem_set {
+            for n in ["q8_mv", "fp4_mv"] {
+                self.set_max_smem(n, 96 * 1024)?;
+            }
+            self.q_mv_smem_set = true;
+        }
+        let grid_y = if pairs.ids == 0 { 1 } else { pairs.n };
+        self.launch(
+            name,
+            (w.rows.div_ceil(qmat::TILE) as u32, grid_y as u32),
+            (warps * 32) as u32,
+            smem as u32,
+            &[
+                Arg::Ptr(pw),
+                Arg::Ptr(mb as u64),
+                Arg::Ptr(pairs.ids),
+                Arg::U32(w.n_mat as u32),
+                Arg::Ptr(xq),
+                Arg::Ptr(xd),
+                Arg::U32(pairs.xdiv as u32),
+                Arg::Ptr(psc),
+                Arg::Ptr(py),
+                Arg::U32(w.rows as u32),
+                Arg::U32(w.cols as u32),
+                Arg::U32(pairs.n as u32),
+                Arg::U32(nt as u32),
             ],
         )
     }

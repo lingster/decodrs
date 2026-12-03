@@ -155,6 +155,12 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q8_embed", 42, 0),
     ("q8_plain", 64, 0),
     ("fp4_plain", 64, 0),
+    // few-row linears: CTAs of up to 16 warps, dynamic shared memory (lists
+    // and group sums); <= 80 keeps 24 warps per SM resident (three CTAs of
+    // eight, two of nine-twelve): the group's weights (34 / 16 words) and
+    // the decoded NVFP4 codes (32 words) are what costs registers
+    ("q8_mv", 80, 0),
+    ("fp4_mv", 80, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

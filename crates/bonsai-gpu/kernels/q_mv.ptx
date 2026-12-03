@@ -1,0 +1,336 @@
+// Q8_0 / NVFP4 products for a few rows (decode, multi-sequence decode, the
+// expert products of a decode pass): memory bound, weights read once per
+// (matrix, tile) whatever the number of rows routed to it.
+//
+// Arithmetic: src/qmat/arith.rs, bit for bit (as q8_plain / fp4_plain).
+//
+// CTA = (tile of 32 matrix rows = ctaid.x, owner pair = ctaid.y), S =
+// ntid / 32 warps, lane = matrix row in the tile.
+//  * Experts (p_ids != 0): the CTA serves matrix e = ids[ctaid.y] if no
+//    lower pair uses e (else it exits at once), for every pair routed to e,
+//    in chunks of up to p_nt pairs. Dense (p_ids == 0): one CTA per tile
+//    serves all pairs, in chunks. Every warp builds the same chunk list
+//    (warp-private copy in shared memory), so exits and barriers are uniform.
+//  * K split: warp w computes groups w, w + S, ... of the tile; for each it
+//    loads the group's weights once (registers) and runs the chunk's pairs
+//    over them, leaving each pair's group sum in part[g][t][lane].
+//  * After a barrier, warp w adds the group sums of pairs w, w + S, ... in
+//    group order, scales, stores (one 128-byte line per warp).
+//
+// Dynamic shared memory: S * 256 (two lists of 32 u32 per warp) +
+// ng * p_nt * 128 (group sums).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+
+.extern .shared .align 16 .b8 qmv_sm[];
+
+#macro MV_PARAMS name
+.visible .entry $(name)(
+    .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
+    .param .u64 p_xq, .param .u64 p_xd, .param .u32 p_xdiv, .param .u64 p_sc,
+    .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_np,
+    .param .u32 p_nt)
+#endmacro
+
+// %m = this lane's pair q matches the CTA's matrix (dense: always)
+#macro MATCH
+    setp.lt.u32 %m, %q, %np;
+    @%dense bra L_u$(UID)_done;
+    mov.u32 %t, %e;
+    @!%m bra L_u$(UID)_cmp;
+    mul.wide.u32 %off, %q, 4;
+    add.u64 %a, %ids, %off;
+    ld.global.nc.u32 %t, [%a];
+    min.u32 %t, %t, %nm1;
+L_u$(UID)_cmp:
+    setp.eq.and.u32 %m, %t, %e, %m;
+L_u$(UID)_done:
+#endmacro
+
+#macro MV_PROLOGUE CELL
+    .reg .pred %p, %m, %dense;
+    .reg .b32 %t, %u, %v, %warp, %lane, %S, %tile, %e, %nm1, %np, %nt, %ng, %cols, %rows;
+    .reg .b32 %xdiv, %cur, %L, %q, %bal, %rank, %need, %g, %tk, %lst, %lsx, %part, %pair, %xr;
+    .reg .b64 %a, %off, %ids, %wbase, %wp, %xq, %xd, %xqa, %xda, %ya;
+    .reg .f32 %acc, %tot, %fi, %pr, %fs;
+
+    mov.u32 %t, %tid.x;
+    shr.u32 %warp, %t, 5;
+    and.b32 %lane, %t, 31;
+    mov.u32 %S, %ntid.x;
+    shr.u32 %S, %S, 5;
+    mov.u32 %tile, %ctaid.x;
+    ld.param.u32 %np, [p_np];
+    ld.param.u32 %nt, [p_nt];
+    ld.param.u32 %cols, [p_cols];
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %xdiv, [p_xdiv];
+    shr.u32 %ng, %cols, 7;
+    ld.param.u32 %nm1, [p_nmat];
+    sub.u32 %nm1, %nm1, 1;
+    ld.param.u64 %ids, [p_ids];
+    setp.eq.u64 %dense, %ids, 0;
+    mov.u32 %e, 0;
+    mov.u32 %cur, 0;
+    @%dense bra L_owner;
+    // the owner pair, its matrix, and whether a lower pair has it
+    mov.u32 %cur, %ctaid.y;
+    mul.wide.u32 %off, %cur, 4;
+    add.u64 %a, %ids, %off;
+    ld.global.nc.u32 %e, [%a];
+    min.u32 %e, %e, %nm1;
+    mov.u32 %u, 0;
+L_lower:
+    setp.ge.u32 %p, %u, %cur;
+    @%p bra L_owner;
+    add.u32 %q, %u, %lane;
+    #MATCH
+    setp.lt.and.u32 %m, %q, %cur, %m;
+    vote.sync.any.pred %p, %m, 0xffffffff;
+    @%p bra L_exit;
+    add.u32 %u, %u, 32;
+    bra.uni L_lower;
+L_owner:
+    // matrix and tile base
+    ld.param.u64 %wbase, [p_w];
+    ld.param.u64 %off, [p_ms];
+    cvt.u64.u32 %a, %e;
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %wbase, %wbase, %off;
+    mul.lo.u32 %t, %tile, %ng;
+    mul.wide.u32 %off, %t, $(CELL);
+    add.u64 %wbase, %wbase, %off;
+    mul.wide.u32 %off, %lane, 16;
+    add.u64 %wbase, %wbase, %off;
+    ld.param.u64 %xq, [p_xq];
+    ld.param.u64 %xd, [p_xd];
+    // shared: lists of this warp, group sums
+    mov.u32 %lst, qmv_sm;
+    shl.b32 %t, %warp, 8;
+    add.u32 %lst, %lst, %t;
+    add.u32 %lsx, %lst, 128;
+    mov.u32 %part, qmv_sm;
+    shl.b32 %t, %S, 8;
+    add.u32 %part, %part, %t;
+
+L_chunk:
+    // gather up to nt pairs from %cur on into the list (pair, x row * cols)
+    mov.u32 %L, 0;
+L_gather:
+    setp.ge.u32 %p, %cur, %np;
+    setp.ge.or.u32 %p, %L, %nt, %p;
+    @%p bra L_gathered;
+    add.u32 %q, %cur, %lane;
+    #MATCH
+    mov.u32 %t, %lanemask_lt;
+    vote.sync.ballot.b32 %bal, %m, 0xffffffff;
+    and.b32 %t, %t, %bal;
+    popc.b32 %rank, %t;
+    sub.u32 %need, %nt, %L;
+    setp.lt.and.u32 %m, %rank, %need, %m;
+    @!%m bra L_g_skip;
+    add.u32 %t, %L, %rank;
+    shl.b32 %t, %t, 2;
+    add.u32 %v, %lst, %t;
+    st.shared.u32 [%v], %q;
+    div.u32 %xr, %q, %xdiv;
+    mul.lo.u32 %xr, %xr, %cols;
+    add.u32 %v, %lsx, %t;
+    st.shared.u32 [%v], %xr;
+L_g_skip:
+    vote.sync.ballot.b32 %bal, %m, 0xffffffff;
+    popc.b32 %t, %bal;
+    add.u32 %L, %L, %t;
+    // list not full: every match of the window was taken, next window;
+    // else resume after the last one taken
+    setp.lt.u32 %p, %L, %nt;
+    @%p bra L_g_all;
+    bfind.u32 %u, %bal;
+    add.u32 %u, %u, 1;
+    add.u32 %cur, %cur, %u;
+    bra.uni L_gather;
+L_g_all:
+    add.u32 %cur, %cur, 32;
+    bra.uni L_gather;
+L_gathered:
+    bar.warp.sync 0xffffffff;
+    setp.eq.u32 %p, %L, 0;
+    @%p bra L_exit;
+    mov.u32 %g, %warp;
+L_group:
+    setp.ge.u32 %p, %g, %ng;
+    @%p bra L_sum;
+#endmacro
+
+// after the group loop body: next group of this warp, then the ordered sums
+#macro MV_EPILOGUE
+    add.u32 %g, %g, %S;
+    bra.uni L_group;
+L_sum:
+    bar.sync 0;
+    mov.u32 %tk, %warp;
+L_sum_t:
+    setp.ge.u32 %p, %tk, %L;
+    @%p bra L_sum_done;
+    mov.f32 %tot, 0f00000000;
+    // part[(g * nt + tk) * 32 + lane], g = 0..ng-1
+    mad.lo.u32 %t, %tk, 32, %lane;
+    shl.b32 %t, %t, 2;
+    add.u32 %v, %part, %t;
+    shl.b32 %u, %nt, 7;
+    mov.u32 %g, 0;
+L_sum_g:
+    ld.shared.f32 %fi, [%v];
+    add.rn.f32 %tot, %tot, %fi;
+    add.u32 %v, %v, %u;
+    add.u32 %g, %g, 1;
+    setp.lt.u32 %p, %g, %ng;
+    @%p bra L_sum_g;
+    ld.param.u64 %a, [p_sc];
+    setp.eq.u64 %p, %a, 0;
+    @%p bra L_noscale;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %fi, [%a];
+    mul.rn.f32 %tot, %tot, %fi;
+L_noscale:
+    mad.lo.u32 %t, %tile, 32, %lane;
+    setp.ge.u32 %p, %t, %rows;
+    @%p bra L_sum_next;
+    shl.b32 %u, %tk, 2;
+    add.u32 %u, %u, %lst;
+    ld.shared.u32 %pair, [%u];
+    mad.lo.u32 %t, %pair, %rows, %t;
+    ld.param.u64 %a, [p_y];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %tot;
+L_sum_next:
+    add.u32 %tk, %tk, %S;
+    bra.uni L_sum_t;
+L_sum_done:
+    bar.sync 0;
+    bra.uni L_chunk;
+L_exit:
+    ret;
+#endmacro
+
+// group g's pair loop: %xqa / %xda = the pair's activations of group g,
+// the group sum goes to part[(g * nt + tk) * 32 + lane]
+#macro TOK_HEAD
+    mov.u32 %tk, 0;
+L_tok:
+    shl.b32 %t, %tk, 2;
+    add.u32 %t, %t, %lsx;
+    ld.shared.u32 %xr, [%t];
+    cvt.u64.u32 %off, %xr;
+    add.u64 %xqa, %xq, %off;
+    shr.u64 %off, %off, 3;
+    add.u64 %xda, %xd, %off;
+    shl.b32 %t, %g, 7;
+    cvt.u64.u32 %off, %t;
+    add.u64 %xqa, %xqa, %off;
+    shl.b32 %t, %g, 4;
+    cvt.u64.u32 %off, %t;
+    add.u64 %xda, %xda, %off;
+#endmacro
+
+#macro TOK_TAIL
+    mad.lo.u32 %t, %g, %nt, %tk;
+    mad.lo.u32 %t, %t, 32, %lane;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %part;
+    st.shared.f32 [%t], %acc;
+    add.u32 %tk, %tk, 1;
+    setp.lt.u32 %p, %tk, %L;
+    @%p bra L_tok;
+#endmacro
+
+#MV_PARAMS q8_mv
+{
+    .reg .b32 %w<32>, %sc<2>, %x<4>, %I;
+    .reg .f32 %dw<4>, %dx<4>;
+    .reg .b16 %h<4>;
+    #MV_PROLOGUE 4352
+    // the group's weights: 8 planes of 16 bytes, 4 f16 scales
+    mul.wide.u32 %off, %g, 4352;
+    add.u64 %wp, %wbase, %off;
+#rep pl 0 8
+    ld.global.nc.v4.u32 {%w$(pl * 4), %w$(pl * 4 + 1), %w$(pl * 4 + 2), %w$(pl * 4 + 3)}, [%wp + $(pl * 512)];
+#endrep
+    // scales: 4096 + lane * 8 = %wp - lane * 16 + 4096 + lane * 8
+    mul.wide.u32 %off, %lane, 8;
+    sub.u64 %a, %wp, %off;
+    ld.global.nc.v2.u32 {%sc0, %sc1}, [%a + 4096];
+    mov.b32 {%h0, %h1}, %sc0;
+    mov.b32 {%h2, %h3}, %sc1;
+#rep b 0 4
+    cvt.f32.f16 %dw$(b), %h$(b);
+#endrep
+    #TOK_HEAD
+    ld.global.nc.v4.f32 {%dx0, %dx1, %dx2, %dx3}, [%xda];
+    mov.f32 %acc, 0f00000000;
+#rep b 0 4
+    mov.u32 %I, 0;
+#rep h 0 2
+    ld.global.nc.v4.u32 {%x0, %x1, %x2, %x3}, [%xqa + $((2 * b + h) * 16)];
+#rep j 0 4
+    dp4a.s32.s32 %I, %w$((2 * b + h) * 4 + j), %x$(j), %I;
+#endrep
+#endrep
+    mul.rn.f32 %pr, %dw$(b), %dx$(b);
+    cvt.rn.f32.s32 %fi, %I;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#endrep
+    #TOK_TAIL
+    #MV_EPILOGUE
+}
+
+#MV_PARAMS fp4_mv
+{
+    .reg .pred %pz, %pe;
+    .reg .b32 %w<16>, %sc<2>, %x<8>, %I, %sb;
+    .reg .b32 %dl<16>, %dh<16>, %tb<4>, %sel, %hs, %ta, %tbb, %tc;
+    .reg .f32 %ws<8>, %dx<4>;
+    #FP4_TABLE
+    #MV_PROLOGUE 2304
+    mul.wide.u32 %off, %g, 2304;
+    add.u64 %wp, %wbase, %off;
+#rep pl 0 4
+    ld.global.nc.v4.u32 {%w$(pl * 4), %w$(pl * 4 + 1), %w$(pl * 4 + 2), %w$(pl * 4 + 3)}, [%wp + $(pl * 512)];
+#endrep
+    mul.wide.u32 %off, %lane, 8;
+    sub.u64 %a, %wp, %off;
+    ld.global.nc.v2.u32 {%sc0, %sc1}, [%a + 2048];
+    // decode once per group: codes to int8, scales to f32
+#rep i 0 16
+    #FP4_DEC %dl$(i), %dh$(i), %w$(i), %sel, %hs, %ta, %tbb, %tc
+#endrep
+#rep s 0 8
+    shr.u32 %sb, %sc$(s / 4), $((s % 4) * 8);
+    #UE4M3 %ws$(s), %sb, %t, %fs, %pz, %pe
+#endrep
+    #TOK_HEAD
+    ld.global.nc.v4.f32 {%dx0, %dx1, %dx2, %dx3}, [%xda];
+    mov.f32 %acc, 0f00000000;
+#rep pl 0 4
+    ld.global.nc.v4.u32 {%x0, %x1, %x2, %x3}, [%xqa + $(pl * 32)];
+    ld.global.nc.v4.u32 {%x4, %x5, %x6, %x7}, [%xqa + $(pl * 32 + 16)];
+#rep h 0 2
+    mov.u32 %I, 0;
+    dp4a.s32.s32 %I, %dl$(pl * 4 + 2 * h), %x$(4 * h), %I;
+    dp4a.s32.s32 %I, %dh$(pl * 4 + 2 * h), %x$(4 * h + 2), %I;
+    dp4a.s32.s32 %I, %dl$(pl * 4 + 2 * h + 1), %x$(4 * h + 1), %I;
+    dp4a.s32.s32 %I, %dh$(pl * 4 + 2 * h + 1), %x$(4 * h + 3), %I;
+    mul.rn.f32 %pr, %ws$(2 * pl + h), %dx$(pl);
+    cvt.rn.f32.s32 %fi, %I;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#endrep
+#endrep
+    #TOK_TAIL
+    #MV_EPILOGUE
+}
