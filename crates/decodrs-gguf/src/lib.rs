@@ -36,6 +36,11 @@
 
 pub mod quant;
 pub mod nvfp4;
+pub mod dequant;
+pub mod iq_tables;
+pub mod quant_iq;
+pub mod quant_k_more;
+pub mod quant_small;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -51,6 +56,17 @@ pub mod ggml_type {
     pub const Q8_0: u32 = 8;
     pub const Q4_K: u32 = 12;
     pub const Q6_K: u32 = 14;
+    pub const Q4_0: u32 = 2;
+    pub const Q5_0: u32 = 6;
+    pub const Q3_K: u32 = 11;
+    pub const Q5_K: u32 = 13;
+    pub const IQ3_XXS: u32 = 18;
+    pub const IQ4_NL: u32 = 20;
+    pub const IQ3_S: u32 = 21;
+    pub const IQ2_S: u32 = 22;
+    pub const IQ4_XS: u32 = 23;
+    /// Upstream llama.cpp's 2-bit format (blocks of 64, codes -1..+2).
+    pub const Q2_0: u32 = 42;
     pub const NVFP4: u32 = 40;
     pub const I8: u32 = 24;
     pub const I16: u32 = 25;
@@ -90,6 +106,12 @@ pub fn type_block(ggml_type: u32) -> Option<(u64, u64)> {
         15 => (256, 292), // Q8_K
         34 => (256, 54),  // TQ1_0
         35 => (256, 66),  // TQ2_0
+        IQ3_XXS => (256, 98),
+        IQ4_NL => (32, 18),
+        IQ3_S => (256, 110),
+        IQ2_S => (256, 82),
+        IQ4_XS => (256, 136),
+        Q2_0 => (64, 18),
         _ => return None,
     })
 }
@@ -112,6 +134,16 @@ pub fn type_name(ggml_type: u32) -> &'static str {
         BF16 => "BF16",
         PQ2_0 => "PQ2_0",
         PTQ1_0 => "PTQ1_0",
+        Q4_0 => "Q4_0",
+        Q5_0 => "Q5_0",
+        Q3_K => "Q3_K",
+        Q5_K => "Q5_K",
+        IQ3_XXS => "IQ3_XXS",
+        IQ4_NL => "IQ4_NL",
+        IQ3_S => "IQ3_S",
+        IQ2_S => "IQ2_S",
+        IQ4_XS => "IQ4_XS",
+        Q2_0 => "Q2_0",
         _ => "?",
     }
 }
@@ -658,9 +690,7 @@ impl GgufFile {
     }
 
     /// Dequantise a whole tensor to f32 (row-major in ggml order, i.e.
-    /// `dims[0]` fastest). Supports F32, F16, BF16, PTQ1_0, PQ2_0, Q8_0, Q4_K and
-    /// Q6_K — every type that occurs in the Bonsai GGUF (the last three only in
-    /// its MTP draft-head block).
+    /// `dims[0]` fastest). Supports every type of [`dequant::dequantize`].
     pub fn dequantize_f32(&self, t: &TensorInfo) -> Result<Vec<f32>, Error> {
         let bytes = self.tensor_bytes(t);
         let n = t.n_elements() as usize;
@@ -706,37 +736,11 @@ impl GgufFile {
     }
 
     fn dequantize_into(&self, t: &TensorInfo, bytes: &[u8], out: &mut [f32]) -> Result<(), Error> {
-        use ggml_type::*;
-        match t.ggml_type {
-            F32 => {
-                for (o, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
-                    *o = f32::from_le_bytes(c.try_into().unwrap());
-                }
-            }
-            F16 => {
-                for (o, c) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-                    *o = quant::f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
-                }
-            }
-            BF16 => {
-                for (o, c) in out.iter_mut().zip(bytes.chunks_exact(2)) {
-                    *o = quant::bf16_to_f32(u16::from_le_bytes([c[0], c[1]]));
-                }
-            }
-            Q8_0 => quant::dequantize_q8_0(bytes, out),
-            Q4_K => quant::dequantize_q4_k(bytes, out),
-            Q6_K => quant::dequantize_q6_k(bytes, out),
-            NVFP4 => nvfp4::dequantize_nvfp4(bytes, out),
-            PQ2_0 => quant::dequantize_pq2_0(bytes, out),
-            PTQ1_0 => quant::dequantize_ptq1_0(bytes, out),
-            other => {
-                return Err(Error::UnsupportedType {
-                    tensor: t.name.clone(),
-                    ggml_type: other,
-                })
-            }
+        if dequant::dequantize(t.ggml_type, bytes, out) {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedType { tensor: t.name.clone(), ggml_type: t.ggml_type })
         }
-        Ok(())
     }
 }
 
