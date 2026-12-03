@@ -103,4 +103,4 @@ pub fn bits(v: &[f32]) -> Vec<u32> {
 }
 
 /// Row counts every op is tested at.
-pub const RS: &[usize] = &[1, 3, 8, 9, 257];
+pub const RS: &[usize] = &[1, 3, 8, 9, 17, 257];

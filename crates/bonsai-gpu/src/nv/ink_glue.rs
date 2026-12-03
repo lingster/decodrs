@@ -45,15 +45,16 @@ const DENSE_MAX: usize = 5;
 /// Up to this many rows the small variants run (`BONSAI_INK_SMALL_ROWS`).
 pub(super) fn small_rows() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("BONSAI_INK_SMALL_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(8))
+    *V.get_or_init(|| std::env::var("BONSAI_INK_SMALL_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(16))
 }
 
-/// `base` or `base_s` for `n_rows` rows; `warps_small` warps per CTA there.
-pub(super) fn variant(base: &'static str, small: &'static str, n_rows: usize, warps_small: usize) -> Variant {
+/// `base` or `base_s` for `n_rows` rows: `warps_small` warps per CTA (one
+/// output) or `warps_big` (one output each, `WPC` in the kernel).
+pub(super) fn variant(base: &'static str, small: &'static str, n_rows: usize, warps_small: usize, warps_big: usize) -> Variant {
     if n_rows <= small_rows() {
         Variant { name: small, rt: 2, per_cta: 1, threads: (warps_small * 32) as u32 }
     } else {
-        Variant { name: base, rt: 8, per_cta: 4, threads: 128 }
+        Variant { name: base, rt: 8, per_cta: warps_big, threads: (warps_big * 32) as u32 }
     }
 }
 
@@ -134,7 +135,7 @@ impl NvBackend {
         if n_rows == 0 {
             return Ok(());
         }
-        let v = variant("inkg_dense", "inkg_dense_s", n_rows, NSL);
+        let v = variant("inkg_dense", "inkg_dense_s", n_rows, NSL, 4);
         for chunk in ops.chunks(DENSE_MAX) {
             let mut args = vec![Arg::U32(n_rows as u32)];
             let mut end = 0usize;
@@ -173,7 +174,7 @@ impl NvBackend {
         };
         let pi = self.ptr(a.ids, a.n_rows * a.k * 4)?;
         let pt = self.ptr_f32(a.wts, a.n_rows * a.k)?;
-        let v = variant("inkg_router", "inkg_router_s", a.n_rows, NSL);
+        let v = variant("inkg_router", "inkg_router_s", a.n_rows, NSL, 4);
         let tiles = a.n_rows.div_ceil(v.rt);
         let prob = self.scratch("inkg_router_prob", a.n_rows * a.n_exp * 4)?;
         let pp = self.ptr(prob.into(), a.n_rows * a.n_exp * 4)?;

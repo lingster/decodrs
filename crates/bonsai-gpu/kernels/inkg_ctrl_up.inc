@@ -67,19 +67,20 @@
     ld.param.u64 %ga, [p_g];
     add.u64 %ga, %ga, %off;
     mov.u32 %sg, cu_g;
-    mov.u32 %e, %me;
-L_gl:
-    setp.ge.u32 %p, %e, %lim;
-    @%p bra L_gl_end;
+    // RT rows x rank <= 8 x 128 floats: up to 8 per thread, loads together
+#rep j 0 RT
+    add.u32 %e, %me, $(128 * j);
+    setp.lt.u32 %pr$(j), %e, %lim;
     mul.wide.u32 %off, %e, 4;
     add.u64 %a, %ga, %off;
-    ld.global.f32 %f, [%a];
+    @%pr$(j) ld.global.f32 %x$(j), [%a];
+#endrep
+#rep j 0 RT
+    add.u32 %e, %me, $(128 * j);
     shl.b32 %c, %e, 2;
     add.u32 %c, %c, %sg;
-    st.shared.f32 [%c], %f;
-    add.u32 %e, %e, 128;
-    bra L_gl;
-L_gl_end:
+    @%pr$(j) st.shared.f32 [%c], %x$(j);
+#endrep
     // ---- cur and msg of the tile's rows (lane quarter 0)
 #rep r 0 RT
     add.u32 %t, %t0, $(r);

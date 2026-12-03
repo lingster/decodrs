@@ -88,7 +88,7 @@ impl NvBackend {
         let pgs = self.ptr(g.into(), r * rank * 4)?;
         let (cs, ms) = (Arg::U32(a.cur_stride as u32), Arg::U32(a.msg_stride as u32));
         // small: a CTA of 2 NSL warps per output (both halves' slices)
-        let v = variant("inkg_ctrl_down", "inkg_ctrl_down_s", r, 2 * NSL);
+        let v = variant("inkg_ctrl_down", "inkg_ctrl_down_s", r, 2 * NSL, 4);
         self.launch(
             v.name,
             (rank.div_ceil(v.per_cta) as u32, r.div_ceil(v.rt) as u32),
