@@ -20,7 +20,7 @@ impl InklingOps for NvBackend {
     fn ink_mix(&mut self, a: &InkMix) -> Result<()> {
         self.ink_mix_impl(a)
     }
-    fn ink_control(&mut self, a: &InkControl) -> Result<()> {
+    fn ink_control(&mut self, a: &[InkControl]) -> Result<()> {
         self.ink_control_impl(a)
     }
     fn ink_conv(&mut self, a: &InkConv) -> Result<()> {

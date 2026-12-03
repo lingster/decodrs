@@ -34,8 +34,10 @@ pub trait InklingOps: Backend {
     /// Depth attention with optional weighted norms ([`InkMix`]).
     fn ink_mix(&mut self, a: &InkMix) -> Result<()>;
 
-    /// Loop controller with optional weighted norm ([`InkControl`]).
-    fn ink_control(&mut self, a: &InkControl) -> Result<()>;
+    /// Loop controllers with optional weighted norms ([`InkControl`]): every
+    /// element of `a` exactly as if called alone (same bits), possibly in
+    /// fewer launches; the elements' outputs must not overlap any input.
+    fn ink_control(&mut self, a: &[InkControl]) -> Result<()>;
 
     /// Short conv with history, residual and the MoE weighted sum ([`super::InkConv`]).
     fn ink_conv(&mut self, a: &InkConv) -> Result<()>;

@@ -76,28 +76,71 @@ struct CtrlCase {
     post: Option<Vec<f32>>,
 }
 
-fn control<B: InklingOps>(be: &mut B, c: &CtrlCase, r: usize, first: usize) -> Vec<f32> {
+/// One `ink_control` call of `cs` (each from row `first`, `r` rows); the outputs.
+fn controls<B: InklingOps>(be: &mut B, cs: &[&CtrlCase], r: usize, first: usize) -> Vec<Vec<f32>> {
     let mut b = Bufs::default();
-    let a = InkControl {
-        n_rows: r,
-        n: c.n,
-        rank: c.rank,
-        cur: b.f32(be, &c.cur[first * c.cur_stride..]),
-        cur_stride: c.cur_stride,
-        msg: b.f32(be, &c.msg[first * c.msg_stride..]),
-        msg_stride: c.msg_stride,
-        down: b.f32(be, &c.w[0]),
-        gain: b.f32(be, &c.w[1]),
-        forget: b.f32(be, &c.w[2]),
-        out: b.zeros(be, r * c.n),
-        eps: 1e-6,
-        post: c.post.as_ref().map(|p| b.f32(be, p)),
-        post_eps: 9.999_999_7e-7,
-    };
+    let a: Vec<InkControl> = cs
+        .iter()
+        .map(|c| InkControl {
+            n_rows: r,
+            n: c.n,
+            rank: c.rank,
+            cur: b.f32(be, &c.cur[first * c.cur_stride..]),
+            cur_stride: c.cur_stride,
+            msg: b.f32(be, &c.msg[first * c.msg_stride..]),
+            msg_stride: c.msg_stride,
+            down: b.f32(be, &c.w[0]),
+            gain: b.f32(be, &c.w[1]),
+            forget: b.f32(be, &c.w[2]),
+            out: b.zeros(be, r * c.n),
+            eps: 1e-6,
+            post: c.post.as_ref().map(|p| b.f32(be, p)),
+            post_eps: 9.999_999_7e-7,
+        })
+        .collect();
     be.ink_control(&a).unwrap();
-    let y = get(be, a.out, r * c.n);
+    let y = a.iter().map(|c| get(be, c.out, r * c.n)).collect();
     b.free(be);
     y
+}
+
+fn control<B: InklingOps>(be: &mut B, c: &CtrlCase, r: usize, first: usize) -> Vec<f32> {
+    controls(be, &[c], r, first).remove(0)
+}
+
+fn ctrl_case(rng: &mut Rng, rmax: usize, n: usize, rank: usize, cs: usize, ms: usize, post: bool) -> CtrlCase {
+    CtrlCase {
+        n,
+        rank,
+        cur: rng.normals(rmax * cs, 2.0),
+        cur_stride: cs,
+        msg: rng.normals(rmax * ms, 1.0),
+        msg_stride: ms,
+        w: [rng.normals(rank * 2 * n, 0.03), rng.normals(n * rank, 0.2), rng.normals(n * rank, 0.2)],
+        post: post.then(|| rng.normals(n, 0.2).iter().map(|v| 1.0 + v).collect()),
+    }
+}
+
+/// Several controllers in one call (q, k, v, ffn of a visit; the device
+/// takes 3 per launch pair, so 5 makes two groups, and a sixth of another
+/// width a third): each the bits of a call of its own.
+#[test]
+fn ink_control_many_equal_single_calls() {
+    let Some((mut cpu, mut nv)) = ink::backends() else { return };
+    let mut rng = Rng(23);
+    let rmax = 257;
+    let n = 2304;
+    let mut cases: Vec<CtrlCase> = (0..5).map(|j| ctrl_case(&mut rng, rmax, n, 64, n, if j % 2 == 0 { 4 * n } else { n }, j != 3)).collect();
+    cases.push(ctrl_case(&mut rng, rmax, 96, 8, 100, 96, true));
+    let refs: Vec<&CtrlCase> = cases.iter().collect();
+    for &r in RS {
+        let got = controls(&mut nv, &refs, r, 0);
+        let want = controls(&mut cpu, &refs, r, 0);
+        for (j, c) in cases.iter().enumerate() {
+            assert_eq!(bits(&got[j]), bits(&control(&mut nv, c, r, 0)), "controller {j} of {} at r={r}", cases.len());
+            assert_rel(&format!("control many {j} r={r}"), &got[j], &want[j], 4e-6);
+        }
+    }
 }
 
 #[test]
@@ -108,16 +151,7 @@ fn ink_control_matches_cpu() {
     // (n, rank, cur stride, msg stride, post): the model's (msg = one of the
     // 4 messages of a [R][4][n] mix output), contiguous, and a small one
     for (n, rank, cs, ms, post) in [(2304usize, 64usize, 2304usize, 4 * 2304usize, true), (2304, 64, 2304, 2304, false), (96, 8, 100, 96, true)] {
-        let c = CtrlCase {
-            n,
-            rank,
-            cur: rng.normals(rmax * cs, 2.0),
-            cur_stride: cs,
-            msg: rng.normals(rmax * ms, 1.0),
-            msg_stride: ms,
-            w: [rng.normals(rank * 2 * n, 0.03), rng.normals(n * rank, 0.2), rng.normals(n * rank, 0.2)],
-            post: post.then(|| rng.normals(n, 0.2).iter().map(|v| 1.0 + v).collect()),
-        };
+        let c = ctrl_case(&mut rng, rmax, n, rank, cs, ms, post);
         for &r in RS {
             let want = control(&mut cpu, &c, r, 0);
             let got = control(&mut nv, &c, r, 0);
