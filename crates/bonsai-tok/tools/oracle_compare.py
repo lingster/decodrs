@@ -1,7 +1,7 @@
 import json, os, sys, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 corpus, ours_path = sys.argv[1], sys.argv[2]
-URL = 'http://127.0.0.1:8898'
+URL = os.environ.get('ORACLE_URL', 'http://127.0.0.1:8898')
 def post(ep, body):
     req = urllib.request.Request(URL + ep, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
     return json.load(urllib.request.urlopen(req, timeout=120))

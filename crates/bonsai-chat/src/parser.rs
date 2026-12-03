@@ -752,13 +752,13 @@ pub fn partial_suffix_len(buf: &str, triggers: &[&str]) -> usize {
 }
 
 #[derive(Debug)]
-enum IdGen {
+pub(crate) enum IdGen {
     Random(u64),
     Fixed(String, usize),
 }
 
 impl IdGen {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use std::hash::{BuildHasher, Hasher};
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u128(
@@ -770,7 +770,7 @@ impl IdGen {
         IdGen::Random(h.finish() | 1)
     }
 
-    fn next(&mut self) -> String {
+    pub(crate) fn next(&mut self) -> String {
         match self {
             IdGen::Fixed(p, n) => {
                 *n += 1;

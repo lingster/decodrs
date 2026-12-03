@@ -1,16 +1,17 @@
 //! Oracle-comparison helper.
 //!
-//! `tokcheck <vocab.btok> <dir>`: for each file `<dir>/*.txt` prints
+//! `tokcheck <vocab.btok|model.gguf> <dir>`: for each file `<dir>/*.txt` prints
 //! `<name>\t<parse_special 0|1>\t<decode round-trip ok 0|1>\t<space-separated ids>` for parse_special = false and true,
 //! plus a timing line on stderr.
 //! `tokcheck <vocab.btok> --bench <file>`: tokenize a file repeatedly.
-use bonsai_tok::{Tokenizer, VocabData};
+#[path = "../tests/common/mod.rs"]
+mod common;
 use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let t0 = Instant::now();
-    let tok = Tokenizer::new(VocabData::load_dump(&args[1]).unwrap()).unwrap();
+    let tok = common::load_tokenizer(&args[1]);
     eprintln!("load: {:?}", t0.elapsed());
     if args[2] == "--pieces" {
         // ids on stdin (one per line) -> hex of rendered piece per line

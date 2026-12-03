@@ -10,8 +10,10 @@
 
 mod dump;
 mod pretok;
+mod pretok_gpt4o;
 mod unicode;
 mod unicode_data;
+mod unicode_data_full;
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -129,7 +131,31 @@ pub struct Tokenizer {
     eos_id: Option<u32>,
     eot_id: Option<u32>,
     add_bos: bool,
+    pre: PreType,
+    byte_cpt: [u32; 256],
     word_cache: Mutex<FxMap<Vec<u8>, Vec<u32>>>,
+}
+
+/// Pre-tokenizer family, selected from `tokenizer.ggml.pre`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreType {
+    /// Qwen3.5 (`qwen35`): hand-written matcher, merges always applied.
+    Qwen35,
+    /// Inkling 2 (`inkling2`): llama.cpp's GPT4O regex, no BOS, and a word
+    /// that is already a vocab entry is emitted whole (`ignore_merges`).
+    Inkling2,
+}
+
+impl PreType {
+    pub fn from_gguf(pre: &str) -> Result<Self, String> {
+        match pre {
+            "qwen35" => Ok(Self::Qwen35),
+            "inkling2" => Ok(Self::Inkling2),
+            other => Err(format!(
+                "unsupported pre-tokenizer '{other}' (implemented: qwen35, inkling2)"
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -149,12 +175,7 @@ impl Tokenizer {
                 v.model
             ));
         }
-        if v.pre != "qwen35" {
-            return Err(format!(
-                "unsupported pre-tokenizer '{}' (only qwen35 is implemented)",
-                v.pre
-            ));
-        }
+        let pre = PreType::from_gguf(&v.pre)?;
         let n = v.tokens.len();
         if n == 0 || n >= i32::MAX as usize {
             return Err("empty or oversized vocab".into());
@@ -197,7 +218,7 @@ impl Tokenizer {
 
         // --- special ids: gpt2 defaults bos = eos = 11, then GGUF overrides ---
         let default11 = if 11 < n { Some(11) } else { None };
-        let bos_id = valid(v.bos_id).or(default11);
+        let bos_id = valid(v.bos_id).or(if pre == PreType::Inkling2 { None } else { default11 });
         let eos_id = valid(v.eos_id).or(default11);
         let mut eot_id = valid(v.eot_id);
         let eom_id = valid(v.eom_id);
@@ -485,7 +506,9 @@ impl Tokenizer {
             bos_id,
             eos_id,
             eot_id,
-            add_bos: v.add_bos,
+            add_bos: v.add_bos && bos_id.is_some(),
+            pre,
+            byte_cpt: b2c,
             word_cache: Mutex::new(FxMap::default()),
         })
     }
@@ -578,7 +601,10 @@ impl Tokenizer {
             Err(_) => (unicode::cpts_from_utf8(frag), None),
         };
         lens.clear();
-        pretok::split_qwen35(&cpts, lens);
+        match self.pre {
+            PreType::Qwen35 => pretok::split_qwen35(&cpts, lens),
+            PreType::Inkling2 => pretok_gpt4o::split_gpt4o(&cpts, lens),
+        }
         let mut start = 0usize;
         let mut buf = Vec::new();
         for &l in lens.iter() {
@@ -607,6 +633,9 @@ impl Tokenizer {
     fn bpe_word(&self, word: &[u8], out: &mut Vec<u32>) {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
+        if self.pre == PreType::Inkling2 && self.whole_word_token(word, out) {
+            return; // ignore_merges: the word is already a vocab entry
+        }
         let n = word.len();
         let mut syms: Vec<Sym> = (0..n)
             .map(|i| Sym {
@@ -658,6 +687,22 @@ impl Tokenizer {
                     out.extend_from_slice(&self.byte_fallback[word[i as usize] as usize]);
                 }
             }
+        }
+    }
+
+    /// `ignore_merges`: emit `word` as one token when its byte-encoded text is
+    /// a vocab entry.
+    fn whole_word_token(&self, word: &[u8], out: &mut Vec<u32>) -> bool {
+        let mut enc = Vec::with_capacity(word.len() * 2);
+        for &b in word {
+            unicode::cpt_to_utf8(self.byte_cpt[b as usize], &mut enc);
+        }
+        match self.token_to_id.get(&enc) {
+            Some(&id) => {
+                out.push(id);
+                true
+            }
+            None => false,
         }
     }
 

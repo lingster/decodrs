@@ -50,7 +50,7 @@ impl ChatTemplate {
         env.add_filter("tojson", tojson_filter);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", strftime_now);
-        env.add_template_owned(TEMPLATE_NAME, source.to_string())
+        env.add_template_owned(TEMPLATE_NAME, crate::shim::shim_source(source).into_owned())
             .map_err(|e| format!("chat template parse error: {e:#}"))?;
         Ok(Self {
             env,

@@ -1,0 +1,325 @@
+{
+ "request_endpoint": "POST /apply-template",
+ "cases": {
+  "single_user": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ]
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  },
+  "system_user": {
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a terse assistant."
+     },
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ]
+   },
+   "prompt": "<|message_system|><|content_text|>You are a terse assistant.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  },
+  "multi_turn": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     },
+     {
+      "role": "assistant",
+      "content": "Paris."
+     },
+     {
+      "role": "user",
+      "content": "And Germany?"
+     }
+    ]
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_text|>Paris.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And Germany?<|end_message|>"
+  },
+  "multi_turn_with_reasoning": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Easy: Paris.",
+      "content": "Paris."
+     },
+     {
+      "role": "user",
+      "content": "And Germany?"
+     }
+    ]
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|><|message_model|><|content_thinking|>Easy: Paris.<|end_message|><|message_model|><|content_text|>Paris.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And Germany?<|end_message|>"
+  },
+  "tools_call_and_result": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Paris in c?"
+     },
+     {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Paris",
+          "unit": "c"
+         }
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "{\"temp\": 12, \"sky\": \"cloudy\"}"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "description": "Read a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "path"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"Read a file\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Weather in Paris in c?<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"c\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>{\"temp\": 12, \"sky\": \"cloudy\"}<|end_message|>"
+  },
+  "tools_only_user": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Read /etc/hostname"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the weather for a city",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         },
+         "unit": {
+          "type": "string",
+          "enum": [
+           "c",
+           "f"
+          ]
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     },
+     {
+      "type": "function",
+      "function": {
+       "name": "read_file",
+       "description": "Read a file",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "path": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "path"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"Read a file\",\"name\":\"read_file\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Read /etc/hostname<|end_message|>"
+  },
+  "effort_none": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ],
+    "reasoning_effort": "none"
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  },
+  "effort_minimal": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ],
+    "reasoning_effort": "minimal"
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  },
+  "effort_low": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  },
+  "effort_medium": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ],
+    "reasoning_effort": "medium"
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  },
+  "effort_high": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ],
+    "reasoning_effort": "high"
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  },
+  "effort_max": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  },
+  "effort_0.5": {
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ],
+    "reasoning_effort": 0.5
+   },
+   "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  },
+  "effort_system_user_low": {
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Be brief."
+     },
+     {
+      "role": "user",
+      "content": "What is the capital of France?"
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "prompt": "<|message_system|><|content_text|>Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>What is the capital of France?<|end_message|>"
+  }
+ },
+ "chat_template_file": "/data/cache/bonsai/inkling-ref/chat_template.jinja",
+ "props_caps": {
+  "supports_object_arguments": true,
+  "supports_parallel_tool_calls": true,
+  "supports_preserve_reasoning": true,
+  "supports_reasoning_effort": true,
+  "supports_string_content": true,
+  "supports_system_role": true,
+  "supports_tool_calls": true,
+  "supports_tools": true,
+  "supports_typed_content": true,
+  "reasoning_effort_levels": [
+   "none",
+   "minimal",
+   "low",
+   "medium",
+   "high",
+   "max"
+  ],
+  "reasoning_effort_rejected": []
+ }
+}

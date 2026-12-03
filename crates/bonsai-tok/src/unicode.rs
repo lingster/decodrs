@@ -1,5 +1,6 @@
 //! Unicode helpers mirroring llama.cpp `src/unicode.cpp`.
 
+use crate::unicode_data_full::RANGES_FLAGS_FULL;
 use crate::unicode_data::{LOWER_TO_ASCII, RANGES_FLAGS, WHITESPACE};
 
 pub const NUMBER: u16 = 0x0002;
@@ -58,6 +59,26 @@ static ASCII_FLAGS: [u16; 128] = {
     }
     t
 };
+
+pub const FULL_LOWER: u16 = 0x0200;
+pub const FULL_UPPER: u16 = 0x0400;
+
+/// Full llama.cpp flags (category bits, Lu/Ll bits, whitespace) of a
+/// codepoint, as `unicode_cpt_flags_from_cpt(..).as_uint()` (minus NFD).
+pub fn cpt_flags_full(cpt: u32) -> u16 {
+    if cpt >= MAX_CODEPOINTS {
+        return UNDEFINED;
+    }
+    let i = match RANGES_FLAGS_FULL.binary_search_by(|&(start, _)| start.cmp(&cpt)) {
+        Ok(i) => i,
+        Err(i) => i - 1,
+    };
+    let mut f = RANGES_FLAGS_FULL[i].1;
+    if WHITESPACE.binary_search(&cpt).is_ok() {
+        f |= WHITESPACE_F;
+    }
+    f
+}
 
 /// `unicode_tolower`, restricted to results that matter for contraction
 /// matching (mappings into ASCII); other codepoints map to themselves or to a
