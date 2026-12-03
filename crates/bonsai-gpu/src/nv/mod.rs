@@ -29,6 +29,7 @@
 //! | `gdn_delta`, `n_tok >= gdn_rows_min_tokens`, head dim 128 | `gdn_prep` + `gdn_rows` | one warp per state row, the row in registers; q/k normalised and gates computed once per token |
 //! | fixed-point linear, 1..16 rows (multi-sequence serving) | `act_s4_p4` + `ptq_fx_f1` / `ptq_fx_f2` | `ptq_s4_p4`'s arithmetic bit for bit per row, self-contained warps; see `kernels/ptq_fx.ptx`, [`fx`] |
 //! | `conv_silu_rows`, `gdn_delta_rows`, `store_f16_rows` (multi-sequence serving) | same names (`rows_rec.ptx`) | one token of each of R sequences in one launch, a state (or cache row) per row |
+//! | `sigmoid_fold`, `linear_gated_fold`, `gdn_in` (decode, not on 68-SM cards) | `sigmoid_fold`, `reduce_gated_fold`, `gdn_in` | decode glue fused across launch boundaries (`fuse.rs`): the consumer of a mat-vec sums its partial sums itself, or CTAs of one launch take the roles of several kernels; bit-identical to the launches replaced |
 //!
 //! # What instructions cost on this card
 //!
@@ -108,6 +109,7 @@ pub mod cubin;
 pub mod ffi;
 mod attn;
 pub mod batch;
+pub mod fuse;
 pub mod linear;
 mod ops;
 mod spec;
@@ -167,6 +169,8 @@ pub struct NvOptions {
     /// Use the one-launch `attn_prep` kernel (`BONSAI_FUSED_PREP=0` keeps
     /// the six launches; for measurements).
     pub fused_attn_prep: bool,
+    /// Which of the other fused decode kernels are used (`fuse::Fused`).
+    pub fused: fuse::Fused,
     /// Activation precision of the batched linear: 4 (16-bit fixed point per
     /// token and 128-column block, the default) or 3 (12-bit, 4/3 faster)
     /// nibble planes on the integer tensor cores; 0 selects the older f16
@@ -226,7 +230,7 @@ impl Default for NvOptions {
         let rows_min_tokens = std::env::var("BONSAI_ROWS_MIN_TOKENS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
         let fixed_point = std::env::var("BONSAI_FIXED_POINT").is_ok_and(|v| v != "0");
         let fx_max_rows = std::env::var("BONSAI_FX_MAX_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
-        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, fused_attn_prep: !std::env::var("BONSAI_FUSED_PREP").is_ok_and(|v| v == "0"), act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens, fixed_point, fx_max_rows }
+        NvOptions { device, ptq_layout, mma_min_tokens, spin: true, fused_attn_prep: !std::env::var("BONSAI_FUSED_PREP").is_ok_and(|v| v == "0"), fused: fuse::Fused::default(), act_planes, attn_mma_min_tokens, gdn_rows_min_tokens, glue_batch_min_tokens, matvec2, rows_min_tokens, fixed_point, fx_max_rows }
     }
 }
 

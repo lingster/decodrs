@@ -1,0 +1,302 @@
+// The inputs of a recurrent (gated delta net) layer's state update in one
+// launch: the reduce of the stacked [q k v ; gate] product, the dense
+// alpha / beta projections and the causal convolution.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.shared .align 4 .b8 gi_sm[128];
+
+// ---------------------------------------------------------------------
+// gdn_in(part, pstride, n, w0, w1, h, g0, g1, rows0, rows1, cols, kinds,
+//        q, state, kernel, cv, ntok, ch, ksk, pre, z, zdim, cx, crows)
+//   kinds = kind0 | kind1 << 8 (linear_dense's weight types),
+//   ksk = ks | nkeep << 8 (conv_silu_spec's kernel size and rows to keep)
+//   grid.y = token, ntid = T (linear_dense's CTA width for `cols`);
+//   grid.x = role of the CTA, in this order:
+//   rows0 CTAs   g0[tok][row] = W0[row] . h[tok]       (linear_dense)
+//   rows1 CTAs   g1[tok][row] = W1[row] . h[tok]       (linear_dense)
+//   ceil(ch/T)   token 0 only, one thread per channel c:
+//                q[t][c] = sum_k part_t[k*(ch+zdim) + c]  for every token
+//                (ptq_reduce), then conv_silu_spec(cx, state, kernel -> cv)
+//                over crows rows of cx (which may contain the rows of q)
+//   ceil(zdim/T) z[tok][i] = sum_k part_tok[k*(ch+zdim) + ch + i]
+// part_t = part + t*pstride (bytes). Each role's body is the kernel it
+// replaces, instruction for instruction: the same bits.
+// ---------------------------------------------------------------------
+.visible .entry gdn_in(
+    .param .u64 p_part, .param .u64 p_pstride, .param .u32 p_n,
+    .param .u64 p_w0, .param .u64 p_w1, .param .u64 p_h, .param .u64 p_g0, .param .u64 p_g1,
+    .param .u32 p_rows0, .param .u32 p_rows1, .param .u32 p_cols, .param .u32 p_kinds,
+    .param .u64 p_q, .param .u64 p_state, .param .u64 p_kernel, .param .u64 p_cv,
+    .param .u32 p_ntok, .param .u32 p_ch, .param .u32 p_ksk, .param .u64 p_pre,
+    .param .u64 p_z, .param .u32 p_zdim, .param .u64 p_cx, .param .u32 p_crows)
+{
+    .reg .pred %p, %q, %hp, %ip, %isf32, %isbf;
+    .reg .b32 %me, %T, %cx, %row, %tok, %cols, %kind, %c, %t, %r, %nw, %rows, %n, %cc, %zdim;
+    .reg .b32 %ntok, %ch, %ks, %ks1, %tk, %i, %j, %e, %npre, %nkeep, %L;
+    .reg .b64 %w, %x, %off, %wstep, %xstep, %yb, %part, %pp, %step, %pstride;
+    .reg .b64 %st, %kr, %y, %a, %pre, %qo;
+    .reg .f32 %acc, %fw, %fx, %ft, %sum, %v, %kv, %fe, %s, %f;
+    .reg .b16 %h;
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    mov.u32 %cx, %ctaid.x;
+    mov.u32 %tok, %ctaid.y;
+    ld.param.u32 %ch, [p_ch];
+
+    // ---- role
+    ld.param.u32 %rows, [p_rows0];
+    ld.param.u64 %w, [p_w0];
+    ld.param.u64 %yb, [p_g0];
+    ld.param.u32 %kind, [p_kinds];
+    and.b32 %kind, %kind, 255;
+    setp.lt.u32 %p, %cx, %rows;
+    @%p bra L_dense;
+    sub.u32 %cx, %cx, %rows;
+    ld.param.u32 %rows, [p_rows1];
+    ld.param.u64 %w, [p_w1];
+    ld.param.u64 %yb, [p_g1];
+    ld.param.u32 %kind, [p_kinds];
+    shr.u32 %kind, %kind, 8;
+    setp.lt.u32 %p, %cx, %rows;
+    @%p bra L_dense;
+    sub.u32 %cx, %cx, %rows;
+    add.u32 %t, %ch, %T;
+    add.u32 %t, %t, -1;
+    div.u32 %t, %t, %T;              // conv CTAs
+    setp.lt.u32 %p, %cx, %t;
+    @%p bra L_conv;
+    sub.u32 %cx, %cx, %t;
+
+    // ---- gate rows of the product: z[tok][i]
+    ld.param.u32 %zdim, [p_zdim];
+    mad.lo.u32 %i, %cx, %T, %me;
+    setp.ge.u32 %p, %i, %zdim;
+    @%p bra L_done;
+    ld.param.u64 %part, [p_part];
+    ld.param.u64 %pstride, [p_pstride];
+    cvt.u64.u32 %off, %tok;
+    mul.lo.u64 %off, %off, %pstride;
+    add.u64 %part, %part, %off;
+    add.u32 %t, %ch, %i;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %part, %part, %off;
+    add.u32 %t, %ch, %zdim;
+    mul.wide.u32 %step, %t, 4;
+    ld.param.u32 %n, [p_n];
+    mov.f32 %s, 0f00000000;
+    mov.u32 %cc, 0;
+L_zred:
+    ld.global.f32 %f, [%part];
+    add.f32 %s, %s, %f;
+    add.u64 %part, %part, %step;
+    add.u32 %cc, %cc, 1;
+    setp.lt.u32 %p, %cc, %n;
+    @%p bra L_zred;
+    mad.lo.u32 %t, %tok, %zdim, %i;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %y, [p_z];
+    add.u64 %y, %y, %off;
+    st.global.f32 [%y], %s;
+    ret;
+
+    // ---- linear_dense: row %cx of matrix %w, token %tok
+L_dense:
+    mov.u32 %row, %cx;
+    ld.param.u32 %cols, [p_cols];
+    setp.eq.u32 %isf32, %kind, 0;
+    setp.eq.u32 %isbf, %kind, 2;
+    mov.u32 %t, 2;
+    selp.b32 %t, 4, %t, %isf32;
+    mul.lo.u32 %r, %row, %cols;
+    add.u32 %r, %r, %me;
+    mul.wide.u32 %off, %r, %t;
+    add.u64 %w, %w, %off;
+    mul.wide.u32 %wstep, %T, %t;
+    mul.lo.u32 %r, %tok, %cols;
+    add.u32 %r, %r, %me;
+    mul.wide.u32 %off, %r, 4;
+    ld.param.u64 %x, [p_h];
+    add.u64 %x, %x, %off;
+    mul.wide.u32 %xstep, %T, 4;
+    mov.f32 %acc, 0f00000000;
+    mov.u32 %c, %me;
+    setp.ge.u32 %p, %c, %cols;
+    @%p bra L_summed;
+L_loop:
+    @%isf32 bra L_f32;
+    ld.global.u16 %h, [%w];
+    @%isbf bra L_bf16;
+    cvt.f32.f16 %fw, %h;
+    bra L_have;
+L_bf16:
+    cvt.u32.u16 %t, %h;
+    shl.b32 %t, %t, 16;
+    mov.b32 %fw, %t;
+    bra L_have;
+L_f32:
+    ld.global.f32 %fw, [%w];
+L_have:
+    ld.global.f32 %fx, [%x];
+    fma.rn.f32 %acc, %fw, %fx, %acc;
+    add.u64 %w, %w, %wstep;
+    add.u64 %x, %x, %xstep;
+    add.u32 %c, %c, %T;
+    setp.lt.u32 %p, %c, %cols;
+    @%p bra L_loop;
+L_summed:
+    #WARPSUM %acc, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, gi_sm;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %acc;
+    bar.sync 0;
+    setp.ne.u32 %p, %me, 0;
+    @%p bra L_done;
+    shr.u32 %nw, %T, 5;
+    mov.f32 %acc, 0f00000000;
+    mov.u32 %c, 0;
+L_ws:
+    ld.shared.f32 %fw, [%r];
+    add.f32 %acc, %acc, %fw;
+    add.u32 %r, %r, 4;
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %nw;
+    @%p bra L_ws;
+    mad.lo.u32 %t, %tok, %rows, %row;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %yb, %yb, %off;
+    st.global.f32 [%yb], %acc;
+    ret;
+
+    // ---- q k v rows of the product, then the convolution: channel c
+L_conv:
+    setp.ne.u32 %p, %tok, 0;
+    @%p bra L_done;
+    mad.lo.u32 %c, %cx, %T, %me;
+    setp.ge.u32 %p, %c, %ch;
+    @%p bra L_done;
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %ks, [p_ksk];
+    shr.u32 %nkeep, %ks, 8;
+    and.b32 %ks, %ks, 255;
+    add.u32 %ks1, %ks, -1;
+    ld.param.u64 %qo, [p_q];
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %qo, %qo, %off;          // &q[0, c]
+    ld.param.u64 %x, [p_cx];
+    add.u64 %x, %x, %off;            // &cx[0, c]
+    // reduce: q[t, c] for every token
+    ld.param.u64 %part, [p_part];
+    add.u64 %part, %part, %off;
+    ld.param.u64 %pstride, [p_pstride];
+    ld.param.u32 %zdim, [p_zdim];
+    add.u32 %t, %ch, %zdim;
+    mul.wide.u32 %step, %t, 4;
+    ld.param.u32 %n, [p_n];
+    mov.u32 %tk, 0;
+    setp.eq.u32 %p, %ntok, 0;
+    @%p bra L_reduced;
+L_qtok:
+    mov.u64 %pp, %part;
+    mov.f32 %s, 0f00000000;
+    mov.u32 %cc, 0;
+L_qred:
+    ld.global.f32 %f, [%pp];
+    add.f32 %s, %s, %f;
+    add.u64 %pp, %pp, %step;
+    add.u32 %cc, %cc, 1;
+    setp.lt.u32 %p, %cc, %n;
+    @%p bra L_qred;
+    mul.lo.u32 %e, %tk, %ch;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %qo, %off;
+    st.global.f32 [%a], %s;
+    add.u64 %part, %part, %pstride;
+    add.u32 %tk, %tk, 1;
+    setp.lt.u32 %p, %tk, %ntok;
+    @%p bra L_qtok;
+L_reduced:
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %y, [p_cv];
+    add.u64 %y, %y, %off;            // &cv[0, c]
+    ld.param.u64 %pre, [p_pre];
+    setp.ne.u64 %hp, %pre, 0;
+    add.u64 %pre, %pre, %off;        // &pre[c]
+    mov.u32 %npre, 0;
+    selp.b32 %npre, 1, %npre, %hp;
+    ld.param.u32 %L, [p_crows];
+    add.u32 %L, %L, %npre;
+    mul.lo.u32 %t, %c, %ks1;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %st, [p_state];
+    add.u64 %st, %st, %off;          // &state[c, 0]
+    mul.lo.u32 %t, %c, %ks;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %kr, [p_kernel];
+    add.u64 %kr, %kr, %off;          // &kernel[c, 0]
+
+// v = in_c[j]: carried state, the pre-roll row, or q
+#macro WINDOW
+    setp.lt.u32 %q, %j, %ks1;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %st, %off;
+    @%q ld.global.f32 %v, [%a];
+    sub.u32 %e, %j, %ks1;            // row index (valid when !q)
+    setp.lt.u32 %ip, %e, %npre;      // the pre-roll row
+    sub.u32 %e, %e, %npre;
+    mul.lo.u32 %e, %e, %ch;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %x, %off;
+    selp.b64 %a, %pre, %a, %ip;
+    @!%q ld.global.f32 %v, [%a];
+#endmacro
+
+    setp.eq.u32 %p, %L, 0;
+    @%p bra L_carry0;
+    mov.u32 %tk, 0;
+L_tok:
+    mov.f32 %sum, 0f00000000;
+    mov.u32 %i, 0;
+L_tap:
+    add.u32 %j, %tk, %i;
+    #WINDOW
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %kr, %off;
+    ld.global.f32 %kv, [%a];
+    mul.rn.f32 %v, %v, %kv;
+    add.rn.f32 %sum, %sum, %v;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %ks;
+    @%p bra L_tap;
+    #EXPNEG %fe, %sum
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %sum, %sum, %fe;
+    mul.lo.u32 %e, %tk, %ch;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %y, %off;
+    st.global.f32 [%a], %sum;
+    add.u32 %tk, %tk, 1;
+    setp.lt.u32 %p, %tk, %L;
+    @%p bra L_tok;
+
+L_carry0:
+    // carry the window after n_keep tokens (ascending: reads never trail writes)
+    mov.u32 %i, 0;
+L_carry:
+    add.u32 %j, %nkeep, %i;
+    #WINDOW
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %st, %off;
+    st.global.f32 [%a], %v;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %ks1;
+    @%p bra L_carry;
+L_done:
+    ret;
+}

@@ -3,7 +3,7 @@
 
 use super::Nv2Backend;
 use crate::ptq::{BLOCK_BYTES, QK};
-use crate::{AttnArgs, Backend, Error, GdnArgs, GdnSpecArgs, Q6Mat, Result, View};
+use crate::{AttnArgs, Backend, Error, GdnArgs, GdnIn, GdnSpecArgs, PtqMat, Q6Mat, Result, View};
 
 impl Nv2Backend {
     /// Device and translated arguments of an attention call.
@@ -123,5 +123,58 @@ impl Nv2Backend {
         let y = self.wr(d, y, n)?;
         self.cur = d;
         self.nv[d].gated_fold(x, gate, y, n_tok, width, block, signs, head_norm, regroup)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sigmoid_fold_impl(&mut self, gate: View, gate_stride: usize, x: View, y: View, n_tok: usize, n_head: usize, hd: usize, block: usize, signs: Option<View>) -> Result<()> {
+        if n_tok * n_head == 0 {
+            return Ok(());
+        }
+        let d = self.pick(x)?;
+        let n = n_tok * n_head * hd * 4;
+        let signs = self.rd_opt(d, signs, n_head * hd * 4)?;
+        let gate = self.rd(d, gate, ((n_tok * n_head - 1) * gate_stride + hd) * 4)?;
+        let xi = self.rd(d, x, n)?;
+        let yi = self.wr(d, y, n)?;
+        self.cur = d;
+        self.nv[d].sigmoid_fold(gate, gate_stride, xi, yi, n_tok, n_head, hd, block, signs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_gated_fold_impl(&mut self, w: &PtqMat, x: View, gate: View, up: View, y: View, n_tok: usize, block: usize, signs: Option<View>) -> Result<()> {
+        let (d, wi) = self.mat(w)?;
+        let n = n_tok * (w.rows / 2) * 4;
+        let signs = self.rd_opt(d, signs, (w.rows / 2) * 4)?;
+        let x = self.rd(d, x, n_tok * w.cols * 4)?;
+        let (gate, up) = (self.wr(d, gate, n)?, self.wr(d, up, n)?);
+        let y = self.wr(d, y, n)?;
+        self.cur = d;
+        self.nv[d].linear_gated_fold(&wi, x, gate, up, y, n_tok, block, signs)
+    }
+
+    pub(crate) fn gdn_in_impl(&mut self, a: &GdnIn) -> Result<()> {
+        let (d, wi) = self.mat(a.w)?;
+        let n = a.n_tok;
+        let rows = a.conv_rows + a.pre.is_some() as usize;
+        // inputs first, then the outputs; the convolution's rows are read
+        // after `q` is declared written (they contain it)
+        let mut dense = a.dense.to_vec();
+        for o in dense.iter_mut() {
+            o.w = self.rd(d, o.w, o.rows * a.e * o.dtype.size())?;
+        }
+        let kernel = self.rd(d, a.kernel, a.conv_dim * a.ks * 4)?;
+        let pre = self.rd_opt(d, a.pre, a.conv_dim * 4)?;
+        let x = self.rd(d, a.x, n * a.w.cols * 4)?;
+        let h = self.rd(d, a.h, n * a.e * 4)?;
+        let state = self.rw(d, a.state, a.conv_dim * a.ks.saturating_sub(1) * 4)?;
+        let q = self.wr(d, a.q, n * a.conv_dim * 4)?;
+        let conv_x = self.rd(d, a.conv_x, a.conv_rows * a.conv_dim * 4)?;
+        let z = self.wr(d, a.z, n * (a.w.rows - a.conv_dim) * 4)?;
+        let cv = self.wr(d, a.cv, rows * a.conv_dim * 4)?;
+        for o in dense.iter_mut() {
+            o.y = self.wr(d, o.y, n * o.rows * 4)?;
+        }
+        self.cur = d;
+        self.nv[d].gdn_in(&GdnIn { w: &wi, dense: &dense, kernel, pre, x, h, state, q, conv_x, z, cv, ..*a })
     }
 }

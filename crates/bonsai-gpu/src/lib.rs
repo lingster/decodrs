@@ -28,6 +28,7 @@
 //!   [`Backend::sync`] are the synchronisation points.
 
 pub mod cpu;
+pub mod fused;
 pub mod host;
 pub mod ink;
 pub mod nv;
@@ -38,6 +39,8 @@ pub mod qmat;
 pub mod verify;
 
 use std::fmt;
+
+pub use fused::{DenseOut, GdnIn};
 
 /// Error type of every backend call.
 #[derive(Debug, Clone)]
@@ -828,6 +831,34 @@ pub trait Backend {
     /// ([`attn_prep_unfused`]), possibly in fewer launches.
     fn attn_prep(&mut self, a: &AttnPrep) -> Result<()> {
         attn_prep_unfused(self, a)
+    }
+
+    /// [`Backend::sigmoid_mul`] over `n_tok * n_head` groups of `hd`, then
+    /// the fold `hadamard(y, y, .., signs first)` of each token's row:
+    /// bit-identical to those two ops, possibly in one launch. `y` may be `x`.
+    #[allow(clippy::too_many_arguments)]
+    fn sigmoid_fold(&mut self, gate: View, gate_stride: usize, x: View, y: View, n_tok: usize, n_head: usize, hd: usize, block: usize, signs: Option<View>) -> Result<()> {
+        fused::sigmoid_fold_unfused(self, gate, gate_stride, x, y, n_tok, n_head, hd, block, signs)
+    }
+
+    /// A stacked `[gate ; up]` product (`w.rows = 2 * width`) and
+    /// `gated_fold(up, gate) -> y` without head norm or regroup:
+    /// bit-identical to [`Backend::linear_ptq1_0_split`] into `gate` and
+    /// `up` followed by [`Backend::gated_fold`]. `gate` and `up` are
+    /// scratch (`[n_tok][width]`, contents unspecified afterwards); `y` may
+    /// be `up`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_gated_fold(&mut self, w: &PtqMat, x: View, gate: View, up: View, y: View, n_tok: usize, block: usize, signs: Option<View>) -> Result<()> {
+        fused::linear_gated_fold_unfused(self, w, x, gate, up, y, n_tok, block, signs)
+    }
+
+    /// The stacked `[q k v ; gate]` product of a recurrent layer, its dense
+    /// gate projections and the convolution of the new `q k v` rows:
+    /// bit-identical to [`Backend::linear_ptq1_0_split`], one
+    /// [`Backend::linear_dense`] per entry of `a.dense` and
+    /// [`Backend::conv_silu_spec`], possibly in fewer launches.
+    fn gdn_in(&mut self, a: &GdnIn) -> Result<()> {
+        fused::gdn_in_unfused(self, a)
     }
 
     /// [`Backend::attention`] for the one or two new queries of a decode

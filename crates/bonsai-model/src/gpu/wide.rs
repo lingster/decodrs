@@ -26,7 +26,7 @@
 //! [`GpuModel::leave_wide`]; every other entry point leaves it first, which
 //! folds the accepted drafts and restores the state at rest.
 
-use bonsai_gpu::{AttnArgs, AttnPrep, Backend, Buf, GdnArgs, GdnSpecArgs, NormKind, View};
+use bonsai_gpu::{AttnArgs, AttnPrep, Backend, Buf, DenseOut, GdnArgs, GdnIn, GdnSpecArgs, NormKind, View};
 
 use super::draft::MtpScratch;
 use super::{DevResult, Layer, Mixer, Run};
@@ -192,12 +192,12 @@ pub(super) fn half_layer<B: Backend>(r: &mut Run<'_, '_, B>, hp: &Hparams, layer
             let (new_q, new_g) = w.ring(ig, c.base + c.lag + c.c0);
             let (conv_state, s_state) = (View { buf: state, off: g.conv_state.off }, View { buf: state, off: g.s_state.off });
             let xin = r.norm_fold(hf.x, hf.h, hf.xh, true, e, layer.attn_norm, eps, g.qkvz.fold)?;
-            r.be.linear_ptq1_0_split(&g.qkvz.w, xin, &[(conv_dim, new_q), (value_dim, hf.z)], n)?;
-            r.be.linear_dense(g.alpha.w, g.alpha.dtype, 2 * nv, e, hf.h, new_g, n)?;
             // rows: the unfolded tokens, this pass's columns up to this half's
             let rows = c.lag + c.c0 + n;
             let fold = c.lag + 1;
-            r.be.conv_silu_spec(None, q0, conv_state, g.conv, hf.cv, rows, conv_dim, hp.ssm_d_conv, fold)?;
+            // product, dense gates and the convolution over all the rows
+            let dense = [DenseOut { w: g.alpha.w, dtype: g.alpha.dtype, rows: 2 * nv, y: new_g }];
+            r.be.gdn_in(&GdnIn { w: &g.qkvz.w, x: xin, q: new_q, z: hf.z, conv_dim, h: hf.h, e, dense: &dense, conv_x: q0, conv_rows: rows, pre: None, state: conv_state, kernel: g.conv, cv: hf.cv, ks: hp.ssm_d_conv, n_keep: fold, n_tok: n })?;
             let gdn = GdnArgs { qkv: hf.cv, alpha: g0, beta: g0.add_f32(nv), dt_bias: g.dt_bias, a: g.a, state: s_state, out: hf.go, n_tok: rows, hk: nk, hv: nv, s: dd, eps };
             if c.c0 == 0 {
                 r.be.gdn_delta_spec(&GdnSpecArgs { gdn, gate_stride: 2 * nv, pre: None, spec: n == 2 })?;
@@ -239,16 +239,20 @@ pub(super) fn half_layer<B: Backend>(r: &mut Run<'_, '_, B>, hp: &Hparams, layer
             r.be.attn_prep(&AttnPrep { qf: hf.qf, k: hf.k, v: hf.v, qn: hf.qn, kn: hf.kn, k_row, v_row, q_norm: a.q_norm, k_norm: a.k_norm, cs, n_tok: n, n_head: nh, n_head_kv: nkv, hd, n_rot: hp.n_rot, eps })?;
             let at = AttnArgs { q: hf.qn, k_cache: a.k_cache, v_cache: a.v_cache, out: hf.ao, n_tok: n, n_kv: pos + n, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
             r.be.attention_pair(&at)?;
-            r.be.sigmoid_mul(hf.qf.add_f32(hd), 2 * hd, hf.ao, hf.ao, n * nh, hd)?;
-            let xin = r.fold(a.out.fold, hf.ao, hf.ao, attn_w)?;
-            r.be.linear_ptq1_0_add(&a.out.w, xin, hf.x, hf.x, n)?;
+            match a.out.fold {
+                Some(f) => r.be.sigmoid_fold(hf.qf.add_f32(hd), 2 * hd, hf.ao, hf.ao, n, nh, hd, f.block, f.signs)?,
+                None => r.be.sigmoid_mul(hf.qf.add_f32(hd), 2 * hd, hf.ao, hf.ao, n * nh, hd)?,
+            }
+            r.be.linear_ptq1_0_add(&a.out.w, hf.ao, hf.x, hf.x, n)?;
         }
     }
     let xin = r.norm_fold(hf.x, hf.h, hf.xh, false, e, layer.post_norm, eps, layer.gate_up.fold)?;
-    r.be.linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, hf.gate), (n_ff, hf.up)], n)?;
     match layer.down.fold {
-        Some(f) => r.be.gated_fold(hf.up, Some(hf.gate), hf.up, n, n_ff, f.block, f.signs, None, None)?,
-        None => r.be.silu_mul(hf.gate, hf.up, hf.up, n * n_ff)?,
+        Some(f) => r.be.linear_gated_fold(&layer.gate_up.w, xin, hf.gate, hf.up, hf.up, n, f.block, f.signs)?,
+        None => {
+            r.be.linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, hf.gate), (n_ff, hf.up)], n)?;
+            r.be.silu_mul(hf.gate, hf.up, hf.up, n * n_ff)?;
+        }
     }
     r.be.linear_ptq1_0_add(&layer.down.w, hf.up, hf.x, hf.x, n)
 }

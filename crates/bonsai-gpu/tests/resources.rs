@@ -227,6 +227,11 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // 4 queries and 4 outputs x 4 elements; <= 96 allows rows of 2560.
     // Shared: 40 partial slots x 32 warps, 48 scalars
     ("inkg_mix", 96, 40 * 128 + 192),
+    // fused decode glue: a fold block in shared memory, or the dense role's
+    // 32 warp sums
+    ("sigmoid_fold", 42, 4096),
+    ("reduce_gated_fold", 42, 4096),
+    ("gdn_in", 42, 128),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

@@ -45,7 +45,7 @@ use std::time::Instant;
 
 use bonsai_api::Logits;
 use bonsai_gguf::{ggml_type, GgufFile, TensorInfo};
-use bonsai_gpu::{AttnArgs, AttnPrep, Backend, Buf, DType, GdnArgs, GdnSpecArgs, NormKind, Q6Mat, View};
+use bonsai_gpu::{AttnArgs, AttnPrep, Backend, Buf, DType, DenseOut, GdnArgs, GdnIn, GdnSpecArgs, NormKind, Q6Mat, View};
 
 use super::{dev, tensor, unsupported, DevResult, GpuModel, Mixer, Run};
 use crate::hparams::{Hparams, ModelError};
@@ -474,18 +474,39 @@ impl<B: Backend> GpuModel<B> {
                     let (old_q, old_g) = d.pend(ig, old);
                     ig += 1;
                     let xin = r.norm_fold(d.x, d.h, d.xh, true, e, layer.attn_norm, eps, g.qkvz.fold)?;
-                    op!("linear gdn qkv+gate", linear_ptq1_0_split(&g.qkvz.w, xin, &[(conv_dim, new_q), (value_dim, d.z)], n));
                     // gates: [alpha | beta] per token when the weights are stacked,
                     // else alpha rows then beta rows
+                    let ab = [
+                        DenseOut { w: g.alpha.w, dtype: g.alpha.dtype, rows: if g.alpha_beta_stacked { 2 * nv } else { nv }, y: new_g },
+                        DenseOut { w: g.beta.w, dtype: g.beta.dtype, rows: nv, y: new_g.add_f32(2 * nv) },
+                    ];
                     let (alpha, beta, stride, pre) = if g.alpha_beta_stacked {
-                        op!("linear_dense", linear_dense(g.alpha.w, g.alpha.dtype, 2 * nv, e, d.h, new_g, n));
                         (new_g, new_g.add_f32(nv), 2 * nv, (old_g.add_f32(2 * nv), old_g.add_f32(3 * nv)))
                     } else {
-                        op!("linear_dense", linear_dense(g.alpha.w, g.alpha.dtype, nv, e, d.h, new_g, n));
-                        op!("linear_dense", linear_dense(g.beta.w, g.beta.dtype, nv, e, d.h, new_g.add_f32(2 * nv), n));
                         (new_g, new_g.add_f32(2 * nv), nv, (old_g.add_f32(nv), old_g.add_f32(3 * nv)))
                     };
-                    op!("conv_silu", conv_silu_spec(d.lag.then_some(old_q.add_f32(conv_dim)), new_q, g.conv_state, g.conv, d.cv, n, conv_dim, hp.ssm_d_conv, rows - spec as usize));
+                    // the q k v + gate product, the dense gates and the convolution
+                    // (one launch where the backend has it)
+                    let gin = GdnIn {
+                        w: &g.qkvz.w,
+                        x: xin,
+                        q: new_q,
+                        z: d.z,
+                        conv_dim,
+                        h: d.h,
+                        e,
+                        dense: if g.alpha_beta_stacked { &ab[..1] } else { &ab[..] },
+                        conv_x: new_q,
+                        conv_rows: n,
+                        pre: d.lag.then_some(old_q.add_f32(conv_dim)),
+                        state: g.conv_state,
+                        kernel: g.conv,
+                        cv: d.cv,
+                        ks: hp.ssm_d_conv,
+                        n_keep: rows - spec as usize,
+                        n_tok: n,
+                    };
+                    op!("gdn inputs", gdn_in(&gin));
                     op!(
                         "gdn_delta",
                         gdn_delta_spec(&GdnSpecArgs {
@@ -529,26 +550,28 @@ impl<B: Backend> GpuModel<B> {
                     // one read of the cache
                     let at = AttnArgs { q: d.qn, k_cache: a.k_cache, v_cache: a.v_cache, out: d.ao, n_tok: n, n_kv: p0 + n, n_head: nh, n_head_kv: nkv, hd, scale: 1.0 / (hd as f32).sqrt() };
                     op!("attention", attention_pair(&at));
-                    op!("sigmoid_mul", sigmoid_mul(d.qf.add_f32(hd), 2 * hd, d.ao, d.ao, n * nh, hd));
-                    let xin = r.fold(a.out.fold, d.ao, d.ao, attn_w)?;
+                    // the gate and the fold of the output projection (one launch
+                    // where the backend has it)
+                    match a.out.fold {
+                        Some(f) => op!("sigmoid_mul", sigmoid_fold(d.qf.add_f32(hd), 2 * hd, d.ao, d.ao, n, nh, hd, f.block, f.signs)),
+                        None => op!("sigmoid_mul", sigmoid_mul(d.qf.add_f32(hd), 2 * hd, d.ao, d.ao, n * nh, hd)),
+                    }
+                    let xin = d.ao;
                     op!("linear attn_out", linear_ptq1_0_add(&a.out.w, xin, d.x, d.x, n));
                 }
             }
 
             // ---- feed-forward
             let xin = r.norm_fold(d.x, d.h, d.xh, false, e, layer.post_norm, eps, layer.gate_up.fold)?;
-            op!("linear ffn gate+up", linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, d.gate), (n_ff, d.up)], n));
-            let xin = match layer.down.fold {
-                Some(f) => {
-                    op!("gated_fold", gated_fold(d.up, Some(d.gate), d.up, n, n_ff, f.block, f.signs, None, None));
-                    d.up
-                }
+            match layer.down.fold {
+                // product, gate and fold (one launch where the backend has it)
+                Some(f) => op!("linear ffn gate+up", linear_gated_fold(&layer.gate_up.w, xin, d.gate, d.up, d.up, n, f.block, f.signs)),
                 None => {
+                    op!("linear ffn gate+up", linear_ptq1_0_split(&layer.gate_up.w, xin, &[(n_ff, d.gate), (n_ff, d.up)], n));
                     op!("silu_mul", silu_mul(d.gate, d.up, d.up, n * n_ff));
-                    d.up
                 }
-            };
-            op!("linear ffn_down", linear_ptq1_0_add(&layer.down.w, xin, d.x, d.x, n));
+            }
+            op!("linear ffn_down", linear_ptq1_0_add(&layer.down.w, d.up, d.x, d.x, n));
         }
 
         // ---- head: every token's hidden state and logits

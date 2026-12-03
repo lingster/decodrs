@@ -196,8 +196,16 @@ impl NvBackend {
     /// `add`: with a single segment, `[n_tok, rows]` values added to the
     /// product (`y = add + W x`); it may be the output itself.
     pub(crate) fn linear_ptq1_0_impl(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>) -> Result<()> {
+        self.linear_ptq1_0_parts(w, x, outs, n_tok, add, false).map(|_| ())
+    }
+
+    /// [`Self::linear_ptq1_0_impl`]; with `defer` and a product the one- or
+    /// two-column kernel computes in a single launch, the reduce launch is
+    /// left to the caller (a fused kernel that sums the returned partial
+    /// sums itself). `None`: the outputs are written as usual.
+    pub(crate) fn linear_ptq1_0_parts(&mut self, w: &PtqMat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>, defer: bool) -> Result<Option<super::fuse::Parts>> {
         if n_tok == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if add.is_some() && outs.len() != 1 {
             return Err(Error::Shape("linear_ptq1_0: a residual addend needs a single output segment".into()));
@@ -236,22 +244,22 @@ impl NvBackend {
         };
         if !exact {
             if self.opts.act_planes != 0 {
-                return self.linear_s4(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok, pa);
+                return self.linear_s4(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok, pa).map(|_| None);
             }
             if add.is_none() {
-                return self.linear_mma(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok);
+                return self.linear_mma(pw, px, py, (r0, r1), rows, bpr, row_stride, blk_stride, n_tok).map(|_| None);
             }
             // batches are not launch-bound: product into scratch, then one add
             let n = n_tok * rows;
             let tmp = self.scratch("lin_add", n * 4)?;
             let pt = self.ptr(tmp.into(), n * 4)?;
             self.linear_mma(pw, px, [pt; 3], (r0, r1), rows, bpr, row_stride, blk_stride, n_tok)?;
-            return self.launch_1d("add_f32", n, 256, &[Arg::Ptr(pa), Arg::Ptr(pt), Arg::Ptr(py[0]), Arg::U32(n as u32)]);
+            return self.launch_1d("add_f32", n, 256, &[Arg::Ptr(pa), Arg::Ptr(pt), Arg::Ptr(py[0]), Arg::U32(n as u32)]).map(|_| None);
         }
         // multi-sequence serving: three or more exact rows share one pass
         // over the weights (bit-identical per row to the kernels below)
         if n_tok >= self.opts.rows_min_tokens && !matches!(self.mv_tune.skip, 1 | 2) {
-            return self.linear_rows(pw, px, py, [r0, r1 - r0, rows - r1], rows, bpr, row_stride, blk_stride, n_tok, pa);
+            return self.linear_rows(pw, px, py, [r0, r1 - r0, rows - r1], rows, bpr, row_stride, blk_stride, n_tok, pa).map(|_| None);
         }
         let plan = self.plan_matvec(rows, bpr);
         let n_kc = bpr.div_ceil(plan.kc as usize);
@@ -261,6 +269,8 @@ impl NvBackend {
         let part = self.scratch("ptq_part", 2 * pstride)?;
         let pp = self.ptr(part.into(), 2 * pstride)?;
         let skip = self.mv_tune.skip;
+        // one launch covers every column: its partial sums can be handed on
+        let defer = defer && skip == 0 && (n_tok == 1 || (n_tok == 2 && self.opts.matvec2));
         let seg_rows = [r0, r1 - r0, rows - r1];
         let mut t = 0;
         // columns two at a time: the weights are read once for both
@@ -292,7 +302,7 @@ impl NvBackend {
                     ],
                 )?;
             }
-            if skip != 2 {
+            if skip != 2 && !defer {
                 self.launch(
                     "ptq_reduce_n",
                     (rows.div_ceil(256) as u32, 2),
@@ -334,7 +344,7 @@ impl NvBackend {
                     ],
                 )?;
             }
-            if skip != 2 {
+            if skip != 2 && !defer {
                 self.launch_1d(
                     "ptq_reduce",
                     rows,
@@ -353,7 +363,7 @@ impl NvBackend {
                 )?;
             }
         }
-        Ok(())
+        Ok(defer.then_some(super::fuse::Parts { part: pp, stride: pstride, chunks: n_kc }))
     }
 
     /// Tensor-core path: activations to saturated f16, then `ptq_mma` over a
