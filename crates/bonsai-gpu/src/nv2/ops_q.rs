@@ -1,0 +1,75 @@
+//! [`Nv2Backend`] for Q8_0 / NVFP4 matrices: a matrix (and its scales)
+//! lives on the device it was placed on, its products run there, the
+//! activations and the expert ids are made current there first. The
+//! arithmetic is the single-card backend's.
+
+use super::Nv2Backend;
+use crate::qmat::QFmt;
+use crate::{Backend, QLinear, QMat, Result, View};
+
+impl Nv2Backend {
+    pub(crate) fn load_qmat_impl(&mut self, fmt: QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat> {
+        let d = self.place;
+        let m = self.nv[d].load_qmat(fmt, data, rows, cols, n_mat, scale)?;
+        let buf = self.register_weights(d, m.buf)?;
+        let scale = match m.scale {
+            Some(s) => Some(self.register_weights(d, s)?),
+            None => None,
+        };
+        Ok(QMat { buf, scale, ..m })
+    }
+
+    /// Device and single-device handle of a Q8_0 / NVFP4 matrix.
+    fn qmat_on(&self, w: &QMat) -> Result<(usize, QMat)> {
+        let (d, buf) = self.home(w.buf)?;
+        let scale = match w.scale {
+            Some(s) => Some(self.home(s)?.1),
+            None => None,
+        };
+        Ok((d, QMat { buf, scale, ..*w }))
+    }
+
+    pub(crate) fn linear_q_impl(&mut self, w: &QMat, x: View, y: View, n_rows: usize) -> Result<()> {
+        let (d, wi) = self.qmat_on(w)?;
+        let x = self.rd(d, x, n_rows * w.cols * 4)?;
+        let y = self.wr(d, y, n_rows * w.rows * 4)?;
+        self.cur = d;
+        self.nv[d].linear_q(&wi, x, y, n_rows)
+    }
+
+    pub(crate) fn linear_q_many_impl(&mut self, ops: &[QLinear], n_rows: usize) -> Result<()> {
+        // the products of one device in one call, in the order given
+        let mut on: [Vec<QLinear>; 2] = [Vec::new(), Vec::new()];
+        for o in ops {
+            let (d, wi) = self.qmat_on(&o.w)?;
+            let x = self.rd(d, o.x, n_rows * o.w.cols * 4)?;
+            let y = self.wr(d, o.y, n_rows * o.w.rows * 4)?;
+            on[d].push(QLinear { w: wi, x, y });
+        }
+        for d in 0..2 {
+            if !on[d].is_empty() {
+                self.cur = d;
+                self.nv[d].linear_q_many(&on[d], n_rows)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_q_experts_impl(&mut self, w: &QMat, x: View, x_per_slot: bool, ids: View, k: usize, y: View, n_rows: usize) -> Result<()> {
+        let (d, wi) = self.qmat_on(w)?;
+        let n_x = if x_per_slot { n_rows * k } else { n_rows };
+        let x = self.rd(d, x, n_x * w.cols * 4)?;
+        let ids = self.rd(d, ids, n_rows * k * 4)?;
+        let y = self.wr(d, y, n_rows * k * w.rows * 4)?;
+        self.cur = d;
+        self.nv[d].linear_q_experts(&wi, x, x_per_slot, ids, k, y, n_rows)
+    }
+
+    pub(crate) fn embed_q_impl(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
+        let (d, wi) = self.qmat_on(w)?;
+        let y = self.wr(d, y, ids.len() * w.cols * 4)?;
+        self.cur = d;
+        self.nv[d].embed_q(&wi, ids, y)
+    }
+}

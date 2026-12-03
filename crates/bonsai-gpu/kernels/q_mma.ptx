@@ -1,0 +1,231 @@
+// Q8_0 / NVFP4 products for many rows (prefill, and the expert products of
+// a prefill pass grouped by expert): integer tensor cores, the arithmetic
+// of src/qmat/arith.rs bit for bit (so a row gets the bits q_mv and the
+// plain kernels give it, whatever else is in the launch).
+//
+// CTA = 64 matrix rows (two 32-row device tiles, ctaid.x) x up to TN = 8 NJ
+// pairs (ctaid.y: dense, pairs TN y..; grouped, tile y of the table
+// moe_sort wrote: one expert, a run of its pairs). 4 warps; warp w owns
+// rows 16w..16w+15 and all TN pairs (NJ n8 sub-tiles, NJ = 1..4: entry
+// points *_j1 .. *_j4, so that a tile of an expert call is mostly full
+// and no sub-tile is branched over).
+//
+// Per 128-column group, double-buffered with cp.async: the two cells of
+// weights exactly as stored, and the pairs' int8 activations + 4 scales
+// (144 bytes each). Per scale unit (Q8_0 block of 32: one m16n8k32 mma;
+// NVFP4 sub-block of 16: one m16n8k16 mma) the mma gives the exact integer
+// dot I; then acc = fma(float(I), w_scale * x_scale, acc) per (row, pair)
+// in unit order, and tot += acc per group, as the definition says.
+//
+// NVFP4 operands: thread q = lane % 4 takes bytes 2q, 2q+1 of a sub-block
+// (weights 2q, 2q+8, 2q+1, 2q+9 in nibble order) and the activations of the
+// same four columns, so the k order inside the mma is a permutation that
+// both operands share (the integer sum does not depend on it).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+
+.extern .shared .align 16 .b8 qmma_sm[];
+
+// shared layout per buffer: W (2 cells) | A (TN x 144); then tok[32] pair
+// ids, xo[32] x offsets (x row * cols)
+#include "q_mma.inc"
+
+#macro Q8_MMA_BODY NJ
+    .reg .b32 %c<4>, %a<4>, %b<2>;
+    .reg .f32 %tot<16>, %acc<16>, %dw<8>, %dx<2>;
+    .reg .b16 %h<4>;
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %tot$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+    #MMA_PROLOGUE 4352, 5, $(8 * NJ)
+    // weight scales of rows row0 + r4 and + 8, blocks 0..3
+#rep r 0 2
+    add.u32 %t, %row0, $(8 * r);
+    add.u32 %t, %t, %r4;
+    shl.b32 %t, %t, 3;
+    add.u32 %t, %t, %bsm;
+    ld.shared.v2.u32 {%u, %v}, [%t + 4096];
+    mov.b32 {%h0, %h1}, %u;
+    mov.b32 {%h2, %h3}, %v;
+#rep b 0 4
+    cvt.f32.f16 %dw$(r * 4 + b), %h$(b);
+#endrep
+#endrep
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %acc$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+#rep b 0 4
+    // A: ldmatrix x4, matrix m = lane / 8: rows + 8 (m & 1), plane 2b + (m >> 1)
+    shr.u32 %t, %lane, 3;
+    and.b32 %u, %t, 1;
+    shl.b32 %u, %u, 3;
+    and.b32 %v, %lane, 7;
+    add.u32 %u, %u, %v;
+    add.u32 %u, %u, %row0;
+    shr.u32 %t, %t, 1;
+    add.u32 %t, %t, $(2 * b);
+    mad.lo.u32 %u, %t, 32, %u;
+    shl.b32 %u, %u, 4;
+    add.u32 %u, %u, %bsm;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%u];
+#rep j 0 NJ
+    // B: pair 8j + r4, bytes 32b + 4 q4 (+16)
+    mad.lo.u32 %t, %r4, 144, %asm;
+    shl.b32 %u, %q4, 2;
+    add.u32 %t, %t, %u;
+    ld.shared.u32 %b0, [%t + $(j * 8 * 144 + 32 * b)];
+    ld.shared.u32 %b1, [%t + $(j * 8 * 144 + 32 * b + 16)];
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {0, 0, 0, 0};
+    // activation scales of pairs 8j + 2 q4, + 1
+    shl.b32 %t, %q4, 1;
+    mad.lo.u32 %t, %t, 144, %asm;
+    ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * b)];
+    ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * b)];
+#rep i 0 4
+    mul.rn.f32 %pr, %dw$((i / 2) * 4 + b), %dx$(i % 2);
+    cvt.rn.f32.s32 %fi, %c$(i);
+    fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#endrep
+#endrep
+#endrep
+#rep j 0 NJ
+#rep i 0 4
+    add.rn.f32 %tot$(j * 4 + i), %tot$(j * 4 + i), %acc$(j * 4 + i);
+#endrep
+#endrep
+    #MMA_EPILOGUE $(NJ)
+#endmacro
+
+#MMA_PARAMS q8_mma_j1
+{
+    #Q8_MMA_BODY 1
+}
+
+#MMA_PARAMS q8_mma_j2
+{
+    #Q8_MMA_BODY 2
+}
+
+#MMA_PARAMS q8_mma_j3
+{
+    #Q8_MMA_BODY 3
+}
+
+#MMA_PARAMS q8_mma_j4
+{
+    #Q8_MMA_BODY 4
+}
+
+#macro FP4_MMA_BODY NJ
+    .reg .pred %pz, %pe;
+    .reg .b32 %c<4>, %a<2>, %b0, %tb<4>, %sel, %hs, %d0, %d1, %sc<4>, %sb;
+    .reg .f32 %tot<16>, %acc<16>, %ws<2>, %dx<2>;
+    #FP4_TABLE
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %tot$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+    // ue4m3 -> f32 table (256 entries after the pair lists), two per thread
+    .reg .b32 %lut;
+    mov.u32 %lut, qmma_sm;
+    add.u32 %lut, %lut, $(2 * (2 * 2304 + 8 * NJ * 144) + 256);
+#rep h 0 2
+    mov.u32 %sb, %tid.x;
+    add.u32 %sb, %sb, $(128 * h);
+    #UE4M3 %ws0, %sb, %c0, %ws1, %pz, %pe
+    shl.b32 %c1, %sb, 2;
+    add.u32 %c1, %c1, %lut;
+    st.shared.f32 [%c1], %ws0;
+#endrep
+    #MMA_PROLOGUE 2304, 3, $(8 * NJ)
+    // scale bytes of rows row0 + r4 and + 8 (8 sub-blocks each)
+#rep r 0 2
+    add.u32 %t, %row0, $(8 * r);
+    add.u32 %t, %t, %r4;
+    shl.b32 %t, %t, 3;
+    add.u32 %t, %t, %bsm;
+    ld.shared.v2.u32 {%sc$(r * 2), %sc$(r * 2 + 1)}, [%t + 2048];
+#endrep
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %acc$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+#rep s 0 8
+    // A: rows row0 + r4 (+8), bytes 2 q4, 2 q4 + 1 of sub-block s
+#rep r 0 2
+    add.u32 %t, %row0, $(8 * r);
+    add.u32 %t, %t, %r4;
+    mad.lo.u32 %t, %t, 16, %bsm;
+    shl.b32 %u, %q4, 1;
+    add.u32 %t, %t, %u;
+    ld.shared.u16 %u, [%t + $((s / 2) * 512 + (s % 2) * 8)];
+    and.b32 %sel, %u, 0x7777;
+    and.b32 %hs, %u, 0x8888;
+    shr.u32 %hs, %hs, 1;
+    or.b32 %hs, %hs, 0x3210;
+    prmt.b32 %d0, %tb0, %tb1, %sel;
+    prmt.b32 %d1, %tb2, %tb3, %sel;
+    prmt.b32 %a$(r), %d0, %d1, %hs;
+    shr.u32 %sb, %sc$(r * 2 + s / 4), $((s % 4) * 8);
+    and.b32 %sb, %sb, 255;
+    shl.b32 %sb, %sb, 2;
+    add.u32 %sb, %sb, %lut;
+    ld.shared.f32 %ws$(r), [%sb];
+#endrep
+#rep j 0 NJ
+    // B: pair 8j + r4, columns 2 q4, 2 q4 + 8, 2 q4 + 1, 2 q4 + 9 of sub-block s
+    mad.lo.u32 %t, %r4, 144, %asm;
+    shl.b32 %u, %q4, 1;
+    add.u32 %t, %t, %u;
+    ld.shared.u16 %d0, [%t + $(j * 8 * 144 + 16 * s)];
+    ld.shared.u16 %d1, [%t + $(j * 8 * 144 + 16 * s + 8)];
+    prmt.b32 %b0, %d0, %d1, 0x5140;
+    mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1}, {%b0}, {0, 0, 0, 0};
+    shl.b32 %t, %q4, 1;
+    mad.lo.u32 %t, %t, 144, %asm;
+    ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * (s / 2))];
+    ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * (s / 2))];
+#rep i 0 4
+    mul.rn.f32 %pr, %ws$(i / 2), %dx$(i % 2);
+    cvt.rn.f32.s32 %fi, %c$(i);
+    fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#endrep
+#endrep
+#endrep
+#rep j 0 NJ
+#rep i 0 4
+    add.rn.f32 %tot$(j * 4 + i), %tot$(j * 4 + i), %acc$(j * 4 + i);
+#endrep
+#endrep
+    #MMA_EPILOGUE $(NJ)
+#endmacro
+
+#MMA_PARAMS fp4_mma_j1
+{
+    #FP4_MMA_BODY 1
+}
+
+#MMA_PARAMS fp4_mma_j2
+{
+    #FP4_MMA_BODY 2
+}
+
+#MMA_PARAMS fp4_mma_j3
+{
+    #FP4_MMA_BODY 3
+}
+
+#MMA_PARAMS fp4_mma_j4
+{
+    #FP4_MMA_BODY 4
+}

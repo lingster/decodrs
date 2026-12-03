@@ -43,7 +43,7 @@ impl Nv2Backend {
         let (d, buf) = self.home(w.buf)?;
         Ok((d, Q6Mat { buf, rows: w.rows, cols: w.cols }))
     }
-    fn home(&self, b: Buf) -> Result<(usize, Buf)> {
+    pub(crate) fn home(&self, b: Buf) -> Result<(usize, Buf)> {
         let e = self.entry(b)?;
         match e.home {
             // a replicated matrix runs where the model asked

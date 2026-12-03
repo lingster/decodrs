@@ -5,7 +5,7 @@ use std::ffi::c_void;
 
 use super::{cu, Arg, NvBackend, PtqLayout};
 use crate::ptq::{self, BLOCK_BYTES, QK};
-use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, GdnSpecArgs, NormKind, PtqMat, Q6Mat, Result, View};
+use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, GdnSpecArgs, NormKind, PtqMat, Q6Mat, QMat, Result, View};
 
 fn shape(msg: impl Into<String>) -> Error {
     Error::Shape(msg.into())
@@ -576,6 +576,31 @@ impl Backend for NvBackend {
     fn linear_q6k(&mut self, w: &Q6Mat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>) -> Result<()> {
         self.enter()?;
         self.linear_q6k_impl(w, x, outs, n_tok, add)
+    }
+
+    fn load_qmat(&mut self, fmt: crate::qmat::QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat> {
+        self.enter()?;
+        self.load_qmat_impl(fmt, data, rows, cols, n_mat, scale)
+    }
+
+    fn linear_q(&mut self, w: &QMat, x: View, y: View, n_rows: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_q_impl(w, x, y, n_rows)
+    }
+
+    fn linear_q_many(&mut self, ops: &[crate::QLinear], n_rows: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_q_many_impl(ops, n_rows)
+    }
+
+    fn linear_q_experts(&mut self, w: &QMat, x: View, x_per_slot: bool, ids: View, k: usize, y: View, n_rows: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_q_experts_impl(w, x, x_per_slot, ids, k, y, n_rows)
+    }
+
+    fn embed_q(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
+        self.enter()?;
+        self.embed_q_impl(w, ids, y)
     }
 
     fn argmax(&mut self, x: View, n: usize) -> Result<u32> {

@@ -1,6 +1,8 @@
 //! Shared helpers for the GPU-vs-CPU op tests.
 #![allow(dead_code)]
 
+pub mod qmat;
+
 use bonsai_gpu::cpu::CpuBackend;
 use bonsai_gpu::nv::NvBackend;
 use bonsai_gpu::Backend;

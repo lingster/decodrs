@@ -10,6 +10,7 @@
 //! cargo run --release -p bonsai-gpu --example bench -- ceiling           # raw DRAM read ceiling
 //! cargo run --release -p bonsai-gpu --example bench -- fixed             # where a decode mat-vec's time goes
 //! cargo run --release -p bonsai-gpu --example bench -- attn              # attention kernels vs cache depth
+//! cargo run --release -p bonsai-gpu --example bench -- q [--only S] [--rs 1,16] [--plain]  # Q8_0 / NVFP4 (Inkling)
 //! ```
 //!
 //! The report has three parts: every PTQ1_0 matrix shape in both regimes
@@ -32,6 +33,9 @@ mod serving_rows;
 // multi-sequence serving: the fixed-point linear at small row counts (`bench -- fxprof`, `bench -- fx`)
 #[path = "serving/fx.rs"]
 mod serving_fx;
+// Inkling-2-Mini's Q8_0 / NVFP4 products (`bench -- q`)
+#[path = "serving/qmat.rs"]
+mod serving_qmat;
 
 const N_EMBD: usize = 5120;
 const N_FF: usize = 17408;
@@ -1037,6 +1041,17 @@ fn main() {
         let chunk = val("--chunk").and_then(|s| s.parse().ok()).unwrap_or(0);
         nv.set_fx_tune(bonsai_gpu::nv::batch::FxTune { warps, probe, ksplit, chunk, ..Default::default() });
         serving_fx::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, &val("--modes").unwrap_or_else(|| "exact,old,new".into()));
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
+    if has("q") {
+        // bench -- q [--only SUBSTR] [--rs 1,4,16,256] [--plain | --mv | --mma] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,2,4,8,16,64,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        use bonsai_gpu::nv::qmat::QKernels;
+        let k = if has("--plain") { QKernels::Plain } else if has("--mv") { QKernels::Mv } else if has("--mma") { QKernels::Mma } else { QKernels::Auto };
+        serving_qmat::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, k);
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
         }

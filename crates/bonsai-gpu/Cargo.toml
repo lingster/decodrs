@@ -12,3 +12,7 @@ build = "build.rs"
 
 [[example]]
 name = "bench"
+
+# real-file checks only (tests/qmat_real.rs); the library stays dependency-free
+[dev-dependencies]
+bonsai-gguf = { path = "../bonsai-gguf" }

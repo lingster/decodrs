@@ -33,6 +33,7 @@ pub mod nv;
 pub mod nv2;
 pub mod ptq;
 pub mod q6;
+pub mod qmat;
 
 use std::fmt;
 
@@ -305,6 +306,30 @@ pub struct Q6Mat {
     pub buf: Buf,
     pub rows: usize,
     pub cols: usize,
+}
+
+/// A `Q8_0` or `NVFP4` weight matrix, or a stack of `n_mat` of them (the
+/// experts of a MoE layer), on the backend: `rows x cols` each,
+/// `cols % 128 == 0`. The backend chooses the layout ([`qmat`]).
+#[derive(Clone, Copy, Debug)]
+pub struct QMat {
+    pub fmt: qmat::QFmt,
+    pub buf: Buf,
+    pub rows: usize,
+    pub cols: usize,
+    pub n_mat: usize,
+    /// `[n_mat]` f32: matrix `m`'s products are multiplied by `scale[m]`
+    /// (the GGUF's per-expert `.scale` tensor); `None` = 1.
+    pub scale: Option<Buf>,
+}
+
+/// One product of [`Backend::linear_q_many`]: `y = W x` for a single
+/// matrix (`n_mat == 1`).
+#[derive(Clone, Copy, Debug)]
+pub struct QLinear {
+    pub w: QMat,
+    pub x: View,
+    pub y: View,
 }
 
 /// The op-level GPU adapter. A different vendor implements this trait with
@@ -725,6 +750,56 @@ pub trait Backend {
     fn linear_q6k(&mut self, w: &Q6Mat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>) -> Result<()> {
         let _ = (w, x, outs, n_tok, add);
         Err(Error::Unavailable(format!("{}: Q6_K matrices are not implemented", self.name())))
+    }
+
+    /// Take a `Q8_0` / `NVFP4` matrix, or a stack of `n_mat` (experts),
+    /// exactly as stored in the GGUF (`cols` = ne0, `rows` = ne1, `n_mat` =
+    /// ne2), with its optional per-matrix scale. Free with [`QMat::buf`]
+    /// and [`QMat::scale`].
+    fn load_qmat(&mut self, fmt: qmat::QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat> {
+        let _ = (fmt, data, rows, cols, n_mat, scale);
+        Err(Error::Unavailable(format!("{}: Q8_0 / NVFP4 matrices are not implemented", self.name())))
+    }
+
+    /// `y[t, r] = scale * sum_c W[r, c] * x[t, c]` for a single matrix
+    /// (`n_mat == 1`), `x: [n_rows, cols]`, `y: [n_rows, rows]`. GPU
+    /// backends round `x` as [`qmat::arith`] defines; row `t` of the
+    /// result never depends on `n_rows` or the other rows.
+    fn linear_q(&mut self, w: &QMat, x: View, y: View, n_rows: usize) -> Result<()> {
+        let _ = (w, x, y, n_rows);
+        Err(Error::Unavailable(format!("{}: Q8_0 / NVFP4 matrices are not implemented", self.name())))
+    }
+
+    /// Several single-matrix products of `n_rows` rows each (the
+    /// projections of an attention layer; inputs may be shared or not):
+    /// every result is exactly what [`Backend::linear_q`] gives for it. A
+    /// GPU backend may run them in one launch.
+    fn linear_q_many(&mut self, ops: &[QLinear], n_rows: usize) -> Result<()> {
+        for o in ops {
+            self.linear_q(&o.w, o.x, o.y, n_rows)?;
+        }
+        Ok(())
+    }
+
+    /// The expert products of a MoE layer: for each row `t < n_rows` and
+    /// slot `j < k`, with `e = ids[t, j]` (device `u32 [n_rows, k]`, never
+    /// read back), `y[t, j] = scale[e] * W[e] x[t]` (`x_per_slot == false`,
+    /// `x: [n_rows, cols]`, the gate+up product) or `W[e] x[t, j]`
+    /// (`x_per_slot`, `x: [n_rows, k, cols]`, the down product);
+    /// `y: [n_rows, k, rows]`. Ids must be `< n_mat`. Same arithmetic and
+    /// row independence as [`Backend::linear_q`]: a (row, slot) result
+    /// does not depend on the other rows, slots or experts of the call.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_q_experts(&mut self, w: &QMat, x: View, x_per_slot: bool, ids: View, k: usize, y: View, n_rows: usize) -> Result<()> {
+        let _ = (w, x, x_per_slot, ids, k, y, n_rows);
+        Err(Error::Unavailable(format!("{}: Q8_0 / NVFP4 matrices are not implemented", self.name())))
+    }
+
+    /// Rows `ids` of a `Q8_0` table (`n_mat == 1`, row = token), each
+    /// dequantised exactly (times the scale, if any): `y: [ids.len(), cols]`.
+    fn embed_q(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
+        let _ = (w, ids, y);
+        Err(Error::Unavailable(format!("{}: Q8_0 / NVFP4 matrices are not implemented", self.name())))
     }
 
     /// Head norms of the queries and keys, RoPE of both, and the append of

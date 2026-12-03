@@ -148,6 +148,38 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("conv_silu_rows", 42, 0),
     ("store_f16_rows", 42, 0),
     ("attn_prep", 42, 0),
+    // --- Q8_0 / NVFP4 (kernels/qmat.ptx): glue at full occupancy; the plain
+    // linears (one thread per output, the correctness baseline) at 64, two
+    // 1024-thread CTAs' worth of warps per SM ---
+    ("q8_act", 42, 0),
+    ("q8_embed", 42, 0),
+    ("q8_plain", 64, 0),
+    ("fp4_plain", 64, 0),
+    // few-row linears: CTAs of up to 16 warps, dynamic shared memory (lists
+    // and group sums); <= 80 keeps 24 warps per SM resident (three CTAs of
+    // eight, two of nine-twelve): the group's weights (34 / 16 words) and
+    // the decoded NVFP4 codes (32 words) are what costs registers
+    ("q8_mv", 80, 0),
+    ("fp4_mv", 80, 0),
+    // the same kernels taking up to five products from their parameters
+    ("q8_mv_many", 80, 0),
+    ("fp4_mv_many", 80, 0),
+    // many-row tensor-core linears, 128-thread CTAs, 8 / 16 / 24 / 32 pairs
+    // per tile (j1 .. j4): dynamic shared memory of two stages of weights
+    // and activations (Q8_0 20-27 KiB, NVFP4 12-19 KiB). j1, j2 <= 96
+    // registers (five CTAs per SM); j3, j4 hold up to 48 accumulators plus the
+    // staging pointers and its shared memory allows three CTAs (Q8_0)
+    // anyway: <= 136
+    ("q8_mma_j1", 96, 0),
+    ("q8_mma_j2", 96, 0),
+    ("q8_mma_j3", 136, 0),
+    ("q8_mma_j4", 136, 0),
+    ("fp4_mma_j1", 96, 0),
+    ("fp4_mma_j2", 96, 0),
+    ("fp4_mma_j3", 136, 0),
+    ("fp4_mma_j4", 136, 0),
+    // the expert sort: one 1024-thread CTA, dynamic shared memory
+    ("moe_sort", 32, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

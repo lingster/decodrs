@@ -1,0 +1,126 @@
+//! `bench -- q [--only SUBSTR] [--rs 1,4,16,256] [--plain | --mv | --mma] [--json F]`: the
+//! Q8_0 / NVFP4 products of Inkling-2-Mini on its real shapes (random
+//! weights in the real formats), per row count. Expert products route each
+//! row to 8 random distinct experts of 128; their bytes are those of the
+//! distinct experts the call reads, which is what a kernel has to stream.
+use super::{Rec, Report};
+use bonsai_gpu::host::Rng;
+use bonsai_gpu::nv::qmat::QKernels;
+use bonsai_gpu::nv::NvBackend;
+use bonsai_gpu::qmat::{random_matrix, QFmt};
+use bonsai_gpu::Backend;
+
+/// (name, format, rows, cols, experts (0 = plain matrix), x per slot)
+const SHAPES: &[(&str, QFmt, usize, usize, usize, bool)] = &[
+    ("q8/attn_q 2304->3072", QFmt::Q8_0, 3072, 2304, 0, false),
+    ("q8/attn_k 2304->1024", QFmt::Q8_0, 1024, 2304, 0, false),
+    ("q8/attn_out 3072->2304", QFmt::Q8_0, 2304, 3072, 0, false),
+    ("q8/attn_rel 2304->384", QFmt::Q8_0, 384, 2304, 0, false),
+    ("q8/head 2304->201024", QFmt::Q8_0, 201024, 2304, 0, false),
+    ("fp4/exp_gate_up 2304->2304", QFmt::Nvfp4, 2304, 2304, 128, false),
+    ("fp4/exp_down 1152->2304", QFmt::Nvfp4, 2304, 1152, 128, true),
+    ("q8/exp_gate_up 2304->2304", QFmt::Q8_0, 2304, 2304, 128, false),
+    ("q8/exp_down 1152->2304", QFmt::Q8_0, 2304, 1152, 128, true),
+];
+
+const K: usize = 8;
+
+fn route(rng: &mut Rng, n: usize, n_mat: usize) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for _ in 0..n {
+        let mut row: Vec<u32> = Vec::new();
+        while row.len() < K {
+            let e = (rng.next_u64() % n_mat as u64) as u32;
+            if !row.contains(&e) {
+                row.push(e);
+            }
+        }
+        ids.extend(row);
+    }
+    ids
+}
+
+pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usize], kernels: QKernels) {
+    let ceiling = 828.0; // GB/s, `bench -- ceiling` on this card
+    nv.set_q_kernels(kernels);
+    println!("== Q8_0 / NVFP4 products ({kernels:?} kernels), ceiling {ceiling} GB/s ==");
+    println!("{:<32} {:>5} {:>10} {:>9} {:>7} {:>6} {:>9}", "product", "rows", "us/call", "MB read", "GB/s", "% ceil", "GFLOP/s");
+    for &(name, fmt, rows, cols, n_mat, per_slot) in SHAPES {
+        if only.is_some_and(|o| !name.contains(o)) {
+            continue;
+        }
+        let mut rng = Rng(rows as u64 * 7 + cols as u64 + n_mat as u64);
+        let data = random_matrix(fmt, &mut rng, rows, cols, n_mat.max(1));
+        let scale: Vec<f32> = (0..n_mat).map(|_| 0.5 + rng.uniform()).collect();
+        let w = nv.load_qmat(fmt, &data, rows, cols, n_mat.max(1), (n_mat > 0).then_some(&scale[..])).unwrap();
+        drop(data);
+        let mat_bytes = fmt.mat_bytes(rows, cols, 1) as f64;
+        for &r in rs {
+            if n_mat == 0 && rows > 100_000 && r > 16 {
+                continue; // the head runs for the last row of a prompt only
+            }
+            let pairs = if n_mat > 0 { r * K } else { r };
+            let nx = if per_slot { pairs } else { r };
+            let xv = rng.normals(nx * cols, 1.0);
+            let x = nv.alloc_f32(&xv).unwrap();
+            let y = nv.alloc(pairs * rows * 4).unwrap();
+            let (secs, distinct) = if n_mat == 0 {
+                (rep.time(nv, if rows > 100_000 { 20 } else { 200 }, |nv| nv.linear_q(&w, x.into(), y.into(), r).unwrap()), 1)
+            } else {
+                let ids = route(&mut rng, r, n_mat);
+                let mut d = ids.clone();
+                d.sort();
+                d.dedup();
+                let bytes: Vec<u8> = ids.iter().flat_map(|i| i.to_le_bytes()).collect();
+                let bi = nv.alloc(bytes.len()).unwrap();
+                nv.upload(bi.into(), &bytes).unwrap();
+                let s = rep.time(nv, 50, |nv| nv.linear_q_experts(&w, x.into(), per_slot, bi.into(), K, y.into(), r).unwrap());
+                nv.free(bi).unwrap();
+                (s, d.len())
+            };
+            let mb = mat_bytes * distinct as f64;
+            let gbs = mb / secs / 1e9;
+            let gflops = 2.0 * (pairs * rows * cols) as f64 / secs / 1e9;
+            println!("{:<32} {:>5} {:>10.1} {:>9.1} {:>7.0} {:>5.0}% {:>9.0}", name, r, secs * 1e6, mb / 1e6, gbs, gbs / ceiling * 100.0, gflops);
+            rep.recs.push(Rec { name: format!("{name}/r{r}"), n_tok: r, us: secs * 1e6 });
+            nv.free(x).unwrap();
+            nv.free(y).unwrap();
+        }
+        nv.free(w.buf).unwrap();
+        if let Some(s) = w.scale {
+            nv.free(s).unwrap();
+        }
+    }
+    if only.is_none_or(|o| "q8/attn_proj5".contains(o)) {
+        bench_proj5(nv, rep, rs, ceiling);
+    }
+    nv.set_q_kernels(QKernels::Auto);
+}
+
+/// An attention layer's five projections (q, gate, rel on one input; k
+/// and v on their own, as in a full-attention layer) in one
+/// `linear_q_many` call.
+fn bench_proj5(nv: &mut NvBackend, rep: &mut Report, rs: &[usize], ceiling: f64) {
+    let name = "q8/attn_proj5 q+gate+rel+k+v";
+    let (cols, rows) = (2304usize, [3072usize, 3072, 384, 1024, 1024]);
+    let mut rng = Rng(77);
+    let mats: Vec<_> = rows.iter().map(|&r| nv.load_qmat(QFmt::Q8_0, &random_matrix(QFmt::Q8_0, &mut rng, r, cols, 1), r, cols, 1, None).unwrap()).collect();
+    let mb: f64 = rows.iter().map(|&r| QFmt::Q8_0.mat_bytes(r, cols, 1) as f64).sum();
+    for &r in rs {
+        let xs: Vec<_> = (0..3).map(|_| nv.alloc_f32(&rng.normals(r * cols, 1.0)).unwrap()).collect();
+        let ys: Vec<_> = rows.iter().map(|&m| nv.alloc(r * m * 4).unwrap()).collect();
+        let which = [0usize, 0, 0, 1, 2];
+        let ops: Vec<bonsai_gpu::QLinear> = (0..5).map(|j| bonsai_gpu::QLinear { w: mats[j], x: xs[which[j]].into(), y: ys[j].into() }).collect();
+        let secs = rep.time(nv, 100, |nv| nv.linear_q_many(&ops, r).unwrap());
+        let gbs = mb / secs / 1e9;
+        let gflops = 2.0 * (r * rows.iter().sum::<usize>() * cols) as f64 / secs / 1e9;
+        println!("{:<32} {:>5} {:>10.1} {:>9.1} {:>7.0} {:>5.0}% {:>9.0}", name, r, secs * 1e6, mb / 1e6, gbs, gbs / ceiling * 100.0, gflops);
+        rep.recs.push(Rec { name: format!("{name}/r{r}"), n_tok: r, us: secs * 1e6 });
+        for b in xs.into_iter().chain(ys) {
+            nv.free(b).unwrap();
+        }
+    }
+    for m in mats {
+        nv.free(m.buf).unwrap();
+    }
+}

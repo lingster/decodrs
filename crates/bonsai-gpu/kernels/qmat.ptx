@@ -1,0 +1,289 @@
+// Q8_0 / NVFP4 matrices: activation rounding, embedding rows, and the plain
+// linear kernels (one thread per output, the definition of the summation
+// order written out; src/qmat/arith.rs is the host copy).
+//
+// Device layout (src/qmat/mod.rs): cells of 32 rows x 128 columns,
+// [matrix][tile][group]; Q8_0 cell 4352 bytes = 8 planes of 32 x 16 code
+// bytes + 32 x 4 f16 scales; NVFP4 cell 2304 bytes = 4 planes of 32 x 16
+// nibble bytes + 32 x 8 ue4m3 scale bytes.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+
+// x [n_blk * 32] f32 -> q [n_blk * 32] s8, d [n_blk] f32: one warp per
+// 32-column block, d = amax / 127, q = rni(x / d) (0 when amax == 0).
+.visible .entry q8_act(.param .u64 p_x, .param .u64 p_q, .param .u64 p_d, .param .u32 p_nblk)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %blk, %n, %lane, %q, %r;
+    .reg .b64 %a, %off;
+    .reg .f32 %x, %amax, %ft, %d, %v;
+
+    #GIDX %i, %t
+    shr.u32 %blk, %i, 5;
+    ld.param.u32 %n, [p_nblk];
+    setp.ge.u32 %p, %blk, %n;
+    @%p bra L_done;
+    ld.param.u64 %a, [p_x];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x, [%a];
+    abs.f32 %amax, %x;
+    #WARPMAX %amax, %r, %ft
+    div.rn.f32 %d, %amax, 0f42FE0000;
+    div.rn.f32 %v, %x, %d;
+    cvt.rni.s32.f32 %q, %v;
+    setp.gt.f32 %p, %amax, 0f00000000;
+    selp.b32 %q, %q, 0, %p;
+    ld.param.u64 %a, [p_q];
+    cvt.u64.u32 %off, %i;
+    add.u64 %a, %a, %off;
+    st.global.u8 [%a], %q;
+    and.b32 %lane, %i, 31;
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    ld.param.u64 %a, [p_d];
+    mul.wide.u32 %off, %blk, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %d;
+L_done:
+    ret;
+}
+
+// y[t][c] = scale * d * q of row ids[t] of a Q8_0 table (exact).
+// grid (ceil(cols / ntid), n_tok); p_sc = 0: no scale.
+.visible .entry q8_embed(.param .u64 p_w, .param .u64 p_ids, .param .u64 p_sc, .param .u64 p_y, .param .u32 p_cols)
+{
+    .reg .pred %p;
+    .reg .b32 %c, %t, %cols, %tok, %id, %ng, %g, %cc, %lane, %q, %u;
+    .reg .b64 %a, %cell, %off;
+    .reg .f32 %d, %f, %s;
+    .reg .b16 %h;
+
+    #GIDX %c, %t
+    ld.param.u32 %cols, [p_cols];
+    setp.ge.u32 %p, %c, %cols;
+    @%p bra L_done;
+    mov.u32 %tok, %ctaid.y;
+    ld.param.u64 %a, [p_ids];
+    mul.wide.u32 %off, %tok, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %id, [%a];
+    shr.u32 %ng, %cols, 7;
+    shr.u32 %g, %c, 7;
+    and.b32 %cc, %c, 127;
+    and.b32 %lane, %id, 31;
+    // cell = w + ((id / 32) * ng + g) * 4352
+    shr.u32 %u, %id, 5;
+    mad.lo.u32 %u, %u, %ng, %g;
+    mul.wide.u32 %cell, %u, 4352;
+    ld.param.u64 %a, [p_w];
+    add.u64 %cell, %cell, %a;
+    // code byte: plane cc / 16, (plane * 32 + lane) * 16 + cc % 16
+    shr.u32 %u, %cc, 4;
+    shl.b32 %u, %u, 5;
+    add.u32 %u, %u, %lane;
+    shl.b32 %u, %u, 4;
+    and.b32 %q, %cc, 15;
+    add.u32 %u, %u, %q;
+    cvt.u64.u32 %off, %u;
+    add.u64 %a, %cell, %off;
+    ld.global.s8 %q, [%a];
+    // scale: 4096 + lane * 8 + (cc / 32) * 2
+    shr.u32 %u, %cc, 5;
+    shl.b32 %u, %u, 1;
+    shl.b32 %t, %lane, 3;
+    add.u32 %u, %u, %t;
+    add.u32 %u, %u, 4096;
+    cvt.u64.u32 %off, %u;
+    add.u64 %a, %cell, %off;
+    ld.global.u16 %h, [%a];
+    cvt.f32.f16 %d, %h;
+    cvt.rn.f32.s32 %f, %q;
+    mul.rn.f32 %f, %f, %d;
+    ld.param.u64 %a, [p_sc];
+    setp.eq.u64 %p, %a, 0;
+    @%p bra L_store;
+    ld.global.f32 %s, [%a];
+    mul.rn.f32 %f, %f, %s;
+L_store:
+    ld.param.u64 %a, [p_y];
+    mad.lo.u32 %u, %tok, %cols, %c;
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %f;
+L_done:
+    ret;
+}
+
+// Common prologue of the plain kernels: thread = (matrix row %r, pair
+// %pair = ctaid.y). Sets %e (matrix), %lane, %cell (first cell of the row's
+// tile), %xq / %xd (the pair's activation row), %ng.
+#macro PLAIN_PROLOGUE CELL
+    #GIDX %r, %t
+    ld.param.u32 %rows, [p_rows];
+    setp.ge.u32 %p, %r, %rows;
+    @%p bra L_done;
+    mov.u32 %pair, %ctaid.y;
+    mov.u32 %e, 0;
+    ld.param.u64 %a, [p_ids];
+    setp.eq.u64 %p, %a, 0;
+    @%p bra L_noid;
+    mul.wide.u32 %off, %pair, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %e, [%a];
+    ld.param.u32 %t, [p_nmat];
+    sub.u32 %t, %t, 1;
+    min.u32 %e, %e, %t;
+L_noid:
+    ld.param.u32 %cols, [p_cols];
+    shr.u32 %ng, %cols, 7;
+    ld.param.u32 %t, [p_xdiv];
+    div.u32 %xr, %pair, %t;
+    mul.wide.u32 %off, %xr, %cols;
+    ld.param.u64 %xq, [p_xq];
+    add.u64 %xq, %xq, %off;
+    shl.b64 %off, %off, 2;
+    shr.u64 %off, %off, 5;
+    ld.param.u64 %xd, [p_xd];
+    add.u64 %xd, %xd, %off;
+    ld.param.u64 %cell, [p_w];
+    ld.param.u64 %off, [p_ms];
+    cvt.u64.u32 %a, %e;
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %cell, %cell, %off;
+    shr.u32 %t, %r, 5;
+    mul.lo.u32 %t, %t, %ng;
+    mul.wide.u32 %off, %t, $(CELL);
+    add.u64 %cell, %cell, %off;
+    and.b32 %lane, %r, 31;
+    mov.f32 %tot, 0f00000000;
+    mov.u32 %g, 0;
+#endmacro
+
+// tot *= scale[e] if there is a scale; y[pair * rows + r] = tot
+#macro PLAIN_EPILOGUE
+    ld.param.u64 %a, [p_sc];
+    setp.eq.u64 %p, %a, 0;
+    @%p bra L_store;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %fi, [%a];
+    mul.rn.f32 %tot, %tot, %fi;
+L_store:
+    ld.param.u64 %a, [p_y];
+    mad.lo.u32 %t, %pair, %rows, %r;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %tot;
+L_done:
+    ret;
+#endmacro
+
+#macro PLAIN_PARAMS name
+.visible .entry $(name)(
+    .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
+    .param .u64 p_xq, .param .u64 p_xd, .param .u32 p_xdiv, .param .u64 p_sc,
+    .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols)
+#endmacro
+
+// Plain Q8_0 linear: y[pair][r] for one thread each.
+// grid (ceil(rows / ntid), n_pairs). Matrix e = ids[pair] (p_ids = 0: 0),
+// activation row = pair / xdiv, p_ms = device bytes per matrix.
+#PLAIN_PARAMS q8_plain
+{
+    .reg .pred %p;
+    .reg .b32 %r, %t, %rows, %pair, %e, %cols, %ng, %xr, %lane, %g, %I;
+    .reg .b32 %w<4>, %x<4>;
+    .reg .b64 %a, %off, %cell, %wp, %xq, %xd;
+    .reg .f32 %tot, %acc, %dw, %dx, %pr, %fi;
+    .reg .b16 %h;
+
+    #PLAIN_PROLOGUE 4352
+    cvt.u64.u32 %off, %lane;
+    shl.b64 %off, %off, 4;
+L_group:
+    add.u64 %wp, %cell, %off;
+    mov.f32 %acc, 0f00000000;
+#rep b 0 4
+    mov.u32 %I, 0;
+#rep h 0 2
+    ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%wp + $((2 * b + h) * 512)];
+    ld.global.v4.u32 {%x0, %x1, %x2, %x3}, [%xq + $((2 * b + h) * 16)];
+    dp4a.s32.s32 %I, %w0, %x0, %I;
+    dp4a.s32.s32 %I, %w1, %x1, %I;
+    dp4a.s32.s32 %I, %w2, %x2, %I;
+    dp4a.s32.s32 %I, %w3, %x3, %I;
+#endrep
+    shl.b32 %t, %lane, 3;
+    cvt.u64.u32 %a, %t;
+    add.u64 %a, %a, %cell;
+    ld.global.nc.u16 %h, [%a + $(4096 + b * 2)];
+    cvt.f32.f16 %dw, %h;
+    ld.global.f32 %dx, [%xd + $(b * 4)];
+    mul.rn.f32 %pr, %dw, %dx;
+    cvt.rn.f32.s32 %fi, %I;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#endrep
+    add.rn.f32 %tot, %tot, %acc;
+    add.u64 %cell, %cell, 4352;
+    add.u64 %xq, %xq, 128;
+    add.u64 %xd, %xd, 16;
+    add.u32 %g, %g, 1;
+    setp.lt.u32 %p, %g, %ng;
+    @%p bra L_group;
+    #PLAIN_EPILOGUE
+}
+
+// Plain NVFP4 linear, same parameters (p_ms: device bytes per matrix).
+#PLAIN_PARAMS fp4_plain
+{
+    .reg .pred %p, %pz, %pe;
+    .reg .b32 %r, %t, %rows, %pair, %e, %cols, %ng, %xr, %lane, %g, %I;
+    .reg .b32 %w<4>, %x<8>, %sc<2>, %sb;
+    .reg .b32 %tb<4>, %lo, %hi, %sel, %hs, %ta, %tbb, %tc;
+    .reg .b64 %a, %off, %cell, %wp, %xq, %xd;
+    .reg .f32 %tot, %acc, %ws, %dx, %pr, %fi, %fs;
+
+    #FP4_TABLE
+    #PLAIN_PROLOGUE 2304
+    cvt.u64.u32 %off, %lane;
+    shl.b64 %off, %off, 4;
+L_group:
+    add.u64 %wp, %cell, %off;
+    shl.b32 %t, %lane, 3;
+    cvt.u64.u32 %a, %t;
+    add.u64 %a, %a, %cell;
+    ld.global.nc.v2.u32 {%sc0, %sc1}, [%a + 2048];
+    mov.f32 %acc, 0f00000000;
+#rep pl 0 4
+    ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%wp + $(pl * 512)];
+    ld.global.v4.u32 {%x0, %x1, %x2, %x3}, [%xq + $(pl * 32)];
+    ld.global.v4.u32 {%x4, %x5, %x6, %x7}, [%xq + $(pl * 32 + 16)];
+    ld.global.f32 %dx, [%xd + $(pl * 4)];
+#rep h 0 2
+    mov.u32 %I, 0;
+#if h == 0
+    #FP4_DOT %I, %w0, %w1, %x0, %x1, %x2, %x3, %lo, %hi, %sel, %hs, %ta, %tbb, %tc
+#else
+    #FP4_DOT %I, %w2, %w3, %x4, %x5, %x6, %x7, %lo, %hi, %sel, %hs, %ta, %tbb, %tc
+#endif
+    shr.u32 %sb, %sc$((2 * pl + h) / 4), $(((2 * pl + h) % 4) * 8);
+    #UE4M3 %ws, %sb, %t, %fs, %pz, %pe
+    mul.rn.f32 %pr, %ws, %dx;
+    cvt.rn.f32.s32 %fi, %I;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#endrep
+#endrep
+    add.rn.f32 %tot, %tot, %acc;
+    add.u64 %cell, %cell, 2304;
+    add.u64 %xq, %xq, 128;
+    add.u64 %xd, %xd, 16;
+    add.u32 %g, %g, 1;
+    setp.lt.u32 %p, %g, %ng;
+    @%p bra L_group;
+    #PLAIN_EPILOGUE
+}
