@@ -57,7 +57,7 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
   slower without drafting, about 11% faster with it.
 - On the RTX 3090s (branch `serving/agentic-3090`): attention through a page table (reading a
   prefix that sequences share once per pass), the GPU model behind `BatchForward`, and
-  `bonsai-server -np N` on the scheduler (`--backend gpu2`: a replica per card). A lead agent and
+  `bonsai-server -np N` on the scheduler (`--backend gpu2`, a replica per card, is wired but not yet measured). A lead agent and
   six subagents on a 12.6K-token shared prefix: 76.5 s on the single-request server, 53 s on one
   card, 44 s on two. Greedy output matched the single-request server token for token
   on the 16 prompts tried. No drafting in this path yet, so `-np 1` keeps the single-request
@@ -71,7 +71,7 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
 
 `bonsai-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -np 8 -c 65536` serves Inkling-2-Mini
 (`inkling2_loop`: NVFP4 / Q8_0 MoE, a looped core of 48 layer visits) through the agentic
-scheduler on one RTX 3090 (`--backend gpu2`: a replica per card). Single stream 1,260-2,064 tok/s
+scheduler on one RTX 3090 (`--backend gpu2`, a replica per card, is wired but not yet measured). Single stream 1,260-2,064 tok/s
 prefill and 111-116 tok/s decode against llama.cpp's 373-1,558 and 74-78; the agentbench trace
 in 40 s against 101-103 s. Built, checked and measured: `docs/inkling2-port.md`; the model:
 `docs/inkling2-architecture.md`. No vision input, no drafting.

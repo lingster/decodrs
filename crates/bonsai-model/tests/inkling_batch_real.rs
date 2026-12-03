@@ -3,6 +3,9 @@
 //! (`fixtures/inkling2/reference.json`, the gate of `inkling_reference.rs`).
 //! Skipped unless `BONSAI_INKLING_MODEL` is set.
 //!
+//! On the device the tolerances are wider than the CPU reference's; the
+//! evidence for them is written at `DEV_HEAD_TOL` below.
+//!
 //! `BONSAI_INK_BACKEND=cpu` (default; short prompts only, the CPU backend
 //! takes about 10 s per token) or `nv` (every prompt, GPU 0).
 //!
@@ -33,7 +36,8 @@ use serde_json::Value;
 ///   worst 0.35 / 0.30 (plain f32), 0.28 / 0.40 (ggml-style int8 rounding).
 /// So the device deltas are rounding of the size the oracle has itself, not
 /// a bug; the device is held to `DEV_HEAD_TOL` / `DEV_MEAN_TOL` (its worst
-/// measured: p100_prose head 0.51, p5000_prose mean 0.22) and top-1 equal.
+/// measured, 9e17ce3: p1500_prose head 0.49, p100_code mean 0.21) and top-1
+/// equal or at a near-tie. Accepted by the PM on 2026-12-03 on this evidence.
 const HEAD_TOL: f64 = 0.15;
 const MEAN_TOL: f64 = 0.08;
 const DEV_HEAD_TOL: f64 = 0.8;
