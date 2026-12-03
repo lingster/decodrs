@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 474" width="900" height="474" role="img" aria-label="Decode and prefill tokens per second for each model, this engine against its reference server">
+<style>
+  .bg{fill:#ffffff} .ink{fill:#191919} .sub{fill:#666666} .grid{stroke:#e6e6e6}
+  .s1{fill:#257de0} .s2{fill:#f47230}
+  text{font-family:-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px}
+  .title{font-size:14px;font-weight:600} .val{font-variant-numeric:tabular-nums}
+  @media (prefers-color-scheme: dark){
+    .bg{fill:#191919} .ink{fill:#efefef} .sub{fill:#9c9c9c} .grid{stroke:#333333}
+    .s1{fill:#338ced} .s2{fill:#e76624}
+  }
+</style>
+<rect class="bg" width="900" height="474" rx="8"/>
+<text class="ink title" x="16" y="24" style="font-size:16px">Single-stream speed, one card, 2K-token prompt</text>
+<rect class="s1" x="16" y="36" width="12" height="12" rx="2"/>
+<text class="sub" x="34" y="46">decodrs</text>
+<rect class="s2" x="105" y="36" width="12" height="12" rx="2"/>
+<text class="sub" x="123" y="46">reference server</text>
+<text class="ink title" x="16" y="78">Decode, tok/s</text>
+<line class="grid" x1="300.0" x2="300.0" y1="92" y2="238"/>
+<text class="sub" x="300.0" y="254" text-anchor="middle">0</text>
+<line class="grid" x1="400.0" x2="400.0" y1="92" y2="238"/>
+<text class="sub" x="400.0" y="254" text-anchor="middle">25</text>
+<line class="grid" x1="500.0" x2="500.0" y1="92" y2="238"/>
+<text class="sub" x="500.0" y="254" text-anchor="middle">50</text>
+<line class="grid" x1="600.0" x2="600.0" y1="92" y2="238"/>
+<text class="sub" x="600.0" y="254" text-anchor="middle">75</text>
+<line class="grid" x1="700.0" x2="700.0" y1="92" y2="238"/>
+<text class="sub" x="700.0" y="254" text-anchor="middle">100</text>
+<line class="grid" x1="800.0" x2="800.0" y1="92" y2="238"/>
+<text class="sub" x="800.0" y="254" text-anchor="middle">125</text>
+<text class="ink" x="290" y="105" text-anchor="end">Ternary Bonsai 2 27B (PTQ1_0)</text>
+<text class="sub" x="290" y="123" text-anchor="end">RTX 3080 · vs llama.cpp fork, MTP draft</text>
+<path class="s1" d="M300,92h366.4a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-366.4z"/>
+<text class="ink val" x="676.4" y="104">92.6</text>
+<path class="s2" d="M300,110h353.6a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-353.6z"/>
+<text class="ink val" x="663.6" y="122">89.4</text>
+<text class="ink" x="290" y="161" text-anchor="end">Ternary Bonsai 2 27B (PTQ1_0)</text>
+<text class="sub" x="290" y="179" text-anchor="end">RTX 3090 · vs llama.cpp fork, MTP draft</text>
+<path class="s1" d="M300,148h398.0a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-398.0z"/>
+<text class="ink val" x="708.0" y="160">100.5</text>
+<path class="s2" d="M300,166h362.8a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-362.8z"/>
+<text class="ink val" x="672.8" y="178">91.7</text>
+<text class="ink" x="290" y="217" text-anchor="end">Inkling-2-Mini (UD-Q4_K_XL)</text>
+<text class="sub" x="290" y="235" text-anchor="end">RTX 3090 · vs llama.cpp</text>
+<path class="s1" d="M300,204h447.2a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-447.2z"/>
+<text class="ink val" x="757.2" y="216">112.8</text>
+<path class="s2" d="M300,222h299.6a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-299.6z"/>
+<text class="ink val" x="609.6" y="234">75.9</text>
+<text class="ink title" x="16" y="284">Prefill, tok/s</text>
+<line class="grid" x1="300.0" x2="300.0" y1="298" y2="444"/>
+<text class="sub" x="300.0" y="460" text-anchor="middle">0</text>
+<line class="grid" x1="400.0" x2="400.0" y1="298" y2="444"/>
+<text class="sub" x="400.0" y="460" text-anchor="middle">500</text>
+<line class="grid" x1="500.0" x2="500.0" y1="298" y2="444"/>
+<text class="sub" x="500.0" y="460" text-anchor="middle">1,000</text>
+<line class="grid" x1="600.0" x2="600.0" y1="298" y2="444"/>
+<text class="sub" x="600.0" y="460" text-anchor="middle">1,500</text>
+<line class="grid" x1="700.0" x2="700.0" y1="298" y2="444"/>
+<text class="sub" x="700.0" y="460" text-anchor="middle">2,000</text>
+<line class="grid" x1="800.0" x2="800.0" y1="298" y2="444"/>
+<text class="sub" x="800.0" y="460" text-anchor="middle">2,500</text>
+<text class="ink" x="290" y="311" text-anchor="end">Ternary Bonsai 2 27B (PTQ1_0)</text>
+<text class="sub" x="290" y="329" text-anchor="end">RTX 3080 · vs llama.cpp fork, MTP draft</text>
+<path class="s1" d="M300,298h248.4a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-248.4z"/>
+<text class="ink val" x="558.4" y="310">1,262</text>
+<path class="s2" d="M300,316h222.8a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-222.8z"/>
+<text class="ink val" x="532.8" y="328">1,134</text>
+<text class="ink" x="290" y="367" text-anchor="end">Ternary Bonsai 2 27B (PTQ1_0)</text>
+<text class="sub" x="290" y="385" text-anchor="end">RTX 3090 · vs llama.cpp fork, MTP draft</text>
+<path class="s1" d="M300,354h253.6a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-253.6z"/>
+<text class="ink val" x="563.6" y="366">1,288</text>
+<path class="s2" d="M300,372h234.6a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-234.6z"/>
+<text class="ink val" x="544.6" y="384">1,193</text>
+<text class="ink" x="290" y="423" text-anchor="end">Inkling-2-Mini (UD-Q4_K_XL)</text>
+<text class="sub" x="290" y="441" text-anchor="end">RTX 3090 · vs llama.cpp</text>
+<path class="s1" d="M300,410h408.8a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-408.8z"/>
+<text class="ink val" x="718.8" y="422">2,064</text>
+<path class="s2" d="M300,428h273.2a4,4 0 0 1 4,4v8a4,4 0 0 1 -4,4h-273.2z"/>
+<text class="ink val" x="583.2" y="440">1,386</text>
+</svg>

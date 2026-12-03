@@ -11,6 +11,30 @@ Crates (`crates/*`):
 - `bonsai-chat`   chat template, tool-call/reasoning parsing
 - `bonsai-server` OpenAI-compatible HTTP server
 
+## Measured speed
+
+Single stream, one card, tokens per second at prompts of about 90 / 2,000 / 8,200 tokens
+(`bench_openai.py`, 200 generated tokens, timed from the client). The reference server is the
+llama.cpp build that runs the same GGUF file.
+
+| Model | GPU | Engine | Prefill tok/s | Decode tok/s |
+|---|---|---|---|---|
+| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3080 | llama.cpp fork, MTP drafting | 366-454 / 1107-1160 / 1131-1177 | 91.2 / 89.4 / 85.5 |
+| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3080 | this engine | 850 / 1262 / 1241 | 93.7 / 92.6 / 89.7 |
+| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3090 | llama.cpp fork, MTP drafting | 574 / 1193 / 1200 | 95.8 / 91.7 / 87.5 |
+| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3090 | this engine | 865 / 1288 / 1248 | 101.5 / 100.5 / 97.2 |
+| Ternary Bonsai 2 27B (PTQ1_0) | 2x RTX 3090, layers split | this engine (`--backend gpu2`) | 881 / 2254 / 2290 | 100.8 / 99.8 / 96.7 |
+| Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | llama.cpp | 373 / 1386 / 1558 | 78.4 / 75.9 / 74.2 |
+| Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | this engine | 1260 / 2064 / 1900 | 115.8 / 112.8 / 111.0 |
+
+![Decode and prefill speed per model, this engine against its reference server](docs/speeds.svg)
+
+The chart shows the 2,000-token column (the RTX 3080 reference prefill is drawn at the middle of
+its measured range). Bonsai decodes with one drafted token per pass in both engines; Inkling has
+no drafting in either. Several sequences at once, the agent benchmarks, two-card serving and how
+each number was measured are in [`docs/model-benchmarks.md`](docs/model-benchmarks.md). Regenerate
+the chart with `python3 tools/plot_speeds.py` after adding a row.
+
 ## Build and run
 
 Needs Rust, an NVIDIA driver (`libcuda.so.1`), and optionally `ptxas` (set `PTXAS`, default
