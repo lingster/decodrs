@@ -114,5 +114,12 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
         }
         nv.free(w.buf).unwrap();
     }
+    if only.is_none_or(|o| "floor".contains(o)) {
+        // the launch floor: a 32-element elementwise kernel back to back
+        let (g, y) = (nv.alloc_f32(&[0.5; 64]).unwrap(), nv.alloc(32 * 4).unwrap());
+        let secs = rep.time(nv, 200, |nv| nv.silu_mul(g.into(), g.into(), y.into(), 32).unwrap());
+        println!("{:<36} {:>5} {:>10.1}", "floor/silu_mul 32", 1, secs * 1e6);
+        rep.recs.push(Rec { name: "floor/silu_mul 32".into(), n_tok: 1, us: secs * 1e6 });
+    }
     nv.set_q_kernels(QKernels::Auto);
 }

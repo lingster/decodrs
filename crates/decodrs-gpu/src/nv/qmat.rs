@@ -113,10 +113,21 @@ impl NvBackend {
         }
     }
 
-    /// The kernel family for a call of `rows` rows on a matrix of `m_rows`.
-    pub(crate) fn q_kind(&self, m_rows: usize, experts: bool, rows: usize) -> QKernels {
+    /// The kernel family for a call of `rows` rows on a matrix of `m_rows`
+    /// in format `fmt`.
+    pub(crate) fn q_kind(&self, fmt: QFmt, m_rows: usize, experts: bool, rows: usize) -> QKernels {
+        let min_rows = match (experts, fmt) {
+            (true, _) => MMA_MIN_ROWS_EXPERTS,
+            (false, QFmt::Q8_0 | QFmt::Nvfp4) => MMA_MIN_ROWS,
+            // the qwen4exp formats: the few-row kernel's per-pair cost grows
+            // with the decode, so a matrix with enough 64-row blocks to fill
+            // the card takes the tensor cores from fewer rows (bench -- qw)
+            (false, _) if m_rows >= 8192 => 8,
+            (false, _) if m_rows >= 6144 => 12,
+            (false, _) => MMA_MIN_ROWS,
+        };
         match self.q_kernels {
-            QKernels::Auto if rows >= if experts { MMA_MIN_ROWS_EXPERTS } else { MMA_MIN_ROWS } => QKernels::Mma,
+            QKernels::Auto if rows >= min_rows => QKernels::Mma,
             // a matrix with enough 64-row blocks to fill the card several
             // times over (the output head) pays from 8 rows
             QKernels::Auto if !experts && rows >= 8 && m_rows >= MMA_MANY_MATRIX_ROWS => QKernels::Mma,
@@ -144,7 +155,7 @@ impl NvBackend {
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
     /// `n_x` rows.
     pub(crate) fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
-        let kind = match self.q_kind(w.rows, pairs.ids != 0, pairs.rows) {
+        let kind = match self.q_kind(w.fmt, w.rows, pairs.ids != 0, pairs.rows) {
             _ if pairs.epi != Epi::None => QKernels::Mv,
             QKernels::Plain if kernel(w.fmt, QVar::Plain).is_none() => QKernels::Mv,
             k => k,
@@ -210,13 +221,11 @@ impl NvBackend {
         let ngl = if gated { 2 * ng } else { ng };
         // (SITU: three groups per warp, so that two 12-warp CTAs fit an SM)
         let per_warp = if gated { if w.fmt == QFmt::Q2_0 { 5 } else { 3 } } else { MV_GROUPS_PER_WARP };
-        let per_warp = std::env::var(if gated { "QGPW_G" } else { "QGPW" }).ok().and_then(|s| s.parse().ok()).unwrap_or(per_warp);
         let warps = ngl.div_ceil(per_warp).clamp(1, 16);
         // an expert rarely gets more than a few of the rows: a small chunk
         // keeps the shared memory (and so the CTAs per SM) of expert calls
         let nt = if pairs.ids == 0 { pairs.n.min(MV_CHUNK) } else { pairs.rows.clamp(1, MV_CHUNK_EXPERT) };
         let nt = nt.min(mv_chunk_fit(warps, ngl));
-        let nt = std::env::var("QCHUNK").ok().and_then(|s| s.parse().ok()).map_or(nt, |c: usize| nt.min(c));
         let smem = warps * (256 + nt * 144) + ngl * nt * 128;
         let var = match pairs.epi {
             Epi::None => QVar::Mv,

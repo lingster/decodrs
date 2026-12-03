@@ -18,7 +18,7 @@ impl NvBackend {
         }
         self.enter()?;
         let nff = w.rows / 2;
-        let few = self.q_kind(w.rows, true, n_rows) == QKernels::Mv && w.rows % 64 == 0;
+        let few = self.q_kind(w.fmt, w.rows, true, n_rows) == QKernels::Mv && w.rows % 64 == 0;
         if !few {
             let gu = self.scratch("q_situ_gu", n * w.rows * 4)?;
             self.linear_q_experts_impl(w, x, false, ids, k, gu.into(), n_rows)?;
