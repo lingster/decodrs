@@ -16,7 +16,8 @@ static void put_f16(uint8_t *p, float lo, float span) {
 int main(int argc, char **argv) {
     FILE *f = fopen(argv[1], "wb");
     int types[] = {GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0,
-                   GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS};
+                   GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS,
+                   GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S};
     for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         int t = types[i];
         int64_t n = 1024; // 4 super-blocks

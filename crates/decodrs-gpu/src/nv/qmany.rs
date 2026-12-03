@@ -7,7 +7,7 @@
 //! the tiles compute them with `ink_linear_small`'s arithmetic.
 
 use super::qmat::{mv_chunk_fit, QKernels, MV_CHUNK, MV_FUSED_MAX, MV_GROUPS_PER_WARP};
-use super::qnames::{kernel, mv_entries, QVar};
+use super::qnames::{kernel, mv_entries, table_bytes, QVar};
 use super::{Arg, NvBackend};
 use crate::qmat::{GROUP, TILE};
 use crate::ink::InkDense;
@@ -74,7 +74,8 @@ impl NvBackend {
         }
         let ng = cols / GROUP;
         let warps = ng.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
-        let nt = n_rows.min(MV_CHUNK).min(mv_chunk_fit(warps, ng));
+        let tbl = table_bytes(fmt);
+        let nt = n_rows.min(MV_CHUNK).min(mv_chunk_fit(warps, ng, tbl));
         let mut args = vec![Arg::U32(cols as u32), Arg::U32(n_rows as u32), Arg::U32(nt as u32)];
         let mut end = 0usize;
         for j in 0..MANY_MAX {
@@ -109,7 +110,7 @@ impl NvBackend {
                 None => args.extend([Arg::Ptr(dend as u64), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0)]),
             }
         }
-        let smem = warps * (256 + nt * 144) + ng * nt * 128;
+        let smem = warps * (256 + nt * 144) + ng * nt * 128 + tbl;
         let var = if small.is_empty() { QVar::MvMany } else { QVar::MvManyD };
         let name = kernel(fmt, var).expect("checked by the callers");
         if !self.q_mv_many_smem_set {

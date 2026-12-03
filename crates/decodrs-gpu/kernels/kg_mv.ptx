@@ -1,0 +1,92 @@
+// Grid-format products (IQ3_XXS, IQ2_S, IQ3_S: the coder build's experts)
+// for a few rows: the few-row kernel of q_mv.ptx (q_mv.inc,
+// q_mv_stage.inc) with kg.inc's decode stage. The format's grid is copied
+// into shared memory after the kernel's own areas (lists, staging, group
+// sums: S * (256 + 144 nt) + ngl * nt * 128 bytes) once per CTA. Then as
+// the code-plane kernels (kq.inc's pair loop): src/qmat/arith.rs.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+#include "kq.inc"
+#include "kg.inc"
+#include "iq_grids.inc"
+
+.extern .shared .align 16 .b8 qmv_sm[];
+
+#def MV_FAST 1
+#include "q_mv.inc"
+#include "q_mv_stage.inc"
+
+// (FMT, planes, meta, unit, table, table words)
+#macro KG_MV_BODY MANY, FMT, NP, META, UNIT, TBL, WORDS
+    .reg .b32 %w<32>, %c<12>, %m<2>, %dd, %x<4>, %I, %SQ, %one, %tbl, %g<2>, %sb, %kx, %ki, %kv;
+    .reg .f32 %ws<8>, %wo<4>, %dx<4>, %kd;
+    .reg .b16 %h<2>;
+    .reg .b64 %ka;
+    // the table's place: after the lists, staging and group sums
+    {
+    .reg .b32 %s, %n, %q;
+    .reg .pred %p;
+    .reg .b64 %off;
+    .reg .b32 %t, %u;
+    mov.u32 %s, %ntid.x;
+    shr.u32 %s, %s, 5;
+    ld.param.u32 %n, [p_nt];
+    mad.lo.u32 %q, %n, 144, 256;
+    mul.lo.u32 %tbl, %s, %q;
+    ld.param.u32 %q, [p_cols];
+    shr.u32 %q, %q, 7;
+#if MANY >= 2
+    shl.b32 %q, %q, 1;
+#endif
+    mul.lo.u32 %q, %q, %n;
+    shl.b32 %q, %q, 7;
+    add.u32 %tbl, %tbl, %q;
+    mov.u32 %q, qmv_sm;
+    add.u32 %tbl, %tbl, %q;
+    #KG_FILL $(TBL), $(WORDS)
+    }
+    mov.b32 %one, 0x01010101;
+    #MV_PROLOGUE $(32 * (16 * NP + 8 * META + 4)), $(MANY), 0
+    #GROUP_BASE $(32 * (16 * NP + 8 * META + 4))
+#rep p 0 NP
+    ld.global.nc.v4.u32 {%c$(4 * p), %c$(4 * p + 1), %c$(4 * p + 2), %c$(4 * p + 3)}, [%wp + $(p * 512)];
+#endrep
+#if META
+    mul.wide.u32 %off, %lane, 8;
+    sub.u64 %a, %wp, %off;
+    ld.global.nc.v2.u32 {%m0, %m1}, [%a + $(512 * NP)];
+#endif
+    mul.wide.u32 %off, %lane, 12;
+    sub.u64 %a, %wp, %off;
+    ld.global.nc.u32 %dd, [%a + $(512 * NP + 256 * META)];
+    // the activations' round trip overlaps the weights'
+    #TOK_STAGE
+    #KG_DECODE $(FMT)
+    #KQ_PAIR_LOOP $(UNIT), 0
+    #MV_EPILOGUE $(MANY)
+#endmacro
+
+#macro KG_ENTRIES name, FMT, NP, META, UNIT, TBL, WORDS
+#MV_PARAMS $(name)_mv
+{
+    #KG_MV_BODY 0, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS)
+}
+
+#MV_MANY_PARAMS $(name)_mv_many
+{
+    #KG_MV_BODY 1, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS)
+}
+
+#MV_PARAMS $(name)_mv_glu
+{
+    #KG_MV_BODY 3, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS)
+}
+#endmacro
+
+#KG_ENTRIES iq3xxs, 0, 3, 0, 32, iq3xxs_grid, 256
+#KG_ENTRIES iq2s, 1, 2, 1, 16, iq2s_grid, 2048
+#KG_ENTRIES iq3s, 2, 3, 1, 32, iq3s_grid, 512

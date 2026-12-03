@@ -6,7 +6,7 @@
 //! as every other kernel of [`crate::qmat::arith`].
 
 use super::qmat::Pairs;
-use super::qnames::{kernel, QVar};
+use super::qnames::{kernel, table_bytes, QVar};
 use super::{Arg, NvBackend};
 use crate::{QMat, Result};
 
@@ -58,7 +58,7 @@ impl NvBackend {
         // two stages of (two weight cells, tn x 144 activation bytes), the
         // pair ids and x offsets
         // (NVFP4: + the 256-entry ue4m3 table)
-        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256 + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 };
+        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256 + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 } + table_bytes(w.fmt);
         self.launch(
             name,
             (w.rows.div_ceil(64) as u32, grid_y as u32),

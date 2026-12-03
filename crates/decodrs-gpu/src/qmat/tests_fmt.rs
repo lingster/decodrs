@@ -26,7 +26,7 @@ fn fixture() -> Vec<(QFmt, Vec<u8>, Vec<f32>)> {
 #[test]
 fn dequantize_matches_ggml_bit_for_bit() {
     let fx = fixture();
-    assert_eq!(fx.len(), 10);
+    assert_eq!(fx.len(), 13);
     for (fmt, bytes, want) in fx {
         let mut got = vec![0f32; want.len()];
         dequantize_row(fmt, &bytes, &mut got);
@@ -60,6 +60,9 @@ fn word(c: &[u8], o: usize) -> u32 {
 fn read_cell(fmt: QFmt, c: &[u8], l: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
     let mut words = Vec::new();
     let (mut sc, mut off) = (Vec::new(), Vec::new());
+    if matches!(fmt, QFmt::Iq3Xxs | QFmt::Iq2S | QFmt::Iq3S) {
+        return read_grid_cell(fmt, c, l);
+    }
     if fmt == QFmt::Q2_0 {
         for p in 0..2 {
             for k in 0..4 {
@@ -117,6 +120,53 @@ fn read_cell(fmt: QFmt, c: &[u8], l: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
         }
     }
     let codes = words.iter().flat_map(|w| w.to_le_bytes().map(|b| b as i8)).collect();
+    (codes, sc, off)
+}
+
+/// A grid cell read as the kernels read it: per 4-column word an index, a
+/// grid lookup and 4 sign bits applied as `(g ^ mask) + (mask & 1)`.
+fn read_grid_cell(fmt: QFmt, c: &[u8], l: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
+    use super::grids::{IQ2S_GRID, IQ3S_GRID, IQ3XXS_GRID};
+    let (np, meta) = iqgrid::sections(fmt);
+    let byte = |p: usize, i: usize| c[(p * 32 + l) * 16 + i] as u32;
+    let mo = np * 16 * TILE + l * 8;
+    let dd = np * 16 * TILE + if meta { 8 * TILE } else { 0 } + l * 4;
+    let d = f16_to_f32(u16::from_le_bytes([c[dd], c[dd + 1]]));
+    let apply = |g: u32, bits: u32| {
+        let x = (bits * 0x0020_4081) & 0x0101_0101;
+        (g ^ x.wrapping_mul(255)).wrapping_add(x)
+    };
+    let (mut words, mut sc) = (Vec::new(), Vec::new());
+    for n in 0..32 {
+        let w = match fmt {
+            QFmt::Iq3Xxs => {
+                let idx = byte(n / 16, n % 16);
+                let aux = word(c, (2 * 32 + l) * 16 + 4 * (n / 8));
+                let s8 = iqgrid::ksigns((aux >> (7 * ((n % 8) / 2))) & 127) as u32;
+                apply(IQ3XXS_GRID[idx as usize], (s8 >> (4 * (n % 2))) & 0xF)
+            }
+            QFmt::Iq2S => {
+                let k = n / 2;
+                let idx = byte(0, k) | ((c[mo + k / 4] as u32 >> (2 * (k % 4))) & 3) << 8;
+                let g = (IQ2S_GRID[idx as usize] >> (32 * (n % 2))) as u32;
+                apply(g, (byte(1, k) >> (4 * (n % 2))) & 0xF)
+            }
+            _ => {
+                let idx = byte(n / 16, n % 16) | ((c[mo + n / 8] as u32 >> (n % 8)) & 1) << 8;
+                apply(IQ3S_GRID[idx as usize], (byte(2, n / 2) >> (4 * (n % 2))) & 0xF)
+            }
+        };
+        words.push(w);
+    }
+    for u in 0..GROUP / fmt.unit() {
+        sc.push(match fmt {
+            QFmt::Iq3Xxs => d * (0.5 + (word(c, (2 * 32 + l) * 16 + 4 * u) >> 28) as f32) * 0.5,
+            QFmt::Iq2S => d * (0.5 + ((c[mo + 4 + u / 2] >> (4 * (u % 2))) & 0xF) as f32) * 0.25,
+            _ => d * (1 + 2 * ((c[mo + 4 + u / 2] >> (4 * (u % 2))) & 0xF) as i32) as f32,
+        });
+    }
+    let codes = words.iter().flat_map(|w| w.to_le_bytes().map(|b| b as i8)).collect();
+    let off = vec![0.0; sc.len()];
     (codes, sc, off)
 }
 

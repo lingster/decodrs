@@ -44,6 +44,11 @@ const SHAPES: &[(&str, QFmt, usize, usize, usize, Op)] = &[
     ("q4k/attn_k 2560->512", QFmt::Q4K, 512, 2560, 1, Op::Dense),
     ("q4_0/shexp_down 640->2560", QFmt::Q4_0, 2560, 640, 1, Op::Dense),
     ("q5k/head 2560->248320", QFmt::Q5K, 248320, 2560, 1, Op::Dense),
+    // the coder build's experts (256 per layer)
+    ("iq3xxs/exp_gate_up+glu 2560->2x640", QFmt::Iq3Xxs, 1280, 2560, 256, Op::ExpGlu),
+    ("iq2s/exp_gate_up+glu 2560->2x640", QFmt::Iq2S, 1280, 2560, 256, Op::ExpGlu),
+    ("iq3s/exp_gate_up+glu 2560->2x640", QFmt::Iq3S, 1280, 2560, 256, Op::ExpGlu),
+    ("iq4nl/exp_down 640->2560", QFmt::Iq4Nl, 2560, 640, 256, Op::ExpDown),
 ];
 
 const K: usize = 10;

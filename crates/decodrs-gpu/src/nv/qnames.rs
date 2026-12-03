@@ -38,6 +38,9 @@ pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
         QFmt::Q4_0 => ["q4_0_mv", "q4_0_mv_many", "", "", "q4_0_mv_glu", "q4_0_mma_j1", "q4_0_mma_j2", "q4_0_mma_j3", "q4_0_mma_j4", ""],
         QFmt::Q5_0 => ["q5_0_mv", "q5_0_mv_many", "", "", "q5_0_mv_glu", "q5_0_mma_j1", "q5_0_mma_j2", "q5_0_mma_j3", "q5_0_mma_j4", ""],
         QFmt::Iq4Nl => ["iq4nl_mv", "iq4nl_mv_many", "", "", "iq4nl_mv_glu", "iq4nl_mma_j1", "iq4nl_mma_j2", "iq4nl_mma_j3", "iq4nl_mma_j4", ""],
+        QFmt::Iq3Xxs => ["iq3xxs_mv", "iq3xxs_mv_many", "", "", "iq3xxs_mv_glu", "iq3xxs_mma_j1", "iq3xxs_mma_j2", "iq3xxs_mma_j3", "iq3xxs_mma_j4", ""],
+        QFmt::Iq2S => ["iq2s_mv", "iq2s_mv_many", "", "", "iq2s_mv_glu", "iq2s_mma_j1", "iq2s_mma_j2", "iq2s_mma_j3", "iq2s_mma_j4", ""],
+        QFmt::Iq3S => ["iq3s_mv", "iq3s_mv_many", "", "", "iq3s_mv_glu", "iq3s_mma_j1", "iq3s_mma_j2", "iq3s_mma_j3", "iq3s_mma_j4", ""],
     };
     let n = match v {
         Mv => names[0],
@@ -64,4 +67,14 @@ pub(crate) fn mv_entries() -> Vec<&'static str> {
         }
     }
     v
+}
+
+/// Shared memory a format's kernels add for its grid table (bytes).
+pub(crate) fn table_bytes(fmt: QFmt) -> usize {
+    match fmt {
+        QFmt::Iq3Xxs => 1024,
+        QFmt::Iq2S => 8192,
+        QFmt::Iq3S => 2048,
+        _ => 0,
+    }
 }

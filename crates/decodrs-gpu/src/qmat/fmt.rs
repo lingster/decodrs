@@ -30,10 +30,16 @@ pub enum QFmt {
     Q6K,
     /// ggml type 23
     Iq4Xs,
+    /// ggml type 18 (coder experts)
+    Iq3Xxs,
+    /// ggml type 22 (coder experts)
+    Iq2S,
+    /// ggml type 21 (coder experts)
+    Iq3S,
 }
 
 /// Every format, for tests and tables.
-pub const ALL: [QFmt; 11] = [QFmt::Q8_0, QFmt::Nvfp4, QFmt::Q2_0, QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl, QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs];
+pub const ALL: [QFmt; 14] = [QFmt::Q8_0, QFmt::Nvfp4, QFmt::Q2_0, QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl, QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs, QFmt::Iq3Xxs, QFmt::Iq2S, QFmt::Iq3S];
 
 /// Section sizes of a code-plane cell ([`super::kquant`]), per lane (row):
 /// code planes of 16 bytes (low bits, then high bits), then 8 bytes of
@@ -89,6 +95,9 @@ impl QFmt {
             QFmt::Q5K => 13,
             QFmt::Q6K => 14,
             QFmt::Iq4Xs => 23,
+            QFmt::Iq3Xxs => 18,
+            QFmt::Iq2S => 22,
+            QFmt::Iq3S => 21,
         }
     }
 
@@ -97,7 +106,7 @@ impl QFmt {
         match self {
             QFmt::Q8_0 | QFmt::Q4_0 | QFmt::Q5_0 | QFmt::Iq4Nl => 32,
             QFmt::Nvfp4 | QFmt::Q2_0 => 64,
-            QFmt::Q3K | QFmt::Q4K | QFmt::Q5K | QFmt::Q6K | QFmt::Iq4Xs => 256,
+            QFmt::Q3K | QFmt::Q4K | QFmt::Q5K | QFmt::Q6K | QFmt::Iq4Xs | QFmt::Iq3Xxs | QFmt::Iq2S | QFmt::Iq3S => 256,
         }
     }
 
@@ -113,13 +122,16 @@ impl QFmt {
             QFmt::Q5K => 176,
             QFmt::Q6K => 210,
             QFmt::Iq4Xs => 136,
+            QFmt::Iq3Xxs => 98,
+            QFmt::Iq2S => 82,
+            QFmt::Iq3S => 110,
         }
     }
 
     /// Columns per weight scale (the unit of the integer dot).
     pub fn unit(self) -> usize {
         match self {
-            QFmt::Nvfp4 | QFmt::Q3K | QFmt::Q6K => 16,
+            QFmt::Nvfp4 | QFmt::Q3K | QFmt::Q6K | QFmt::Iq2S => 16,
             _ => 32,
         }
     }
@@ -155,6 +167,7 @@ impl QFmt {
             QFmt::Q8_0 => 4352,
             QFmt::Nvfp4 => 2304,
             QFmt::Q2_0 => 1152,
+            QFmt::Iq3Xxs | QFmt::Iq2S | QFmt::Iq3S => super::iqgrid::cell_bytes(self),
             f => f.kcell().expect("code-plane image").cell_bytes(),
         }
     }

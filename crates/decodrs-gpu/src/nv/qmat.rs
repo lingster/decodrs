@@ -5,7 +5,7 @@
 //! [`crate::qmat::arith`] bit for bit.
 
 use super::qmma::SORT_MAX;
-use super::qnames::{kernel, mv_entries, QVar};
+use super::qnames::{kernel, mv_entries, table_bytes, QVar};
 use super::{Arg, NvBackend};
 use crate::cpu::check_qmat_load;
 use crate::qmat::{self, QFmt};
@@ -48,10 +48,11 @@ const MMA_MIN_ROWS_EXPERTS: usize = 32;
 pub(crate) const MV_SMEM_MAX: usize = 96 * 1024;
 
 /// The largest chunk of pairs whose staging and group sums fit
-/// [`MV_SMEM_MAX`] for a CTA of `warps` warps over `ngl` groups (the chunk
-/// size does not change any result: pairs are independent).
-pub(crate) fn mv_chunk_fit(warps: usize, ngl: usize) -> usize {
-    ((MV_SMEM_MAX - 256 * warps) / (144 * warps + 128 * ngl)).max(1)
+/// [`MV_SMEM_MAX`] for a CTA of `warps` warps over `ngl` groups with a grid
+/// table of `table` bytes (the chunk size does not change any result: pairs
+/// are independent).
+pub(crate) fn mv_chunk_fit(warps: usize, ngl: usize, table: usize) -> usize {
+    ((MV_SMEM_MAX - table - 256 * warps) / (144 * warps + 128 * ngl)).max(1)
 }
 
 /// A call's (activation row, matrix) pairs, as the kernels read them.
@@ -225,8 +226,9 @@ impl NvBackend {
         // an expert rarely gets more than a few of the rows: a small chunk
         // keeps the shared memory (and so the CTAs per SM) of expert calls
         let nt = if pairs.ids == 0 { pairs.n.min(MV_CHUNK) } else { pairs.rows.clamp(1, MV_CHUNK_EXPERT) };
-        let nt = nt.min(mv_chunk_fit(warps, ngl));
-        let smem = warps * (256 + nt * 144) + ngl * nt * 128;
+        let tbl = table_bytes(w.fmt);
+        let nt = nt.min(mv_chunk_fit(warps, ngl, tbl));
+        let smem = warps * (256 + nt * 144) + ngl * nt * 128 + tbl;
         let var = match pairs.epi {
             Epi::None => QVar::Mv,
             Epi::Situ(..) => QVar::MvSitu,

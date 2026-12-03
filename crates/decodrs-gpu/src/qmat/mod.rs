@@ -1,6 +1,7 @@
 //! GGUF weight matrices for the int8-activation kernels: `Q8_0` and `NVFP4`
 //! (the Inkling port), `Q2_0` ([`small`]), the K family (`Q3_K`, `Q4_K`,
-//! `Q5_K`, `Q6_K`, `IQ4_XS`) and `Q4_0` / `Q5_0` / `IQ4_NL` ([`kquant`]):
+//! `Q5_K`, `Q6_K`, `IQ4_XS`) and `Q4_0` / `Q5_0` / `IQ4_NL` ([`kquant`]),
+//! the grid formats `IQ3_XXS`, `IQ2_S`, `IQ3_S` ([`iqgrid`]):
 //! the on-disk blocks, the device layout the NVIDIA kernels read
 //! (`kernels/qmat.ptx`, `kernels/q_mv*.ptx`, `kernels/q_mma*.ptx`), and in
 //! [`arith`] the arithmetic every device kernel implements bit for bit.
@@ -32,7 +33,8 @@
 //! NVFP4 cell, 2304 bytes: plane p < 4 (columns 32p..32p+31: sub-blocks 2p, 2p+1):
 //!                             16 bytes per lane, the on-disk qs      at  (p*32 + l) * 16
 //!                         scales: 8 ue4m3 bytes per lane            at  2048 + l * 8
-//! Q2_0 cell, 1152 bytes:  see [`small`];  K-family cells: see [`kquant`]
+//! Q2_0 cell, 1152 bytes:  see [`small`];  K-family cells: see [`kquant`];
+//! grid cells: see [`iqgrid`]
 //! Q4_0, Q5_0, IQ4_NL:     code-plane cells as the K family's, see [`kquant`]
 //! ```
 //!
@@ -41,6 +43,8 @@
 
 pub mod arith;
 mod fmt;
+pub mod grids;
+pub mod iqgrid;
 pub mod kquant;
 pub mod small;
 
@@ -98,6 +102,7 @@ pub fn decode_row(fmt: QFmt, row: &[u8], codes: &mut [i8], scales: &mut [f32], o
             }
         }
         QFmt::Q2_0 => small::decode(fmt, row, codes, scales),
+        QFmt::Iq3Xxs | QFmt::Iq2S | QFmt::Iq3S => iqgrid::decode(fmt, row, codes, scales),
         _ => kquant::decode(fmt, row, codes, scales, offs),
     }
 }
@@ -165,6 +170,7 @@ fn matrix_to_device(fmt: QFmt, data: &[u8], rows: usize, cols: usize, out: &mut 
             QFmt::Q8_0 => q8_write_row(row, r, cols, out),
             QFmt::Nvfp4 => fp4_write_row(row, r, cols, out),
             QFmt::Q2_0 => small::q2_write_row(row, r, cols, out),
+            QFmt::Iq3Xxs | QFmt::Iq2S | QFmt::Iq3S => iqgrid::write_row(fmt, row, r, cols, out),
             _ => kquant::write_row(fmt, row, r, cols, out),
         }
     }
@@ -235,6 +241,7 @@ pub fn random_matrix(fmt: QFmt, rng: &mut Rng, rows: usize, cols: usize, n_mat: 
             }
             QFmt::Q6K => blk[208..210].copy_from_slice(&f16(0.0001, 0.0005)),
             QFmt::Iq4Xs => blk[..2].copy_from_slice(&f16(0.0001, 0.0005)),
+            QFmt::Iq3Xxs | QFmt::Iq2S | QFmt::Iq3S => blk[..2].copy_from_slice(&f16(0.0005, 0.002)),
         }
     }
     v

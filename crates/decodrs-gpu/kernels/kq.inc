@@ -86,3 +86,48 @@
 #endif
 #endif
 #endmacro
+
+// the pair loop of a few-row kernel over 32 decoded words %w and unit
+// scales %ws (offsets %wo, MIN): per unit the exact integer dot I [and S =
+// sum of the activations], acc = fma(I, ws * dx, acc) [acc = fma(S, wo *
+// dx, acc)] (src/qmat/arith.rs). Needs %x<4>, %I, %SQ, %one, %dx<4>.
+#macro KQ_PAIR_LOOP UNIT, MIN
+    #TOK_LOOP
+    ld.shared.v4.f32 {%dx0, %dx1, %dx2, %dx3}, [%xs + 128];
+    mov.f32 %acc, 0f00000000;
+#if UNIT == 32
+#rep b 0 4
+    mov.u32 %I, 0;
+    mov.u32 %SQ, 0;
+#rep h 0 2
+    ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%xs + $((2 * b + h) * 16)];
+#rep j 0 4
+    dp4a.s32.s32 %I, %w$((2 * b + h) * 4 + j), %x$(j), %I;
+#if MIN
+    dp4a.s32.s32 %SQ, %one, %x$(j), %SQ;
+#endif
+#endrep
+#endrep
+    mul.rn.f32 %pr, %ws$(b), %dx$(b);
+    cvt.rn.f32.s32 %fi, %I;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#if MIN
+    mul.rn.f32 %pr, %wo$(b), %dx$(b);
+    cvt.rn.f32.s32 %fi, %SQ;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#endif
+#endrep
+#else
+#rep u 0 8
+    mov.u32 %I, 0;
+    ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%xs + $(u * 16)];
+#rep j 0 4
+    dp4a.s32.s32 %I, %w$(u * 4 + j), %x$(j), %I;
+#endrep
+    mul.rn.f32 %pr, %ws$(u), %dx$(u / 2);
+    cvt.rn.f32.s32 %fi, %I;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#endrep
+#endif
+    #TOK_TAIL
+#endmacro
