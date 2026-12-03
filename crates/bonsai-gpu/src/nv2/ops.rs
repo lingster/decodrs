@@ -123,6 +123,22 @@ impl Backend for Nv2Backend {
         self.load_ptq_impl(data, rows, cols)
     }
 
+    fn load_qmat(&mut self, fmt: crate::qmat::QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<crate::QMat> {
+        self.load_qmat_impl(fmt, data, rows, cols, n_mat, scale)
+    }
+    fn linear_q(&mut self, w: &crate::QMat, x: View, y: View, n_rows: usize) -> Result<()> {
+        self.linear_q_impl(w, x, y, n_rows)
+    }
+    fn linear_q_many(&mut self, ops: &[crate::QLinear], n_rows: usize) -> Result<()> {
+        self.linear_q_many_impl(ops, n_rows)
+    }
+    fn linear_q_experts(&mut self, w: &crate::QMat, x: View, x_per_slot: bool, ids: View, k: usize, y: View, n_rows: usize) -> Result<()> {
+        self.linear_q_experts_impl(w, x, x_per_slot, ids, k, y, n_rows)
+    }
+    fn embed_q(&mut self, w: &crate::QMat, ids: &[u32], y: View) -> Result<()> {
+        self.embed_q_impl(w, ids, y)
+    }
+
     fn load_q6k(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {
         let d = self.place;
         let m = self.nv[d].load_q6k(data, rows, cols)?;
