@@ -14,7 +14,11 @@ use decodrs_gpu::{glu_rows, Backend, QLinear};
 
 #[test]
 fn qwen_ops_follow_their_matrices_across_devices() {
-    let Some(mut nv) = Nv2Backend::try_new() else { return };
+    let Some(mut nv) = Nv2Backend::try_new() else {
+        eprintln!("two NVIDIA devices needed: skipped");
+        return;
+    };
+    eprintln!("two devices: running");
     let mut rng = Rng(51);
     let (rows, cols, nff, n_mat, n, k) = (96usize, 512usize, 128usize, 12usize, 3usize, 4usize);
     let wk = random_matrix(QFmt::Q4K, &mut rng, rows, cols, 1);
