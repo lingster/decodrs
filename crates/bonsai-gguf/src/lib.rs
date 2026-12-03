@@ -35,6 +35,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod quant;
+pub mod nvfp4;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -50,6 +51,7 @@ pub mod ggml_type {
     pub const Q8_0: u32 = 8;
     pub const Q4_K: u32 = 12;
     pub const Q6_K: u32 = 14;
+    pub const NVFP4: u32 = 40;
     pub const I8: u32 = 24;
     pub const I16: u32 = 25;
     pub const I32: u32 = 26;
@@ -73,6 +75,7 @@ pub fn type_block(ggml_type: u32) -> Option<(u64, u64)> {
         Q8_0 => (32, 34),
         Q4_K => (256, 144),
         Q6_K => (256, 210),
+        NVFP4 => (64, 36),
         PQ2_0 => (128, 34),
         PTQ1_0 => (128, 28),
         // remaining upstream block types, for nbytes only
@@ -100,6 +103,7 @@ pub fn type_name(ggml_type: u32) -> &'static str {
         Q8_0 => "Q8_0",
         Q4_K => "Q4_K",
         Q6_K => "Q6_K",
+        NVFP4 => "NVFP4",
         I8 => "I8",
         I16 => "I16",
         I32 => "I32",
@@ -722,6 +726,7 @@ impl GgufFile {
             Q8_0 => quant::dequantize_q8_0(bytes, out),
             Q4_K => quant::dequantize_q4_k(bytes, out),
             Q6_K => quant::dequantize_q6_k(bytes, out),
+            NVFP4 => nvfp4::dequantize_nvfp4(bytes, out),
             PQ2_0 => quant::dequantize_pq2_0(bytes, out),
             PTQ1_0 => quant::dequantize_ptq1_0(bytes, out),
             other => {
