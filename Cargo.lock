@@ -171,6 +171,7 @@ dependencies = [
  "bonsai-gpu",
  "bonsai-tok",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]

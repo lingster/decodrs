@@ -40,6 +40,29 @@ impl From<bonsai_gguf::Error> for ModelError {
     }
 }
 
+/// `general.architecture` of a GGUF.
+pub fn architecture(g: &GgufFile) -> Result<&str, ModelError> {
+    g.meta_str("general.architecture")
+        .ok_or_else(|| ModelError::MissingKey("general.architecture".into()))
+}
+
+/// Hyper-parameters of any architecture this crate implements, chosen by
+/// `general.architecture`. `qwen35` reads exactly as [`Hparams::from_gguf`].
+#[derive(Clone, Debug)]
+pub enum ModelHparams {
+    Qwen35(Hparams),
+    Inkling2Loop(crate::inkling::InklingHparams),
+}
+
+impl ModelHparams {
+    pub fn from_gguf(g: &GgufFile) -> Result<Self, ModelError> {
+        match architecture(g)? {
+            crate::inkling::hparams::ARCH => Ok(ModelHparams::Inkling2Loop(crate::inkling::InklingHparams::from_gguf(g)?)),
+            _ => Ok(ModelHparams::Qwen35(Hparams::from_gguf(g)?)),
+        }
+    }
+}
+
 /// The `prism.hadamard.*` weight-folding description (see crate docs,
 /// "Hadamard folding").
 #[derive(Clone, Debug)]

@@ -264,11 +264,13 @@
 pub mod cpu;
 pub mod gpu;
 pub mod hparams;
+pub mod inkling;
 pub mod mtp;
 pub mod ops;
 
 pub use cpu::{CpuModel, CpuState, LayerState, Numerics, TraceItem};
 pub use gpu::batch::{Batch, BatchEntry, BatchLayout, BatchOptions};
 pub use gpu::{mem_plan, mem_plan_with, GpuModel, GpuOptions, LoadReport, MemPlan, Profile};
-pub use hparams::{Hadamard, Hparams, ModelError};
+pub use hparams::{architecture, Hadamard, Hparams, ModelError, ModelHparams};
+pub use inkling::{InklingForward, InklingModel};
 pub use mtp::{CpuMtp, MtpState};
