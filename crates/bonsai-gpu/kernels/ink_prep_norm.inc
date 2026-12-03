@@ -12,10 +12,7 @@
     mul.f32 %sv, %sv, %f;
 
     // ---- tau(p) = alpha ln(max(1, (p + 1) / floor)) + 1
-    ld.param.u64 %b, [p_pos];
-    mul.wide.u32 %off, %tr, 4;
-    add.u64 %b, %b, %off;
-    ld.global.u32 %pos, [%b];
+    add.u32 %pos, %pos0, %r;          // a span's positions are consecutive
     cvt.rn.f32.u32 %f, %pos;
     add.f32 %f, %f, 0f3F800000;
     ld.param.f32 %x, [p_rfloor];
@@ -35,7 +32,7 @@
     mul.f32 %qv$(i), %qv$(i), %f;
     mul.f32 %qv$(i), %qv$(i), %clip;
     mul.f32 %qv$(i), %qv$(i), %ta;
-    st.global.f32 [%a + $(i * HD * 4)], %qv$(i);
+    st.global.f32 [%qa + $(i * HD * 4)], %qv$(i);
 #endrep
     sqrt.rn.f32 %f, %pr;
     max.f32 %f, %f, %rclip;
