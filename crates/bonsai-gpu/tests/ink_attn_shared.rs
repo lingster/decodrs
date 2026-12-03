@@ -6,6 +6,7 @@
 //! of tests/ink_attn.rs.
 
 mod common;
+#[path = "ink_attn_common/mod.rs"]
 mod ink_common;
 
 use bonsai_gpu::ink::InkRows;
