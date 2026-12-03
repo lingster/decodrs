@@ -299,6 +299,8 @@ pub struct NvBackend {
     pub(crate) q6_kc: u32,
     pub(crate) q_kernels: qmat::QKernels,
     pub(crate) q_mv_smem_set: bool,
+    pub(crate) verify_uploads: bool,
+    pub(crate) upload_label: String,
     pub(crate) q_mv_many_smem_set: bool,
     pub(crate) attn_pair_off: bool,
     /// current threshold distance below the maximum of `top_candidates`
@@ -443,6 +445,8 @@ impl NvBackend {
                 q6_kc: 0,
                 q_kernels: Default::default(),
                 q_mv_smem_set: false,
+                verify_uploads: false,
+                upload_label: String::new(),
                 q_mv_many_smem_set: false,
                 attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,

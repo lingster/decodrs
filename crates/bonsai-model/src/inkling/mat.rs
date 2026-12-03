@@ -108,6 +108,11 @@ impl Mat {
     }
 
     /// Raw bytes of the whole tensor (every expert of a 3-D one), as on disk.
+    /// The GGUF tensor's name.
+    pub fn name(&self) -> &str {
+        &self.info.name
+    }
+
     pub fn tensor_bytes(&self) -> &[u8] {
         self.gguf.tensor_bytes(&self.info)
     }

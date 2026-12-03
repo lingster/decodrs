@@ -35,6 +35,7 @@ pub mod nv2;
 pub mod ptq;
 pub mod q6;
 pub mod qmat;
+pub mod verify;
 
 use std::fmt;
 
@@ -751,6 +752,25 @@ pub trait Backend {
     fn linear_q6k(&mut self, w: &Q6Mat, x: View, outs: &[(usize, View)], n_tok: usize, add: Option<View>) -> Result<()> {
         let _ = (w, x, outs, n_tok, add);
         Err(Error::Unavailable(format!("{}: Q6_K matrices are not implemented", self.name())))
+    }
+
+    /// Verify weight uploads from now on ([`verify`]): `load_qmat` reads
+    /// its device image back and repairs it, and [`Backend::upload_verified`]
+    /// is what the loaders call. Off by default; a backend without device
+    /// memory may ignore it.
+    fn set_verify_uploads(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// Name of the weight the next uploads belong to (for the mismatch log).
+    fn set_upload_label(&mut self, label: &str) {
+        let _ = label;
+    }
+
+    /// `upload`, then read back, compare, re-upload what differs (up to
+    /// [`verify::RETRIES`] times) and fail if it still differs.
+    fn upload_verified(&mut self, dst: View, data: &[u8], what: &str) -> Result<()> {
+        verify::upload_verified(self, dst, data, what)
     }
 
     /// Take a `Q8_0` / `NVFP4` matrix, or a stack of `n_mat` (experts),

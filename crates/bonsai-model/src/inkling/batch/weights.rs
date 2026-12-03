@@ -80,12 +80,26 @@ pub struct DevWeights {
 struct Up<'a, B: Backend> {
     be: &'a mut B,
     bytes: usize,
+    /// what is being uploaded (`layer N`, `top`), for the mismatch log
+    ctx: String,
+    verify: bool,
 }
 
 impl<B: Backend> Up<'_, B> {
+    fn put(&mut self, buf: Buf, bytes: &[u8], what: &str) -> Result<(), String> {
+        if self.verify {
+            self.be.upload_verified(buf.into(), bytes, what).map_err(dev)
+        } else {
+            self.be.upload(buf.into(), bytes).map_err(dev)
+        }
+    }
+
     fn vec(&mut self, v: &[f32]) -> Result<Buf, String> {
         self.bytes += v.len() * 4;
-        self.be.alloc_f32(v).map_err(dev)
+        let buf = self.be.alloc(v.len() * 4).map_err(dev)?;
+        let what = format!("{} f32 vector of {}", self.ctx, v.len());
+        self.put(buf, bonsai_gpu::host::f32_bytes(v), &what)?;
+        Ok(buf)
     }
 
     fn f32_mat(&mut self, m: &Mat) -> Result<Buf, String> {
@@ -100,7 +114,8 @@ impl<B: Backend> Up<'_, B> {
         };
         let scale = scale.filter(|s| s.iter().any(|&x| x != 1.0));
         self.bytes += m.tensor_bytes().len();
-        self.be.load_qmat(fmt, m.tensor_bytes(), m.n_out, m.n_in, n_mat, scale).map_err(dev)
+        self.be.set_upload_label(m.name());
+        self.be.load_qmat(fmt, m.tensor_bytes(), m.n_out, m.n_in, n_mat, scale).map_err(|e| format!("{}: {}", m.name(), dev(e)))
     }
 
     fn dense(&mut self, m: &Mat) -> Result<Dense, String> {
@@ -113,11 +128,12 @@ impl<B: Backend> Up<'_, B> {
         let bytes = m.tensor_bytes();
         self.bytes += bytes.len();
         let buf = self.be.alloc(bytes.len()).map_err(dev)?;
-        self.be.upload(buf.into(), bytes).map_err(dev)?;
+        self.put(buf, bytes, m.name())?;
         Ok(Dense { buf, dtype, rows: m.n_out, cols: m.n_in })
     }
 
     fn layer(&mut self, l: &LayerWeights, n_embd: usize, n_rel: usize, n_expert: usize) -> Result<DevLayer, String> {
+        self.ctx = format!("layer {}", l.wq.name().split('.').nth(1).unwrap_or("?"));
         let attn_norm = match &l.attn_norm {
             AttnNorm::Shared(w) => vec![self.vec(w)?],
             AttnNorm::Separate(ws) => ws.iter().map(|w| self.vec(w)).collect::<Result<_, _>>()?,
@@ -153,6 +169,7 @@ impl<B: Backend> Up<'_, B> {
     }
 
     fn looped(&mut self, l: &LoopWeights) -> Result<DevLoop, String> {
+        self.ctx = "loop controller".into();
         let ctrl = l
             .ctrl
             .iter()
@@ -163,8 +180,29 @@ impl<B: Backend> Up<'_, B> {
 }
 
 impl DevWeights {
+    /// Upload every weight. Uploads are verified (read back, compared,
+    /// repaired: [`bonsai_gpu::verify`]) unless `BONSAI_VERIFY_UPLOAD=0`.
     pub fn upload<B: Backend>(be: &mut B, w: &Weights, n_embd: usize, n_rel: usize, n_expert: usize) -> Result<DevWeights, String> {
-        let mut up = Up { be, bytes: 0 };
+        let verify = std::env::var("BONSAI_VERIFY_UPLOAD").map_or(true, |v| v != "0");
+        be.set_verify_uploads(verify);
+        let before = bonsai_gpu::verify::mismatches();
+        let t = std::time::Instant::now();
+        let r = Self::upload_all(be, w, n_embd, n_rel, n_expert, verify);
+        be.set_verify_uploads(false);
+        let found = bonsai_gpu::verify::mismatches() - before;
+        if let Ok(dw) = &r {
+            eprintln!(
+                "inkling: weights uploaded, {:.2} GiB in {:.1} s ({}; {found} chunk(s) arrived wrong and were re-uploaded)",
+                dw.bytes as f64 / (1u64 << 30) as f64,
+                t.elapsed().as_secs_f64(),
+                if verify { "verified" } else { "not verified: BONSAI_VERIFY_UPLOAD=0" }
+            );
+        }
+        r
+    }
+
+    fn upload_all<B: Backend>(be: &mut B, w: &Weights, n_embd: usize, n_rel: usize, n_expert: usize, verify: bool) -> Result<DevWeights, String> {
+        let mut up = Up { be, bytes: 0, ctx: "top".into(), verify };
         let mut dw = DevWeights {
             tok_embd: up.qmat(&w.tok_embd, 1, None)?,
             tok_norm: up.vec(&w.tok_norm)?,
