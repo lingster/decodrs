@@ -98,10 +98,26 @@ pub struct PassSeq<'a> {
 /// The views of one pass's row table.
 pub struct RowTable {
     pub rows: InkRows,
+    /// Leading positions (whole pages) every sequence of the pass reads
+    /// from the same units and none writes: `InkAttn::shared_keys` of the
+    /// full-attention slots. 0 with a single sequence.
+    pub shared_keys: usize,
     pages: View,
     ring: View,
     slot: View,
     n_seqs: usize,
+}
+
+/// Whole pages at the start that every sequence holds as the same units and
+/// that lie wholly before every sequence's first row (read only).
+fn shared_keys(page_rows: usize, seqs: &[PassSeq]) -> usize {
+    if seqs.len() < 2 {
+        return 0;
+    }
+    let limit = seqs.iter().map(|q| q.pos / page_rows).min().unwrap_or(0);
+    let first = &seqs[0].pages;
+    let n = (0..limit).take_while(|&i| seqs.iter().all(|q| q.pages[i] == first[i])).count();
+    n * page_rows
 }
 
 impl RowTable {
@@ -144,7 +160,7 @@ impl RowTable {
         let max_seq_rows = seqs.iter().map(|q| q.n_rows).max().unwrap_or(0);
         debug_assert!(w[..r].iter().all(|&p| (p as usize) < max_kv));
         let rows = InkRows { n_rows: r, n_seqs: s, pos: meta.at(0), seq: meta.at(4 * r), span: meta.at(8 * r), max_kv, max_seq_rows };
-        Ok(RowTable { rows, pages: meta.at(4 * at_pages), ring: meta.at(4 * at_ring), slot: meta.at(4 * at_slot), n_seqs: s })
+        Ok(RowTable { rows, shared_keys: shared_keys(lay.page_rows, seqs), pages: meta.at(4 * at_pages), ring: meta.at(4 * at_ring), slot: meta.at(4 * at_slot), n_seqs: s })
     }
 
     /// Where cache slot `slot`'s keys and values live.

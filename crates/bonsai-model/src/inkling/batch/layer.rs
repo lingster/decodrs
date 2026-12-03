@@ -1,19 +1,18 @@
 //! One layer visit for all rows of a pass (spec 5.3), as device ops:
 //!
 //! ```text
-//! mix + attention norms (or mix, then 3 controls with their norms)   1 (4)
-//! q, k, v, gate, rel projections                                    1
-//! sink and dynamic-tap projections                                  1
-//! conv / clips / RMS / tau / K-V append                             1
-//! attention with relative bias, sink and gate                        1
-//! attn_output                                                       1
-//! post-conv + residual                                              1
-//! mix + ffn norm (or mix, then control with its norm)                1 (2)
-//! router, gate/up experts, situ, down experts                        4
-//! weighted sum + post-conv + residual                               1
+//! mix + attention norms (looped: mix, then the q/k/v controllers in one call)  1 (2)
+//! q, k, v, gate, rel projections + sink and dynamic-tap projections            1
+//! conv / clips / RMS / tau / K-V append                                        1
+//! attention with relative bias, sink and gate                                   1
+//! attn_output                                                                  1
+//! post-conv + residual                                                         1
+//! mix + ffn norm (looped: mix, then the ffn controller)                         1 (2)
+//! router, gate/up experts with situ, down experts                               3
+//! weighted sum + post-conv + residual                                          1
 //! ```
 //!
-//! 13 launches per visit (17 on looped passes, plus the message mix).
+//! 11 ops per visit, 13 on looped passes (plus the message mix).
 
 use bonsai_gpu::ink::{ConvIn, InkAttn, InkAttnPrep, InkControl, InkConv, InkDense, InkMix, InkRouter, InklingOps};
 use bonsai_gpu::{QLinear, View};
@@ -47,9 +46,10 @@ impl<B: InklingOps> Pass<'_, B> {
         self.be.ink_mix(&InkMix { n_rows: n, n: ne, states, query, n_q, out, eps: MIX_EPS, post, post_eps: eps }).map_err(dev)
     }
 
-    fn control(&mut self, cur: View, msg: View, lp: &DevLoop, j: usize, out: View, post: View) -> Result<(), String> {
+    /// Controller `j` of `lp` on `cur` and `msg`, into `out`, then the weighted norm `post`.
+    fn ctrl(&self, cur: View, msg: View, lp: &DevLoop, j: usize, out: View, post: View) -> InkControl {
         let (ne, c) = (self.hp.n_embd, &lp.ctrl[j]);
-        let a = InkControl {
+        InkControl {
             n_rows: self.n,
             n: ne,
             rank: self.hp.gate_rank,
@@ -64,8 +64,7 @@ impl<B: InklingOps> Pass<'_, B> {
             eps: MIX_EPS,
             post: Some(post),
             post_eps: self.hp.f_norm_rms_eps,
-        };
-        self.be.ink_control(&[a]).map_err(dev)
+        }
     }
 
     /// The normed q, k and v inputs of layer `il`.
@@ -95,11 +94,10 @@ impl<B: InklingOps> Pass<'_, B> {
             Some(lp) => {
                 self.mix(&states, query.into(), n_q, mixed, None)?;
                 self.tick("mix (attn, looped)")?;
-                for j in 0..3 {
-                    let src = self.plane(mixed, if lw.swa { 0 } else { j });
-                    self.control(src, self.plane(self.a.msg, j), lp, j, self.plane(att_in, j), norm_of(j))?;
-                    self.tick("control + norm")?;
-                }
+                // the q, k and v controllers in one call
+                let ctrls = [0, 1, 2].map(|j| self.ctrl(self.plane(mixed, if lw.swa { 0 } else { j }), self.plane(self.a.msg, j), lp, j, self.plane(att_in, j), norm_of(j)));
+                self.be.ink_control(&ctrls).map_err(dev)?;
+                self.tick("control x3 + norms")?;
                 Ok([0, 1, 2].map(|j| self.plane(att_in, j)))
             }
         }
@@ -112,14 +110,12 @@ impl<B: InklingOps> Pass<'_, B> {
         let lw = &w.layers[il];
         let ops = [(lw.wq, inp[0], a.q), (lw.wk, inp[1], a.k), (lw.wv, inp[2], a.v), (lw.wgate, inp[0], a.gate), (lw.wrel, inp[0], a.r)];
         let ops: Vec<QLinear> = ops.iter().map(|&(w, x, y)| QLinear { w, x, y }).collect();
-        self.be.linear_q_many(&ops, n).map_err(dev)?;
-        self.tick("q8 q,k,v,gate,rel")?;
         let mut small = vec![dense(&lw.sink, inp[0], a.sink)];
         if let (Some(kd), Some(vd)) = (&lw.k_dyn, &lw.v_dyn) {
             small.extend([dense(kd, inp[1], a.k_dyn), dense(vd, inp[2], a.v_dyn)]);
         }
-        self.be.ink_linear_small(&small, n).map_err(dev)?;
-        self.tick("small linears")?;
+        self.be.ink_linear_q_many_small(&ops, &small, n).map_err(dev)?;
+        self.tick("q8 q,k,v,gate,rel + small")?;
         let rows = &t.rows;
         let kv = t.kv(self.lay, self.pool, slot);
         let full = lw.k_dyn.is_some();
@@ -169,7 +165,7 @@ impl<B: InklingOps> Pass<'_, B> {
             hd: hp.head_dim,
             n_rel: hp.n_relative,
             scale: 1.0 / (hp.head_dim as f32).sqrt(),
-            shared_keys: 0,
+            shared_keys: if lw.swa { 0 } else { t.shared_keys },
         };
         self.be.ink_attention(&att).map_err(dev)?;
         self.tick(if lw.swa { "attention (sliding)" } else { "attention (full)" })?;
@@ -208,7 +204,8 @@ impl<B: InklingOps> Pass<'_, B> {
             Some(lp) => {
                 self.mix(&states, lw.ffn_res_query.into(), 1, a.h2, None)?;
                 self.tick("mix (ffn, looped)")?;
-                self.control(a.h2, self.plane(a.msg, 3), lp, 3, a.h, ffn_norm)?;
+                let c = self.ctrl(a.h2, self.plane(a.msg, 3), lp, 3, a.h, ffn_norm);
+                self.be.ink_control(&[c]).map_err(dev)?;
                 self.tick("control + norm")?;
             }
         }
@@ -222,10 +219,8 @@ impl<B: InklingOps> Pass<'_, B> {
             self.trace.as_mut().expect("trace")(slot, "ffn_moe_topk", &ids);
             self.emit(slot, "ffn_moe_weights_scaled", a.wts, k)?;
         }
-        self.be.linear_q_experts(&lw.gate_up, a.h, false, a.ids, k, a.gu, n).map_err(dev)?;
-        self.tick("experts gate_up")?;
-        self.be.ink_situ(a.gu, a.act, n * k, hp.n_ff_exp, hp.situ_beta, hp.situ_linear_beta).map_err(dev)?;
-        self.tick("situ")?;
+        self.be.ink_experts_situ(&lw.gate_up, a.h, a.ids, k, a.act, n, hp.situ_beta, hp.situ_linear_beta).map_err(dev)?;
+        self.tick("experts gate_up + situ")?;
         self.be.linear_q_experts(&lw.down, a.act, true, a.ids, k, a.dn, n).map_err(dev)?;
         self.tick("experts down")?;
         let x = ConvIn::Weighted { src: a.dn, w: a.wts, k };
