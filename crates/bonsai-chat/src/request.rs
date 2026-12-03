@@ -460,6 +460,18 @@ impl ChatFormatter {
             }
             _ => {}
         }
+        // Thinking switched off (`--reasoning off`, or `enable_thinking: false`
+        // in the request's kwargs) on a template that ignores `enable_thinking`
+        // but has an effort level `none` (Inkling 2: "Thinking effort level: 0"):
+        // the only off switch the template has is that level. A request's own
+        // `reasoning_effort` below still wins. (llama-server leaves such a
+        // template's prompt unchanged, so its `--reasoning off` does nothing here.)
+        if !enable_thinking
+            && !self.template.source().contains("enable_thinking")
+            && self.effort.levels.iter().any(|l| l == "none")
+        {
+            kwargs.insert("reasoning_effort".into(), Value::String("none".into()));
+        }
         if let Some(effort) = body.get("reasoning_effort").and_then(|v| v.as_str()) {
             if effort == "none" {
                 enable_thinking = false;

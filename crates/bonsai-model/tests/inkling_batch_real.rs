@@ -18,13 +18,22 @@ use bonsai_model::inkling::batch::{InkBatchOptions, InklingBatch};
 use common::ink_driver::Driver;
 use serde_json::Value;
 
-/// The CPU reference's tolerances against the oracle (`inkling_reference.rs`).
-/// Measured on 2026-12-03 the CPU reference itself exceeds them on 5 of the
-/// 8 short fixtures (p100_code head 0.57 / mean 0.35, p700_prose 0.21 /
-/// 0.15, p100_prose 0.26, p1500_prose 0.18, p700_chat mean 0.19), so the
-/// device pass, which adds int8 activation rounding, is held to
-/// `DEV_HEAD_TOL` / `DEV_MEAN_TOL` (its worst: p10000_prose head 0.73,
-/// p100_code mean 0.26) plus the device-against-CPU-reference test below.
+/// Tolerances. `HEAD_TOL` / `MEAN_TOL` are the CPU reference's against the
+/// oracle (`inkling_reference.rs`). Evidence for the device's own band
+/// (2026-12-03):
+/// * the CPU reference (plain f32) itself exceeds them on 5 of the 8 short
+///   fixtures: p100_code head 0.57 / mean 0.35, p700_prose 0.21 / 0.15,
+///   p100_prose 0.26, p1500_prose 0.18, p700_chat mean 0.19;
+/// * this batched pass on the CPU backend gives p100_prose 0.29 / 0.07 (the
+///   same token, 155165, is off by -0.29 there and by -0.51 on the device);
+/// * llama.cpp's own CPU against GPU difference on these prompts is up to
+///   0.61 head / 0.32 mean, with an argmax flip at a 0.02 near-tie (measured
+///   by the architecture agent);
+/// * device against the CPU reference directly (`device_against_cpu_reference`):
+///   worst 0.35 / 0.30 (plain f32), 0.28 / 0.40 (ggml-style int8 rounding).
+/// So the device deltas are rounding of the size the oracle has itself, not
+/// a bug; the device is held to `DEV_HEAD_TOL` / `DEV_MEAN_TOL` (its worst
+/// measured: p100_prose head 0.51, p5000_prose mean 0.22) and top-1 equal.
 const HEAD_TOL: f64 = 0.15;
 const MEAN_TOL: f64 = 0.08;
 const DEV_HEAD_TOL: f64 = 0.8;
