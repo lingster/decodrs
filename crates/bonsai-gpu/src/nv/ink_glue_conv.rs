@@ -4,9 +4,13 @@
 //! MoE weighted sum as its input. Bit-identical to `CpuBackend` (same
 //! operations in the same order, no fma).
 //!
-//! The launch is planned from the host hints of [`crate::ink::InkRows`]:
-//! `n_seqs * ceil(max_seq_rows / CH)` thread rows, so `max_seq_rows` must
-//! not be smaller than the longest span (rows beyond it would be skipped).
+//! The launch is planned from the host hint `max_seq_rows` of
+//! [`crate::ink::InkRows`] (`n_seqs * ceil(max_seq_rows / CH)` thread rows);
+//! a thread walks every `mch`-th chunk of its sequence, so a hint smaller
+//! than the longest span still gives the right result (with less
+//! parallelism). The spans live on the device, so the hint cannot be
+//! checked on the host without a read-back; a hint above `n_rows` is
+//! clamped.
 
 use super::{Arg, NvBackend};
 use crate::ink::{ConvIn, InkConv};
@@ -53,7 +57,7 @@ impl NvBackend {
             None => 0,
         };
         let py = self.ptr_f32(a.y, r * ch)?;
-        let mch = rows.max_seq_rows.max(1).div_ceil(CH);
+        let mch = rows.max_seq_rows.clamp(1, r).div_ceil(CH);
         let grid_y = rows.n_seqs * mch;
         if grid_y > 65535 {
             return Err(Error::Shape(format!("ink_conv: {} sequences x {mch} chunks exceed one grid", rows.n_seqs)));

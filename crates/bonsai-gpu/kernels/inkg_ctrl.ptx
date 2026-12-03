@@ -22,6 +22,7 @@
 #include "common.inc"
 #include "inkg_math.inc"
 #include "inkg_dot.inc"
+#include "inkg_dot2.inc"
 
 // ---------------------------------------------------------------------
 // $(NAME)(cur, cs, msg, ms, down, n, rank, eps, nrows, g)
@@ -190,5 +191,89 @@ L_done:
 #def RT 2
 #def U 3
 #CTRL_DOWN inkg_ctrl_down_s
+
+// wide: a warp owns OW outputs x RT rows (inkg_dot2.inc), WPC warps per CTA
+#macro CTRL_DOWN_W NAME
+.visible .entry $(NAME)(
+    .param .u32 p_n, .param .u32 p_rank, .param .f32 p_eps, .param .u32 p_nrows,
+    .param .u64 p_g, .param .u32 p_bpc
+#rep j 0 CMAX
+    , .param .u64 p_cur$(j), .param .u64 p_msg$(j), .param .u64 p_down$(j), .param .u64 p_st$(j)
+#endrep
+    )
+{
+    #DOT2_REGS
+    .reg .b32 %rank, %cj, %cxl, %cs, %ms;
+    .reg .b64 %pcur, %pmsg, %pdown, %pst;
+    .reg .f32 %ss<$(RT)>, %sst<$(RT)>, %dl<$(OW * RT)>, %f, %eps, %fn;
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    ld.param.u32 %rank, [p_rank];
+    ld.param.u32 %cols, [p_n];
+    ld.param.u32 %nr, [p_nrows];
+    ld.param.f32 %eps, [p_eps];
+    cvt.rn.f32.u32 %fn, %cols;
+    #CTRL_SELECT_DOWN
+    mov.u32 %c, %ctaid.y;
+    mul.lo.u32 %t0, %c, $(RT);
+    #SLICE_GEOM
+    mad.lo.u32 %o, %cxl, $(WPC), %warp;
+    mul.lo.u32 %o, %o, $(OW);
+    setp.ge.u32 %p, %o, %rank;
+    @%p bra L_done;
+#rep o 0 OW
+    add.u32 %c, %o, $(o);
+    setp.lt.u32 %po$(o), %c, %rank;
+#endrep
+    shl.b32 %c, %cols, 3;
+    cvt.u64.u32 %wrow, %c;
+    cvt.u64.u32 %wa, %o;
+    mul.lo.u64 %wa, %wa, %wrow;
+    add.u64 %wp, %pdown, %wa;
+    // ---- cur half
+    mov.u64 %x, %pcur;
+    #ROW_PREDS %cs
+    #DOT_BIG2 L_c, 1
+#rep r 0 RT
+    #RSCALE %sst$(r)
+#rep o 0 OW
+    mul.rn.f32 %dl$(o * RT + r), %tot$(o * RT + r), %sst$(r);
+#endrep
+#endrep
+    // ---- msg half
+    mul.wide.u32 %wa, %cols, 4;
+    add.u64 %wp, %wp, %wa;
+    mov.u64 %x, %pmsg;
+    #ROW_PREDS %ms
+    #DOT_BIG2 L_m, 1
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    #CTRL_G %wp
+#rep r 0 RT
+    #RSCALE %sst$(r)
+    add.u32 %c, %t0, $(r);
+    mad.lo.u32 %c, %c, %rank, %o;
+    mul.wide.u32 %xa, %c, 4;
+    add.u64 %wa, %wp, %xa;
+#rep o 0 OW
+    fma.rn.f32 %f, %tot$(o * RT + r), %sst$(r), %dl$(o * RT + r);
+    and.pred %q, %pr$(r), %po$(o);
+    @%q st.global.f32 [%wa + $(4 * o)], %f;
+#endrep
+#endrep
+L_done:
+    ret;
+}
+#endmacro
+
+// 8 warps x 4 outputs x 8 rows per CTA (measured best of 4x4x4, 8x4x8,
+// 16x2x8, 4x4x2 with 3 steps in flight; ledger)
+#def WPC 8
+#def RT 8
+#def OW 4
+#def U 1
+#CTRL_DOWN_W inkg_ctrl_down_w
+#def WPC 4
 
 #include "inkg_ctrl_up.inc"

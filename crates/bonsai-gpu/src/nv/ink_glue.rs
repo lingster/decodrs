@@ -48,6 +48,14 @@ pub(super) fn small_rows() -> usize {
     *V.get_or_init(|| std::env::var("BONSAI_INK_SMALL_ROWS").ok().and_then(|s| s.parse().ok()).unwrap_or(16))
 }
 
+/// Above `small_rows` the router and the controller's down projection run
+/// their wide variants (`kernels/inkg_dot2.inc`; `BONSAI_INK_WIDE=0`: the
+/// big ones, for measurements). Same bits.
+pub(super) fn wide() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BONSAI_INK_WIDE").map(|v| v != "0").unwrap_or(true))
+}
+
 /// `base` or `base_s` for `n_rows` rows: `warps_small` warps per CTA (one
 /// output) or `warps_big` (one output each, `WPC` in the kernel).
 pub(super) fn variant(base: &'static str, small: &'static str, n_rows: usize, warps_small: usize, warps_big: usize) -> Variant {
@@ -174,7 +182,11 @@ impl NvBackend {
         };
         let pi = self.ptr(a.ids, a.n_rows * a.k * 4)?;
         let pt = self.ptr_f32(a.wts, a.n_rows * a.k)?;
-        let v = variant("inkg_router", "inkg_router_s", a.n_rows, NSL, 4);
+        let mut v = variant("inkg_router", "inkg_router_s", a.n_rows, NSL, 4);
+        if v.per_cta > 1 && wide() {
+            // 4 warps x 4 experts x 4 rows per CTA
+            v = Variant { name: "inkg_router_w", rt: 4, per_cta: 16, threads: 128 };
+        }
         let tiles = a.n_rows.div_ceil(v.rt);
         let prob = self.scratch("inkg_router_prob", a.n_rows * a.n_exp * 4)?;
         let pp = self.ptr(prob.into(), a.n_rows * a.n_exp * 4)?;

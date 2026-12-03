@@ -10,7 +10,7 @@
 //! `inkg_math.inc` approximations; observed differences are a few 1e-7
 //! relative (see `tests/ink_glue.rs`).
 
-use super::ink_glue::{small_rows, variant, NSL};
+use super::ink_glue::{small_rows, variant, wide, Variant, NSL};
 use super::{Arg, NvBackend};
 use crate::ink::{InkControl, InkMix, MIX_MAX_STATES};
 use crate::{Error, Result};
@@ -65,6 +65,8 @@ impl NvBackend {
             }));
         }
         args.push(Arg::F32(a.post_eps));
+        // 1 / n and the softmax scale 1 / sqrt(n) as the CPU rounds them
+        args.extend([Arg::F32(1.0 / n as f32), Arg::F32(1.0 / (n as f32).sqrt())]);
         self.launch("inkg_mix", (a.n_rows as u32, 1), row_threads(n), 0, &args)
     }
 
@@ -120,7 +122,11 @@ impl NvBackend {
         let g = self.scratch("inkg_ctrl_g", nc * r * rank * 4)?;
         let pgs = self.ptr(g.into(), nc * r * rank * 4)?;
         // down: small = a CTA of 2 NSL warps per output (both halves' slices)
-        let v = variant("inkg_ctrl_down", "inkg_ctrl_down_s", r, 2 * NSL, 4);
+        let mut v = variant("inkg_ctrl_down", "inkg_ctrl_down_s", r, 2 * NSL, 4);
+        if v.per_cta > 1 && wide() {
+            // wide: 8 warps x 4 outputs x 8 rows per CTA
+            v = Variant { name: "inkg_ctrl_down_w", rt: 8, per_cta: 32, threads: 256 };
+        }
         let bpc = rank.div_ceil(v.per_cta);
         let mut args = vec![Arg::U32(n as u32), Arg::U32(rank as u32), Arg::F32(a.eps), Arg::U32(r as u32), Arg::Ptr(pgs), Arg::U32(bpc as u32)];
         for j in 0..CTRL_MAX {
