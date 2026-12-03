@@ -1,8 +1,9 @@
 // inkg_ctrl_up[_s] (included by inkg_ctrl.ptx; see its header).
 //
 // $(NAME)(cur, cs, msg, ms, gain, forget, g, n, rank, out, post, peps, nrows,
-//         part, cnt): grid (n / 32, rows / RT), CTA of 4 warps = 32 channels
-// of the tile's RT rows; rank <= 128, rank % 4 == 0.
+//         part, cnt) for up to CMAX controllers (inkg_ctrl.ptx): grid
+// (CMAX x n / 32, rows / RT), CTA of 4 warps = 32 channels of the tile's
+// RT rows of one controller; rank <= 128, rank % 4 == 0.
 //
 // Lanes 4c .. 4c+3 of a warp share channel c: lane quarter q takes
 // k in [q kq, q kq + kq), kq = 4 ceil(rank / 16) (the four lanes read 256
@@ -23,11 +24,16 @@
 
 #macro CTRL_UP NAME
 .visible .entry $(NAME)(
-    .param .u64 p_cur, .param .u32 p_cs, .param .u64 p_msg, .param .u32 p_ms,
-    .param .u64 p_gain, .param .u64 p_forget, .param .u64 p_g, .param .u32 p_n,
-    .param .u32 p_rank, .param .u64 p_out, .param .u64 p_post, .param .f32 p_peps,
-    .param .u32 p_nrows, .param .u64 p_part, .param .u64 p_cnt)
+    .param .u32 p_n, .param .u32 p_rank, .param .f32 p_peps, .param .u32 p_nrows,
+    .param .u64 p_g, .param .u64 p_part, .param .u64 p_cnt, .param .u32 p_bpc
+#rep j 0 CMAX
+    , .param .u64 p_cur$(j), .param .u64 p_msg$(j), .param .u64 p_gain$(j), .param .u64 p_forget$(j)
+    , .param .u64 p_out$(j), .param .u64 p_post$(j), .param .u64 p_st$(j)
+#endrep
+    )
 {
+    .reg .b32 %cj, %cxl, %cs, %ms;
+    .reg .b64 %pcur, %pmsg, %pgain, %pfgt, %pout, %ppost, %pst, %pg, %ppart, %pcnt;
     .reg .pred %p, %q, %act, %q0, %pr<$(RT)>, %pk<$(UK)>;
     .reg .b32 %me, %lane, %warp, %i, %n, %rank, %nr, %t0, %t, %k, %kend, %kq, %c, %sg, %nb, %b, %e, %lim, %src;
     .reg .b64 %a, %off, %ga, %fa, %pa, %pw;
@@ -39,11 +45,42 @@
     ld.param.u32 %n, [p_n];
     ld.param.u32 %rank, [p_rank];
     ld.param.u32 %nr, [p_nrows];
-    mov.u32 %nb, %nctaid.x;
+    // controller cj, its CTA cxl of nb; its g, part and count regions
+    ld.param.u32 %nb, [p_bpc];
+    mov.u32 %cxl, %ctaid.x;
+    div.u32 %cj, %cxl, %nb;
+    rem.u32 %cxl, %cxl, %nb;
+#rep j 0 CMAX
+    setp.eq.u32 %p, %cj, $(j);
+    @%p ld.param.u64 %pcur, [p_cur$(j)];
+    @%p ld.param.u64 %pmsg, [p_msg$(j)];
+    @%p ld.param.u64 %pgain, [p_gain$(j)];
+    @%p ld.param.u64 %pfgt, [p_forget$(j)];
+    @%p ld.param.u64 %pout, [p_out$(j)];
+    @%p ld.param.u64 %ppost, [p_post$(j)];
+    @%p ld.param.u64 %pst, [p_st$(j)];
+#endrep
+    cvt.u32.u64 %cs, %pst;
+    shr.b64 %pst, %pst, 32;
+    cvt.u32.u64 %ms, %pst;
+    mul.lo.u32 %c, %cj, %nr;
+    mul.lo.u32 %e, %c, %rank;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %pg, [p_g];
+    add.u64 %pg, %pg, %off;
+    mul.lo.u32 %e, %c, %nb;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %ppart, [p_part];
+    add.u64 %ppart, %ppart, %off;
+    mov.u32 %e, %nctaid.y;
+    mul.lo.u32 %e, %e, %cj;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %pcnt, [p_cnt];
+    add.u64 %pcnt, %pcnt, %off;
     mov.u32 %c, %ctaid.y;
     mul.lo.u32 %t0, %c, $(RT);
     // channel and quarter
-    mov.u32 %c, %ctaid.x;
+    mov.u32 %c, %cxl;
     shl.b32 %i, %c, 5;
     shl.b32 %c, %warp, 3;
     add.u32 %i, %i, %c;
@@ -64,7 +101,7 @@
     mul.lo.u32 %lim, %lim, %rank;
     mul.lo.u32 %c, %t0, %rank;
     mul.wide.u32 %off, %c, 4;
-    ld.param.u64 %ga, [p_g];
+    mov.u64 %ga, %pg;
     add.u64 %ga, %ga, %off;
     mov.u32 %sg, cu_g;
     // RT rows x rank <= 8 x 128 floats: up to 8 per thread, loads together
@@ -86,16 +123,16 @@
     add.u32 %t, %t0, $(r);
     setp.lt.and.u32 %pr$(r), %t, %nr, %act;
     and.pred %p, %pr$(r), %q0;
-    ld.param.u32 %c, [p_cs];
+    mov.u32 %c, %cs;
     mad.lo.u32 %c, %t, %c, %i;
     mul.wide.u32 %off, %c, 4;
-    ld.param.u64 %a, [p_cur];
+    mov.u64 %a, %pcur;
     add.u64 %a, %a, %off;
     @%p ld.global.nc.f32 %x$(r), [%a];
-    ld.param.u32 %c, [p_ms];
+    mov.u32 %c, %ms;
     mad.lo.u32 %c, %t, %c, %i;
     mul.wide.u32 %off, %c, 4;
-    ld.param.u64 %a, [p_msg];
+    mov.u64 %a, %pmsg;
     add.u64 %a, %a, %off;
     @%p ld.global.nc.f32 %m$(r), [%a];
     mov.f32 %gn$(r), 0f00000000;
@@ -105,9 +142,9 @@
     @!%act bra L_comb;
     mul.wide.u32 %off, %i, %rank;
     shl.b64 %off, %off, 2;
-    ld.param.u64 %ga, [p_gain];
+    mov.u64 %ga, %pgain;
     add.u64 %ga, %ga, %off;
-    ld.param.u64 %fa, [p_forget];
+    mov.u64 %fa, %pfgt;
     add.u64 %fa, %fa, %off;
 L_k:
     setp.ge.u32 %p, %k, %kend;
@@ -163,11 +200,11 @@ L_comb:
     add.u32 %t, %t0, $(r);
     mad.lo.u32 %c, %t, %n, %i;
     mul.wide.u32 %off, %c, 4;
-    ld.param.u64 %a, [p_out];
+    mov.u64 %a, %pout;
     add.u64 %a, %a, %off;
     @%pr$(r) st.global.f32 [%a], %gn$(r);
 #endrep
-    ld.param.u64 %pw, [p_post];
+    mov.u64 %pw, %ppost;
     setp.eq.u64 %p, %pw, 0;
     @%p bra L_done;
     // ---- post norm: per row, this CTA's sum of squares
@@ -193,10 +230,10 @@ L_comb:
     ld.shared.f32 %f, [%b + $(4 * RT * w)];
     add.rn.f32 %v, %v, %f;
 #endrep
-    mov.u32 %e, %ctaid.x;
+    mov.u32 %e, %cxl;
     mad.lo.u32 %c, %t, %nb, %e;
     mul.wide.u32 %off, %c, 4;
-    ld.param.u64 %a, [p_part];
+    mov.u64 %a, %ppart;
     add.u64 %a, %a, %off;
     st.global.cg.f32 [%a], %v;
 L_part_done:
@@ -204,7 +241,7 @@ L_part_done:
     bar.sync 0;
     setp.ne.u32 %p, %me, 0;
     @%p bra L_wait;
-    ld.param.u64 %pa, [p_cnt];
+    mov.u64 %pa, %pcnt;
     mov.u32 %c, %ctaid.y;
     mul.wide.u32 %off, %c, 4;
     add.u64 %pa, %pa, %off;
@@ -231,7 +268,7 @@ L_tot:
     @%p bra L_tot_end;
     mul.lo.u32 %c, %t, %nb;
     mul.wide.u32 %off, %c, 4;
-    ld.param.u64 %a, [p_part];
+    mov.u64 %a, %ppart;
     add.u64 %a, %a, %off;
     mov.f32 %v, 0f00000000;
 #rep j 0 4
@@ -272,7 +309,7 @@ L_row:
     ld.shared.f32 %v, [%c];
     mul.lo.u32 %c, %t, %n;
     mul.wide.u32 %off, %c, 4;
-    ld.param.u64 %pa, [p_out];
+    mov.u64 %pa, %pout;
     add.u64 %pa, %pa, %off;
     mov.u32 %k, %me;
 L_el:

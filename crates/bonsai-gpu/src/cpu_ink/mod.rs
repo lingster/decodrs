@@ -92,8 +92,8 @@ impl InklingOps for CpuBackend {
     fn ink_mix(&mut self, a: &InkMix) -> Result<()> {
         self.mix_impl(a)
     }
-    fn ink_control(&mut self, a: &InkControl) -> Result<()> {
-        self.control_impl(a)
+    fn ink_control(&mut self, a: &[InkControl]) -> Result<()> {
+        a.iter().try_for_each(|c| self.control_impl(c))
     }
     fn ink_conv(&mut self, a: &InkConv) -> Result<()> {
         self.conv_impl(a)

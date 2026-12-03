@@ -38,14 +38,50 @@
     rcp.rn.f32 $(f), $(f);
 #endmacro
 
+// Controllers per launch (several InkControl of one call): CTAs
+// [j bpc, (j + 1) bpc) of grid.x serve controller j; its g rows at
+// g + j R rank floats.
+#def CMAX 3
+
+// %cj, %cxl = controller and its local CTA; %pcur, %pmsg, %pdown, %cs, %ms
+#macro CTRL_SELECT_DOWN
+    ld.param.u32 %c, [p_bpc];
+    mov.u32 %cxl, %ctaid.x;
+    div.u32 %cj, %cxl, %c;
+    rem.u32 %cxl, %cxl, %c;
+#rep j 0 CMAX
+    setp.eq.u32 %p, %cj, $(j);
+    @%p ld.param.u64 %pcur, [p_cur$(j)];
+    @%p ld.param.u64 %pmsg, [p_msg$(j)];
+    @%p ld.param.u64 %pdown, [p_down$(j)];
+    @%p ld.param.u64 %pst, [p_st$(j)];
+#endrep
+    cvt.u32.u64 %cs, %pst;
+    shr.b64 %pst, %pst, 32;
+    cvt.u32.u64 %ms, %pst;
+#endmacro
+
+// dst = g + cj R rank floats
+#macro CTRL_G dst
+    ld.param.u64 $(dst), [p_g];
+    mul.lo.u32 %c, %cj, %nr;
+    mul.lo.u32 %c, %c, %rank;
+    mul.wide.u32 %xa, %c, 4;
+    add.u64 $(dst), $(dst), %xa;
+#endmacro
+
 #macro CTRL_DOWN NAME
 .visible .entry $(NAME)(
-    .param .u64 p_cur, .param .u32 p_cs, .param .u64 p_msg, .param .u32 p_ms,
-    .param .u64 p_down, .param .u32 p_n, .param .u32 p_rank, .param .f32 p_eps,
-    .param .u32 p_nrows, .param .u64 p_g)
+    .param .u32 p_n, .param .u32 p_rank, .param .f32 p_eps, .param .u32 p_nrows,
+    .param .u64 p_g, .param .u32 p_bpc
+#rep j 0 CMAX
+    , .param .u64 p_cur$(j), .param .u64 p_msg$(j), .param .u64 p_down$(j), .param .u64 p_st$(j)
+#endrep
+    )
 {
     #DOT_REGS
-    .reg .b32 %rank, %st, %red, %h;
+    .reg .b32 %rank, %st, %red, %h, %cj, %cxl, %cs, %ms;
+    .reg .b64 %pcur, %pmsg, %pdown, %pst;
     .reg .f32 %ss<$(RT)>, %sst<$(RT)>, %dl<$(RT)>, %f, %eps, %fn, %d1, %d2, %q1, %q2;
     mov.u32 %c, %tid.x;
     and.b32 %lane, %c, 31;
@@ -56,31 +92,31 @@
     ld.param.u32 %nr, [p_nrows];
     ld.param.f32 %eps, [p_eps];
     cvt.rn.f32.u32 %fn, %cols;
+    #CTRL_SELECT_DOWN
     mov.u32 %c, %ctaid.y;
     mul.lo.u32 %t0, %c, $(RT);
     #SLICE_GEOM
 #if SMALL
-    mov.u32 %o, %ctaid.x;
+    mov.u32 %o, %cxl;
     shr.u32 %h, %warp, 3;
     and.b32 %s, %warp, $(NSL - 1);
 #else
-    mov.u32 %c, %ctaid.x;
-    mad.lo.u32 %o, %c, $(WPC), %warp;
+    mad.lo.u32 %o, %cxl, $(WPC), %warp;
     setp.ge.u32 %p, %o, %rank;
     @%p bra L_done;
 #endif
     shl.b32 %c, %cols, 1;
     mul.wide.u32 %wa, %o, %c;
     shl.b64 %wa, %wa, 2;
-    ld.param.u64 %wp, [p_down];
+    mov.u64 %wp, %pdown;
     add.u64 %wp, %wp, %wa;
 #if SMALL
     // half h of the row: W from column h n, x = cur or msg
-    ld.param.u64 %x, [p_cur];
-    ld.param.u32 %st, [p_cs];
+    mov.u64 %x, %pcur;
+    mov.u32 %st, %cs;
     setp.ne.u32 %p, %h, 0;
-    @%p ld.param.u64 %x, [p_msg];
-    @%p ld.param.u32 %st, [p_ms];
+    @%p mov.u64 %x, %pmsg;
+    @%p mov.u32 %st, %ms;
     mul.lo.u32 %c, %h, %cols;
     mul.wide.u32 %wa, %c, 4;
     add.u64 %wp, %wp, %wa;
@@ -105,15 +141,15 @@
     #RSCALE %q2
     mul.rn.f32 %d1, %d1, %q1;
     fma.rn.f32 %f, %d2, %q2, %d1;
+    #CTRL_G %wa
     mad.lo.u32 %c, %t0, %rank, %o;
     mul.wide.u32 %xa, %c, 4;
-    ld.param.u64 %wa, [p_g];
     add.u64 %wa, %wa, %xa;
     st.global.f32 [%wa], %f;
 #else
     // ---- cur half
-    ld.param.u64 %x, [p_cur];
-    ld.param.u32 %st, [p_cs];
+    mov.u64 %x, %pcur;
+    mov.u32 %st, %cs;
     #ROW_PREDS %st
     #DOT_BIG L_c, 1
 #rep r 0 RT
@@ -123,13 +159,13 @@
     // ---- msg half
     mul.wide.u32 %wa, %cols, 4;
     add.u64 %wp, %wp, %wa;
-    ld.param.u64 %x, [p_msg];
-    ld.param.u32 %st, [p_ms];
+    mov.u64 %x, %pmsg;
+    mov.u32 %st, %ms;
     #ROW_PREDS %st
     #DOT_BIG L_m, 1
     setp.ne.u32 %p, %lane, 0;
     @%p bra L_done;
-    ld.param.u64 %wa, [p_g];
+    #CTRL_G %wa
     mad.lo.u32 %c, %t0, %rank, %o;
     mul.wide.u32 %xa, %c, 4;
     add.u64 %wa, %wa, %xa;

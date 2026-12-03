@@ -81,23 +81,28 @@ fn build(c: &mut Ctx, name: &str, r: usize) -> Op<'static> {
             let (query, out) = (c.f32(nq * N, 0.3), c.f32(r * nq * N, 1.0));
             Box::new(move |nv| nv.ink_mix(&InkMix { n_rows: r, n: N, states: &states, query, n_q: nq, out, eps: 1e-6, post: Some(&post), post_eps: 1e-6 }).unwrap())
         }
-        "ink/control 2304 rank64+norm" => {
-            let a = InkControl {
-                n_rows: r,
-                n: N,
-                rank: 64,
-                cur: c.f32(r * N, 1.0),
-                cur_stride: N,
-                msg: c.f32(r * 4 * N, 1.0),
-                msg_stride: 4 * N,
-                down: c.f32(64 * 2 * N, 0.03),
-                gain: c.f32(N * 64, 0.2),
-                forget: c.f32(N * 64, 0.2),
-                out: c.f32(r * N, 1.0),
-                eps: 1e-6,
-                post: Some(c.f32(N, 1.0)),
-                post_eps: 1e-6,
-            };
+        "ink/control 2304 rank64+norm" | "ink/control x3 (q,k,v) rank64+norm" => {
+            let nc = if name.contains("x3") { 3 } else { 1 };
+            let cur = c.f32(r * N, 1.0);
+            let msg = c.f32(r * 4 * N, 1.0);
+            let a: Vec<InkControl> = (0..nc)
+                .map(|j| InkControl {
+                    n_rows: r,
+                    n: N,
+                    rank: 64,
+                    cur,
+                    cur_stride: N,
+                    msg: msg.add_f32(j * N),
+                    msg_stride: 4 * N,
+                    down: c.f32(64 * 2 * N, 0.03),
+                    gain: c.f32(N * 64, 0.2),
+                    forget: c.f32(N * 64, 0.2),
+                    out: c.f32(r * N, 1.0),
+                    eps: 1e-6,
+                    post: Some(c.f32(N, 1.0)),
+                    post_eps: 1e-6,
+                })
+                .collect();
             Box::new(move |nv| nv.ink_control(&a).unwrap())
         }
         "ink/conv moe8+res 2304" | "ink/conv plain+res 2304" => {
@@ -120,6 +125,7 @@ pub const NAMES: &[&str] = &[
     "ink/mix 5 states 1q+norm",
     "ink/mix 5 states 3q+norms",
     "ink/control 2304 rank64+norm",
+    "ink/control x3 (q,k,v) rank64+norm",
     "ink/conv moe8+res 2304",
     "ink/conv plain+res 2304",
 ];

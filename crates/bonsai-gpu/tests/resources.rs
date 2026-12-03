@@ -198,14 +198,16 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("inkg_dense_s", 64, 2048),
     ("inkg_router_s", 64, 2048 + 64),
     ("inkg_ctrl_down_s", 64, 8192),
-    ("inkg_ctrl_up_s", 64, 4 * 1024 + 192),
+    // ctrl_up_s also holds the selected controller's pointers: <= 80
+    ("inkg_ctrl_up_s", 80, 4 * 1024 + 192),
     // big variants: 128-thread CTAs, a warp per output and 8 rows'
     // accumulators (ctrl_down: dots, squares and totals of both halves;
     // ctrl_up: gain and forget of 8 rows); <= 96 keeps five CTAs per SM
     ("inkg_dense", 80, 0),
     ("inkg_router", 80, 64),
     ("inkg_ctrl_down", 96, 0),
-    ("inkg_ctrl_up", 96, 4 * 1024 + 192),
+    // ctrl_up: plus the selected controller's pointers; <= 112 keeps four CTAs per SM
+    ("inkg_ctrl_up", 112, 4 * 1024 + 192),
     // one CTA per row (576 threads at the model's width) holding 8 states,
     // 4 queries and 4 outputs x 4 elements; <= 96 allows rows of 2560.
     // Shared: 40 partial slots x 32 warps, 48 scalars
