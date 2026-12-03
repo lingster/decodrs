@@ -35,7 +35,7 @@ L_fq:
     mov.b32 %fs, %t;
     max.f32 %am, %am, %fs;
 #endrep
-    div.rn.f32 %fd, %am, 0f42FE0000;
+    div.rn.f32 %fd, %am, $(ACT_QMAX_F32);
     setp.gt.f32 %pq, %am, 0f00000000;
 #rep k 0 4
     div.rn.f32 %fs, %f$(k), %fd;

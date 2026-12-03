@@ -19,6 +19,12 @@
 
 use super::{decode_row, sub, QFmt, GROUP};
 
+/// The activation rounding's scale divisor: `d = amax / ACT_QMAX` per row
+/// and 32 columns (the 32 is structural: one scale per Q8_0 block, two
+/// NVFP4 sub-blocks). The kernels' copy is `ACT_QMAX_F32` in
+/// `kernels/qmat.inc`; a unit test keeps the two equal.
+pub const ACT_QMAX: f32 = 127.0;
+
 /// int8 activations of `n` rows of `cols` (a multiple of 32).
 pub struct QAct {
     pub cols: usize,
@@ -36,7 +42,7 @@ pub fn quantize_act(x: &[f32], cols: usize) -> QAct {
     let mut d = vec![0f32; x.len() / 32];
     for (b, xb) in x.chunks_exact(32).enumerate() {
         let amax = xb.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let db = amax / 127.0;
+        let db = amax / ACT_QMAX;
         d[b] = db;
         if amax > 0.0 {
             for (i, v) in xb.iter().enumerate() {
