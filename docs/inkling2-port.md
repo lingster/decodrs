@@ -154,8 +154,8 @@ so the op that moved is not known.
 
 `.claude/skills/gguf-port/scripts/bench_openai.py`, single stream, client side, 200 generated
 tokens, median of 3, the reference's prompt file (`/data/cache/bonsai/inkling-ref/ref.json`);
-prompt token counts match. Agentbench: `bench/agentbench.py` on the reference trace (12.6K shared
-prefix, a lead and 6 subagents, 34 requests), server `-np 8 -c 65536`.
+prompt token counts match. Agentbench: `bench/agentbench.py` on the reference trace (generated for a 12.6K-token
+prefix, about 12.0K by this tokenizer, a lead and 6 subagents, 34 requests), server `-np 8 -c 65536`.
 
 | | llama.cpp (reference) | bonsai, first correct (44faa62) | bonsai, tuned (9e17ce3) | ceiling |
 |---|---|---|---|---|
@@ -255,12 +255,15 @@ The agents take different paths, so the work differs between runs.
 |---|---|---|---|---|---|---|
 | llama.cpp, one card, `-np 4` (40,960 per slot) | 1,567 s | 82 | 98,719 | 245,634 | 12.0 / 48.8 / 67.5 tok/s | game complete; one completion hit the 16,384 cap |
 | bonsai-rs, one card, `-np 8 -c 65536` | 381 s | 47 | 39,577 | 50,604 | 18.9 / 64.5 / 106.3 tok/s | game complete |
-| bonsai-rs, two cards, `--backend gpu2` | (in progress) | | | | | |
+| bonsai-rs, two cards, `--backend gpu2 -np 8 -c 65536` | 238 s | 43 | 29,098 | 45,204 | 30.4 / 81.8 / 107.8 tok/s | game complete |
 
-* bonsai-rs one card generated 103.9 tok/s over the run.
-* Seconds with k requests in flight: 0: 18, 1: 248, 2: 62, 3: 16, 4: 25, 5: 12.
-* The game: 5 modules, 506 lines of JS, `node --check` clean, and 20,000 frames under a stubbed
-  canvas without an exception. Not viewed in a browser.
+* bonsai-rs generated 103.9 tok/s over the run on one card and 122.5 on two.
+* Seconds with k requests in flight, one card: 0: 18, 1: 248, 2: 62, 3: 16, 4: 25, 5: 12; two cards:
+  0: 1, 1: 184, 2: 17, 3: 5, 4: 23, 5: 7. Most of each run has one request in flight (the lead
+  agent), so the second card helps mainly while the four subagents run.
+* The games (one per run; `/data/cache/bonsai/gamebench-inkling-1card`, `-2card`, `-llamacpp`):
+  5 modules each, about 500 lines of JS, `node --check` clean; the two bonsai-rs games ran 20,000
+  frames under a stubbed canvas without an exception. None was viewed or played in a browser.
 
 ## 5. Reliability findings
 
@@ -299,7 +302,6 @@ The agents take different paths, so the work differs between runs.
   * contexts past 10,300 positions on the device;
   * why eviction under memory pressure cost the second one-card agentbench run its prefix reuse;
   * a prefill bandwidth or compute ceiling;
-  * opencode on two cards (in progress);
   * opencode more than once per server;
   * llama.cpp's two-card configuration beyond one setting;
   * the game in a browser;
