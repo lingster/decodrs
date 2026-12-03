@@ -1,18 +1,23 @@
 //! [`InklingOps::ink_attention`](crate::ink::InklingOps) on the NVIDIA
-//! backend (`kernels/ink_attn.ptx`): every row's visible keys are cut into
-//! chunks of [`INK_CHUNK`] keys counted from its first visible key; one CTA
-//! per (chunk, row, KV head) writes a partial-softmax record per query head
-//! (`ink_attn_part`), and `ink_attn_merge` folds a row's records in chunk
-//! order with the zero sink logit and applies the gate. The cut depends on
-//! the row's position and the window only, so a row's output is bitwise
-//! independent of the other rows of the call.
+//! backend, one launch (`kernels/ink_attn.ptx`): one CTA per (key chunk,
+//! tile of up to [`INK_TILE`] rows of one sequence, KV head) writes a
+//! partial-softmax record per row and query head; the last CTA of a tile
+//! merges them in chunk order with the zero sink logit and applies the gate.
+//! Chunks are fixed blocks of absolute positions ([`INK_CHUNK_SLIDE`] or
+//! [`INK_CHUNK_FULL`] keys), so a row's output depends on its own query,
+//! position and window only: bitwise independent of the other rows.
 
 use super::{Arg, NvBackend};
 use crate::ink::{InkAttn, KvPages};
 use crate::{Error, Result};
 
-/// Keys per chunk of `ink_attn_part` (`CK` in the kernel).
-pub const INK_CHUNK: usize = 256;
+/// Keys per chunk on sliding-window slots and on full-attention slots.
+pub const INK_CHUNK_SLIDE: usize = 128;
+pub const INK_CHUNK_FULL: usize = 512;
+/// Rows of one sequence that share a CTA's key and value reads (`RT`).
+pub const INK_TILE: usize = 4;
+/// Tile counters kept zeroed between calls (one per tile and KV head).
+const INK_COUNTERS: usize = 1 << 16;
 /// The shapes the kernels are written for (`G`, `HD`, `NREL` in the kernels).
 pub(crate) const INK_GROUP: usize = 3;
 pub(crate) const INK_HD: usize = 128;
@@ -42,12 +47,12 @@ impl NvBackend {
         if kv.page_rows == 0 || kv.table_stride == 0 || (kv.wrap > 0 && kv.wrap > kv.table_stride) {
             return Err(Error::Shape("ink kv pages: page_rows, table_stride and wrap".into()));
         }
-        if kv.block_bytes % 8 != 0 || kv.k_off % 8 != 0 || kv.v_off % 8 != 0 || kv.page_rows > u32::MAX as usize {
-            return Err(Error::Shape("ink kv pages: block_bytes, k_off and v_off are multiples of 8".into()));
+        if kv.block_bytes % 16 != 0 || kv.k_off % 16 != 0 || kv.v_off % 16 != 0 || kv.page_rows > u32::MAX as usize {
+            return Err(Error::Shape("ink kv pages: block_bytes, k_off and v_off are multiples of 16".into()));
         }
         let pool = self.ptr(kv.pool, 0)?;
-        if pool % 8 != 0 {
-            return Err(Error::Shape("ink kv pages: the pool is 8-byte aligned".into()));
+        if pool % 16 != 0 {
+            return Err(Error::Shape("ink kv pages: the pool is 16-byte aligned".into()));
         }
         Ok(KvDev {
             kbase: pool + kv.k_off as u64,
@@ -91,18 +96,31 @@ impl NvBackend {
             Some(g) => self.ptr_f32(g, nr * qw)?,
             None => 0,
         };
+        if (relb | out | gate) % 16 != 0 {
+            return Err(Error::Shape("ink_attention: rel_bias, out and gate are 16-byte aligned".into()));
+        }
         let pos = self.ptr(a.rows.pos, nr * 4)?;
-        let seq = self.ptr(a.rows.seq, nr * 4)?;
-        // the most keys a row sees (the host hint), in chunks
-        let keys = if a.window > 0 { a.window.min(a.rows.max_kv) } else { a.rows.max_kv };
-        let maxch = keys.div_ceil(INK_CHUNK).max(1);
-        let rec = (INK_HD + 2) * 4;
+        let span = self.ptr(a.rows.span, a.rows.n_seqs * 8)?;
+        // chunks a tile may touch (and a row may have), from the host hint
+        let ck = if a.window > 0 { INK_CHUNK_SLIDE } else { INK_CHUNK_FULL };
+        let maxch = if a.window > 0 { (a.window.min(a.rows.max_kv) + INK_TILE) / ck + 2 } else { a.rows.max_kv.div_ceil(ck).max(1) };
+        let tiles = (nr.div_ceil(INK_TILE) + a.rows.n_seqs) * nkv;
+        if tiles > INK_COUNTERS {
+            return Err(Error::Shape(format!("ink_attention: {nr} rows of {} sequences is too many tiles", a.rows.n_seqs)));
+        }
+        let rec = (INK_HD + 4) * 4;
         let part = self.scratch("ink_attn_part", nr * nh * maxch * rec)?;
         let pp = self.ptr(part.into(), nr * nh * maxch * rec)?;
+        let fresh = self.scratch.get("ink_attn_cnt").is_none();
+        let cnt = self.scratch("ink_attn_cnt", INK_COUNTERS * 4)?;
+        if fresh {
+            crate::Backend::zero(self, cnt.into(), INK_COUNTERS * 4)?;
+        }
+        let pc = self.ptr(cnt.into(), INK_COUNTERS * 4)?;
         let [tbl, stride, wrap, prows, bb] = kd.args();
         self.launch(
-            "ink_attn_part",
-            (maxch as u32, (nr * nkv) as u32),
+            "ink_attn",
+            (maxch as u32, tiles as u32),
             128,
             0,
             &[
@@ -120,20 +138,18 @@ impl NvBackend {
                 prows,
                 bb,
                 Arg::Ptr(pos),
-                Arg::Ptr(seq),
+                Arg::Ptr(span),
+                Arg::U32(a.rows.n_seqs as u32),
                 Arg::Ptr(pp),
+                Arg::Ptr(pc),
+                Arg::Ptr(gate),
+                Arg::Ptr(out),
                 Arg::U32(nh as u32),
                 Arg::U32(nkv as u32),
                 Arg::F32(a.scale),
                 Arg::U32(maxch as u32),
+                Arg::U32(ck as u32),
             ],
-        )?;
-        self.launch(
-            "ink_attn_merge",
-            (nh as u32, nr as u32),
-            128,
-            0,
-            &[Arg::Ptr(pp), Arg::Ptr(out), Arg::Ptr(gate), Arg::Ptr(pos), Arg::U32(nh as u32), Arg::U32(a.window as u32), Arg::U32(maxch as u32)],
         )
     }
 }

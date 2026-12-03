@@ -1,4 +1,4 @@
-//! `bench -- ink [--only SUBSTR] [--json F]`: Inkling-2-Mini's attention ops
+//! `bench -- ink [--only SUBSTR[|SUBSTR..]] [--json F]`: Inkling-2-Mini's attention ops
 //! (`ink_attn_prep`, `ink_attention`) at the serving regimes: decode rows of
 //! different sequences on sliding (window 1,024, ring) and full slots
 //! (contexts up to 65K), prompt rows of one sequence plus a few decode rows.
@@ -196,7 +196,8 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>) {
     for (name, seqs, window) in cases() {
         for (op, is_attn) in [("ink_attn", true), ("ink_prep", false)] {
             let full = format!("{op}/{name}");
-            if only.is_some_and(|o| !full.contains(o)) {
+            // `--only A|B`: any of the substrings
+            if only.is_some_and(|o| !o.split('|').any(|x| full.contains(x))) {
                 continue;
             }
             let c = case(nv, &seqs, window);

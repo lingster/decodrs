@@ -113,8 +113,8 @@ impl Host {
         let max_end = seqs.iter().map(|s| s.0 + s.1).max().unwrap_or(1);
         let wrap = if cfg.ring { (cfg.window + max_rows - 1).div_ceil(pr) } else { 0 };
         let stride = if cfg.ring { wrap + 1 } else { max_end.div_ceil(pr) + 1 };
-        let k_off = ROW + 8;
-        let v_off = k_off + pr * ROW + 8;
+        let k_off = ROW + 16;
+        let v_off = k_off + pr * ROW + 16;
         let block_bytes = v_off + pr * ROW + 16;
         let ids = scrambled(seqs.len() * stride);
         let mut pool = vec![POISON; (2 * seqs.len() * stride + 1) * block_bytes];

@@ -1,19 +1,22 @@
-// Inkling-2 attention (InklingOps::ink_attention, crate::ink::InkAttn):
-// relative-position bias, a per-head sink, a zero sink logit in the softmax
-// denominator, GQA (G query heads per KV head), head dim 128, keys and values
-// read through a per-sequence page table or ring (KvPages).
+// Inkling-2 attention (InklingOps::ink_attention, crate::ink::InkAttn), one
+// launch: relative-position bias, a per-head sink, a zero sink logit in the
+// softmax denominator, GQA (G query heads per KV head), head dim 128, keys
+// and values read through a per-sequence page table or ring (KvPages).
 //
-// ink_attn_part: grid (chunk c, row t * n_head_kv + kv head g), 128 threads.
-// A row's visible keys [lo, p] are cut into chunks of CK keys from lo; the
-// CTA scores chunk c for the G query heads of KV head g and writes, per
-// head, the record (m, l, acc[128]) with m = max s_j, l = sum exp(s_j - m),
-// acc = sum exp(s_j - m) V_j. The cut depends on the row's own p and window
-// only, so a row's records (and its output) never depend on the other rows
-// of the call. CTAs past the row's last chunk exit at once.
-//
-// ink_attn_merge: grid (head, row), 128 threads: M = max(0, max_c m_c),
-// out = sum_c acc_c e_c / (exp(-M) + sum_c l_c e_c), e_c = exp(m_c - M),
-// chunks in order, then the optional sigmoid gate.
+// grid (chunk slot, tile * n_head_kv + kv head g), 128 threads.
+// * A tile is up to RT consecutive rows of one sequence (the sequences' rows
+//   cut into groups of RT from each span's start). Its NV = RT * G query
+//   vectors share every key and value row the CTA reads.
+// * Keys are cut into chunks of p_ck keys at multiples of p_ck (absolute
+//   positions), processed in sub-blocks of SUB = 128 keys (one per thread)
+//   with an online softmax. A chunk's record for a row (m, l, acc[128]) is a
+//   function of the row's query, the chunk's keys and the row's [lo, p]: keys
+//   of the tile outside a row's range get probability exactly 0 and change
+//   nothing, so a row's bits do not depend on the tile or the call.
+// * The CTA that finishes a tile's last chunk (a counter per tile and KV
+//   head) merges each row's records in chunk order: M = max(0, m_c),
+//   o = sum_c acc_c e_c / (exp(-M) + sum_c l_c e_c), e_c = exp(m_c - M),
+//   then the optional sigmoid gate, and resets the counter.
 .version 8.0
 .target sm_86
 .address_size 64
@@ -23,34 +26,45 @@
 #def G 3
 #def HD 128
 #def NREL 16
-#def CK 256
-#def REC $(HD + 2)
-// shared: q[G][HD] | r[G][NREL] | s[G][CK] | key row offsets u64[CK] | max[4][G] | sum[4][G]
+#def SUB 128
+#def RT 4
+#def NV $(RT * G)
+// a record: m, l, 2 floats of padding, acc[HD] (16-byte aligned)
+#def REC $(HD + 4)
+// shared: q[NV][HD] | r[NV][NREL] | sink[NV] | key row offsets u64[SUB] |
+// s / p[NV][SUB] | alpha, m, l [NV] | warp reduction [NV][HD] | flag
 #def QS_OFF 0
-#def RS_OFF $(G * HD * 4)
-#def SC_OFF $(RS_OFF + G * NREL * 4)
-#def AD_OFF $(SC_OFF + G * CK * 4)
-#def RD_OFF $(AD_OFF + CK * 8)
-#def RD2_OFF $(RD_OFF + 4 * G * 4)
-#def SM_BYTES $(RD2_OFF + 4 * G * 4)
+#def RS_OFF $(NV * HD * 4)
+#def SK_OFF $(RS_OFF + NV * NREL * 4)
+#def AD_OFF $(SK_OFF + 64)
+#def SC_OFF $(AD_OFF + SUB * 8)
+#def STA_OFF $(SC_OFF + NV * SUB * 4)
+#def STM_OFF $(STA_OFF + NV * 4)
+#def STL_OFF $(STM_OFF + NV * 4)
+#def RED_OFF $(STL_OFF + NV * 4 + 16)
+#def FL_OFF $(RED_OFF + NV * HD * 4)
+#def SM_BYTES $(FL_OFF + 16)
 
 .shared .align 16 .b8 ink_attn_sm[$(SM_BYTES)];
 
-.visible .entry ink_attn_part(
+.visible .entry ink_attn(
     .param .u64 p_q, .param .u64 p_r, .param .u64 p_sink, .param .u64 p_relb,
     .param .u32 p_extent, .param .u32 p_window,
     .param .u64 p_kbase, .param .u64 p_vbase, .param .u64 p_table,
     .param .u32 p_tstride, .param .u32 p_wrap, .param .u32 p_prows, .param .u64 p_bb,
-    .param .u64 p_pos, .param .u64 p_seq, .param .u64 p_part,
-    .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale, .param .u32 p_maxch)
+    .param .u64 p_pos, .param .u64 p_span, .param .u32 p_nseq,
+    .param .u64 p_part, .param .u64 p_cnt, .param .u64 p_gate, .param .u64 p_out,
+    .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale, .param .u32 p_maxch, .param .u32 p_ck)
 {
-    .reg .pred %p, %q, %wr;
-    .reg .b32 %me, %lane, %warp, %t, %g, %c, %nkv, %nh, %pos, %s, %lo, %win, %nk, %j0, %n, %nm1;
-    .reg .b32 %jj, %j, %d, %e, %u, %w, %base, %rh, %rr, %maxch, %ext;
-    .reg .b64 %a, %b, %off, %bb, %kb, %vb, %tbl, %ka;
-    .reg .f32 %f, %x, %scale, %sk<$(G)>, %qr<$(4 * G)>, %kf<4>, %dt<$(G)>, %m<$(G)>, %l<$(G)>, %acc<$(G)>, %rv<16>;
-    .reg .b16 %hk<4>, %hv<8>;
-    .reg .b32 %kw<2>;
+    .reg .pred %p, %q, %inr, %wr, %rv<$(RT)>;
+    .reg .b32 %me, %lane, %warp, %y, %g, %nkv, %nh, %tile, %s, %ns, %f0, %n, %t0, %nrow, %p0, %plast;
+    .reg .b32 %ck, %cf, %cl, %c, %cs, %ja, %jb, %jsb, %j, %jc, %d, %e, %u, %w, %k, %base, %ext, %win, %rr, %rh0;
+    .reg .b32 %pos<$(RT)>, %lo<$(RT)>, %slot, %nchr;
+    .reg .b64 %a, %b, %off, %bb, %kb, %vb, %tbl, %rowk;
+    .reg .f32 %f, %x, %scale, %acc<$(NV * 4)>, %dt<$(NV)>, %kf<8>, %qf<8>, %bs<$(G)>;
+    .reg .f32 %mx, %mold, %al, %ps, %den;
+    .reg .b32 %kw<32>;
+    .reg .b16 %hl, %hh;
 
     mov.u32 %me, %tid.x;
     and.b32 %lane, %me, 31;
@@ -58,229 +72,83 @@
     mov.u32 %base, ink_attn_sm;
     ld.param.u32 %nkv, [p_nkv];
     ld.param.u32 %nh, [p_nh];
-    mov.u32 %u, %ctaid.y;
-    div.u32 %t, %u, %nkv;
-    rem.u32 %g, %u, %nkv;
-    mov.u32 %c, %ctaid.x;
+    mov.u32 %y, %ctaid.y;
+    rem.u32 %g, %y, %nkv;
+    div.u32 %tile, %y, %nkv;
 
-    // the row's position, sequence and visible keys [lo, pos]
-    ld.param.u64 %a, [p_pos];
-    mul.wide.u32 %off, %t, 4;
-    add.u64 %a, %a, %off;
-    ld.global.u32 %pos, [%a];
-    ld.param.u64 %a, [p_seq];
-    add.u64 %a, %a, %off;
-    ld.global.u32 %s, [%a];
-    ld.param.u32 %win, [p_window];
-    add.u32 %u, %pos, 1;
-    sub.u32 %e, %u, %win;
-    setp.gt.u32 %q, %u, %win;
-    setp.ne.u32 %p, %win, 0;
-    and.pred %q, %q, %p;
-    selp.b32 %lo, %e, 0, %q;
-    sub.u32 %nk, %u, %lo;
-    mul.lo.u32 %j0, %c, $(CK);
-    setp.ge.u32 %p, %j0, %nk;
+    // the tile: the tile-th group of RT rows, groups cut from each span's start
+    ld.param.u64 %a, [p_span];
+    ld.param.u32 %ns, [p_nseq];
+    mov.u32 %s, 0;
+L_find:
+    setp.ge.u32 %p, %s, %ns;
     @%p bra L_exit;
-    sub.u32 %n, %nk, %j0;
-    min.u32 %n, %n, $(CK);
-    add.u32 %nm1, %n, -1;
-    add.u32 %j0, %j0, %lo;
+    ld.global.u32 %f0, [%a];
+    ld.global.u32 %n, [%a + 4];
+    add.u32 %u, %n, $(RT - 1);
+    div.u32 %u, %u, $(RT);
+    setp.lt.u32 %p, %tile, %u;
+    @%p bra L_found;
+    sub.u32 %tile, %tile, %u;
+    add.u32 %s, %s, 1;
+    add.u64 %a, %a, 8;
+    bra L_find;
+L_found:
+    mul.lo.u32 %u, %tile, $(RT);
+    add.u32 %t0, %f0, %u;
+    sub.u32 %nrow, %n, %u;
+    min.u32 %nrow, %nrow, $(RT);
+    ld.param.u64 %a, [p_pos];
+    mul.wide.u32 %off, %t0, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %p0, [%a];
+    ld.param.u32 %win, [p_window];
+    setp.ne.u32 %q, %win, 0;
+#rep i 0 RT
+    add.u32 %pos$(i), %p0, $(i);
+    setp.gt.u32 %rv$(i), %nrow, $(i);
+    add.u32 %u, %pos$(i), 1;
+    sub.u32 %e, %u, %win;
+    setp.gt.u32 %p, %u, %win;
+    and.pred %p, %p, %q;
+    selp.b32 %lo$(i), %e, 0, %p;
+#endrep
+    add.u32 %plast, %p0, %nrow;
+    add.u32 %plast, %plast, -1;
+    // this CTA's chunk and the tile's keys in it, [ja, jb]
+    ld.param.u32 %ck, [p_ck];
+    div.u32 %cf, %lo0, %ck;
+    div.u32 %cl, %plast, %ck;
+    mov.u32 %u, %ctaid.x;
+    add.u32 %c, %cf, %u;
+    setp.gt.u32 %p, %c, %cl;
+    @%p bra L_exit;
+    mul.lo.u32 %cs, %c, %ck;
+    max.u32 %ja, %cs, %lo0;
+    add.u32 %jb, %cs, %ck;
+    add.u32 %jb, %jb, -1;
+    min.u32 %jb, %jb, %plast;
 
-    // queries and relative queries of the G heads -> shared
-    mul.lo.u32 %u, %g, $(G);
-    mad.lo.u32 %rh, %t, %nh, %u;     // row * n_head + first head
-    mul.lo.u32 %e, %rh, $(HD);
-    add.u32 %e, %e, %me;
-    mul.wide.u32 %off, %e, 4;
-    ld.param.u64 %a, [p_q];
-    add.u64 %a, %a, %off;
-    shl.b32 %w, %me, 2;
-    add.u32 %w, %w, %base;
-#rep i 0 G
-    ld.global.f32 %f, [%a + $(i * HD * 4)];
-    st.shared.f32 [%w + $(QS_OFF + i * HD * 4)], %f;
-#endrep
-    setp.lt.u32 %p, %me, $(G * NREL);
-    mul.lo.u32 %e, %rh, $(NREL);
-    add.u32 %e, %e, %me;
-    mul.wide.u32 %off, %e, 4;
-    ld.param.u64 %a, [p_r];
-    add.u64 %a, %a, %off;
-    @%p ld.global.f32 %f, [%a];
-    @%p st.shared.f32 [%w + $(RS_OFF)], %f;
-    ld.param.u64 %a, [p_sink];
-    mul.wide.u32 %off, %rh, 4;
-    add.u64 %a, %a, %off;
-#rep i 0 G
-    ld.global.f32 %sk$(i), [%a + $(4 * i)];
-#endrep
+#include "ink_attn_load.inc"
+
+    mov.u32 %jsb, %cs;
+L_sb:
+    setp.gt.u32 %p, %jsb, %jb;
+    @%p bra L_sb_done;
+    add.u32 %u, %jsb, $(SUB - 1);
+    setp.lt.u32 %p, %u, %ja;
+    @%p bra L_sb_next;
+#include "ink_attn_qk.inc"
     bar.sync 0;
-
-    // keys jj = tid, tid + 128 of the chunk: row offset in the pool -> shared,
-    // bias(d) - sink -> s
-    ld.param.u64 %tbl, [p_table];
-    ld.param.u32 %e, [p_tstride];
-    mul.lo.u32 %e, %e, %s;
-    mul.wide.u32 %off, %e, 4;
-    add.u64 %tbl, %tbl, %off;
-    ld.param.u64 %bb, [p_bb];
-    mul.lo.u32 %rr, %nkv, $(HD * 2);  // bytes of a key row
-    ld.param.u32 %ext, [p_extent];
-    ld.param.u32 %u, [p_wrap];
-    setp.ne.u32 %wr, %u, 0;
-#rep it 0 2
-    add.u32 %jj, %me, $(it * 128);
-    setp.ge.u32 %p, %jj, %n;
-    @%p bra L_ad_$(it);
-    add.u32 %j, %j0, %jj;
-    ld.param.u32 %u, [p_prows];
-    div.u32 %e, %j, %u;
-    rem.u32 %d, %j, %u;
-    ld.param.u32 %u, [p_wrap];
-    @%wr rem.u32 %e, %e, %u;
-    mul.wide.u32 %off, %e, 4;
-    add.u64 %a, %tbl, %off;
-    ld.global.u32 %e, [%a];
-    cvt.u64.u32 %off, %e;
-    mul.lo.u64 %off, %off, %bb;
-    mul.wide.u32 %b, %d, %rr;
-    add.u64 %off, %off, %b;
-    shl.b32 %w, %jj, 3;
-    add.u32 %w, %w, %base;
-    st.shared.u64 [%w + $(AD_OFF)], %off;
-    sub.u32 %d, %pos, %j;
-#rep i 0 G
-    mov.f32 %dt$(i), 0f00000000;
-#endrep
-    setp.ge.u32 %q, %d, %ext;
-    @%q bra L_nb_$(it);
-    ld.param.u64 %a, [p_relb];
-    mul.wide.u32 %off, %d, $(NREL * 4);
-    add.u64 %a, %a, %off;
-#rep k 0 NREL
-    ld.global.f32 %rv$(k), [%a + $(4 * k)];
-#endrep
-#rep i 0 G
-    ld.shared.f32 %f, [%base + $(RS_OFF + i * NREL * 4)];
-    mul.f32 %dt$(i), %f, %rv0;
-#rep k 1 NREL
-    ld.shared.f32 %f, [%base + $(RS_OFF + (i * NREL + k) * 4)];
-    fma.rn.f32 %dt$(i), %f, %rv$(k), %dt$(i);
-#endrep
-#endrep
-L_nb_$(it):
-    shl.b32 %w, %jj, 2;
-    add.u32 %w, %w, %base;
-#rep i 0 G
-    sub.f32 %f, %dt$(i), %sk$(i);
-    st.shared.f32 [%w + $(SC_OFF + i * CK * 4)], %f;
-#endrep
-L_ad_$(it):
-#endrep
-    bar.sync 0;
-
-    // scores: warp w takes keys w, w + 4, ...; lane L holds dims 4L..4L+3
-    shl.b32 %w, %lane, 4;
-    add.u32 %w, %w, %base;
-#rep i 0 G
-    ld.shared.v4.f32 {%qr$(4 * i), %qr$(4 * i + 1), %qr$(4 * i + 2), %qr$(4 * i + 3)}, [%w + $(QS_OFF + i * HD * 4)];
-#endrep
-    ld.param.f32 %scale, [p_scale];
-    mul.lo.u32 %e, %g, $(HD * 2);
-    cvt.u64.u32 %off, %e;
-    ld.param.u64 %kb, [p_kbase];
-    add.u64 %kb, %kb, %off;
-    ld.param.u64 %vb, [p_vbase];
-    add.u64 %vb, %vb, %off;
-    mul.wide.u32 %off, %lane, 8;
-    add.u64 %ka, %kb, %off;
-    setp.eq.u32 %q, %lane, 0;
-    mov.u32 %jj, %warp;
-L_sc:
-    setp.ge.u32 %p, %jj, %n;
-    @%p bra L_sc_done;
-    shl.b32 %w, %jj, 3;
-    add.u32 %w, %w, %base;
-    ld.shared.u64 %off, [%w + $(AD_OFF)];
-    add.u64 %a, %ka, %off;
-    ld.global.v2.u32 {%kw0, %kw1}, [%a];
-    mov.b32 {%hk0, %hk1}, %kw0;
-    mov.b32 {%hk2, %hk3}, %kw1;
-#rep k 0 4
-    cvt.f32.f16 %kf$(k), %hk$(k);
-#endrep
-#rep i 0 G
-    mul.f32 %dt$(i), %qr$(4 * i), %kf0;
-#rep k 1 4
-    fma.rn.f32 %dt$(i), %qr$(4 * i + k), %kf$(k), %dt$(i);
-#endrep
-    #WARPSUM %dt$(i), %e, %f
-#endrep
-    shl.b32 %w, %jj, 2;
-    add.u32 %w, %w, %base;
-#rep i 0 G
-    @%q ld.shared.f32 %f, [%w + $(SC_OFF + i * CK * 4)];
-    mul.f32 %x, %dt$(i), %scale;
-    add.f32 %x, %x, %f;
-    @%q st.shared.f32 [%w + $(SC_OFF + i * CK * 4)], %x;
-#endrep
-    add.u32 %jj, %jj, 4;
-    bra L_sc;
-L_sc_done:
-    bar.sync 0;
-
 #include "ink_attn_soft.inc"
-    // acc[i][tid] = sum_j exp(s_ij - m_i) V_j[tid], 8 keys per step
-#rep i 0 G
-    mov.f32 %acc$(i), 0f00000000;
-#endrep
-    mul.wide.u32 %off, %me, 2;
-    add.u64 %ka, %vb, %off;
-    mov.u32 %jj, 0;
-L_av:
-#rep v 0 8
-    add.u32 %j, %jj, $(v);
-    min.u32 %j, %j, %nm1;
-    shl.b32 %w, %j, 3;
-    add.u32 %w, %w, %base;
-    ld.shared.u64 %off, [%w + $(AD_OFF)];
-    add.u64 %a, %ka, %off;
-    ld.global.u16 %hv$(v), [%a];
-#endrep
-#rep v 0 8
-    add.u32 %j, %jj, $(v);
-    setp.ge.u32 %p, %j, %n;
-    @%p bra L_av_done;
-    cvt.f32.f16 %x, %hv$(v);
-    shl.b32 %w, %j, 2;
-    add.u32 %w, %w, %base;
-#rep i 0 G
-    ld.shared.f32 %f, [%w + $(SC_OFF + i * CK * 4)];
-    fma.rn.f32 %acc$(i), %f, %x, %acc$(i);
-#endrep
-#endrep
-    add.u32 %jj, %jj, 8;
-    bra L_av;
-L_av_done:
-
-    // records ((row * n_head + head) * maxch + c) * REC floats: m, l, acc
-    ld.param.u32 %maxch, [p_maxch];
-    ld.param.u64 %b, [p_part];
-#rep i 0 G
-    add.u32 %e, %rh, $(i);
-    mad.lo.u32 %e, %e, %maxch, %c;
-    mul.lo.u32 %e, %e, $(REC);
-    mul.wide.u32 %off, %e, 4;
-    add.u64 %a, %b, %off;
-    setp.eq.u32 %p, %me, 0;
-    @%p st.global.f32 [%a], %m$(i);
-    @%p st.global.f32 [%a + 4], %l$(i);
-    mul.wide.u32 %off, %me, 4;
-    add.u64 %a, %a, %off;
-    st.global.f32 [%a + 8], %acc$(i);
-#endrep
+    bar.sync 0;
+#include "ink_attn_av.inc"
+    bar.sync 0;
+L_sb_next:
+    add.u32 %jsb, %jsb, $(SUB);
+    bra L_sb;
+L_sb_done:
+#include "ink_attn_end.inc"
 L_exit:
     ret;
 }
-

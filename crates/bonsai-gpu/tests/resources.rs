@@ -65,11 +65,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("attn_mma_pg", 255, 0),
     ("attn_mma_ck", 255, 0),
     ("attn_merge_ns", 42, 0),
-    // Inkling attention (128-thread CTAs): 10 CTAs per SM need <= 48 regs
-    // and <= 10 KiB shared each; the merge is glue-sized, the prep (one CTA
-    // per 8 rows and KV head) runs 6 CTAs per SM at <= 80
-    ("ink_attn_part", 48, 8 * 1024),
-    ("ink_attn_merge", 42, 0),
+    // Inkling attention (128-thread CTAs, 20 KiB of shared memory: 4 per
+    // SM by shared memory) at <= 168 regs runs 3 per SM; the prep
+    // (one CTA per 8 rows and KV head) runs 6 CTAs per SM at <= 80
+    ("ink_attn", 168, 21 * 1024),
     ("ink_prep", 80, 256),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
