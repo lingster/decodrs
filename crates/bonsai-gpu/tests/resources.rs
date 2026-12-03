@@ -175,6 +175,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // two CTAs per SM need <= 80)
     ("q8_mv_situ", 80, 0),
     ("fp4_mv_situ", 80, 0),
+    // ... with dense (F32 / BF16) products in their first CTAs: the dense
+    // path (inkg_dot.inc's big variant) holds 8 rows of x; NVFP4 <= 96
+    ("q8_mv_many_d", 80, 0),
+    ("fp4_mv_many_d", 96, 0),
     // many-row tensor-core linears, 128-thread CTAs, 8 / 16 / 24 / 32 pairs
     // per tile (j1 .. j4): dynamic shared memory of two stages of weights
     // and activations (Q8_0 20-27 KiB, NVFP4 12-19 KiB). j1, j2 <= 96

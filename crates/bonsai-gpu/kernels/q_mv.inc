@@ -12,6 +12,19 @@
     .param .u64 p_o4, .param .u64 p_w4, .param .u64 p_q4, .param .u64 p_d4, .param .u64 p_y4)
 #endmacro
 
+#macro MV_MANY_D_PARAMS name
+.visible .entry $(name)(
+    .param .u32 p_cols, .param .u32 p_np, .param .u32 p_nt,
+    .param .u64 p_o0, .param .u64 p_w0, .param .u64 p_q0, .param .u64 p_d0, .param .u64 p_y0,
+    .param .u64 p_o1, .param .u64 p_w1, .param .u64 p_q1, .param .u64 p_d1, .param .u64 p_y1,
+    .param .u64 p_o2, .param .u64 p_w2, .param .u64 p_q2, .param .u64 p_d2, .param .u64 p_y2,
+    .param .u64 p_o3, .param .u64 p_w3, .param .u64 p_q3, .param .u64 p_d3, .param .u64 p_y3,
+    .param .u64 p_o4, .param .u64 p_w4, .param .u64 p_q4, .param .u64 p_d4, .param .u64 p_y4,
+    .param .u64 p_de0, .param .u64 p_dw0, .param .u64 p_dx0, .param .u64 p_dy0, .param .u64 p_dc0,
+    .param .u64 p_de1, .param .u64 p_dw1, .param .u64 p_dx1, .param .u64 p_dy1, .param .u64 p_dc1,
+    .param .u64 p_de2, .param .u64 p_dw2, .param .u64 p_dx2, .param .u64 p_dy2, .param .u64 p_dc2)
+#endmacro
+
 #macro MV_SITU_PARAMS name
 .visible .entry $(name)(
     .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
@@ -44,7 +57,7 @@ L_u$(UID)_cmp:
 L_u$(UID)_done:
 #endmacro
 
-#macro MV_PROLOGUE CELL, MANY
+#macro MV_PROLOGUE CELL, MANY, DENSE
     // MANY: 0 one matrix or experts, 1 several products, 2 experts with
     // the SITU epilogue (gate tile t and up tile t + T, T = rows / 64)
     .reg .pred %p, %m, %dense;
@@ -59,12 +72,26 @@ L_u$(UID)_done:
     .reg .pred %pf, %psel;
     .reg .f32 %acc, %tot, %fi, %pr, %fs;
 
+#if DENSE
+    // the first CTAs run the dense products (they then share the first
+    // wave instead of trailing it); the quantized tiles come after
+    ld.param.u64 %a, [p_de2];
+    cvt.u32.u64 %t, %a;
+    mov.u32 %u, %ctaid.x;
+    setp.lt.u32 %p, %u, %t;
+    @%p bra L_dense;
+#endif
     mov.u32 %t, %tid.x;
     shr.u32 %warp, %t, 5;
     and.b32 %lane, %t, 31;
     mov.u32 %S, %ntid.x;
     shr.u32 %S, %S, 5;
     mov.u32 %tile, %ctaid.x;
+#if DENSE
+    ld.param.u64 %a, [p_de2];
+    cvt.u32.u64 %t, %a;
+    sub.u32 %tile, %tile, %t;
+#endif
     ld.param.u32 %np, [p_np];
     ld.param.u32 %nt, [p_nt];
     ld.param.u32 %cols, [p_cols];
@@ -315,4 +342,79 @@ L_exit:
     mul.wide.u32 %off, %t, 4;
     add.u64 %a, %a, %off;
     st.global.f32 [%a], %sy;
+#endmacro
+
+// The dense products of a *_many_d launch (ink_linear_small's arithmetic:
+// inkg_dot.inc's summation order, its big variant, one warp per output):
+// product j has CTAs [de_{j-1}, de_j) of the grid's first de_2 (de_{-1} =
+// 0; the quantized products' tiles follow), output o = (CTA - start) * warps + warp, all rows in
+// tiles of RT. In its own scope: inkg_dot.inc's register names.
+#macro MV_DENSE
+L_dense:
+{
+    #DOT_REGS
+    .reg .b32 %cx, %start, %end, %rows, %nw;
+    .reg .b64 %e, %y, %cc;
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    mov.u32 %nw, %ntid.x;
+    shr.u32 %nw, %nw, 5;
+    mov.u32 %cx, %ctaid.x;
+    mov.u32 %start, 0;
+#rep j 0 3
+    ld.param.u64 %e, [p_de$(j)];
+    cvt.u32.u64 %end, %e;
+    setp.lt.u32 %p, %cx, %end;
+    @%p bra L_dsel$(j);
+    mov.u32 %start, %end;
+#endrep
+    bra.uni L_ddone;
+#rep j 0 3
+L_dsel$(j):
+    ld.param.u64 %wp, [p_dw$(j)];
+    ld.param.u64 %x, [p_dx$(j)];
+    ld.param.u64 %y, [p_dy$(j)];
+    ld.param.u64 %cc, [p_dc$(j)];
+    bra.uni L_dgo;
+#endrep
+L_dgo:
+    shr.u64 %e, %e, 32;
+    cvt.u32.u64 %rows, %e;
+    cvt.u32.u64 %cols, %cc;
+    shr.u64 %cc, %cc, 32;
+    cvt.u32.u64 %c, %cc;
+    setp.ne.u32 %isbf, %c, 0;
+    sub.u32 %o, %cx, %start;
+    mad.lo.u32 %o, %o, %nw, %warp;
+    setp.ge.u32 %p, %o, %rows;
+    @%p bra L_ddone;
+    mul.wide.u32 %wa, %o, %cols;
+    shl.b64 %wa, %wa, 2;
+    @%isbf shr.b64 %wa, %wa, 1;
+    add.u64 %wp, %wp, %wa;
+    ld.param.u32 %nr, [p_np];
+    #SLICE_GEOM
+    mov.u32 %t0, 0;
+L_dt:
+    setp.ge.u32 %p, %t0, %nr;
+    @%p bra L_ddone;
+    #ROW_PREDS %cols
+    #DOT_BIG L_dd, 0
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_dnext;
+    mad.lo.u32 %c, %t0, %rows, %o;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %y, %wa;
+    mul.wide.u32 %xa, %rows, 4;
+#rep r 0 RT
+    @%pr$(r) st.global.f32 [%wa], %tot$(r);
+    add.u64 %wa, %wa, %xa;
+#endrep
+L_dnext:
+    add.u32 %t0, %t0, $(RT);
+    bra.uni L_dt;
+L_ddone:
+    ret;
+}
 #endmacro

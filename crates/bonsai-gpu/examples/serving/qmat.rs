@@ -97,6 +97,9 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
     if only.is_none_or(|o| "q8/attn_proj5".contains(o)) {
         bench_proj5(nv, rep, rs, ceiling);
     }
+    if only.is_none_or(|o| "q8/attn_proj5+dense".contains(o) || o == "dense") {
+        bench_proj5_dense(nv, rep, rs);
+    }
     nv.set_q_kernels(QKernels::Auto);
 }
 
@@ -165,4 +168,49 @@ fn bench_situ(nv: &mut NvBackend, rep: &mut Report, rs: &[usize], ceiling: f64) 
         }
     }
     nv.free(w.buf).unwrap();
+}
+
+/// The five projections plus three small BF16 products (sink 24, k / v
+/// conv taps 32 x 2304): two calls against `ink_linear_q_many_small`.
+fn bench_proj5_dense(nv: &mut NvBackend, rep: &mut Report, rs: &[usize]) {
+    use bonsai_gpu::ink::{InkDense, InklingOps};
+    let (cols, rows) = (2304usize, [3072usize, 3072, 384, 1024, 1024]);
+    let mut rng = Rng(78);
+    let mats: Vec<_> = rows.iter().map(|&r| nv.load_qmat(QFmt::Q8_0, &random_matrix(QFmt::Q8_0, &mut rng, r, cols, 1), r, cols, 1, None).unwrap()).collect();
+    let drows = [24usize, 32, 32];
+    let dw: Vec<_> = drows
+        .iter()
+        .map(|&r| {
+            let b: Vec<u8> = rng.normals(r * cols, 0.05).iter().flat_map(|f| bonsai_gpu::host::f32_to_bf16(*f).to_le_bytes()).collect();
+            let buf = nv.alloc(b.len()).unwrap();
+            nv.upload(buf.into(), &b).unwrap();
+            buf
+        })
+        .collect();
+    for &r in rs {
+        let xs: Vec<_> = (0..3).map(|_| nv.alloc_f32(&rng.normals(r * cols, 1.0)).unwrap()).collect();
+        let ys: Vec<_> = rows.iter().map(|&m| nv.alloc(r * m * 4).unwrap()).collect();
+        let yd: Vec<_> = drows.iter().map(|&m| nv.alloc(r * m * 4).unwrap()).collect();
+        let which = [0usize, 0, 0, 1, 2];
+        let ops: Vec<bonsai_gpu::QLinear> = (0..5).map(|j| bonsai_gpu::QLinear { w: mats[j], x: xs[which[j]].into(), y: ys[j].into() }).collect();
+        let small: Vec<InkDense> = (0..3).map(|j| InkDense { w: dw[j].into(), dtype: bonsai_gpu::DType::BF16, rows: drows[j], cols, x: xs[[0, 1, 2][j]].into(), y: yd[j].into() }).collect();
+        for (name, fused) in [("q8/attn_proj5+dense two calls", false), ("q8/attn_proj5+dense one launch", true)] {
+            let secs = rep.time(nv, 100, |nv| {
+                if fused {
+                    nv.ink_linear_q_many_small(&ops, &small, r).unwrap();
+                } else {
+                    nv.linear_q_many(&ops, r).unwrap();
+                    nv.ink_linear_small(&small, r).unwrap();
+                }
+            });
+            println!("{:<32} {:>5} {:>10.1}", name, r, secs * 1e6);
+            rep.recs.push(Rec { name: format!("{name}/r{r}"), n_tok: r, us: secs * 1e6 });
+        }
+        for b in xs.into_iter().chain(ys).chain(yd) {
+            nv.free(b).unwrap();
+        }
+    }
+    for m in mats {
+        nv.free(m.buf).unwrap();
+    }
 }

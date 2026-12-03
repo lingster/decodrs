@@ -4,7 +4,7 @@
 //! run them as PTX kernels.
 
 use super::{InkAttn, InkAttnPrep, InkControl, InkConv, InkDense, InkMix, InkRouter};
-use crate::{Backend, Error, QMat, Result, View};
+use crate::{Backend, Error, QLinear, QMat, Result, View};
 
 /// What a backend not (yet) implementing an op returns.
 pub fn unimplemented_on_device(op: &str) -> Error {
@@ -42,6 +42,15 @@ pub trait InklingOps: Backend {
         let r = self.linear_q_experts(w, x, false, ids, k, gu.into(), n_rows).and_then(|_| self.ink_situ(gu.into(), act, n, w.rows / 2, beta, lbeta));
         self.free(gu)?;
         r
+    }
+
+    /// `linear_q_many(ops)` and `ink_linear_small(small)` of the same
+    /// `n_rows` rows (an attention layer's quantized projections and its
+    /// small dense ones, sink and conv taps): bit-identical to those two
+    /// calls (the default body); a backend may run them in one launch.
+    fn ink_linear_q_many_small(&mut self, ops: &[QLinear], small: &[InkDense], n_rows: usize) -> Result<()> {
+        self.linear_q_many(ops, n_rows)?;
+        self.ink_linear_small(small, n_rows)
     }
 
     /// Several small F32 / BF16 products of the same `n_rows` rows

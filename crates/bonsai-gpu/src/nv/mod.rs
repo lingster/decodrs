@@ -643,9 +643,9 @@ impl NvBackend {
         }
         let f = self.func(name)?;
         // storage for the argument values; cuLaunchKernel wants void*[] to them
-        let mut store = [0u64; 32];
-        let mut ptrs = [std::ptr::null_mut::<c_void>(); 32];
-        assert!(args.len() <= 32);
+        let mut store = [0u64; 48];
+        let mut ptrs = [std::ptr::null_mut::<c_void>(); 48];
+        assert!(args.len() <= 48);
         for (i, a) in args.iter().enumerate() {
             match a {
                 Arg::Ptr(p) => store[i] = *p,
