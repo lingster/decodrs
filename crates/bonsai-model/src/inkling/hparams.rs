@@ -245,3 +245,7 @@ impl InklingHparams {
         self.f_log_scale_alpha * x.ln() + 1.0
     }
 }
+
+#[cfg(test)]
+#[path = "hparams_tests.rs"]
+mod tests;

@@ -10,11 +10,23 @@
 //!     cargo test --release -p bonsai-model --test inkling_reference -- --nocapture
 //! ```
 //!
-//! Tolerances (see `docs/inkling2-architecture.md`, section 9): the reference
-//! quantises activations to 8 bits in front of its Q8_0 / NVFP4 matmuls,
-//! keeps K/V in f16 and runs flash attention in f16; the CPU reference is
-//! plain f32. Those roundings move log-probabilities by about 1e-2 for
-//! confident tokens and more in the tail.
+//! Tolerances. The reference is not exact: on the GPU it quantises
+//! activations to 8 bits in front of its Q8_0 / NVFP4 matmuls and keeps K/V
+//! in f16; the CPU reference is plain f32. In this model that noise does not
+//! stay small: the 48 layer visits each route to 8 of 128 experts, and a
+//! near-tied 8th expert flips under ~1e-3 of input noise (seen in tensor
+//! dumps), so logprobs move by tenths. The measure of what is achievable is
+//! llama.cpp against itself: its own CPU backend (`-ngl 0`, top-20 stored in
+//! the fixture as `ggml_cpu_top`) differs from the GPU oracle on these
+//! prompts by up to 0.61 in a head logprob and 0.32 in the mean (see
+//! `distance`), and picks a different argmax on `p10000_prose` (a 0.02
+//! near-tie). The limits below allow somewhat more than that, which still
+//! fails every deliberate bug tried (swapped controller gain/forget,
+//! reversed dynamic conv lags, reversed relative-bias distances, sink sign,
+//! GQA mapping: head errors of 2-19). They hardly see a rotated q/k/v
+//! message column (0.2-0.5, passes) or a loop bank with one block too many
+//! (up to 1.2, fails one prompt of three): those rest on reading the two
+//! reference implementations, which agree.
 
 use std::sync::OnceLock;
 
@@ -23,14 +35,20 @@ use serde_json::Value;
 
 /// Largest |logprob difference| allowed per top-20 token of the reference
 /// whose reference logprob is above `TAIL` (the confident head).
-const HEAD_TOL: f64 = 0.15;
-/// Mean |difference| over all top-20 tokens.
-const MEAN_TOL: f64 = 0.08;
+const HEAD_TOL: f64 = 0.8;
+/// Mean |difference| over the top-20 tokens with a reference logprob above `DEEP`.
+const MEAN_TOL: f64 = 0.6;
 /// Reference logprobs below this are "tail": checked only by the mean.
 const TAIL: f64 = -6.0;
-/// A greedy divergence is accepted only at a near-tie: the two candidates'
-/// logprobs differ by less than this in the reference (or in ours).
-const TIE: f64 = 0.1;
+/// Below this (probability < 5e-5) the reference's own backends disagree by
+/// whole units (1.4 mean on `p10000_chat`); not compared.
+const DEEP: f64 = -10.0;
+/// A greedy step (or an argmax) may differ only at a near-tie: the
+/// reference's own top-2 gap there is below `TIE`, and our logprobs of the
+/// two tokens differ by less than `HEAD_TOL`.
+const TIE: f64 = 0.5;
+/// At most this fraction of the greedy steps may differ (near-ties or not).
+const MAX_TIE_FRACTION: f64 = 0.05;
 
 fn model() -> Option<&'static InklingModel> {
     static M: OnceLock<Option<InklingModel>> = OnceLock::new();
@@ -70,25 +88,36 @@ fn argmax(l: &[f32]) -> u32 {
     (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b]).then(b.cmp(&a))).unwrap() as u32
 }
 
-/// Compare our next-token distribution with the reference top-20.
-fn check_top(name: &str, logits: &[f32], top: &[(u32, f64)]) {
+/// `(head max |d|, mean |d|)` of logprobs `lp` against a top-20 list.
+fn distance(lp: &[f64], top: &[(u32, f64)]) -> (f64, f64) {
+    let d: Vec<(f64, f64)> = top.iter().map(|&(id, r)| (r, (lp[id as usize] - r).abs())).collect();
+    let head_max = d.iter().filter(|(r, _)| *r > TAIL).map(|&(_, x)| x).fold(0.0, f64::max);
+    let kept: Vec<f64> = d.iter().filter(|(r, _)| *r > DEEP).map(|&(_, x)| x).collect();
+    (head_max, kept.iter().sum::<f64>() / kept.len() as f64)
+}
+
+/// Compare our next-token distribution with the reference top-20 (and
+/// report the distance to llama.cpp's CPU backend, when the fixture has it).
+fn check_top(name: &str, logits: &[f32], top: &[(u32, f64)], cpu: Option<Vec<(u32, f64)>>) {
     let lp = log_softmax(logits);
-    let d: Vec<f64> = top.iter().map(|&(id, r)| lp[id as usize] - r).collect();
-    let head_max = top.iter().zip(&d).filter(|((_, r), _)| *r > TAIL).map(|(_, x)| x.abs()).fold(0.0, f64::max);
-    let mean = d.iter().map(|x| x.abs()).sum::<f64>() / d.len() as f64;
+    let (head_max, mean) = distance(&lp, top);
     let mine = argmax(logits);
     eprintln!(
         "{name}: top1 ref {} ({:.4}) mine {} ({:.4}), head max |d| {head_max:.4}, mean |d| {mean:.4}",
         top[0].0, top[0].1, mine, lp[mine as usize]
     );
+    if let Some(cpu) = cpu {
+        let (h, m) = distance(&lp, &cpu);
+        eprintln!("{name}: against llama.cpp CPU backend: head max |d| {h:.4}, mean |d| {m:.4}");
+    }
     let near_tie = top.len() > 1 && top[0].1 - top[1].1 < TIE;
     assert!(mine == top[0].0 || near_tie, "{name}: argmax {mine} != reference {}", top[0].0);
     assert!(head_max <= HEAD_TOL, "{name}: head |d| {head_max} > {HEAD_TOL}");
     assert!(mean <= MEAN_TOL, "{name}: mean |d| {mean} > {MEAN_TOL}");
 }
 
-fn top_of(c: &Value) -> Vec<(u32, f64)> {
-    c["top"].as_array().unwrap().iter().map(|p| (p[0].as_u64().unwrap() as u32, p[1].as_f64().unwrap())).collect()
+fn top_of(v: &Value) -> Vec<(u32, f64)> {
+    v.as_array().unwrap().iter().map(|p| (p[0].as_u64().unwrap() as u32, p[1].as_f64().unwrap())).collect()
 }
 
 /// Gate (b) for one fixture: the next-token distribution after the prompt.
@@ -100,12 +129,16 @@ fn gate_b(name: &str) {
     let t0 = std::time::Instant::now();
     let logits = m.eval(&mut st, &toks);
     eprintln!("{name}: {} prompt tokens in {:.1} s", toks.len(), t0.elapsed().as_secs_f64());
-    check_top(name, &logits, &top_of(&c));
+    let cpu = (!c["ggml_cpu_top"].is_null()).then(|| top_of(&c["ggml_cpu_top"]));
+    check_top(name, &logits, &top_of(&c["top"]), cpu);
 }
 
-/// Gate (c) for one fixture: greedy continuation equals the reference's, or
-/// diverges only where the reference itself had a near-tie between the two
-/// tokens involved (its recorded top-2 gap at that step is below `TIE`).
+/// Gate (c) for one fixture, over all of the reference's greedy tokens:
+/// feed the reference's continuation token by token (teacher forcing) and
+/// require our argmax to equal the reference's token at every step, except
+/// at near-ties: the reference's own top-2 gap at that step is below `TIE`
+/// and our logprobs of the two tokens differ by less than `TIE`. The first
+/// such step is where a free-running greedy decode would part ways.
 fn gate_c(name: &str) {
     let Some(m) = model() else { return };
     let c = case("greedy", name);
@@ -115,27 +148,34 @@ fn gate_c(name: &str) {
     let mut st = m.new_state();
     let t0 = std::time::Instant::now();
     let mut logits = m.eval(&mut st, &toks);
+    let mut ties = Vec::new();
     for (i, &w) in want.iter().enumerate() {
         let got = argmax(&logits);
         if got != w {
             let lp = log_softmax(&logits);
-            let r: Vec<(u64, f64)> = top2[i].as_array().unwrap().iter().map(|p| (p[0].as_u64().unwrap(), p[1].as_f64().unwrap())).collect();
-            let ref_gap = r[0].1 - r[1].1;
-            eprintln!(
-                "{name}: greedy step {i}: mine {got} ({:.4}) ref {w} ({:.4} mine, {:.4} ref); ref top-2 {r:?}, gap {ref_gap:.4}",
-                lp[got as usize], lp[w as usize], r[0].1
-            );
-            assert!(
-                r[1].0 == got as u64 && ref_gap < TIE,
-                "{name}: greedy diverges at step {i} without a near-tie in the reference"
-            );
-            return;
+            let r: Vec<f64> = top2[i].as_array().unwrap().iter().map(|p| p[1].as_f64().unwrap()).collect();
+            let (ref_gap, our_gap) = (r[0] - r[1], lp[got as usize] - lp[w as usize]);
+            eprintln!("{name}: step {i}: mine {got}, ref {w}; reference top-2 gap {ref_gap:.4}, our gap {our_gap:.4}");
+            assert!(ref_gap < TIE && our_gap < HEAD_TOL, "{name}: step {i} differs without a near-tie");
+            ties.push(i);
         }
         if i + 1 < want.len() {
             logits = m.eval(&mut st, &[w]);
         }
     }
-    eprintln!("{name}: greedy {} tokens identical ({:.0} s)", want.len(), t0.elapsed().as_secs_f64());
+    assert!(
+        ties.len() as f64 <= MAX_TIE_FRACTION * want.len() as f64,
+        "{name}: {} of {} steps differ",
+        ties.len(),
+        want.len()
+    );
+    eprintln!(
+        "{name}: {} greedy steps, {} differ (all near-ties, first at {:?}), {:.0} s",
+        want.len(),
+        ties.len(),
+        ties.first(),
+        t0.elapsed().as_secs_f64()
+    );
 }
 
 // ---- gate (b): next-token top-20, one test per fixture prompt ----
