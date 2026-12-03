@@ -40,6 +40,11 @@ fn ids(v: &Value) -> Vec<u32> {
     v.as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as u32).collect()
 }
 
+/// FNV-1a over the bits of a logit row: run-to-run reproducibility checks.
+fn fingerprint(l: &[f32]) -> u64 {
+    l.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100_0000_01b3))
+}
+
 fn log_softmax(l: &[f32]) -> Vec<f64> {
     let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
     let lse = m + l.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln();
@@ -106,6 +111,9 @@ fn gate<B: InklingOps>(path: &str, be: B, names: &[&str], together: bool) {
         d.pass(&mut work);
     }
     eprintln!("{} prompts, {} tokens in {:.1} s", names.len(), prompts.iter().map(|p| p.len()).sum::<usize>(), t0.elapsed().as_secs_f64());
+    for (i, n) in names.iter().enumerate() {
+        eprintln!("fingerprint {n} {:016x}", fingerprint(&d.out[&(i as u32, prompts[i].len())]));
+    }
     let failed: Vec<&str> = names
         .iter()
         .enumerate()
