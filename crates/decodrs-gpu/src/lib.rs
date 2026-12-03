@@ -313,9 +313,10 @@ pub struct Q6Mat {
     pub cols: usize,
 }
 
-/// A `Q8_0` or `NVFP4` weight matrix, or a stack of `n_mat` of them (the
-/// experts of a MoE layer), on the backend: `rows x cols` each,
-/// `cols % 128 == 0`. The backend chooses the layout ([`qmat`]).
+/// A quantized weight matrix (any [`qmat::QFmt`]), or a stack of `n_mat` of
+/// them (the experts of a MoE layer), on the backend: `rows x cols` each,
+/// `cols` a multiple of [`qmat::QFmt::col_multiple`] (128; 256 for the K
+/// and IQ grid formats). The backend chooses the layout ([`qmat`]).
 #[derive(Clone, Copy, Debug)]
 pub struct QMat {
     pub fmt: qmat::QFmt,
@@ -776,10 +777,11 @@ pub trait Backend {
         verify::upload_verified(self, dst, data, what)
     }
 
-    /// Take a `Q8_0` / `NVFP4` matrix, or a stack of `n_mat` (experts),
-    /// exactly as stored in the GGUF (`cols` = ne0, `rows` = ne1, `n_mat` =
-    /// ne2), with its optional per-matrix scale. Free with [`QMat::buf`]
-    /// and [`QMat::scale`].
+    /// Take a quantized matrix (any [`qmat::QFmt`]: `QFmt::from_ggml` of
+    /// the tensor's type), or a stack of `n_mat` (experts), exactly as
+    /// stored in the GGUF (`cols` = ne0, `rows` = ne1, `n_mat` = ne2), with
+    /// its optional per-matrix scale. Free with [`QMat::buf`] and
+    /// [`QMat::scale`].
     fn load_qmat(&mut self, fmt: qmat::QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat> {
         let _ = (fmt, data, rows, cols, n_mat, scale);
         Err(Error::Unavailable(format!("{}: Q8_0 / NVFP4 matrices are not implemented", self.name())))

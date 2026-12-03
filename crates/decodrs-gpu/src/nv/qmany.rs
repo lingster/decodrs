@@ -6,7 +6,8 @@
 //! dense products (`ink_linear_q_many_small`): `*_many_d`, whose CTAs past
 //! the tiles compute them with `ink_linear_small`'s arithmetic.
 
-use super::qmat::{mv_chunk_fit, QKernels, MV_CHUNK, MV_FUSED_MAX, MV_GROUPS_PER_WARP};
+use super::qmat::{QKernels, MV_CHUNK, MV_FUSED_MAX, MV_GROUPS_PER_WARP};
+use super::qmv::mv_chunk_fit;
 use super::qnames::{kernel, mv_entries, table_bytes, QVar};
 use super::{Arg, NvBackend};
 use crate::qmat::{GROUP, TILE};

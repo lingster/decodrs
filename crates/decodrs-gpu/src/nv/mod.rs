@@ -124,6 +124,7 @@ mod qmma;
 mod qmany;
 mod qsitu;
 mod qglu;
+mod qmv;
 mod qnames;
 mod stage;
 mod tuned;
