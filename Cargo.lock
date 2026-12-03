@@ -161,6 +161,9 @@ dependencies = [
 [[package]]
 name = "bonsai-gpu"
 version = "0.1.0"
+dependencies = [
+ "bonsai-gguf",
+]
 
 [[package]]
 name = "bonsai-model"

@@ -148,6 +148,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("conv_silu_rows", 42, 0),
     ("store_f16_rows", 42, 0),
     ("attn_prep", 42, 0),
+    // --- Q8_0 / NVFP4 (kernels/qmat.ptx): glue at full occupancy; the plain
+    // linears (one thread per output, the correctness baseline) at 64, two
+    // 1024-thread CTAs' worth of warps per SM ---
+    ("q8_act", 42, 0),
+    ("q8_embed", 42, 0),
+    ("q8_plain", 64, 0),
+    ("fp4_plain", 64, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

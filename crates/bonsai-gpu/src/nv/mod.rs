@@ -117,6 +117,7 @@ mod rows_glue;
 pub mod fx;
 mod rows_rec;
 mod paged;
+pub mod qmat;
 mod stage;
 mod tuned;
 
@@ -287,6 +288,7 @@ pub struct NvBackend {
     pub(crate) mv2_smem_set: bool,
     pub(crate) gdn_spec_smem_set: bool,
     pub(crate) q6_kc: u32,
+    pub(crate) q_kernels: qmat::QKernels,
     pub(crate) attn_pair_off: bool,
     /// current threshold distance below the maximum of `top_candidates`
     pub(crate) top_delta: f32,
@@ -428,6 +430,7 @@ impl NvBackend {
                 mv2_smem_set: false,
                 gdn_spec_smem_set: false,
                 q6_kc: 0,
+                q_kernels: Default::default(),
                 attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,
                 // multi-sequence serving
