@@ -200,8 +200,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("inkg_ctrl_down", 96, 0),
     ("inkg_ctrl_up", 96, 4 * 1024 + 192),
     // one CTA per row (576 threads at the model's width) holding 8 states,
-    // 4 queries and 4 outputs x 4 elements; <= 96 allows rows of 2560
-    ("inkg_mix", 96, 4224 + 64),
+    // 4 queries and 4 outputs x 4 elements; <= 96 allows rows of 2560.
+    // Shared: 40 partial slots x 32 warps, 48 scalars
+    ("inkg_mix", 96, 40 * 128 + 192),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),
