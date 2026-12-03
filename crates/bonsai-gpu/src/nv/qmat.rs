@@ -52,6 +52,9 @@ pub(crate) struct Pairs {
     pub xdiv: usize,
     /// rows of the call (tokens)
     pub rows: usize,
+    /// SITU epilogue (beta, lbeta): the output is `act[p][rows / 2]`
+    /// (few-row kernel only)
+    pub situ: Option<(f32, f32)>,
 }
 
 impl NvBackend {
@@ -105,8 +108,8 @@ impl NvBackend {
 
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
     /// `n_x` rows.
-    fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
-        let kind = self.q_kind(w.rows, pairs.ids != 0, pairs.rows);
+    pub(crate) fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
+        let kind = if pairs.situ.is_some() { QKernels::Mv } else { self.q_kind(w.rows, pairs.ids != 0, pairs.rows) };
         // few rows: the kernel rounds the activations itself (no launch)
         let fused = kind == QKernels::Mv && pairs.rows <= MV_FUSED_MAX;
         let (xq, xd) = if fused { (0, self.ptr_f32(x, n_x * w.cols)?) } else { self.q_act(x, n_x, w.cols)? };
@@ -126,7 +129,7 @@ impl NvBackend {
                 while r0 < pairs.rows {
                     let r = per.min(pairs.rows - r0);
                     let x_row0 = r0 * k / pairs.xdiv;
-                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r };
+                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r, situ: None };
                     let (q0, d0) = ((x_row0 * w.cols) as u64, (x_row0 * w.cols / 8) as u64);
                     self.q_mma(w, pw, mb, psc, xq + q0, xd + d0, &sl, py + (r0 * k * w.rows * 4) as u64)?;
                     r0 += r;
@@ -166,28 +169,30 @@ impl NvBackend {
     #[allow(clippy::too_many_arguments)]
     fn q_mv(&mut self, w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, pairs: &Pairs, py: u64) -> Result<()> {
         let ng = w.cols / qmat::GROUP;
-        let warps = ng.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
+        // SITU: a CTA computes the gate tile and the up tile (2 ng groups)
+        let ngl = if pairs.situ.is_some() { 2 * ng } else { ng };
+        // (SITU: three groups per warp, so that two 12-warp CTAs fit an SM)
+        let per_warp = if pairs.situ.is_some() { 3 } else { MV_GROUPS_PER_WARP };
+        let warps = ngl.div_ceil(per_warp).clamp(1, 16);
         // an expert rarely gets more than a few of the rows: a small chunk
         // keeps the shared memory (and so the CTAs per SM) of expert calls
         let nt = if pairs.ids == 0 { pairs.n.min(MV_CHUNK) } else { pairs.rows.clamp(1, MV_CHUNK_EXPERT) };
-        let smem = warps * (256 + nt * 144) + ng * nt * 128;
-        let name = match w.fmt {
-            QFmt::Q8_0 => "q8_mv",
-            QFmt::Nvfp4 => "fp4_mv",
+        let smem = warps * (256 + nt * 144) + ngl * nt * 128;
+        let name = match (w.fmt, pairs.situ.is_some()) {
+            (QFmt::Q8_0, false) => "q8_mv",
+            (QFmt::Nvfp4, false) => "fp4_mv",
+            (QFmt::Q8_0, true) => "q8_mv_situ",
+            (QFmt::Nvfp4, true) => "fp4_mv_situ",
         };
         if !self.q_mv_smem_set {
-            for n in ["q8_mv", "fp4_mv"] {
+            for n in ["q8_mv", "fp4_mv", "q8_mv_situ", "fp4_mv_situ"] {
                 self.set_max_smem(n, 96 * 1024)?;
             }
             self.q_mv_smem_set = true;
         }
         let grid_y = if pairs.ids == 0 { 1 } else { pairs.n };
-        self.launch(
-            name,
-            (w.rows.div_ceil(qmat::TILE) as u32, grid_y as u32),
-            (warps * 32) as u32,
-            smem as u32,
-            &[
+        let tiles = if pairs.situ.is_some() { w.rows / 2 / qmat::TILE } else { w.rows.div_ceil(qmat::TILE) };
+        let mut args = vec![
                 Arg::Ptr(pw),
                 Arg::Ptr(mb as u64),
                 Arg::Ptr(pairs.ids),
@@ -201,8 +206,12 @@ impl NvBackend {
                 Arg::U32(w.cols as u32),
                 Arg::U32(pairs.n as u32),
                 Arg::U32(nt as u32),
-            ],
-        )
+            ];
+        if let Some((beta, lbeta)) = pairs.situ {
+            // the parameters inkg_situ gets
+            args.extend([Arg::F32(beta), Arg::F32(1.0 / beta), Arg::F32(lbeta), Arg::F32(if lbeta > 0.0 { 1.0 / lbeta } else { 0.0 })]);
+        }
+        self.launch(name, (tiles as u32, grid_y as u32), (warps * 32) as u32, smem as u32, &args)
     }
 
     pub(crate) fn linear_q_impl(&mut self, w: &QMat, x: View, y: View, n_rows: usize) -> Result<()> {
@@ -213,7 +222,7 @@ impl NvBackend {
             return Ok(());
         }
         let py = self.ptr_f32(y, n_rows * w.rows)?;
-        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows }, py)
+        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, situ: None }, py)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -225,7 +234,7 @@ impl NvBackend {
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(y, n * w.rows)?;
         let n_x = if x_per_slot { n } else { n_rows };
-        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows };
+        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows, situ: None };
         self.q_run(w, x, n_x, &pairs, py)
     }
 

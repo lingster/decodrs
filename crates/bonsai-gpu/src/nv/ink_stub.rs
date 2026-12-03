@@ -12,6 +12,12 @@ impl InklingOps for NvBackend {
     fn ink_situ(&mut self, gu: View, y: View, n: usize, nff: usize, beta: f32, lbeta: f32) -> Result<()> {
         self.ink_situ_impl(gu, y, n, nff, beta, lbeta)
     }
+    fn ink_experts_situ(&mut self, w: &crate::QMat, x: View, ids: View, k: usize, act: View, n_rows: usize, beta: f32, lbeta: f32) -> Result<()> {
+        self.ink_experts_situ_impl(w, x, ids, k, act, n_rows, beta, lbeta)
+    }
+    fn ink_linear_q_many_small(&mut self, ops: &[crate::QLinear], small: &[InkDense], n_rows: usize) -> Result<()> {
+        self.linear_q_many_small_impl(ops, small, n_rows)
+    }
     fn ink_linear_small(&mut self, ops: &[InkDense], n_rows: usize) -> Result<()> {
         self.ink_linear_small_impl(ops, n_rows)
     }
