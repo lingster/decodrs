@@ -4,7 +4,7 @@
 //   l' = l alpha + sum_j p_j          (alpha = 1, p = 0 while m' = -inf)
     shl.b32 %w, %lane, 4;
     add.u32 %w, %w, %base;
-#rep z 0 NV / 4
+#rep z 0 (NV + 3) / 4
     add.u32 %u, %warp, $(4 * z);
     div.u32 %e, %u, $(G);
     setp.ge.u32 %p, %e, %nrow;

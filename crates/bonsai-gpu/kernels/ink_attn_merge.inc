@@ -5,7 +5,7 @@
 //   num = sum_c acc_c e_c in chunk order, e_c = exp(m_c - M),
 //   out = num / den [* sigmoid(gate)].
     ld.param.u64 %b, [p_part];
-#rep z 0 NV / 4
+#rep z 0 (NV + 3) / 4
     add.u32 %u, %warp, $(4 * z);
     div.u32 %d, %u, $(G);            // row in the tile
     setp.ge.u32 %p, %d, %nrow;

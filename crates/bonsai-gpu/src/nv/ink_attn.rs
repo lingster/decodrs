@@ -14,7 +14,9 @@ use crate::{Error, Result};
 /// Keys per chunk on sliding-window slots and on full-attention slots.
 pub const INK_CHUNK_SLIDE: usize = 128;
 pub const INK_CHUNK_FULL: usize = 512;
-/// Rows of one sequence that share a CTA's key and value reads (`RT`).
+/// Rows of one sequence that share a CTA's key and value reads (`RT`):
+/// `ink_attn`; calls whose sequences all have one row take `ink_attn_r1`
+/// (tiles of one row, the same instructions per row).
 pub const INK_TILE: usize = 4;
 /// Tile counters kept zeroed between calls (one per tile and KV head).
 const INK_COUNTERS: usize = 1 << 16;
@@ -102,9 +104,10 @@ impl NvBackend {
         let pos = self.ptr(a.rows.pos, nr * 4)?;
         let span = self.ptr(a.rows.span, a.rows.n_seqs * 8)?;
         // chunks a tile may touch (and a row may have), from the host hint
+        let (entry, rt) = if a.rows.max_seq_rows <= 1 { ("ink_attn_r1", 1) } else { ("ink_attn", INK_TILE) };
         let ck = if a.window > 0 { INK_CHUNK_SLIDE } else { INK_CHUNK_FULL };
-        let maxch = if a.window > 0 { (a.window.min(a.rows.max_kv) + INK_TILE) / ck + 2 } else { a.rows.max_kv.div_ceil(ck).max(1) };
-        let tiles = (nr.div_ceil(INK_TILE) + a.rows.n_seqs) * nkv;
+        let maxch = if a.window > 0 { (a.window.min(a.rows.max_kv) + rt) / ck + 2 } else { a.rows.max_kv.div_ceil(ck).max(1) };
+        let tiles = (nr.div_ceil(rt) + a.rows.n_seqs) * nkv;
         if tiles > INK_COUNTERS {
             return Err(Error::Shape(format!("ink_attention: {nr} rows of {} sequences is too many tiles", a.rows.n_seqs)));
         }
@@ -119,7 +122,7 @@ impl NvBackend {
         let pc = self.ptr(cnt.into(), INK_COUNTERS * 4)?;
         let [tbl, stride, wrap, prows, bb] = kd.args();
         self.launch(
-            "ink_attn",
+            entry,
             (maxch as u32, tiles as u32),
             128,
             0,

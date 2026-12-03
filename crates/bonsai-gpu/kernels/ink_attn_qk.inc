@@ -33,6 +33,8 @@
 #rep u 0 8
     ld.global.v4.u32 {%kw$(4 * u), %kw$(4 * u + 1), %kw$(4 * u + 2), %kw$(4 * u + 3)}, [%rowk + $(hf * 128 + u * 16)];
 #endrep
+    // ptxas may not sink the loads past a fence: they stay one batch
+    fence.cta;
 #rep u 0 8
 #rep z 0 4
     mov.b32 {%hl, %hh}, %kw$(4 * u + z);
