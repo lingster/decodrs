@@ -213,14 +213,95 @@ epilogue) and the expert products at 8+ rows.
   variants (-34 %), controllers batched three per call (control at 256 rows 127 -> 106 us), wide
   router and controller-down dots for many rows; reverted 4-row tiles and 16-warp variants.
 
-## 4. Not supported, not measured
+## 4. Integration results (port/inkling2 at fa818ca)
+
+Measured by the PM on the merged branch. It contains this port, verified uploads (1c777e4), the
+determinism harness, an attention warp barrier and `gpu_memtest`.
+
+### Tests
+
+* `cargo test --workspace`: 365 passed, 0 failed (75 binaries).
+* First-model GPU regression (`BONSAI_MODEL` tests): 242 passed, 0 failed.
+* bonsai-gpu release tests: 128 passed, 0 failed.
+* Inkling device gates: `inkling_batch` 4/4, `inkling_batch_real` 4/4.
+  * Run them with `--test-threads=1`.
+  * In parallel, each test loads the 16.8 GiB model and they fail with out-of-memory on one card.
+
+### Agentbench (same trace: a lead and 6 subagents, about 12.0K shared prefix, 34 requests)
+
+Two runs per server. For the bonsai servers the second run started with the first run's cache
+still in the pool, under a different salt.
+
+| server | wall time | ttft p50 / p95 | decode p50 per stream | prompt tokens evaluated |
+|---|---|---|---|---|
+| llama.cpp, one card, `-np 8` (8 x 20,480) | 103.3 s / 100.6 s | 4.9 / 41.3 s, 3.9 / 42.0 s | 27.3 tok/s | 86,332 |
+| llama.cpp, two cards (layers split), `-np 8 -c 262144` | 454.3 s / 453.9 s | 9.05 / 104.6 s | 1.6 tok/s | 86,362 |
+| bonsai-rs, one card, `-np 8 -c 65536` | 40.5 s / 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6 / 39.6 | 34,775 / 65,075 |
+| bonsai-rs, two cards, `--backend gpu2` | 31.4 s / 36.4 s | 0.49 / 2.49 s, 0.48 / 6.83 s | 75.6 / 74.3 | 34,020 / 38,925 |
+
+* **llama.cpp on two cards** was far worse than on one. That configuration was not investigated
+  or tuned, so one card is llama.cpp's better base here.
+* **bonsai-rs one card, second run:** it entered with a pool full of the first run's sequences
+  and evaluated nearly twice the prompt tokens (65,075 against 34,775). Eviction under memory
+  pressure costs prefix reuse on a 6.1 GiB pool. Not investigated further.
+* Raw files: `/data/cache/bonsai/inkling-ref/agentbench/*.json`.
+
+### opencode writing the game
+
+Same task as section 11 of `docs/agentic-serving.md` (`bench/opencode_game`). One run each.
+The agents take different paths, so the work differs between runs.
+
+| server | wall time | requests | tokens generated | prompt tokens evaluated | decode per request min / median / max | outcome |
+|---|---|---|---|---|---|---|
+| llama.cpp, one card, `-np 4` (40,960 per slot) | 1,567 s | 82 | 98,719 | 245,634 | 12.0 / 48.8 / 67.5 tok/s | game complete; one completion hit the 16,384 cap |
+| bonsai-rs, one card, `-np 8 -c 65536` | 381 s | 47 | 39,577 | 50,604 | 18.9 / 64.5 / 106.3 tok/s | game complete |
+| bonsai-rs, two cards, `--backend gpu2` | (in progress) | | | | | |
+
+* bonsai-rs one card generated 103.9 tok/s over the run.
+* Seconds with k requests in flight: 0: 18, 1: 248, 2: 62, 3: 16, 4: 25, 5: 12.
+* The game: 5 modules, 506 lines of JS, `node --check` clean, and 20,000 frames under a stubbed
+  canvas without an exception. Not viewed in a browser.
+
+## 5. Reliability findings
+
+* **Shared-memory races.** compute-sanitizer racecheck found two warp-level write-after-read
+  hazards: in the Q-format activation staging and in the attention online-softmax maximum. Both
+  are fixed with `bar.warp.sync`. Neither was shown to have changed a result.
+* **Determinism harness** (`examples/ink_hash`): 438 op-output hashes per run, 278 fresh
+  processes, run under load and with moved addresses.
+  * Every Inkling device op is a pure function of its inputs, except `top_candidates`.
+  * `top_candidates`: the size and order of the returned superset depend on call history. The
+    exact top-k does not, and the sampler sorts and truncates.
+* **Weight bits changed in device memory.** Three runs saw a weight buffer on GPU 1 change while
+  resident.
+  * One was captured exactly: a 722 MB Q8_0 expert bank was correct by read-back right after
+    upload. Later one bit was cleared at byte 12,763,555 (0xBD to 0xB9), with the card at 75 C.
+    The RTX 3090 has no ECC.
+  * Afterwards a 24-minute pattern test of 18 GiB on GPU 1 (`examples/gpu_memtest`, 3,510 GiB
+    verified, 62-70 C) found no flip. The rate and conditions are not established.
+  * GPU 0 was not tested.
+* **Mitigation built: verified uploads.** Each weight buffer is read back and compared after
+  upload, retried, and a mismatch fails loudly.
+  * Costs 3.5 s at load. On by default for Inkling; `BONSAI_VERIFY_UPLOAD=0` turns it off.
+  * It catches a bad transfer, not a flip that happens later. Periodic re-verification of
+    resident weights is not built.
+* **The 09:45 shift** (section 2) remains unexplained. One hypothesis fits it and is untested: a
+  flipped bit in the host page cache of the model file. The file's sha256 was correct when
+  checked at about 13:40.
+
+## 6. Not supported, not measured
 
 * Not supported: image or other media input (`inkling_split_media` upstream), the MTP / DSpark
   draft head (`dspark-Inkling-2-Mini-Q8_0.gguf`) and any drafting (`BatchCaps::draft` is false),
   a reasoning-off switch stronger than effort level `none` (the model still writes a short
   thinking block at level 0: "17*23" takes 55 tokens at none, 72 at max).
-* Not measured here: the two-card server (`--backend gpu2`) and its benchmarks (run at
-  integration), contexts past 10,300 positions on the device, eviction under memory pressure on
-  the device, a prefill bandwidth/compute ceiling, more than one agentbench run per version,
-  opencode on this model.
-* The 09:45 result shift (section 2) is unexplained.
+* Not measured:
+  * contexts past 10,300 positions on the device;
+  * why eviction under memory pressure cost the second one-card agentbench run its prefix reuse;
+  * a prefill bandwidth or compute ceiling;
+  * opencode on two cards (in progress);
+  * opencode more than once per server;
+  * llama.cpp's two-card configuration beyond one setting;
+  * the game in a browser;
+  * whether GPU 0 has the bit flips seen on GPU 1, and how often they happen on either card.
+* Unexplained: the 09:45 result shift (sections 2 and 5).

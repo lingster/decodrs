@@ -70,11 +70,19 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
 ## Inkling-2-Mini (2026-12-03)
 
 `bonsai-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -np 8 -c 65536` serves Inkling-2-Mini
-(`inkling2_loop`: NVFP4 / Q8_0 MoE, a looped core of 48 layer visits) through the agentic
-scheduler on one RTX 3090 (`--backend gpu2`, a replica per card, is wired but not yet measured). Single stream 1,260-2,064 tok/s
-prefill and 111-116 tok/s decode against llama.cpp's 373-1,558 and 74-78; the agentbench trace
-in 40 s against 101-103 s. Built, checked and measured: `docs/inkling2-port.md`; the model:
-`docs/inkling2-architecture.md`. No vision input, no drafting.
+(`inkling2_loop`: an NVFP4 / Q8_0 MoE with a looped core of 48 layer visits) through the agentic
+scheduler on one RTX 3090. `--backend gpu2` runs one replica per card.
+
+* Single stream on one card: prefill 1,260-2,064 tok/s against llama.cpp's 373-1,558; decode
+  111-116 tok/s against 74-78.
+* Agentbench trace: 40.5 s on one card and 31.4 s on two, against 101-103 s for llama.cpp on
+  one card.
+* opencode writing the game: 381 s on one card, against 1,567 s for llama.cpp. One run each;
+  the work differs between runs.
+* Weights are verified after upload. A bit flip in resident weights was seen once on GPU 1 (no
+  ECC). See the reliability section of `docs/inkling2-port.md`.
+* Built, checked and measured: `docs/inkling2-port.md`. The model itself:
+  `docs/inkling2-architecture.md`. No vision input, no drafting.
 
 ## Porting another GGUF
 
