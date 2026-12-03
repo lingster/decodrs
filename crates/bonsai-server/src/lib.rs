@@ -23,7 +23,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use bonsai_api::{Engine, GenParams, GenStats, StopReason};
 use bonsai_chat::{
-    random_id, ChatDefaults, ChatFormatter, Delta, OutputParser, ParsedMessage, StopMatcher,
+    random_id, ChatDefaults, ChatFormatter, Delta, MessageParser, ParsedMessage, StopMatcher,
     Utf8Decoder,
 };
 use serde_json::{json, Map, Value};
@@ -425,7 +425,7 @@ fn run_generation<E: Engine + ?Sized>(
     prompt_tokens: &[u32],
     params: &GenParams,
     stop: Vec<String>,
-    mut parser: OutputParser,
+    mut parser: Box<dyn MessageParser>,
     tx: &mpsc::UnboundedSender<GenEvent>,
     log_timings: bool,
 ) {
@@ -674,7 +674,7 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
 
     let (tx, mut rx) = mpsc::unbounded_channel::<GenEvent>();
     let engine = st.engine.clone();
-    let parser = OutputParser::new(prepared.parser.clone());
+    let parser = prepared.new_parser();
     let stop = opts.stop.clone();
     let log_timings = st.cfg.log_timings;
     tokio::task::spawn_blocking(move || {

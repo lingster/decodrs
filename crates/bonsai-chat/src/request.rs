@@ -4,6 +4,8 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::effort::EffortLevels;
+use crate::format::{detect_format, ChatFormat, ContinueKind, MessageParser, ParseStart};
 use crate::parser::{ParserConfig, ToolSpec};
 use crate::template::ChatTemplate;
 
@@ -88,6 +90,17 @@ pub struct PreparedChat {
     pub tool_choice: ToolChoice,
     /// The template context that was rendered (for debugging).
     pub context: Value,
+    /// Where the parser starts reading the generated text.
+    pub start: ParseStart,
+    /// The model's chat format (selects the output parser).
+    pub format: &'static dyn ChatFormat,
+}
+
+impl PreparedChat {
+    /// A fresh parser for this request's generated text.
+    pub fn new_parser(&self) -> Box<dyn MessageParser> {
+        self.format.new_parser(self.parser.clone(), self.start)
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -112,10 +125,15 @@ impl Msg {
     }
 
     /// llama.cpp `common_chat_msg::to_json_oaicompat` followed by string-only normalisation.
-    fn to_json(&self) -> Value {
+    fn to_json(&self, typed: bool) -> Value {
         let mut m = Map::new();
         m.insert("role".into(), json!(self.role));
-        m.insert("content".into(), json!(self.render_content()));
+        if typed && self.has_parts {
+            let parts: Vec<Value> = self.parts.iter().map(|t| json!({"type": "text", "text": t})).collect();
+            m.insert("content".into(), Value::Array(parts));
+        } else {
+            m.insert("content".into(), json!(self.render_content()));
+        }
         if !self.reasoning.is_empty() {
             m.insert("reasoning_content".into(), json!(self.reasoning));
         }
@@ -340,6 +358,8 @@ fn resolves_to_string(root: &Value, s: &Value, depth: usize) -> bool {
 #[derive(Debug)]
 pub struct ChatFormatter {
     template: ChatTemplate,
+    format: &'static dyn ChatFormat,
+    effort: EffortLevels,
     pub defaults: ChatDefaults,
     pub bos_token: String,
     pub eos_token: String,
@@ -352,8 +372,17 @@ impl ChatFormatter {
         eos_token: &str,
         defaults: ChatDefaults,
     ) -> Result<Self, String> {
+        let template = ChatTemplate::new(template_source)?;
+        let format = detect_format(template_source);
+        let effort = if format.probes_reasoning_effort() {
+            EffortLevels::probe(&template)
+        } else {
+            EffortLevels::default()
+        };
         Ok(Self {
-            template: ChatTemplate::new(template_source)?,
+            template,
+            format,
+            effort,
             defaults,
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
@@ -365,7 +394,12 @@ impl ChatFormatter {
     }
 
     fn supports_thinking(&self) -> bool {
-        self.template.source().contains("<think>")
+        self.format.supports_thinking(self.template.source())
+    }
+
+    /// The chat format selected from the template.
+    pub fn format(&self) -> &'static dyn ChatFormat {
+        self.format
     }
 
     /// Apply the chat template to an OpenAI `/v1/chat/completions` body.
@@ -429,8 +463,19 @@ impl ChatFormatter {
         if let Some(effort) = body.get("reasoning_effort").and_then(|v| v.as_str()) {
             if effort == "none" {
                 enable_thinking = false;
-                kwargs.remove("reasoning_effort");
+                // llama.cpp: keep "none" only when the template honours it
+                if self.effort.levels.iter().any(|l| l == "none") {
+                    kwargs.insert("reasoning_effort".into(), Value::String(effort.into()));
+                } else {
+                    kwargs.remove("reasoning_effort");
+                }
             } else if !effort.is_empty() {
+                if self.effort.rejected.iter().any(|r| r == effort) {
+                    return err(format!(
+                        "reasoning_effort \"{effort}\" is not supported by the chat template, supported levels: {}",
+                        self.effort.levels.join(", ")
+                    ));
+                }
                 kwargs.insert("reasoning_effort".into(), Value::String(effort.into()));
             }
         }
@@ -444,6 +489,11 @@ impl ChatFormatter {
         let mut continue_msg = None;
         if continuation != Continuation::None {
             continue_msg = msgs.pop();
+            if self.format.rejects_tool_call_continuation()
+                && continue_msg.as_ref().is_some_and(|m| !m.tool_calls.is_empty())
+            {
+                return err("Cannot continue an assistant message that contains tool calls.");
+            }
             if continuation == Continuation::Auto {
                 continuation = Continuation::Content;
                 if let Some(m) = &continue_msg {
@@ -455,7 +505,7 @@ impl ChatFormatter {
         }
 
         // Messages as the template sees them.
-        let mut jmsgs: Vec<Value> = msgs.iter().map(Msg::to_json).collect();
+        let mut jmsgs: Vec<Value> = msgs.iter().map(|m| m.to_json(self.format.typed_content())).collect();
         for m in jmsgs.iter_mut() {
             if m["role"] == "developer" {
                 m["role"] = json!("system");
@@ -506,22 +556,20 @@ impl ChatFormatter {
         let mut prompt = self.template.render(&context).map_err(ChatError)?;
 
         let generation_prompt;
-        let start_in_reasoning;
+        let start;
         if let Some(m) = &continue_msg {
-            let mut gp = GEN_PREFIX.to_string();
-            if self.supports_thinking() {
-                gp.push_str("<think>\n");
-                gp.push_str(&m.reasoning);
-                if continuation == Continuation::Content {
-                    gp.push_str("\n</think>\n\n");
-                }
-            }
-            if continuation == Continuation::Content {
-                gp.push_str(&m.render_content());
-            }
+            let kind = match continuation {
+                Continuation::Reasoning => ContinueKind::Reasoning,
+                _ => ContinueKind::Content,
+            };
+            let (gp, st) = self.format.continuation(
+                self.supports_thinking(),
+                &m.reasoning,
+                &m.render_content(),
+                kind,
+            );
             prompt.push_str(&gp);
-            start_in_reasoning =
-                continuation == Continuation::Reasoning && self.supports_thinking();
+            start = st;
             generation_prompt = gp;
         } else if add_generation_prompt {
             let base = self.template.render(&ctx_no_gen).map_err(ChatError)?;
@@ -536,11 +584,12 @@ impl ChatFormatter {
                 cut -= 1;
             }
             generation_prompt = prompt[cut..].to_string();
-            start_in_reasoning = in_open_think(&generation_prompt);
+            start = self.format.start_after(&generation_prompt);
         } else {
             generation_prompt = String::new();
-            start_in_reasoning = false;
+            start = ParseStart::Auto;
         }
+        let start_in_reasoning = start == ParseStart::Reasoning;
 
         let parse_tools = !tools.is_empty() && tool_choice != ToolChoice::None;
         let parser = ParserConfig {
@@ -559,14 +608,8 @@ impl ChatFormatter {
             parser,
             tool_choice,
             context,
+            start,
+            format: self.format,
         })
-    }
-}
-
-/// True when `gen` leaves the model inside an unclosed `<think>` block.
-fn in_open_think(gen: &str) -> bool {
-    match gen.rfind("<think>") {
-        Some(i) => !gen[i..].contains("</think>"),
-        None => false,
     }
 }

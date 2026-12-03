@@ -210,6 +210,10 @@ dependencies = [
 [[package]]
 name = "bonsai-tok"
 version = "0.1.0"
+dependencies = [
+ "bonsai-gguf",
+ "serde_json",
+]
 
 [[package]]
 name = "bumpalo"

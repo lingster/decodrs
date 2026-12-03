@@ -6,11 +6,20 @@
 //! reasoning in `<think>...</think>` (the generation prompt opens the block),
 //! tool calls as `<tool_call>\n<function=NAME>\n<parameter=ARG>\nVALUE\n</parameter>\n</function>\n</tool_call>`.
 
+mod effort;
+pub mod format;
+pub mod inkling;
+mod inkling_parser;
+mod inkling_tool;
 pub mod parser;
 pub mod request;
+mod shim;
 pub mod stream;
 pub mod template;
 
+pub use format::{detect_format, ChatFormat, ContinueKind, MessageParser, ParseStart, QwenFormat};
+pub use inkling::InklingFormat;
+pub use inkling_parser::InklingParser;
 pub use parser::{random_id, Delta, OutputParser, ParsedMessage, ParserConfig, ToolCall, ToolSpec};
 pub use request::{ChatDefaults, ChatError, ChatFormatter, PreparedChat, ToolChoice, GEN_PREFIX};
 pub use stream::{StopMatcher, Utf8Decoder};
