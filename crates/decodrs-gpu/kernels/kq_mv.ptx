@@ -1,0 +1,118 @@
+// K-family products (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS) for a few rows: the
+// few-row kernel of q_mv.ptx (q_mv.inc, q_mv_stage.inc) with the K decode
+// stage of kq.inc. Per group a lane loads its planes, meta and d, decodes
+// 32 int8 words and the unit scales once, then per pair: per unit the
+// exact integer dot I (and, Q4_K / Q5_K, S = sum of the activations),
+// acc = fma(I, scale * dx, acc) [acc = fma(S, off * dx, acc)], as
+// src/qmat/arith.rs defines it.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+#include "kq.inc"
+
+.extern .shared .align 16 .b8 qmv_sm[];
+
+#include "q_mv.inc"
+#include "q_mv_stage.inc"
+
+#macro KQ_MV_BODY MANY, LO, HI, UNIT, MIN, BIAS, TABLE
+    .reg .b32 %w<32>, %c<16>, %hw<8>, %m<2>, %dd, %x<4>, %I, %SQ, %one;
+    .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb, %tc;
+    .reg .f32 %ws<8>, %wo<4>, %dx<4>, %kd, %kdm;
+    .reg .b16 %h<2>;
+#if TABLE
+    #IQ4_TABLE
+#endif
+    mov.b32 %one, 0x01010101;
+    #MV_PROLOGUE $(32 * (16 * (LO + HI) + 12)), $(MANY), 0
+    #GROUP_BASE $(32 * (16 * (LO + HI) + 12))
+#rep p 0 LO
+    ld.global.nc.v4.u32 {%c$(4 * p), %c$(4 * p + 1), %c$(4 * p + 2), %c$(4 * p + 3)}, [%wp + $(p * 512)];
+#endrep
+#rep p 0 HI
+    ld.global.nc.v4.u32 {%hw$(4 * p), %hw$(4 * p + 1), %hw$(4 * p + 2), %hw$(4 * p + 3)}, [%wp + $((LO + p) * 512)];
+#endrep
+    // meta at META + lane * 8 = %wp - lane * 8 + META; d at D + lane * 4
+    mul.wide.u32 %off, %lane, 8;
+    sub.u64 %a, %wp, %off;
+    ld.global.nc.v2.u32 {%m0, %m1}, [%a + $(512 * (LO + HI))];
+    mul.wide.u32 %off, %lane, 12;
+    sub.u64 %a, %wp, %off;
+    ld.global.nc.u32 %dd, [%a + $(512 * (LO + HI) + 256)];
+    #KQ_SCALES $(UNIT), $(MIN)
+#if TABLE
+#rep k 0 16
+    #FP4_DEC %w$(2 * k), %w$(2 * k + 1), %c$(k), %sel, %hs, %ta, %tbb, %tc
+#endrep
+#else
+#rep n 0 32
+    #KQ_WORD $(n), $(LO), $(HI), $(BIAS)
+#endrep
+#endif
+    #TOK_HEAD
+    ld.shared.v4.f32 {%dx0, %dx1, %dx2, %dx3}, [%xs + 128];
+    mov.f32 %acc, 0f00000000;
+#if UNIT == 32
+#rep b 0 4
+    mov.u32 %I, 0;
+    mov.u32 %SQ, 0;
+#rep h 0 2
+    ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%xs + $((2 * b + h) * 16)];
+#rep j 0 4
+    dp4a.s32.s32 %I, %w$((2 * b + h) * 4 + j), %x$(j), %I;
+#if MIN
+    dp4a.s32.s32 %SQ, %one, %x$(j), %SQ;
+#endif
+#endrep
+#endrep
+    mul.rn.f32 %pr, %ws$(b), %dx$(b);
+    cvt.rn.f32.s32 %fi, %I;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#if MIN
+    mul.rn.f32 %pr, %wo$(b), %dx$(b);
+    cvt.rn.f32.s32 %fi, %SQ;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#endif
+#endrep
+#else
+#rep u 0 8
+    mov.u32 %I, 0;
+    ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%xs + $(u * 16)];
+#rep j 0 4
+    dp4a.s32.s32 %I, %w$(u * 4 + j), %x$(j), %I;
+#endrep
+    mul.rn.f32 %pr, %ws$(u), %dx$(u / 2);
+    cvt.rn.f32.s32 %fi, %I;
+    fma.rn.f32 %acc, %fi, %pr, %acc;
+#endrep
+#endif
+    #TOK_TAIL
+    #MV_EPILOGUE $(MANY)
+#endmacro
+
+// (LO, HI, UNIT, MIN, BIAS, TABLE) per format
+#macro KQ_ENTRIES name, LO, HI, UNIT, MIN, BIAS, TABLE
+#MV_PARAMS $(name)_mv
+{
+    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE)
+}
+
+#MV_MANY_PARAMS $(name)_mv_many
+{
+    #KQ_MV_BODY 1, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE)
+}
+
+#MV_PARAMS $(name)_mv_glu
+{
+    #KQ_MV_BODY 3, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE)
+}
+#endmacro
+
+#KQ_ENTRIES q3k, 2, 1, 16, 0, 4, 0
+#KQ_ENTRIES q4k, 4, 0, 32, 1, 0, 0
+#KQ_ENTRIES q5k, 4, 1, 32, 1, 0, 0
+#KQ_ENTRIES q6k, 4, 2, 16, 0, 32, 0
+#KQ_ENTRIES iq4xs, 4, 0, 32, 0, 0, 1

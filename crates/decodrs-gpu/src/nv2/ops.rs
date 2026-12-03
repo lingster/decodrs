@@ -144,6 +144,12 @@ impl Backend for Nv2Backend {
     fn embed_q(&mut self, w: &crate::QMat, ids: &[u32], y: View) -> Result<()> {
         self.embed_q_impl(w, ids, y)
     }
+    fn linear_q_experts_glu(&mut self, w: &crate::QMat, x: View, ids: View, k: usize, act: View, n_rows: usize) -> Result<()> {
+        self.linear_q_experts_glu_impl(w, x, ids, k, act, n_rows)
+    }
+    fn linear_q_glu(&mut self, w: &crate::QMat, x: View, act: View, n_rows: usize) -> Result<()> {
+        self.linear_q_glu_impl(w, x, act, n_rows)
+    }
 
     fn load_q6k(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {
         let d = self.place;

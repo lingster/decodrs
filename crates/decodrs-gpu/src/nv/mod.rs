@@ -123,6 +123,8 @@ pub mod qmat;
 mod qmma;
 mod qmany;
 mod qsitu;
+mod qglu;
+mod qnames;
 mod stage;
 mod tuned;
 mod ink_stub;
@@ -306,6 +308,9 @@ pub struct NvBackend {
     pub(crate) verify_uploads: bool,
     pub(crate) upload_label: String,
     pub(crate) q_mv_many_smem_set: bool,
+    /// `moe_sort` may use more than 48 KiB of dynamic shared memory (512
+    /// experts)
+    pub(crate) q_sort_smem_set: bool,
     pub(crate) attn_pair_off: bool,
     /// current threshold distance below the maximum of `top_candidates`
     pub(crate) top_delta: f32,
@@ -452,6 +457,7 @@ impl NvBackend {
                 verify_uploads: false,
                 upload_label: String::new(),
                 q_mv_many_smem_set: false,
+                q_sort_smem_set: false,
                 attn_pair_off: std::env::var("DECODRS_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,
                 // multi-sequence serving

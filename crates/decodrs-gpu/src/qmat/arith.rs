@@ -1,4 +1,4 @@
-//! The arithmetic of the NVIDIA `Q8_0` / `NVFP4` kernels, as a host
+//! The arithmetic of the NVIDIA int8-activation kernels (every [`QFmt`]), as a host
 //! definition: every device kernel (one row, a few rows, a grouped prefill
 //! tile) produces exactly these bits, so a row's result does not depend on
 //! which kernel served it or what else was in the launch.
@@ -6,10 +6,13 @@
 //! 1. Activations are rounded per row and 32-column block to int8:
 //!    `d = amax / 127`, `q = rni(x / d)` (`q = 0` when `amax == 0`); the
 //!    class of the reference's `q8_1` activations.
-//! 2. Per scale unit u (a Q8_0 block of 32 columns, an NVFP4 sub-block of
-//!    16) the integer dot `I_u = sum code * q` is exact.
+//! 2. Per scale unit u ([`QFmt::unit`]: 32 columns, or 16 for NVFP4,
+//!    Q3_K, Q6_K) the integer dot `I_u = sum code * q` is exact, and for
+//!    the formats with mins so is `S_u = sum q`.
 //! 3. Inside each 128-column group, from `+0`, in unit order:
-//!    `acc = fma(float(I_u), w_scale_u * d_block, acc)`.
+//!    `acc = fma(float(I_u), w_scale_u * d_block, acc)`, then for the
+//!    formats with mins `acc = fma(float(S_u), w_off_u * d_block, acc)`
+//!    (`w_off_u = -(dmin * m)`, see [`super::decode_row`]).
 //! 4. The groups' `acc` are added in group order from `+0`, and the total
 //!    is multiplied by the matrix's (expert's) scale when it has one.
 //!
@@ -60,7 +63,8 @@ pub fn dot_row(fmt: QFmt, row: &[u8], act: &QAct, t: usize) -> f32 {
     let s = sub(fmt);
     let mut codes = vec![0i8; cols];
     let mut scales = vec![0f32; cols / s];
-    decode_row(fmt, row, &mut codes, &mut scales);
+    let mut offs = vec![0f32; cols / s];
+    decode_row(fmt, row, &mut codes, &mut scales, &mut offs);
     let q = &act.q[t * cols..(t + 1) * cols];
     let d = &act.d[t * cols / 32..(t + 1) * cols / 32];
     let mut tot = 0f32;
@@ -70,6 +74,10 @@ pub fn dot_row(fmt: QFmt, row: &[u8], act: &QAct, t: usize) -> f32 {
             let i: i32 = (u * s..(u + 1) * s).map(|c| codes[c] as i32 * q[c] as i32).sum();
             let p = scales[u] * d[u * s / 32];
             acc = (i as f32).mul_add(p, acc);
+            if fmt.has_min() {
+                let sq: i32 = (u * s..(u + 1) * s).map(|c| q[c] as i32).sum();
+                acc = (sq as f32).mul_add(offs[u] * d[u * s / 32], acc);
+            }
         }
         tot += acc;
     }

@@ -5,6 +5,7 @@
 //! [`crate::qmat::arith`] bit for bit.
 
 use super::qmma::SORT_MAX;
+use super::qnames::{kernel, mv_entries, QVar};
 use super::{Arg, NvBackend};
 use crate::cpu::check_qmat_load;
 use crate::qmat::{self, QFmt};
@@ -43,6 +44,16 @@ const MMA_MANY_MATRIX_ROWS: usize = 32768;
 /// kernel: below it an expert gets too few rows for a tile to pay.
 const MMA_MIN_ROWS_EXPERTS: usize = 32;
 
+/// Dynamic shared memory a few-row CTA may use.
+pub(crate) const MV_SMEM_MAX: usize = 96 * 1024;
+
+/// The largest chunk of pairs whose staging and group sums fit
+/// [`MV_SMEM_MAX`] for a CTA of `warps` warps over `ngl` groups (the chunk
+/// size does not change any result: pairs are independent).
+pub(crate) fn mv_chunk_fit(warps: usize, ngl: usize) -> usize {
+    ((MV_SMEM_MAX - 256 * warps) / (144 * warps + 128 * ngl)).max(1)
+}
+
 /// A call's (activation row, matrix) pairs, as the kernels read them.
 pub(crate) struct Pairs {
     /// device u32 matrix index per pair, 0 = every pair uses matrix 0
@@ -52,9 +63,20 @@ pub(crate) struct Pairs {
     pub xdiv: usize,
     /// rows of the call (tokens)
     pub rows: usize,
-    /// SITU epilogue (beta, lbeta): the output is `act[p][rows / 2]`
-    /// (few-row kernel only)
-    pub situ: Option<(f32, f32)>,
+    /// epilogue of a gate/up product (few-row kernel only)
+    pub epi: Epi,
+}
+
+/// The epilogue of a stacked `[gate ; up]` product: the output is
+/// `act[p][rows / 2]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Epi {
+    /// the products themselves
+    None,
+    /// Inkling's SITU (beta, lbeta)
+    Situ(f32, f32),
+    /// ggml's SiLU GLU (`silu_mul`)
+    Glu,
 }
 
 impl NvBackend {
@@ -64,6 +86,9 @@ impl NvBackend {
 
     pub(crate) fn load_qmat_impl(&mut self, fmt: QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat> {
         check_qmat_load(fmt, data, rows, cols, n_mat, scale)?;
+        if kernel(fmt, QVar::Mv).is_none() {
+            return Err(Error::Unavailable(format!("{fmt:?} matrices have no device kernels yet")));
+        }
         let dev = qmat::to_device(fmt, data, rows, cols, n_mat);
         let buf = self.alloc_weights(dev.len())?;
         let what = format!("{} ({:?} {} x {} x {}, device image)", self.upload_label, fmt, rows, cols, n_mat);
@@ -119,7 +144,11 @@ impl NvBackend {
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
     /// `n_x` rows.
     pub(crate) fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
-        let kind = if pairs.situ.is_some() { QKernels::Mv } else { self.q_kind(w.rows, pairs.ids != 0, pairs.rows) };
+        let kind = match self.q_kind(w.rows, pairs.ids != 0, pairs.rows) {
+            _ if pairs.epi != Epi::None => QKernels::Mv,
+            QKernels::Plain if kernel(w.fmt, QVar::Plain).is_none() => QKernels::Mv,
+            k => k,
+        };
         // few rows: the kernel rounds the activations itself (no launch)
         let fused = kind == QKernels::Mv && pairs.rows <= MV_FUSED_MAX;
         let (xq, xd) = if fused { (0, self.ptr_f32(x, n_x * w.cols)?) } else { self.q_act(x, n_x, w.cols)? };
@@ -139,7 +168,7 @@ impl NvBackend {
                 while r0 < pairs.rows {
                     let r = per.min(pairs.rows - r0);
                     let x_row0 = r0 * k / pairs.xdiv;
-                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r, situ: None };
+                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r, epi: Epi::None };
                     let (q0, d0) = ((x_row0 * w.cols) as u64, (x_row0 * w.cols / 8) as u64);
                     self.q_mma(w, pw, mb, psc, xq + q0, xd + d0, &sl, py + (r0 * k * w.rows * 4) as u64)?;
                     r0 += r;
@@ -148,10 +177,7 @@ impl NvBackend {
             }
             _ => {}
         }
-        let name = match w.fmt {
-            QFmt::Q8_0 => "q8_plain",
-            QFmt::Nvfp4 => "fp4_plain",
-        };
+        let name = kernel(w.fmt, QVar::Plain).expect("plain kernel");
         self.launch(
             name,
             (w.rows.div_ceil(128) as u32, pairs.n as u32),
@@ -179,29 +205,31 @@ impl NvBackend {
     #[allow(clippy::too_many_arguments)]
     fn q_mv(&mut self, w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, pairs: &Pairs, py: u64) -> Result<()> {
         let ng = w.cols / qmat::GROUP;
-        // SITU: a CTA computes the gate tile and the up tile (2 ng groups)
-        let ngl = if pairs.situ.is_some() { 2 * ng } else { ng };
+        // SITU / GLU: a CTA computes the gate tile and the up tile (2 ng groups)
+        let gated = pairs.epi != Epi::None;
+        let ngl = if gated { 2 * ng } else { ng };
         // (SITU: three groups per warp, so that two 12-warp CTAs fit an SM)
-        let per_warp = if pairs.situ.is_some() { 3 } else { MV_GROUPS_PER_WARP };
+        let per_warp = if gated { 3 } else { MV_GROUPS_PER_WARP };
         let warps = ngl.div_ceil(per_warp).clamp(1, 16);
         // an expert rarely gets more than a few of the rows: a small chunk
         // keeps the shared memory (and so the CTAs per SM) of expert calls
         let nt = if pairs.ids == 0 { pairs.n.min(MV_CHUNK) } else { pairs.rows.clamp(1, MV_CHUNK_EXPERT) };
+        let nt = nt.min(mv_chunk_fit(warps, ngl));
         let smem = warps * (256 + nt * 144) + ngl * nt * 128;
-        let name = match (w.fmt, pairs.situ.is_some()) {
-            (QFmt::Q8_0, false) => "q8_mv",
-            (QFmt::Nvfp4, false) => "fp4_mv",
-            (QFmt::Q8_0, true) => "q8_mv_situ",
-            (QFmt::Nvfp4, true) => "fp4_mv_situ",
+        let var = match pairs.epi {
+            Epi::None => QVar::Mv,
+            Epi::Situ(..) => QVar::MvSitu,
+            Epi::Glu => QVar::MvGlu,
         };
+        let name = kernel(w.fmt, var).ok_or_else(|| Error::Unavailable(format!("{:?}: no few-row kernel {:?}", w.fmt, var)))?;
         if !self.q_mv_smem_set {
-            for n in ["q8_mv", "fp4_mv", "q8_mv_situ", "fp4_mv_situ"] {
+            for n in mv_entries() {
                 self.set_max_smem(n, 96 * 1024)?;
             }
             self.q_mv_smem_set = true;
         }
         let grid_y = if pairs.ids == 0 { 1 } else { pairs.n };
-        let tiles = if pairs.situ.is_some() { w.rows / 2 / qmat::TILE } else { w.rows.div_ceil(qmat::TILE) };
+        let tiles = if gated { w.rows / 2 / qmat::TILE } else { w.rows.div_ceil(qmat::TILE) };
         let mut args = vec![
                 Arg::Ptr(pw),
                 Arg::Ptr(mb as u64),
@@ -217,7 +245,7 @@ impl NvBackend {
                 Arg::U32(pairs.n as u32),
                 Arg::U32(nt as u32),
             ];
-        if let Some((beta, lbeta)) = pairs.situ {
+        if let Epi::Situ(beta, lbeta) = pairs.epi {
             // the parameters inkg_situ gets
             args.extend([Arg::F32(beta), Arg::F32(1.0 / beta), Arg::F32(lbeta), Arg::F32(if lbeta > 0.0 { 1.0 / lbeta } else { 0.0 })]);
         }
@@ -232,7 +260,7 @@ impl NvBackend {
             return Ok(());
         }
         let py = self.ptr_f32(y, n_rows * w.rows)?;
-        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, situ: None }, py)
+        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None }, py)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -244,12 +272,12 @@ impl NvBackend {
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(y, n * w.rows)?;
         let n_x = if x_per_slot { n } else { n_rows };
-        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows, situ: None };
+        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows, epi: Epi::None };
         self.q_run(w, x, n_x, &pairs, py)
     }
 
     pub(crate) fn embed_q_impl(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
-        if w.n_mat != 1 || w.fmt != QFmt::Q8_0 {
+        if w.n_mat != 1 || w.fmt.image() != QFmt::Q8_0 {
             return Err(Error::Shape("embed_q: a single Q8_0 table".into()));
         }
         if let Some(id) = ids.iter().find(|&&i| i as usize >= w.rows) {

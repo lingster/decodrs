@@ -1,6 +1,7 @@
 //! Shared helpers for the GPU-vs-CPU op tests.
 #![allow(dead_code)]
 
+pub mod qfmt;
 pub mod qmat;
 
 use decodrs_gpu::cpu::CpuBackend;

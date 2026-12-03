@@ -40,7 +40,7 @@ pub mod verify;
 
 use std::fmt;
 
-pub use fused::{DenseOut, GdnIn};
+pub use fused::{glu_rows, DenseOut, GdnIn};
 
 /// Error type of every backend call.
 #[derive(Debug, Clone)]
@@ -824,6 +824,54 @@ pub trait Backend {
     fn embed_q(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
         let _ = (w, ids, y);
         Err(Error::Unavailable(format!("{}: Q8_0 / NVFP4 matrices are not implemented", self.name())))
+    }
+
+    /// [`Backend::load_qmat`] of a gate and an up stack of the same format
+    /// (`n_mat` matrices of `nff x cols` each, as on disk) as one stack of
+    /// `[gate_e ; up_e]` matrices (`rows = 2 nff`), for
+    /// [`Backend::linear_q_experts_glu`] and [`Backend::linear_q_glu`].
+    fn load_qmat_glu(&mut self, fmt: qmat::QFmt, gate: &[u8], up: &[u8], nff: usize, cols: usize, n_mat: usize) -> Result<QMat> {
+        let mb = fmt.mat_bytes(nff, cols, 1);
+        if gate.len() != n_mat * mb || up.len() != n_mat * mb {
+            return Err(Error::Shape(format!("load_qmat_glu: {:?} {} x {} x {}: {} + {} bytes", fmt, nff, cols, n_mat, gate.len(), up.len())));
+        }
+        let mut st = Vec::with_capacity(2 * n_mat * mb);
+        for e in 0..n_mat {
+            st.extend_from_slice(&gate[e * mb..(e + 1) * mb]);
+            st.extend_from_slice(&up[e * mb..(e + 1) * mb]);
+        }
+        self.load_qmat(fmt, &st, 2 * nff, cols, n_mat, None)
+    }
+
+    /// The expert gate+up product with ggml's SiLU GLU (`LLM_FFN_SILU`):
+    /// with `gu = linear_q_experts(w, x, false, ids, k)` (`[n_rows][k][2
+    /// nff]`, `w` from [`Backend::load_qmat_glu`], `nff = w.rows / 2`),
+    /// `act[t][j][i] = silu_mul(gu[t][j][i], gu[t][j][nff + i])`, `act:
+    /// [n_rows][k][nff]`. Bit-identical to those calls (the default body);
+    /// a backend may skip `gu`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_q_experts_glu(&mut self, w: &QMat, x: View, ids: View, k: usize, act: View, n_rows: usize) -> Result<()> {
+        let n = n_rows * k;
+        if n == 0 {
+            return Ok(());
+        }
+        let gu = self.alloc(n * w.rows * 4)?;
+        let r = self.linear_q_experts(w, x, false, ids, k, gu.into(), n_rows).and_then(|_| glu_rows(self, gu.into(), act, n, w.rows / 2));
+        self.free(gu)?;
+        r
+    }
+
+    /// [`Backend::linear_q_experts_glu`] for a single stacked `[gate ; up]`
+    /// matrix (`n_mat == 1`, a shared expert): `act: [n_rows][nff]`,
+    /// bit-identical to `linear_q` then the same `silu_mul` per row.
+    fn linear_q_glu(&mut self, w: &QMat, x: View, act: View, n_rows: usize) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let gu = self.alloc(n_rows * w.rows * 4)?;
+        let r = self.linear_q(w, x, gu.into(), n_rows).and_then(|_| glu_rows(self, gu.into(), act, n_rows, w.rows / 2));
+        self.free(gu)?;
+        r
     }
 
     /// Head norms of the queries and keys, RoPE of both, and the append of

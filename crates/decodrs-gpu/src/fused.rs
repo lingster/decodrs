@@ -71,3 +71,14 @@ pub fn gdn_in_rest<B: Backend + ?Sized>(be: &mut B, a: &GdnIn) -> Result<()> {
     }
     be.conv_silu_spec(a.pre, a.conv_x, a.state, a.kernel, a.cv, a.conv_rows, a.conv_dim, a.ks, a.n_keep)
 }
+
+/// `act[p][i] = silu_mul(gu[p][i], gu[p][nff + i])` for `n` rows of a
+/// stacked gate/up product (`gu: [n][2 nff]`, `act: [n][nff]`): the GLU
+/// step of [`Backend::linear_q_experts_glu`], one `silu_mul` per row.
+pub fn glu_rows<B: Backend + ?Sized>(be: &mut B, gu: View, act: View, n: usize, nff: usize) -> Result<()> {
+    for p in 0..n {
+        let g = gu.add_f32(p * 2 * nff);
+        be.silu_mul(g, g.add_f32(nff), act.add_f32(p * nff), nff)?;
+    }
+    Ok(())
+}

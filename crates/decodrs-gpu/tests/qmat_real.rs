@@ -41,6 +41,7 @@ fn host_decoder_matches_decodrs_gguf() {
             match fmt {
                 QFmt::Q8_0 => quant::dequantize_q8_0(row, &mut want),
                 QFmt::Nvfp4 => nvfp4::dequantize_nvfp4(row, &mut want),
+                f => unreachable!("{f:?} is not in the Inkling file"),
             }
             let mut got = vec![0f32; cols];
             dequantize_row(fmt, row, &mut got);

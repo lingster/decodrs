@@ -195,6 +195,63 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("fp4_mma_j4", 136, 0),
     // the expert sort: one 1024-thread CTA, dynamic shared memory
     ("moe_sort", 32, 0),
+    // --- qwen4exp weight formats ---
+    // the few-row kernels with the SiLU GLU epilogue (gate and up tile per
+    // CTA, as the SITU ones): <= 80
+    ("q8_mv_glu", 80, 0),
+    ("fp4_mv_glu", 80, 0),
+    // Q2_0 few-row (kernels/q2_mv.ptx): the Q8_0 kernel's budget; the
+    // group's decoded codes are the same 32 words, the raw codes 8
+    ("q2_mv", 80, 0),
+    ("q2_mv_many", 80, 0),
+    ("q2_mv_glu", 80, 0),
+    // Q2_0 tensor cores (kernels/q2_mma.ptx): the Q8_0 budgets
+    ("q2_mma_j1", 96, 0),
+    ("q2_mma_j2", 96, 0),
+    ("q2_mma_j3", 136, 0),
+    ("q2_mma_j4", 136, 0),
+    // K family few-row (kernels/kq_mv.ptx): the Q8_0 kernel's budget; up
+    // to 24 raw code words besides the 32 decoded ones (Q6_K)
+    ("q3k_mv", 80, 0),
+    ("q3k_mv_many", 80, 0),
+    ("q3k_mv_glu", 80, 0),
+    ("q4k_mv", 80, 0),
+    ("q4k_mv_many", 80, 0),
+    ("q4k_mv_glu", 80, 0),
+    ("q5k_mv", 80, 0),
+    ("q5k_mv_many", 80, 0),
+    ("q5k_mv_glu", 80, 0),
+    ("q6k_mv", 80, 0),
+    ("q6k_mv_many", 80, 0),
+    ("q6k_mv_glu", 80, 0),
+    ("iq4xs_mv", 80, 0),
+    ("iq4xs_mv_many", 80, 0),
+    ("iq4xs_mv_glu", 80, 0),
+    // K family tensor cores (kernels/kq_mma.ptx): j1, j2 the Q8_0 budgets;
+    // j3, j4 also hold both rows' unit scales and offsets: <= 168 still
+    // keeps three 128-thread CTAs per SM
+    ("q3k_mma_j1", 96, 0),
+    ("q3k_mma_j2", 96, 0),
+    ("q3k_mma_j3", 168, 0),
+    ("q3k_mma_j4", 168, 0),
+    ("q4k_mma_j1", 96, 0),
+    ("q4k_mma_j2", 96, 0),
+    ("q4k_mma_j3", 168, 0),
+    ("q4k_mma_j4", 168, 0),
+    ("q5k_mma_j1", 96, 0),
+    ("q5k_mma_j2", 96, 0),
+    ("q5k_mma_j3", 168, 0),
+    ("q5k_mma_j4", 168, 0),
+    ("q6k_mma_j1", 96, 0),
+    ("q6k_mma_j2", 96, 0),
+    ("q6k_mma_j3", 168, 0),
+    ("q6k_mma_j4", 168, 0),
+    ("iq4xs_mma_j1", 96, 0),
+    ("iq4xs_mma_j2", 96, 0),
+    ("iq4xs_mma_j3", 168, 0),
+    ("iq4xs_mma_j4", 168, 0),
+    // the GLU of a stacked gate/up product (kernels/qglu.ptx): elementwise
+    ("glu_split", 42, 0),
     // --- Inkling-2 glue (kernels/inkg_*.ptx) ---
     // element-wise and the conv: full occupancy
     ("inkg_softcap", 42, 0),

@@ -42,6 +42,20 @@
     .param .u32 p_nt)
 #endmacro
 
+// %wp = this lane's weights of group %g (MANY >= 2: groups ng.. are the up
+// tile's), %ga = the activation group
+#macro GROUP_BASE CELL
+    mov.u32 %ga, %g;
+    mov.u64 %wp, %wbase;
+    setp.lt.u32 %p, %g, %ng;
+    @%p bra L_gb$(UID);
+    sub.u32 %ga, %g, %ng;
+    mov.u64 %wp, %wbase2;
+L_gb$(UID):
+    mul.wide.u32 %off, %ga, $(CELL);
+    add.u64 %wp, %wp, %off;
+#endmacro
+
 // %m = this lane's pair q matches the CTA's matrix (dense: always)
 #macro MATCH
     setp.lt.u32 %m, %q, %np;
@@ -59,7 +73,8 @@ L_u$(UID)_done:
 
 #macro MV_PROLOGUE CELL, MANY, DENSE
     // MANY: 0 one matrix or experts, 1 several products, 2 experts with
-    // the SITU epilogue (gate tile t and up tile t + T, T = rows / 64)
+    // the SITU epilogue (gate tile t and up tile t + T, T = rows / 64),
+    // 3 the same with the SiLU-GLU epilogue
     .reg .pred %p, %m, %dense;
     .reg .b32 %t, %u, %v, %warp, %lane, %S, %tile, %e, %nm1, %np, %nt, %ng, %cols, %rows, %ngl, %ga;
     .reg .b64 %wbase2;
@@ -164,7 +179,7 @@ L_owner:
     cvt.u64.u32 %a, %e;
     mul.lo.u64 %off, %off, %a;
     add.u64 %wbase, %wbase, %off;
-#if MANY == 2
+#if MANY >= 2
     // up tile: T = rows / 64 tiles further
     shl.b32 %ngl, %ng, 1;
     shr.u32 %t, %rows, 6;
@@ -265,7 +280,7 @@ L_sum_g:
     add.u32 %g, %g, 1;
     setp.lt.u32 %p, %g, %ng;
     @%p bra L_sum_g;
-#if MANY == 2
+#if MANY >= 2
     // the up half: groups ng .. 2 ng - 1, in order
     mov.f32 %totu, 0f00000000;
 L_sum_u:
@@ -283,13 +298,17 @@ L_sum_u:
     add.u64 %a, %a, %off;
     ld.global.nc.f32 %fi, [%a];
     mul.rn.f32 %tot, %tot, %fi;
-#if MANY == 2
+#if MANY >= 2
     mul.rn.f32 %totu, %totu, %fi;
 #endif
 L_noscale:
 #if MANY == 2
     // SITU of (gate, up), inkg_situ's instructions: act[pair][j], j < rows / 2
     #MV_SITU
+#else
+#if MANY == 3
+    // silu(gate) * up, silu_mul's instructions: act[pair][j], j < rows / 2
+    #MV_GLU
 #else
     mad.lo.u32 %t, %tile, 32, %lane;
     setp.ge.u32 %p, %t, %rows;
@@ -302,6 +321,7 @@ L_noscale:
     mul.wide.u32 %off, %t, 4;
     add.u64 %a, %a, %off;
     st.global.f32 [%a], %tot;
+#endif
 #endif
 L_sum_next:
     add.u32 %tk, %tk, %S;
@@ -342,6 +362,28 @@ L_exit:
     mul.wide.u32 %off, %t, 4;
     add.u64 %a, %a, %off;
     st.global.f32 [%a], %sy;
+#endmacro
+
+// tot = silu(tot) * totu exactly as elem.ptx's silu_mul computes it, stored
+// at act[pair][tile * 32 + lane] (row stride rows / 2)
+#macro MV_GLU
+    .reg .f32 %ge;
+    #EXPNEG %ge, %tot
+    add.f32 %ge, %ge, $(f32 1.0);
+    div.rn.f32 %tot, %tot, %ge;
+    mul.f32 %tot, %tot, %totu;
+    shr.u32 %v, %rows, 1;
+    mad.lo.u32 %t, %tile, 32, %lane;
+    setp.ge.u32 %p, %t, %v;
+    @%p bra L_sum_next;
+    shl.b32 %u, %tk, 2;
+    add.u32 %u, %u, %lst;
+    ld.shared.u32 %pair, [%u];
+    mad.lo.u32 %t, %pair, %v, %t;
+    mov.u64 %a, %ysel;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %tot;
 #endmacro
 
 // The dense products of a *_many_d launch (ink_linear_small's arithmetic:

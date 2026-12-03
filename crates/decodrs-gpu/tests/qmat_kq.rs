@@ -1,0 +1,153 @@
+//! The qwen4exp tail formats (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS: the K-family
+//! device image; Q4_0, Q5_0, IQ4_NL: converted to Q8_0): the NVIDIA kernels
+//! against the host definition (bit for bit, every kernel choice) and the
+//! CPU backend (exact f32, within the activation-rounding bound), on the
+//! model's shapes and awkward ones; row independence; the GLU op.
+mod common;
+use common::qfmt::{check, route, x_for, Glu};
+use common::qmat::{same_bits, Case};
+use decodrs_gpu::host::Rng;
+use decodrs_gpu::nv::NvBackend;
+use decodrs_gpu::qmat::{random_matrix, QFmt};
+use decodrs_gpu::Backend;
+
+const K_FMTS: [QFmt; 5] = [QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs];
+const Q8_FMTS: [QFmt; 3] = [QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl];
+
+#[test]
+fn dense_model_shapes() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(41);
+    // attn_qkv 2560 -> 10240, attn_gate 2560 -> 6144, ssm_out 6144 -> 2560,
+    // attn_k 2560 -> 512, shared gate 2560 -> 640
+    for fmt in K_FMTS {
+        for &(rows, cols) in &[(10240usize, 2560usize), (2560, 6144), (512, 2560), (640, 2560)] {
+            let w = random_matrix(fmt, &mut rng, rows, cols, 1);
+            for n in [1usize, 3, 16, 64] {
+                let x = x_for(&mut rng, n, cols);
+                let c = Case { fmt, w: &w, rows, cols, n_mat: 1, scale: None, x: &x, n_rows: n, experts: None };
+                check(&mut nv, &c, &format!("{fmt:?} {rows}x{cols} n={n}"), n == 1 && rows <= 2560);
+            }
+        }
+    }
+    // shared down 640 -> 2560
+    for fmt in Q8_FMTS {
+        let (rows, cols) = (2560usize, 640usize);
+        let w = random_matrix(fmt, &mut rng, rows, cols, 1);
+        for n in [1usize, 3, 16, 64] {
+            let x = x_for(&mut rng, n, cols);
+            let c = Case { fmt, w: &w, rows, cols, n_mat: 1, scale: None, x: &x, n_rows: n, experts: None };
+            check(&mut nv, &c, &format!("{fmt:?} {rows}x{cols} n={n}"), n <= 3);
+        }
+    }
+}
+
+/// The output head (Q5_K, 2560 -> 248320): few-row and tensor-core sides.
+#[test]
+fn head_model_shape() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(42);
+    let (rows, cols) = (248320usize, 2560usize);
+    let w = random_matrix(QFmt::Q5K, &mut rng, rows, cols, 1);
+    for n in [1usize, 8] {
+        let x = x_for(&mut rng, n, cols);
+        let c = Case { fmt: QFmt::Q5K, w: &w, rows, cols, n_mat: 1, scale: None, x: &x, n_rows: n, experts: None };
+        c.check_bits(&format!("Q5K head n={n}"), &c.run(&mut nv));
+    }
+}
+
+#[test]
+fn dense_awkward_shapes() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(43);
+    for fmt in K_FMTS.into_iter().chain(Q8_FMTS) {
+        for &(rows, cols, n) in &[(1usize, 256usize, 1usize), (70, 512, 5), (33, 256, 17), (100, 1280, 2), (31, 768, 40)] {
+            let w = random_matrix(fmt, &mut rng, rows, cols, 1);
+            let x = x_for(&mut rng, n, cols);
+            let sc = [0.37f32];
+            for scale in [None, Some(&sc[..])] {
+                let c = Case { fmt, w: &w, rows, cols, n_mat: 1, scale, x: &x, n_rows: n, experts: None };
+                check(&mut nv, &c, &format!("{fmt:?} {rows}x{cols} n={n} scale={}", scale.is_some()), true);
+            }
+        }
+    }
+}
+
+#[test]
+fn experts_awkward() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(44);
+    for fmt in K_FMTS.into_iter().chain(Q8_FMTS) {
+        let (rows, cols, n_mat) = (70usize, 512usize, 6usize);
+        let w = random_matrix(fmt, &mut rng, rows, cols, n_mat);
+        for &(n_rows, k) in &[(1usize, 4usize), (3, 4), (19, 3), (40, 5)] {
+            let ids = route(&mut rng, n_rows, k, n_mat);
+            for per_slot in [false, true] {
+                let x = x_for(&mut rng, if per_slot { n_rows * k } else { n_rows }, cols);
+                let c = Case { fmt, w: &w, rows, cols, n_mat, scale: None, x: &x, n_rows, experts: Some((&ids, k, per_slot)) };
+                check(&mut nv, &c, &format!("{fmt:?} experts n={n_rows} k={k} per_slot={per_slot}"), true);
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_are_independent() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(45);
+    for fmt in K_FMTS {
+        let (rows, cols) = (300usize, 1024usize);
+        let w = random_matrix(fmt, &mut rng, rows, cols, 1);
+        let x = x_for(&mut rng, 40, cols);
+        let alone: Vec<Vec<f32>> = (0..40).map(|t| Case { fmt, w: &w, rows, cols, n_mat: 1, scale: None, x: &x[t * cols..(t + 1) * cols], n_rows: 1, experts: None }.run(&mut nv)).collect();
+        for r in [2usize, 3, 8, 16, 33, 40] {
+            let y = Case { fmt, w: &w, rows, cols, n_mat: 1, scale: None, x: &x[..r * cols], n_rows: r, experts: None }.run(&mut nv);
+            for t in 0..r {
+                same_bits(&format!("{fmt:?} row {t} of {r}"), &y[t * rows..(t + 1) * rows], &alone[t]);
+            }
+        }
+    }
+}
+
+#[test]
+fn glu_fused_equals_unfused() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(46);
+    for fmt in K_FMTS {
+        let (nff, cols) = (640usize, 2560usize);
+        let gate = random_matrix(fmt, &mut rng, nff, cols, 1);
+        let up = random_matrix(fmt, &mut rng, nff, cols, 1);
+        for n in [1usize, 2, 16, 40] {
+            let x = x_for(&mut rng, n, cols);
+            let g = Glu { fmt, gate: &gate, up: &up, nff, cols, n_mat: 1, x: &x, n, ids: None };
+            g.check(&mut nv, &format!("{fmt:?} glu dense n={n}"), n == 1);
+        }
+    }
+}
+
+#[test]
+fn many_products_in_one_call() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(47);
+    for fmt in K_FMTS {
+        let cols = 512;
+        let shapes = [100usize, 64, 7, 33, 96];
+        let ws: Vec<Vec<u8>> = shapes.iter().map(|&r| random_matrix(fmt, &mut rng, r, cols, 1)).collect();
+        for n in [1usize, 2, 3, 16, 30] {
+            let x = x_for(&mut rng, n, cols);
+            let mats: Vec<_> = ws.iter().zip(&shapes).map(|(w, &r)| nv.load_qmat(fmt, w, r, cols, 1, None).unwrap()).collect();
+            let bx = nv.alloc_f32(&x).unwrap();
+            let bys: Vec<_> = shapes.iter().map(|&r| nv.alloc(n * r * 4).unwrap()).collect();
+            let ops: Vec<decodrs_gpu::QLinear> = (0..shapes.len()).map(|j| decodrs_gpu::QLinear { w: mats[j], x: bx.into(), y: bys[j].into() }).collect();
+            nv.linear_q_many(&ops, n).unwrap();
+            for j in 0..shapes.len() {
+                let got = nv.download_f32(bys[j].into(), n * shapes[j]).unwrap();
+                let pairs: Vec<(usize, usize)> = (0..n).map(|t| (t, 0)).collect();
+                same_bits(&format!("{fmt:?} n={n} product {j}"), &got, &decodrs_gpu::qmat::arith::reference(fmt, &ws[j], shapes[j], cols, None, &x, &pairs));
+            }
+            for b in mats.iter().map(|m| m.buf).chain([bx]).chain(bys) {
+                nv.free(b).unwrap();
+            }
+        }
+    }
+}

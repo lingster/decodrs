@@ -48,6 +48,7 @@ fn device_row_group(fmt: QFmt, dev: &[u8], rows: usize, cols: usize, m: usize, r
     let (np, so) = match fmt {
         QFmt::Q8_0 => (8, 4096),
         QFmt::Nvfp4 => (4, 2048),
+        _ => unreachable!(),
     };
     let mut qs = Vec::new();
     for p in 0..np {
@@ -85,6 +86,7 @@ fn device_cells_hold_the_on_disk_bytes() {
                                     assert_eq!(&sc[b * 4..b * 4 + 4], &blk[..4]);
                                 }
                             }
+                            _ => unreachable!(),
                         }
                     }
                 }
@@ -115,8 +117,8 @@ fn activation_rounding() {
 #[test]
 fn integer_dot_is_close_to_the_exact_product() {
     let mut rng = Rng(11);
-    for fmt in [QFmt::Q8_0, QFmt::Nvfp4] {
-        let (rows, cols) = (8, 2304);
+    for fmt in ALL {
+        let (rows, cols) = (8, 2560);
         let w = random_matrix(fmt, &mut rng, rows, cols, 1);
         let x = rng.normals(cols, 1.0);
         let act = quantize_act(&x, cols);
@@ -141,3 +143,7 @@ fn kernel_rounding_constant_matches() {
     assert_eq!(f32::from_bits(bits), arith::ACT_QMAX);
     assert!(arith::ACT_QMAX <= 127.0, "codes must fit in int8");
 }
+
+#[cfg(test)]
+#[path = "tests_fmt.rs"]
+mod tests_fmt;

@@ -1,0 +1,65 @@
+//! Kernel entry names of the int8-activation weight kernels, by device
+//! image ([`QFmt::image`]) and variant. One table, so that adding a format
+//! is one row here and its PTX file.
+
+use crate::qmat::QFmt;
+
+/// A kernel variant of the few-row / tensor-core families.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QVar {
+    /// few rows, one matrix or an expert stack (`*_mv`)
+    Mv,
+    /// few rows, several products per launch (`*_mv_many`)
+    MvMany,
+    /// `*_mv_many` with dense products (`*_mv_many_d`)
+    MvManyD,
+    /// few rows, experts with the SITU epilogue (`*_mv_situ`)
+    MvSitu,
+    /// few rows, gate/up with the SiLU GLU epilogue (`*_mv_glu`)
+    MvGlu,
+    /// tensor cores, `NJ` 8-pair sub-tiles (`*_mma_j1..4`)
+    Mma(usize),
+    /// one thread per output (`*_plain`)
+    Plain,
+}
+
+/// The entry of `fmt`'s image for `v`, if that kernel exists.
+pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
+    use QVar::*;
+    let names: [&'static str; 10] = match fmt.image() {
+        QFmt::Q8_0 => ["q8_mv", "q8_mv_many", "q8_mv_many_d", "q8_mv_situ", "q8_mv_glu", "q8_mma_j1", "q8_mma_j2", "q8_mma_j3", "q8_mma_j4", "q8_plain"],
+        QFmt::Nvfp4 => ["fp4_mv", "fp4_mv_many", "fp4_mv_many_d", "fp4_mv_situ", "fp4_mv_glu", "fp4_mma_j1", "fp4_mma_j2", "fp4_mma_j3", "fp4_mma_j4", "fp4_plain"],
+        QFmt::Q2_0 => ["q2_mv", "q2_mv_many", "", "", "q2_mv_glu", "q2_mma_j1", "q2_mma_j2", "q2_mma_j3", "q2_mma_j4", ""],
+        QFmt::Q3K => ["q3k_mv", "q3k_mv_many", "", "", "q3k_mv_glu", "q3k_mma_j1", "q3k_mma_j2", "q3k_mma_j3", "q3k_mma_j4", ""],
+        QFmt::Q4K => ["q4k_mv", "q4k_mv_many", "", "", "q4k_mv_glu", "q4k_mma_j1", "q4k_mma_j2", "q4k_mma_j3", "q4k_mma_j4", ""],
+        QFmt::Q5K => ["q5k_mv", "q5k_mv_many", "", "", "q5k_mv_glu", "q5k_mma_j1", "q5k_mma_j2", "q5k_mma_j3", "q5k_mma_j4", ""],
+        QFmt::Q6K => ["q6k_mv", "q6k_mv_many", "", "", "q6k_mv_glu", "q6k_mma_j1", "q6k_mma_j2", "q6k_mma_j3", "q6k_mma_j4", ""],
+        QFmt::Iq4Xs => ["iq4xs_mv", "iq4xs_mv_many", "", "", "iq4xs_mv_glu", "iq4xs_mma_j1", "iq4xs_mma_j2", "iq4xs_mma_j3", "iq4xs_mma_j4", ""],
+        _ => return None,
+    };
+    let n = match v {
+        Mv => names[0],
+        MvMany => names[1],
+        MvManyD => names[2],
+        MvSitu => names[3],
+        MvGlu => names[4],
+        Mma(nj) => names[4 + nj.clamp(1, 4)],
+        Plain => names[9],
+    };
+    (!n.is_empty()).then_some(n)
+}
+
+/// Every few-row entry that needs the large dynamic shared memory limit.
+pub(crate) fn mv_entries() -> Vec<&'static str> {
+    let mut v = Vec::new();
+    for f in crate::qmat::ALL {
+        for k in [QVar::Mv, QVar::MvMany, QVar::MvManyD, QVar::MvSitu, QVar::MvGlu] {
+            if let Some(n) = kernel(f, k) {
+                if !v.contains(&n) {
+                    v.push(n);
+                }
+            }
+        }
+    }
+    v
+}
