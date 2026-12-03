@@ -1,0 +1,180 @@
+# Model benchmarks: every model served by bonsai-rs, side by side
+
+One record per model ported to this engine, measured the same way, so a new model can be put
+next to the others. Numbers are copied from the per-model reports named in each section; a cell
+that was not measured says so. Nothing here is estimated unless it is marked as an expectation.
+
+Hardware for everything below: two RTX 3090 (GA102, 82 SMs, 24 GB, no ECC), PCIe Gen 4 x8 each
+under load, Ryzen 5950X, 62 GB of host RAM. Measured read ceiling: 828 GB/s per card
+(`cargo run --release -p bonsai-gpu --example bench -- ceiling`).
+
+## 1. How each number is measured
+
+| Metric | Tool and settings |
+|---|---|
+| Single-stream prefill and decode | Client-side timing of one request at three prompt sizes (short, about 2K, about 8K tokens), 200 generated tokens, temperature 0, prompt cache off. Bonsai: `bench/qbench.py`, second of two runs. Inkling: `.claude/skills/gguf-port/scripts/bench_openai.py`, median of 3, prompt token counts checked equal to the reference's. |
+| Decode ceiling | Bytes of weights read per decoded token divided into 828 GB/s. |
+| Rows per pass | The model's bench example (`batch_bench` for Bonsai, `ink_bench` for Inkling): R sequences each decoding one token per pass, summed tokens per second, top-40 logits read back per row. |
+| Agentbench | `bench/agentbench.py run URL --trace TRACE.json`: a lead agent and six subagents, 34 requests, 80 tokens each, 1.5 s of tool time between turns, fixed replies, a shared prefix generated for 12.6K tokens (12,594 by Bonsai's tokenizer, about 12.0K by Inkling's). Headline: wall time of the whole session. Server `-np 8`. |
+| opencode game | `bench/opencode_game/run.sh` with its `PROMPT.md` (opencode 2.4.3 `run --auto`: a lead writes a contract, four subagents each write one module of a small canvas game, the lead integrates and checks). Server log timestamped by `tslog.py`, summarised by `stats.py`. opencode limits: context 65,536, output 16,384. |
+| Base server | The reference llama.cpp build that runs the same GGUF, on one card unless stated. Bonsai: fork `sudoingX/llama.cpp` 285542d. Inkling: upstream llama.cpp 8c447d5. |
+
+To add a model, fill one column in each table of sections 2 to 4, add its lines to sections 5
+and 6, and name the report the numbers come from:
+
+| Row to fill | Where it comes from |
+|---|---|
+| Model facts (section 2) | `gguf_inspect.py`, the server's start-up memory plan |
+| Single stream: prefill short / 2K / 8K, decode | `bench_openai.py run` then `compare` against the base |
+| Decode ceiling and share reached | bytes per token from the port's report |
+| Rows per pass at 1 / 8 / 16 | the model's bench example |
+| Agentbench: base, one card, two cards (two runs each) | `agentbench.py run`, `compare` |
+| opencode game: base, one card, two cards | `bench/opencode_game` |
+| Correctness and caveats | the port's report |
+
+## 2. Model facts
+
+| | Ternary-Bonsai-2-27B | Inkling-2-Mini | Qwen3.8-Flash-Next (port in progress) |
+|---|---|---|---|
+| GGUF architecture | `qwen35` | `inkling2_loop` | `qwen4exp` |
+| Parameters | 27B (name) | 26.4B in the original checkpoint, vision tower included | 180B in the original checkpoint |
+| File served | `Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf` | `Inkling-2-Mini-UD-Q4_K_XL.gguf` | general: GSQ-RCO Q2_0; Coder: GSQ-RCO, 256 of 512 experts |
+| Weight formats that carry the bytes | PTQ1_0 ternary | NVFP4 (experts of 20 layers), Q8_0 (attention, head, experts of 4 layers) | general: Q2_0; Coder: IQ4_NL, IQ3_XXS, IQ2_S, IQ3_S |
+| Structure | recurrent and attention layers, MTP draft head | MoE, 128 experts, 8 used; 24 layers run as 48 visits (a looped core); 40 sliding-window and 8 full-attention cache slots | 48 blocks (36 recurrent, 12 attention), MoE with 512 experts, 10 used, per-layer n-gram table |
+| Weights on a card | about 5.6 GB (8,236 MiB in use with the draft head and a 28,672 context) | 16,801 MiB | general 37.6 GB file, Coder 29.6 GB file, across both cards; a 28.8 GB n-gram table on the host |
+| Cache pool left on one 24 GB card | 17,200 MiB = 1,075 pages | 6,112 MiB = 764 units | not measured |
+| Cache per 256 positions (a page) | 16 MiB | 8 MiB | not measured |
+| Fixed cost per live sequence or checkpoint | 160 MiB | 208 MiB | not measured |
+| What fits on one card | 45 subagents with 3,000 private tokens over a 15K shared prefix | two unshared 65,536-position sequences, or 18 of 4,096 | not measured |
+| Two-card mode in serving | a replica per card | a replica per card | one model split across the cards (it does not fit one) |
+| Drafting | MTP draft on the single-request path; none in the scheduler path | none | not built |
+
+## 3. Speed
+
+### Single stream, one card (tok/s at short / 2K / 8K prompts)
+
+| | Bonsai, base (fork, MTP drafting) | Bonsai, bonsai-rs (drafting) | Bonsai, bonsai-rs `--no-draft` | Inkling, base (llama.cpp) | Inkling, bonsai-rs |
+|---|---|---|---|---|---|
+| Prompt sizes (tokens) | 83 / 2,066 / 8,210 | same | same | 91 / 2,075 / 8,219 | same |
+| Prefill | 574 / 1,193 / 1,200 | 865 / 1,288 / 1,248 | 890 / 1,325 / 1,285 | 373 / 1,386 / 1,558 | 1,260 / 2,064 / 1,900 |
+| Decode | 95.8 / 91.7 / 87.5 | 101.5 / 100.5 / 97.2 | 76.6 / 74.8 / 70.5 | 78.4 / 75.9 / 74.2 | 115.8 / 112.8 / 111.0 |
+| Decode ceiling from bandwidth | | not derived for 3090 | | | 220 tok/s (3.76 GB read per token) |
+| Share of ceiling reached | | not measured | | | about half |
+| Measured | 2026-12-02 | 2026-12-02 | 2026-12-02 | 2026-12-03 | 2026-12-03 |
+
+Bonsai through the scheduler path (`-np` above 1, no drafting) decodes one stream at 59-67 tok/s;
+Inkling's single stream above already goes through its scheduler path.
+
+### Rows per pass, one card (summed tok/s)
+
+| Rows | Bonsai, context 512 | Bonsai, context 12,600, shared attention | Inkling, depth 512 |
+|---|---|---|---|
+| 1 | 69 | 62 | 111.8 |
+| 8 | 335 | 272 | 461 |
+| 16 | 424 | 326 | not measured |
+| Prompt rows, 256 per pass | 1,030-1,200 | | 2,636 |
+
+### Agentbench (lead and six subagents, 34 requests)
+
+| Server | Wall time | Time to first token p50 / p95 | Decode p50 per stream | Prompt tokens evaluated |
+|---|---|---|---|---|
+| **Bonsai** (2026-12-02), single-request server, one card, drafting, one run | 76.5 s | 7.02 / 13.22 s | 89.3 tok/s | 45,832 |
+| Bonsai, bonsai-rs one card, `-np 8` | 52.8 s, 53.0 s | 1.20 / 2.45 s | 28.2 tok/s | 27,205 |
+| Bonsai, bonsai-rs two cards, `--backend gpu2 -np 8` | 43.9 s, 44.2 s | 0.76 / 1.39 s | 43.6 tok/s | 26,557 |
+| Bonsai, original fork with `-np 6` | not measured | | | |
+| **Inkling** (2026-12-03), llama.cpp one card, `-np 8` (8 x 20,480) | 103.3 s, 100.6 s | 4.9 / 41.3 s, 3.9 / 42.0 s | 27.3 tok/s | 86,332 |
+| Inkling, llama.cpp two cards (layers split), `-np 8` | 454.3 s, 453.9 s | 9.05 / 104.6 s | 1.6 tok/s | 86,362 |
+| Inkling, bonsai-rs one card, `-np 8 -c 65536` | 40.5 s, 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6, 39.6 tok/s | 34,775, 65,075 |
+| Inkling, bonsai-rs two cards, `--backend gpu2` | 31.4 s, 36.4 s | 0.49 / 2.49 s, 0.48 / 6.83 s | 75.6, 74.3 tok/s | 34,020, 38,925 |
+
+Bonsai's base row is its own single-request server, not llama.cpp with slots, so it is not the
+same kind of base as Inkling's. About 12 s of every run is tool time on the critical path.
+
+### opencode writing a game (one run per row)
+
+| Server | Wall time | Requests | Tokens generated | Prompt tokens evaluated | Decode per request, min / median / max | Outcome |
+|---|---|---|---|---|---|---|
+| **Bonsai** (2026-12-02), bonsai-rs two cards, opencode output cap 4,096, context 32,768 | 1,325 s | 95 | 154,371 | 161,731 | 10.5 / 42.2 / 61.9 tok/s | failed: 4 of 6 files, 20 requests hit the cap |
+| Bonsai, bonsai-rs two cards, cap 16,384, context 65,536 | 2,771 s | 87 | 190,157 | 134,353 | 6.9 / 50.1 / 58.6 | complete; canvas not sized until a window resize; 4 requests hit the cap |
+| Bonsai, base server | not measured | | | | | |
+| Bonsai, bonsai-rs one card | not measured | | | | | |
+| **Inkling** (2026-12-03), llama.cpp one card, `-np 4` (40,960 per slot) | 1,567 s | 82 | 98,719 | 245,634 | 12.0 / 48.8 / 67.5 | complete; one request hit the cap |
+| Inkling, bonsai-rs one card, `-np 8 -c 65536` | 381 s | 47 | 39,577 | 50,604 | 18.9 / 64.5 / 106.3 | complete |
+| Inkling, bonsai-rs two cards, `--backend gpu2 -np 8 -c 65536` | 238 s | 43 | 29,098 | 45,204 | 30.4 / 81.8 / 107.8 | complete |
+
+Generated tokens per second over the whole run: Bonsai 117 (failed run) and 69; Inkling 103.9 on
+one card and 122.5 on two. In every run most of the time has one request in flight (the lead
+agent): 67% for the completed Bonsai run, 248 of 381 s and 184 of 238 s for Inkling.
+
+## 4. One model per card, or one model split across two cards
+
+Measured:
+
+| Case | One card | Two cards | What changed |
+|---|---|---|---|
+| Bonsai, layers split across the cards (`--backend gpu2`, single-request server) | decode 102.6 / 101.7 / 98.3, prefill 869 / 1,293 / 1,254 | decode 102.4 / 101.4 / 98.0, prefill 885 / 2,087-2,290 / 2,209 | decode unchanged, prefill about 1.8x at 2K and 8K |
+| Bonsai, a replica per card (agentbench) | 52.8 s, 53.0 s; decode p50 per stream 28.2 | 43.9 s, 44.2 s; 43.6 | wall time 0.83x, per-stream decode 1.5x |
+| Inkling, a replica per card (agentbench, first runs) | 40.5 s; 42.6 | 31.4 s; 75.6 | wall time 0.78x, per-stream decode 1.8x |
+| Inkling, a replica per card (opencode game) | 381 s | 238 s | one run each, different agent paths |
+| Inkling on llama.cpp, layers split across the cards (agentbench) | 103.3 s, 100.6 s | 454.3 s, 453.9 s | 4.4x slower; one untuned setting, not investigated |
+
+Why, for this engine:
+
+- **Split layers.** A decoded token still reads every weight once, half on each card, one card at
+  a time, so decode is limited by one card's memory bandwidth and the second card adds nothing.
+  A hand-off between cards costs 26 us for 20 KiB and about 46 us for 136 KiB, four per pass in
+  Bonsai's split. Prefill overlaps chunks (card 0 starts the next chunk while card 1 finishes the
+  previous one) and gets close to two cards' throughput.
+- **A replica per card.** One stream is no faster. Concurrent streams are spread over two cards,
+  so each pass carries fewer rows and each stream decodes faster. The prefix cache is per card:
+  without warming the idle card with a long prompt the other card is evaluating, two Bonsai
+  replicas were no faster than one (57.2 s against 56.7 s in the earlier runs); with it, 46 s.
+- **Memory.** A replica per card needs the whole model on each card and leaves each card its own
+  pool. A split model leaves the pool that remains after half the weights on each card.
+
+Expectation for a model that only fits split (Qwen3.8-Flash-Next), not a measurement: single
+stream decode near what one card of that bandwidth would give if the model fitted, prefill up to
+about 1.8x one card, and no gain in concurrent decode from the second card beyond what a larger
+pass gives, because there is one replica. The multi-row and paged kernels do not exist on the
+two-card backend yet.
+
+## 5. Correctness evidence
+
+- **Bonsai.** Greedy output through the scheduler equals the single-request server token for
+  token on 16 prompts (3,215 tokens), with and without drafting and with shared attention on and
+  off. Output at fixed seeds is byte-identical across one card and two cards with split layers.
+  A row's result is bit-identical alone and in any mixed pass.
+- **Inkling.** The top next token equals llama.cpp's on all 11 fixture prompts (1 to 10,011
+  tokens); one flips at a near-tie in the final build. Log-probabilities are within 0.8 (confident
+  tokens) and 0.3 (mean) of the reference, the size of llama.cpp's own CPU-against-GPU difference
+  (0.61 / 0.32). Greedy continuations of 300 tokens diverge only where the top two candidates are
+  within 0.1. Results are bit-identical between runs of one build and a row is independent of its
+  pass; a last-bit change in one glue kernel moves outputs within that band.
+- **Qwen3.8-Flash-Next.** Not measured.
+
+Reports: `docs/dual-3090.md`, `docs/agentic-serving.md` (sections 10 and 11),
+`docs/inkling2-port.md`, `docs/inkling2-architecture.md`.
+
+## 6. Caveats and what was not measured
+
+- **Single runs.** Every opencode row is one run, and the agents take different paths, so the
+  work differs between rows: the llama.cpp Inkling run generated 2.5 times the tokens of the
+  bonsai-rs one-card run. Wall-time ratios between servers overstate per-token differences.
+  Agentbench rows are two runs on one generated trace.
+- **Models are not compared on quality.** One small game each says little about which model
+  writes better code. No game was viewed or played in a browser; the Inkling games ran 20,000
+  frames under a stubbed canvas without an exception.
+- **Bonsai spends far more tokens thinking** at the server's default effort (190,157 generated
+  for the game against 29,098 to 39,577 for Inkling). No other reasoning effort was tried.
+- **Second runs.** Each bonsai-rs Inkling server's second agentbench run started with the first
+  run's cache in the pool and was slower; on one card it evaluated nearly twice the prompt
+  tokens. Eviction under memory pressure costs prefix reuse. Not investigated.
+- **llama.cpp on two cards** was one untuned setting.
+- **Hardware.** A weight buffer on the second 3090 was caught with one bit changed while resident
+  (correct after upload, card at 75 C); a 24-minute pattern test afterwards found nothing, and
+  the first card was not tested. Inkling's loader verifies uploads; a later flip is not caught.
+- **Not measured:** Bonsai's base server and one-card server on the opencode game; the original
+  fork with `-np 6` on agentbench; Bonsai's decode ceiling on the 3090; Inkling at 16 rows per
+  pass; a prefill ceiling for either model; device contexts past about 10,300 positions for
+  Inkling; eviction and admission under pressure on the device; anything on the RTX 3080 for the
+  serving path; everything for Qwen3.8-Flash-Next.

@@ -101,6 +101,8 @@ and `scripts/bench_openai.py` runs the same end-to-end benchmark on both servers
   about 2,300 tok/s (1.8x one card); decode is the same as on one card.
 - Details, the comparison table and what was not measured: `docs/dual-3090.md`.
 
+Every model's measurements side by side, and how to add one: `docs/model-benchmarks.md`.
+
 See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
 For a learner's reference to every PTX kernel and the decode and prefill flows, open
 `docs/ptx-kernels/bonsai-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).
