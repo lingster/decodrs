@@ -41,7 +41,7 @@ const MMA_MIN_ROWS: usize = 24;
 const MMA_MANY_MATRIX_ROWS: usize = 32768;
 /// From this many rows an expert call takes the (grouped) tensor-core
 /// kernel: below it an expert gets too few rows for a tile to pay.
-const MMA_MIN_ROWS_EXPERTS: usize = 48;
+const MMA_MIN_ROWS_EXPERTS: usize = 32;
 
 /// A call's (activation row, matrix) pairs, as the kernels read them.
 pub(crate) struct Pairs {

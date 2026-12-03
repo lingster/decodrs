@@ -6,13 +6,13 @@
 //! of tests/ink_attn.rs.
 
 mod common;
-mod ink_common;
+mod ink_attn_common;
 
 use bonsai_gpu::ink::InkRows;
 use bonsai_gpu::nv::NvBackend;
 use bonsai_gpu::Backend;
 use common::{assert_close, backends};
-use ink_common::{attention, upload, Cfg, Dev, Host, HD, NH};
+use ink_attn_common::{attention, upload, Cfg, Dev, Host, HD, NH};
 
 /// Decode rows of several sequences (and a few prompt rows), positions past
 /// a 1,536-position prefix in pages every sequence shares.

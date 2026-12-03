@@ -33,7 +33,7 @@
     ld.global.f32 %x, [%a];
     abs.f32 %amax, %x;
     #WARPMAX %amax, %r, %ft
-    div.rn.f32 %d, %amax, 0f42FE0000;
+    div.rn.f32 %d, %amax, $(ACT_QMAX_F32);
     div.rn.f32 %v, %x, %d;
     cvt.rni.s32.f32 %q, %v;
     setp.gt.f32 %p, %amax, 0f00000000;

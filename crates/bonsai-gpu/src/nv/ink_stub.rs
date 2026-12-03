@@ -1,29 +1,28 @@
-//! [`InklingOps`] on the NVIDIA backend: placeholders until the PTX kernels
-//! land. Every op returns [`unimplemented_on_device`].
+//! [`InklingOps`] on the NVIDIA backend: the glue ops run the kernels of
+//! `ink_glue*.rs`, attention prep `ink_prep.rs`, attention `ink_attn.rs`.
 
 use super::NvBackend;
-use crate::ink::unimplemented_on_device as u;
 use crate::ink::{InkAttn, InkAttnPrep, InkControl, InkConv, InkDense, InkMix, InkRouter, InklingOps};
 use crate::{Result, View};
 
 impl InklingOps for NvBackend {
-    fn ink_router(&mut self, _a: &InkRouter) -> Result<()> {
-        Err(u("ink_router"))
+    fn ink_router(&mut self, a: &InkRouter) -> Result<()> {
+        self.ink_router_impl(a)
     }
-    fn ink_situ(&mut self, _gu: View, _y: View, _n: usize, _nff: usize, _beta: f32, _lbeta: f32) -> Result<()> {
-        Err(u("ink_situ"))
+    fn ink_situ(&mut self, gu: View, y: View, n: usize, nff: usize, beta: f32, lbeta: f32) -> Result<()> {
+        self.ink_situ_impl(gu, y, n, nff, beta, lbeta)
     }
-    fn ink_linear_small(&mut self, _ops: &[InkDense], _n_rows: usize) -> Result<()> {
-        Err(u("ink_linear_small"))
+    fn ink_linear_small(&mut self, ops: &[InkDense], n_rows: usize) -> Result<()> {
+        self.ink_linear_small_impl(ops, n_rows)
     }
-    fn ink_mix(&mut self, _a: &InkMix) -> Result<()> {
-        Err(u("ink_mix"))
+    fn ink_mix(&mut self, a: &InkMix) -> Result<()> {
+        self.ink_mix_impl(a)
     }
-    fn ink_control(&mut self, _a: &InkControl) -> Result<()> {
-        Err(u("ink_control"))
+    fn ink_control(&mut self, a: &InkControl) -> Result<()> {
+        self.ink_control_impl(a)
     }
-    fn ink_conv(&mut self, _a: &InkConv) -> Result<()> {
-        Err(u("ink_conv"))
+    fn ink_conv(&mut self, a: &InkConv) -> Result<()> {
+        self.ink_conv_impl(a)
     }
     fn ink_attn_prep(&mut self, a: &InkAttnPrep) -> Result<()> {
         self.ink_attn_prep_nv(a)
@@ -31,7 +30,7 @@ impl InklingOps for NvBackend {
     fn ink_attention(&mut self, a: &InkAttn) -> Result<()> {
         self.ink_attention_nv(a)
     }
-    fn ink_softcap(&mut self, _x: View, _x_stride: usize, _y: View, _n_rows: usize, _n: usize, _cap: f32) -> Result<()> {
-        Err(u("ink_softcap"))
+    fn ink_softcap(&mut self, x: View, x_stride: usize, y: View, n_rows: usize, n: usize, cap: f32) -> Result<()> {
+        self.ink_softcap_impl(x, x_stride, y, n_rows, n, cap)
     }
 }

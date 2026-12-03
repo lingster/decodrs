@@ -123,6 +123,9 @@ mod qmany;
 mod stage;
 mod tuned;
 mod ink_stub;
+mod ink_glue;
+mod ink_glue_conv;
+mod ink_glue_mix;
 pub mod ink_attn;
 mod ink_prep;
 

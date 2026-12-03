@@ -58,6 +58,28 @@ impl Case<'_> {
         arith::reference(self.fmt, self.w, self.rows, self.cols, self.scale, self.x, &self.pairs())
     }
 
+    /// `got == reference()` bit for bit. Debug builds check a stride of the
+    /// matrix rows (every 37th, the first and the last) when the product is
+    /// large; release builds check every output.
+    pub fn check_bits(&self, what: &str, got: &[f32]) {
+        let n_pairs = self.pairs().len();
+        if !cfg!(debug_assertions) || n_pairs * self.rows * self.cols < 4_000_000 {
+            return same_bits(what, got, &self.reference());
+        }
+        let mut sel: Vec<usize> = (0..self.rows).step_by(37).collect();
+        sel.push(self.rows - 1);
+        let rb = self.fmt.row_bytes(self.cols);
+        let mut sub = Vec::new();
+        for m in 0..self.n_mat {
+            for &r in &sel {
+                sub.extend_from_slice(&self.w[(m * self.rows + r) * rb..][..rb]);
+            }
+        }
+        let want = arith::reference(self.fmt, &sub, sel.len(), self.cols, self.scale, self.x, &self.pairs());
+        let got_sel: Vec<f32> = (0..n_pairs).flat_map(|j| sel.iter().map(move |&r| (j, r))).map(|(j, r)| got[j * self.rows + r]).collect();
+        same_bits(&format!("{what} (sampled rows)"), &got_sel, &want);
+    }
+
     /// Per output: how far the device may be from the exact (CPU) product.
     pub fn bounds(&self) -> Vec<f32> {
         let act = arith::quantize_act(self.x, self.cols);

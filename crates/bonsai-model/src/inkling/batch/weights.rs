@@ -73,14 +73,18 @@ pub struct DevWeights {
     pub layers: Vec<DevLayer>,
     /// Indexed by `il - loop_start`.
     pub loops: Vec<DevLoop>,
+    /// Bytes uploaded (as stored in the file).
+    pub bytes: usize,
 }
 
 struct Up<'a, B: Backend> {
     be: &'a mut B,
+    bytes: usize,
 }
 
 impl<B: Backend> Up<'_, B> {
     fn vec(&mut self, v: &[f32]) -> Result<Buf, String> {
+        self.bytes += v.len() * 4;
         self.be.alloc_f32(v).map_err(dev)
     }
 
@@ -95,6 +99,7 @@ impl<B: Backend> Up<'_, B> {
             t => return Err(format!("inkling batch: matrix of ggml type {t}; Q8_0 or NVFP4 expected")),
         };
         let scale = scale.filter(|s| s.iter().any(|&x| x != 1.0));
+        self.bytes += m.tensor_bytes().len();
         self.be.load_qmat(fmt, m.tensor_bytes(), m.n_out, m.n_in, n_mat, scale).map_err(dev)
     }
 
@@ -106,6 +111,7 @@ impl<B: Backend> Up<'_, B> {
             _ => return Ok(Dense { buf: self.f32_mat(m)?, dtype: DType::F32, rows: m.n_out, cols: m.n_in }),
         };
         let bytes = m.tensor_bytes();
+        self.bytes += bytes.len();
         let buf = self.be.alloc(bytes.len()).map_err(dev)?;
         self.be.upload(buf.into(), bytes).map_err(dev)?;
         Ok(Dense { buf, dtype, rows: m.n_out, cols: m.n_in })
@@ -158,8 +164,8 @@ impl<B: Backend> Up<'_, B> {
 
 impl DevWeights {
     pub fn upload<B: Backend>(be: &mut B, w: &Weights, n_embd: usize, n_rel: usize, n_expert: usize) -> Result<DevWeights, String> {
-        let mut up = Up { be };
-        Ok(DevWeights {
+        let mut up = Up { be, bytes: 0 };
+        let mut dw = DevWeights {
             tok_embd: up.qmat(&w.tok_embd, 1, None)?,
             tok_norm: up.vec(&w.tok_norm)?,
             output: up.qmat(&w.output, 1, None)?,
@@ -167,6 +173,9 @@ impl DevWeights {
             output_res_query: up.vec(&w.output_res_query)?,
             layers: w.layers.iter().map(|l| up.layer(l, n_embd, n_rel, n_expert)).collect::<Result<_, _>>()?,
             loops: w.loops.iter().map(|l| up.looped(l)).collect::<Result<_, _>>()?,
-        })
+            bytes: 0,
+        };
+        dw.bytes = up.bytes;
+        Ok(dw)
     }
 }

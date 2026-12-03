@@ -93,5 +93,5 @@ impl<B: InklingOps> Driver<B> {
 }
 
 pub fn tiny_options() -> InkBatchOptions {
-    InkBatchOptions { n_ctx: 256, page_rows: 8, max_rows: 40, max_seq_rows: 12, max_seqs: 4, budget_bytes: 16 << 20 }
+    InkBatchOptions { n_ctx: 256, page_rows: 8, max_rows: 40, max_seq_rows: 12, max_seqs: 4, budget_bytes: 16 << 20, keep_free: 0 }
 }

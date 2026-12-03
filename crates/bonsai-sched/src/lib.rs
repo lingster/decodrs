@@ -15,6 +15,7 @@
 //! | [`sched`] | `Scheduler`: admission, waiting, passes, sampling, checkpoints, preemption |
 //! | [`engine`] | `SchedThread` (the loop on a thread), `SchedEngine` (`Engine::generate`) |
 //! | [`gpu`] | `GpuBatch`: `BatchForward` over `bonsai-model`'s multi-sequence passes |
+//! | [`ink`] | `InkBatch`: `BatchForward` over the Inkling-2 pass (`inkling::batch`) |
 //! | [`fake`] | `FakeBatchForward` (checks the contract loudly), `FakeForward` (the reference) |
 //! | [`clock`] | wall clock / virtual clock for counters and the simulator |
 //!
@@ -92,6 +93,7 @@ pub mod engine;
 pub mod fake;
 pub mod forward;
 pub mod gpu;
+pub mod ink;
 pub mod pass;
 pub mod sched;
 pub mod tree;
@@ -100,6 +102,7 @@ pub use alloc::{Allocator, PageCopy, PageTable};
 pub use clock::{Clock, VirtualClock, WallClock};
 pub use engine::{ChannelSink, Event, SchedEngine, SchedThread, Vocab};
 pub use gpu::GpuBatch;
+pub use ink::InkBatch;
 pub use forward::{BatchCaps, BatchForward, PageId, RowKind, SeqId, SeqOut, SeqRows, SlotId};
 pub use pass::{build_pass, PassLimits, RowPlan, SeqPhase, SeqState};
 pub use sched::{Finished, ReqCounters, SchedConfig, SchedStats, Scheduler, StepReport, TokenSink};

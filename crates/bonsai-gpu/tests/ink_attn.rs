@@ -12,13 +12,14 @@
 //! 1e-2 or more.
 
 mod common;
-mod ink_common;
+#[path = "ink_attn_common/mod.rs"]
+mod ink_attn_common;
 
 use bonsai_gpu::cpu::CpuBackend;
 use bonsai_gpu::nv::NvBackend;
 use bonsai_gpu::Backend;
 use common::{assert_close, backends, worst};
-use ink_common::{attention, upload, Cfg, Host, HD, NH};
+use ink_attn_common::{attention, upload, Cfg, Host, HD, NH};
 
 const RTOL: f32 = 2e-4;
 const ATOL: f32 = 2e-5;
@@ -103,7 +104,7 @@ fn row_bits_independent_of_the_call() {
                     *x = x[(row + i) * wd..][..wd].to_vec();
                 }
                 let d = upload(&mut nv, &h);
-                let d = ink_common::Dev { rows: bonsai_gpu::ink::InkRows { max_kv: start + i + 1, max_seq_rows: 1, ..d.rows }, ..d };
+                let d = ink_attn_common::Dev { rows: bonsai_gpu::ink::InkRows { max_kv: start + i + 1, max_seq_rows: 1, ..d.rows }, ..d };
                 attention(&mut nv, &h, &d).unwrap();
                 let got = nv.download_f32(d.out, w).unwrap();
                 let want = &all[(row + i) * w..][..w];
@@ -137,7 +138,7 @@ fn pool_beyond_4_gib() {
     let table: Vec<u32> = h.table.iter().map(|b| b + shift).collect();
     let tb: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
     nv.upload(d.table, &tb).unwrap();
-    let d2 = ink_common::Dev { pool: big.into(), ..d };
+    let d2 = ink_attn_common::Dev { pool: big.into(), ..d };
     attention(&mut nv, &h, &d2).unwrap();
     let high = nv.download_f32(d2.out, 3 * NH * HD).unwrap();
     assert!(low.iter().zip(&high).all(|(a, b)| a.to_bits() == b.to_bits()), "blocks past 4 GiB differ");

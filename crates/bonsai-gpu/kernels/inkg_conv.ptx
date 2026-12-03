@@ -1,0 +1,175 @@
+// Inkling-2 glue: short conv with per-sequence history (ink_conv; host side
+// src/nv/ink_glue_conv.rs). n_conv = 4 (3 history rows).
+//
+// inkg_conv(span, mch, x, wts, k, taps, pool, blocks, block_bytes, soff,
+//           res, y, ch, scale)
+// grid (ch / 128, n_seqs * mch), thread = (sequence s, chunk m of CH rows
+// of it, channel c). Window = the 3 raw inputs before the chunk: the
+// sequence's state for chunk 0, else rows of the call. Per row:
+//   s = ((((0 + w0 t0) + w1 t1) + w2 t2) + x t3)       (mul, add: cpu order)
+//   y = (res or 0) + (x + s) * scale
+// The input x of a row is x[t][c], or (wts != 0) the MoE sum
+// ((0 + src[t][0][c] w[t][0]) + src[t][1][c] w[t][1]) + ... over k slots.
+// Only the chunk-0 thread of (s, c) reads and then rewrites the state:
+// no other thread touches it, so there is no race. Bit-identical to the CPU.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def CH 8
+
+// dst = input of row %rw (b32), channel %c.  Uses %ia, %ib (b64), %iw, %iv (f32), %ij (b32), %ip.
+#macro XIN dst
+    @%wtd bra Lw_$(UID);
+    mad.lo.u32 %ij, %rw, %ch, %c;
+    mul.wide.u32 %ia, %ij, 4;
+    add.u64 %ia, %ia, %x;
+    ld.global.nc.f32 $(dst), [%ia];
+    bra Ld_$(UID);
+Lw_$(UID):
+    mov.f32 $(dst), 0f00000000;
+    mul.lo.u32 %ij, %rw, %k;
+    mul.wide.u32 %ib, %ij, 4;
+    add.u64 %ib, %ib, %wts;
+    mad.lo.u32 %ij, %ij, %ch, %c;
+    mul.wide.u32 %ia, %ij, 4;
+    add.u64 %ia, %ia, %x;
+    mov.u32 %ij, 0;
+Lk_$(UID):
+    ld.global.nc.f32 %iv, [%ia];
+    ld.global.nc.f32 %iw, [%ib];
+    mul.rn.f32 %iv, %iv, %iw;
+    add.rn.f32 $(dst), $(dst), %iv;
+    add.u64 %ia, %ia, %chb;
+    add.u64 %ib, %ib, 4;
+    add.u32 %ij, %ij, 1;
+    setp.lt.u32 %ip, %ij, %k;
+    @%ip bra Lk_$(UID);
+Ld_$(UID):
+#endmacro
+
+.visible .entry inkg_conv(
+    .param .u64 p_span, .param .u32 p_mch, .param .u64 p_x, .param .u64 p_wts,
+    .param .u32 p_k, .param .u64 p_taps, .param .u64 p_pool, .param .u64 p_blocks,
+    .param .u64 p_bb, .param .u64 p_soff, .param .u64 p_res, .param .u64 p_y,
+    .param .u32 p_ch, .param .f32 p_scale)
+{
+    .reg .pred %p, %wtd, %hr, %ip, %c0;
+    .reg .b32 %c, %ch, %mch, %s, %m, %f, %n, %r0, %cnt, %tb, %rw, %j, %k, %ij, %blk;
+    .reg .b64 %x, %wts, %ia, %ib, %a, %st, %off, %chb, %res, %y;
+    .reg .f32 %w0, %w1, %w2, %t<4>, %xt, %sm, %pr, %o, %sc, %iv, %iw, %rv;
+
+    ld.param.u32 %ch, [p_ch];
+    mov.u32 %c, %ctaid.x;
+    mov.u32 %j, %tid.x;
+    mad.lo.u32 %c, %c, 128, %j;
+    setp.ge.u32 %p, %c, %ch;
+    @%p bra L_done;
+    ld.param.u32 %mch, [p_mch];
+    mov.u32 %j, %ctaid.y;
+    div.u32 %s, %j, %mch;
+    rem.u32 %m, %j, %mch;
+    ld.param.u64 %a, [p_span];
+    mul.wide.u32 %off, %s, 8;
+    add.u64 %a, %a, %off;
+    ld.global.nc.v2.u32 {%f, %n}, [%a];
+    mul.lo.u32 %r0, %m, $(CH);
+    setp.ge.u32 %p, %r0, %n;
+    @%p bra L_done;
+    sub.u32 %cnt, %n, %r0;
+    min.u32 %cnt, %cnt, $(CH);
+    add.u32 %tb, %f, %r0;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %wts, [p_wts];
+    setp.ne.u64 %wtd, %wts, 0;
+    ld.param.u32 %k, [p_k];
+    mul.wide.u32 %chb, %ch, 4;
+    ld.param.u64 %res, [p_res];
+    setp.ne.u64 %hr, %res, 0;
+    ld.param.u64 %y, [p_y];
+    ld.param.f32 %sc, [p_scale];
+    ld.param.u64 %a, [p_taps];
+    mul.wide.u32 %off, %c, 16;
+    add.u64 %a, %a, %off;
+    ld.global.nc.v4.f32 {%t0, %t1, %t2, %t3}, [%a];
+    // ---- window
+    setp.eq.u32 %c0, %m, 0;
+    @!%c0 bra L_win_call;
+    ld.param.u64 %a, [p_blocks];
+    mul.wide.u32 %off, %s, 4;
+    add.u64 %a, %a, %off;
+    ld.global.nc.u32 %blk, [%a];
+    ld.param.u64 %st, [p_bb];
+    cvt.u64.u32 %off, %blk;
+    mul.lo.u64 %st, %st, %off;
+    ld.param.u64 %off, [p_pool];
+    add.u64 %st, %st, %off;
+    ld.param.u64 %off, [p_soff];
+    add.u64 %st, %st, %off;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %st, %st, %off;
+    ld.global.f32 %w0, [%st];
+    add.u64 %a, %st, %chb;
+    ld.global.f32 %w1, [%a];
+    add.u64 %a, %a, %chb;
+    ld.global.f32 %w2, [%a];
+    bra L_rows;
+L_win_call:
+    sub.u32 %rw, %tb, 3;
+    #XIN %w0
+    sub.u32 %rw, %tb, 2;
+    #XIN %w1
+    sub.u32 %rw, %tb, 1;
+    #XIN %w2
+L_rows:
+    mov.u32 %j, 0;
+L_row:
+    add.u32 %rw, %tb, %j;
+    #XIN %xt
+    mov.f32 %sm, 0f00000000;
+    mul.rn.f32 %pr, %w0, %t0;
+    add.rn.f32 %sm, %sm, %pr;
+    mul.rn.f32 %pr, %w1, %t1;
+    add.rn.f32 %sm, %sm, %pr;
+    mul.rn.f32 %pr, %w2, %t2;
+    add.rn.f32 %sm, %sm, %pr;
+    mul.rn.f32 %pr, %xt, %t3;
+    add.rn.f32 %sm, %sm, %pr;
+    add.rn.f32 %o, %xt, %sm;
+    mul.rn.f32 %o, %o, %sc;
+    mad.lo.u32 %ij, %rw, %ch, %c;
+    mul.wide.u32 %off, %ij, 4;
+    mov.f32 %rv, 0f00000000;
+    add.u64 %a, %res, %off;
+    @%hr ld.global.f32 %rv, [%a];
+    add.rn.f32 %o, %rv, %o;
+    add.u64 %a, %y, %off;
+    st.global.f32 [%a], %o;
+    mov.f32 %w0, %w1;
+    mov.f32 %w1, %w2;
+    mov.f32 %w2, %xt;
+    add.u32 %j, %j, 1;
+    setp.lt.u32 %p, %j, %cnt;
+    @%p bra L_row;
+    // ---- the chunk-0 thread rewrites the state: the last 3 inputs
+    @!%c0 bra L_done;
+    setp.le.u32 %p, %n, $(CH);
+    @%p bra L_st;
+    add.u32 %rw, %f, %n;
+    sub.u32 %rw, %rw, 3;
+    #XIN %w0
+    add.u32 %rw, %rw, 1;
+    #XIN %w1
+    add.u32 %rw, %rw, 1;
+    #XIN %w2
+L_st:
+    st.global.f32 [%st], %w0;
+    add.u64 %a, %st, %chb;
+    st.global.f32 [%a], %w1;
+    add.u64 %a, %a, %chb;
+    st.global.f32 [%a], %w2;
+L_done:
+    ret;
+}

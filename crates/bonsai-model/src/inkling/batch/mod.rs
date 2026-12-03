@@ -37,7 +37,7 @@ use super::weights::Weights;
 use arena::Arena;
 pub use layout::InkLayout;
 use memory::{dev, PassSeq, Pool, RowTable};
-pub use pass::Tracer;
+pub use pass::{Prof, Tracer};
 use pass::Pass;
 use weights::DevWeights;
 
@@ -53,8 +53,10 @@ pub struct InkBatchOptions {
     pub max_seq_rows: usize,
     /// Sequences per pass (also the rows that may want logits).
     pub max_seqs: usize,
-    /// Bytes for pages and state slots together.
+    /// Bytes for pages and state slots together; 0 = what the backend has
+    /// free after the weights and activations, less `keep_free`.
     pub budget_bytes: usize,
+    pub keep_free: usize,
 }
 
 /// One entry of a pass: `tokens` appended to `seq` at `pos`.
@@ -84,6 +86,7 @@ pub struct InklingBatch<B: InklingOps> {
     meta: Buf,
     seqs: HashMap<u32, SeqState>,
     trace: Option<Box<Tracer>>,
+    prof: Option<Prof>,
 }
 
 impl<B: InklingOps> InklingBatch<B> {
@@ -96,12 +99,16 @@ impl<B: InklingOps> InklingBatch<B> {
     }
 
     pub fn new(mut be: B, hp: InklingHparams, w: &Weights, o: &InkBatchOptions) -> Result<Self, String> {
-        let lay = InkLayout::new(&hp, o.n_ctx, o.page_rows, o.max_rows, o.max_seq_rows.min(o.max_rows), o.max_seqs, o.budget_bytes)?;
         let dw = DevWeights::upload(&mut be, w, hp.n_embd, hp.n_relative, hp.n_expert)?;
-        let pool = Pool::new(&mut be, &lay)?;
         let arena = Arena::new(&mut be, &hp, o.max_rows, o.max_seqs.min(o.max_rows))?;
+        let budget = match o.budget_bytes {
+            0 => be.mem_info().map_err(dev)?.0.checked_sub(o.keep_free).ok_or("inkling batch: no device memory left for a sequence pool")?,
+            b => b,
+        };
+        let lay = InkLayout::new(&hp, o.n_ctx, o.page_rows, o.max_rows, o.max_seq_rows.min(o.max_rows), o.max_seqs, budget)?;
         let meta = be.alloc(lay.meta_words() * 4).map_err(dev)?;
-        Ok(InklingBatch { be, hp, w: dw, lay, pool, arena, meta, seqs: HashMap::new(), trace: None })
+        let pool = Pool::new(&mut be, &lay)?;
+        Ok(InklingBatch { be, hp, w: dw, lay, pool, arena, meta, seqs: HashMap::new(), trace: None, prof: None })
     }
 
     pub fn hparams(&self) -> &InklingHparams {
@@ -118,6 +125,43 @@ impl<B: InklingOps> InklingBatch<B> {
     pub fn set_trace(&mut self, f: Option<Box<Tracer>>) {
         self.trace = f;
     }
+    /// Bytes of weights on the backend (as stored in the file).
+    pub fn weight_bytes(&self) -> usize {
+        self.w.bytes
+    }
+
+    /// The memory plan in words: pool, page, state slot, what fits.
+    pub fn memory_plan(&self) -> String {
+        let (l, mib) = (&self.lay, |b: usize| b >> 20);
+        let seq_units = l.table_len + l.units_per_slot;
+        format!(
+            "weights {} MiB; pool {} MiB = {} units of {} MiB; a page = {} positions of the {} full-attention slots (1 unit, shared between sequences with a common prefix); a live sequence or checkpoint holds a state slot of {} units ({} MiB: sliding rings of {} positions + conv history); a sequence of {} positions takes {} MiB: {} of them fit with nothing shared, {} sequences of 4096 positions",
+            mib(self.w.bytes),
+            mib(l.budget_bytes()),
+            l.n_units,
+            mib(l.unit_bytes),
+            l.page_rows,
+            l.group,
+            l.units_per_slot,
+            mib(l.state_bytes()),
+            l.wrap * l.page_rows,
+            l.n_ctx,
+            mib(seq_units * l.unit_bytes),
+            l.n_units / seq_units,
+            l.n_units / (4096usize.div_ceil(l.page_rows) + l.units_per_slot),
+        )
+    }
+
+    /// Time every op of the following passes (a device sync after each), or stop.
+    pub fn set_profiling(&mut self, on: bool) {
+        self.prof = on.then(Prof::default);
+    }
+
+    /// `(op, seconds, calls)` accumulated since profiling was switched on.
+    pub fn profile(&self) -> Vec<(&'static str, f64, usize)> {
+        self.prof.as_ref().map(|p| p.ops.iter().map(|(k, v)| (*k, v.0, v.1)).collect()).unwrap_or_default()
+    }
+
     pub fn free_units(&self) -> usize {
         self.pool.free_units()
     }
@@ -225,7 +269,7 @@ impl<B: InklingOps> InklingBatch<B> {
                 want.push((row - 1, k));
             }
         }
-        let mut pass = Pass { be: &mut self.be, hp: &self.hp, lay: &self.lay, w: &self.w, a: &self.arena, t: &table, pool: self.pool.buf, n: tokens.len(), trace: self.trace.as_deref_mut() };
+        let mut pass = Pass { be: &mut self.be, hp: &self.hp, lay: &self.lay, w: &self.w, a: &self.arena, t: &table, pool: self.pool.buf, n: tokens.len(), trace: self.trace.as_deref_mut(), prof: self.prof.as_mut() };
         pass.run(&tokens)?;
         let mut logits = pass.head(&want)?.into_iter();
         for e in entries {

@@ -26,6 +26,15 @@ pub struct Pass<'a, B: InklingOps> {
     /// Called with intermediate activations (debugging; costs a download
     /// each): see [`Tracer`].
     pub trace: Option<&'a mut Tracer>,
+    /// Time every op (a device sync after each): see [`Prof`].
+    pub prof: Option<&'a mut Prof>,
+}
+
+/// Seconds and calls per op name, accumulated over the profiled passes.
+#[derive(Default)]
+pub struct Prof {
+    pub ops: std::collections::BTreeMap<&'static str, (f64, usize)>,
+    last: Option<std::time::Instant>,
 }
 
 /// A trace hook: `(cache slot, name, [R][width])`, names as the CPU
@@ -39,6 +48,20 @@ impl<B: InklingOps> Pass<'_, B> {
         let out = self.layer(il, slot, cur, blocks, lp, in_use)?;
         self.emit(slot, "l_out", out, self.hp.n_embd)?;
         Ok(out)
+    }
+
+    /// With profiling on: wait for the device and charge the time since the
+    /// previous tick to `name`.
+    pub fn tick(&mut self, name: &'static str) -> Result<(), String> {
+        if let Some(p) = self.prof.as_mut() {
+            self.be.sync().map_err(dev)?;
+            let now = std::time::Instant::now();
+            let e = p.ops.entry(name).or_default();
+            e.0 += p.last.map_or(0.0, |t| (now - t).as_secs_f64());
+            e.1 += 1;
+            p.last = Some(now);
+        }
+        Ok(())
     }
 
     /// Hand `[R][width]` at `v` to the trace hook, if any.
@@ -57,8 +80,13 @@ impl<B: InklingOps> Pass<'_, B> {
         let (ne, eps) = (hp.n_embd, hp.f_norm_rms_eps);
         let (start, end) = (hp.loop_start, hp.loop_end);
         let x = a.streams[0];
+        if let Some(p) = self.prof.as_mut() {
+            self.be.sync().map_err(dev)?;
+            p.last = Some(std::time::Instant::now());
+        }
         self.be.embed_q(&w.tok_embd, tokens, a.emb).map_err(dev)?;
         self.be.norm(NormKind::Rms, a.emb, ne, x, self.n, ne, Some(w.tok_norm.into()), eps).map_err(dev)?;
+        self.tick("embed")?;
         let mut cur = x;
         let mut blocks: Vec<View> = Vec::new();
         for il in 0..start {
@@ -81,6 +109,7 @@ impl<B: InklingOps> Pass<'_, B> {
                 if let Some(lp) = lp {
                     let states = Self::states(&bank, bank_out);
                     self.mix(&states, lp.msg_query.into(), 4, a.msg, None)?;
+                    self.tick("mix (loop message)")?;
                 }
                 cur = self.visit(il, pass, cur, &mut blocks, lp, &in_use)?;
             }
@@ -89,7 +118,8 @@ impl<B: InklingOps> Pass<'_, B> {
             cur = self.visit(il, 0, cur, &mut blocks, None, &[])?;
         }
         let states = Self::states(&blocks, cur);
-        self.mix(&states, w.output_res_query.into(), 1, a.h, Some(&[w.output_norm.into()]))
+        self.mix(&states, w.output_res_query.into(), 1, a.h, Some(&[w.output_norm.into()]))?;
+        self.tick("mix (output)")
     }
 
     /// Logits of rows `rows` of `a.h`: for each, `Some(k)` = at least the `k`
@@ -107,7 +137,9 @@ impl<B: InklingOps> Pass<'_, B> {
         for (i, &(r, _)) in rows.iter().enumerate() {
             self.be.copy(a.h.add_f32(r * ne), a.head_in.add_f32(i * ne), ne * 4).map_err(dev)?;
         }
+        self.tick("head: gather rows")?;
         self.be.linear_q(&w.output, a.head_in, a.logits_pad, l).map_err(dev)?;
+        self.tick("head: output linear")?;
         let cap = hp.f_final_logit_softcapping;
         if cap != 0.0 {
             self.be.ink_softcap(a.logits_pad, np, a.logits, l, nv, cap).map_err(dev)?;
@@ -116,7 +148,9 @@ impl<B: InklingOps> Pass<'_, B> {
                 self.be.copy(a.logits_pad.add_f32(i * np), a.logits.add_f32(i * nv), nv * 4).map_err(dev)?;
             }
         }
-        rows.iter()
+        self.tick("head: softcap")?;
+        let out = rows
+            .iter()
             .enumerate()
             .map(|(i, &(_, k))| {
                 let v = a.logits.add_f32(i * nv);
@@ -126,6 +160,8 @@ impl<B: InklingOps> Pass<'_, B> {
                     self.be.top_candidates(v, nv, k).map(Logits::Sparse).map_err(dev)
                 }
             })
-            .collect()
+            .collect();
+        self.tick("head: read logits")?;
+        out
     }
 }

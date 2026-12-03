@@ -1,4 +1,8 @@
 // Macros shared by the Q8_0 / NVFP4 kernels (qmat.ptx, q_mv.ptx, q_mma.ptx).
+
+// Activation rounding: d = amax / ACT_QMAX per row and 32 columns, as an
+// f32 literal. Must equal qmat::arith::ACT_QMAX (checked by a unit test).
+#def ACT_QMAX_F32 0f42FE0000
 // Device layout and arithmetic: src/qmat/mod.rs, src/qmat/arith.rs.
 
 // The E2M1 table (twice the value) as four words for prmt: codes 0-7 in

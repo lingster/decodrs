@@ -132,3 +132,12 @@ fn integer_dot_is_close_to_the_exact_product() {
         }
     }
 }
+
+#[test]
+fn kernel_rounding_constant_matches() {
+    let inc = include_str!("../../kernels/qmat.inc");
+    let lit = inc.lines().find_map(|l| l.trim().strip_prefix("#def ACT_QMAX_F32 ")).expect("ACT_QMAX_F32 in qmat.inc");
+    let bits = u32::from_str_radix(lit.trim().trim_start_matches("0f"), 16).unwrap();
+    assert_eq!(f32::from_bits(bits), arith::ACT_QMAX);
+    assert!(arith::ACT_QMAX <= 127.0, "codes must fit in int8");
+}
