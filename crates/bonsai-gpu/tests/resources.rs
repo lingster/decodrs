@@ -199,6 +199,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // element-wise and the conv: full occupancy
     ("inkg_softcap", 42, 0),
     ("inkg_situ", 42, 0),
+    // test only: keeps 96 NaN live to poison registers
+    ("inkg_poison", 128, 0),
     ("inkg_conv", 42, 0),
     // small dot variants (kernels/inkg_dot.inc): CTAs of 8 (ctrl_down: 16)
     // warps, one output, 2 rows x 3 steps of loads in flight; <= 64 keeps 4
