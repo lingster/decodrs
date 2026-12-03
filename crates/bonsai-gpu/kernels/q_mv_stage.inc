@@ -5,6 +5,10 @@
 // group g's pair loop: %xs = the pair's staged activations of group g,
 // the group sum goes to part[(g * nt + tk) * 32 + lane]
 #macro TOK_HEAD
+    // every lane is done reading the previous group's staged activations
+    // before any lane overwrites them (lanes need not run in step: WAR
+    // hazard reported by compute-sanitizer racecheck without this)
+    bar.warp.sync 0xffffffff;
     setp.eq.u64 %ps, %xq, 0;
     @!%ps bra L_stage;
     // p_xq == 0: p_xd is the f32 rows; round group g of each pair here, as
