@@ -35,6 +35,17 @@ impl Bufs {
         self.0.push(b);
         b.into()
     }
+    /// `v` with GUARD NaN floats on either side (a read past either end
+    /// turns into NaN); the view is 16-byte aligned.
+    pub fn guarded<B: InklingOps>(&mut self, be: &mut B, v: &[f32]) -> View {
+        let mut all = vec![f32::NAN; v.len() + 2 * GUARD];
+        all[GUARD..GUARD + v.len()].copy_from_slice(v);
+        self.f32(be, &all).add_f32(GUARD)
+    }
+    /// `n` NaN floats with guards (an output every element of which must be written).
+    pub fn nan_out<B: InklingOps>(&mut self, be: &mut B, n: usize) -> View {
+        self.guarded(be, &vec![f32::NAN; n])
+    }
     pub fn zeros<B: InklingOps>(&mut self, be: &mut B, n: usize) -> View {
         self.f32(be, &vec![0.0; n.max(1)])
     }
@@ -101,6 +112,9 @@ pub fn assert_rel(what: &str, got: &[f32], want: &[f32], rtol: f32) {
 pub fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
+
+/// NaN floats around a guarded buffer.
+pub const GUARD: usize = 64;
 
 /// Row counts every op is tested at.
 pub const RS: &[usize] = &[1, 3, 8, 9, 17, 257];

@@ -1,0 +1,27 @@
+// Test only (NvBackend::poison_registers_for_tests): leave NaN in the
+// registers of every SM, so that a later kernel that reads a register it
+// never wrote (undefined in PTX; in practice whatever the last occupant left)
+// computes NaN instead of a harmless finite value. Each thread loads 96 NaN
+// words, keeps them all live and folds them into one store.
+.version 8.0
+.target sm_86
+.address_size 64
+
+.visible .entry inkg_poison(.param .u64 p_nan, .param .u64 p_sink)
+{
+    .reg .b32 %t;
+    .reg .b64 %a, %b;
+    .reg .f32 %v<96>, %s;
+    ld.param.u64 %a, [p_nan];
+    ld.param.u64 %b, [p_sink];
+#rep i 0 96
+    ld.volatile.global.f32 %v$(i), [%a + $(4 * i)];
+#endrep
+    mov.f32 %s, %v0;
+#rep i 1 96
+    min.f32 %s, %s, %v$(i);
+#endrep
+    mov.u32 %t, %tid.x;
+    st.volatile.global.f32 [%b], %s;
+    ret;
+}

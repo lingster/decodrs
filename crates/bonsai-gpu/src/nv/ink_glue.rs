@@ -109,6 +109,21 @@ impl NvBackend {
         self.launch_1d("inkg_softcap", total, 256, &args)
     }
 
+    /// Test only: leave NaN in the registers of every SM
+    /// (`kernels/inkg_poison.ptx`), so that a kernel reading a register it
+    /// never wrote fails loudly in the next launch instead of rarely.
+    pub fn poison_registers_for_tests(&mut self) -> Result<()> {
+        let b = self.scratch("inkg_poison", 4 * 128)?;
+        let p = self.ptr(b.into(), 4 * 128)?;
+        let nan: Vec<u8> = (0..128).flat_map(|_| f32::NAN.to_le_bytes()).collect();
+        self.upload_impl(b.into(), &nan)?;
+        let blocks = self.info.sm_count * 8;
+        for threads in [32u32, 128, 576, 1024] {
+            self.launch("inkg_poison", (blocks, 1), threads, 0, &[Arg::Ptr(p), Arg::Ptr(p + 4 * 100)])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn ink_situ_impl(&mut self, gu: View, y: View, n: usize, nff: usize, beta: f32, lbeta: f32) -> Result<()> {
         let total = n * nff;
         if total == 0 {

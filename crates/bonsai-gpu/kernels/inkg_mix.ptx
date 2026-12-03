@@ -104,7 +104,12 @@ Ltot_$(UID):
     mul.wide.u32 %row, %c, 4;
     add.u64 %pa, %pa, %row;
     mul.wide.u32 %row, %n, 4;
+    // zeros past n or nq: 0 x (a never written register) can be NaN
 #rep q 0 4
+    mov.f32 %qv$(4*q), 0f00000000;
+    mov.f32 %qv$(4*q+1), 0f00000000;
+    mov.f32 %qv$(4*q+2), 0f00000000;
+    mov.f32 %qv$(4*q+3), 0f00000000;
     setp.lt.and.u32 %p, $(q), %nq, %act;
     @%p ld.global.nc.v4.f32 {%qv$(4*q), %qv$(4*q+1), %qv$(4*q+2), %qv$(4*q+3)}, [%pa];
     add.u64 %pa, %pa, %row;
@@ -196,13 +201,16 @@ L_sc_skip:
 L_p_done:
     bar.sync 0;
 
-    // ---- s_i = x_i sc_i; m_q = sum_i p_qi s_i
+    // ---- s_i = x_i sc_i (i < ns only); m_q = sum_i p_qi s_i
 #rep i 0 8
+    setp.ge.u32 %p, $(i), %ns;
+    @%p bra L_sc_end;
     ld.shared.f32 %sc, [mx_val + $(4 * (32 + i))];
 #rep j 0 4
     mul.rn.f32 %x$(4*i+j), %x$(4*i+j), %sc;
 #endrep
 #endrep
+L_sc_end:
 #rep q 0 4
     mov.f32 %m$(4*q), 0f00000000;
     mov.f32 %m$(4*q+1), 0f00000000;
