@@ -124,8 +124,8 @@ impl NvBackend {
         // down: small = a CTA of 2 NSL warps per output (both halves' slices)
         let mut v = variant("inkg_ctrl_down", "inkg_ctrl_down_s", r, 2 * NSL, 4);
         if v.per_cta > 1 && wide() {
-            // wide: 4 warps x 4 outputs x 4 rows per CTA
-            v = Variant { name: "inkg_ctrl_down_w", rt: 4, per_cta: 16, threads: 128 };
+            // wide: 8 warps x 4 outputs x 8 rows per CTA
+            v = Variant { name: "inkg_ctrl_down_w", rt: 8, per_cta: 32, threads: 256 };
         }
         let bpc = rank.div_ceil(v.per_cta);
         let mut args = vec![Arg::U32(n as u32), Arg::U32(rank as u32), Arg::F32(a.eps), Arg::U32(r as u32), Arg::Ptr(pgs), Arg::U32(bpc as u32)];

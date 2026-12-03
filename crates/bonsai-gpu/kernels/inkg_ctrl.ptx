@@ -267,9 +267,13 @@ L_done:
 }
 #endmacro
 
-#def RT 4
+// 8 warps x 4 outputs x 8 rows per CTA (measured best of 4x4x4, 8x4x8,
+// 16x2x8, 4x4x2 with 3 steps in flight; ledger)
+#def WPC 8
+#def RT 8
 #def OW 4
 #def U 1
 #CTRL_DOWN_W inkg_ctrl_down_w
+#def WPC 4
 
 #include "inkg_ctrl_up.inc"

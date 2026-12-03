@@ -199,10 +199,12 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("inkg_dense", 80, 0),
     ("inkg_router", 80, 64),
     ("inkg_ctrl_down", 96, 0),
-    // wide variants (kernels/inkg_dot2.inc): 4 outputs x 4 rows per warp,
-    // their sums, slice chains and both loads in registers; <= 128 keeps
-    // four 128-thread CTAs per SM
-    ("inkg_ctrl_down_w", 128, 0),
+    // wide variants (kernels/inkg_dot2.inc): 4 outputs x 4 (router) or 8
+    // (ctrl_down, with the cur half's results) rows per warp, their sums,
+    // slice chains and both loads in registers. router <= 128: four
+    // 128-thread CTAs per SM; ctrl_down: one 256-thread CTA per SM (its
+    // 256-row grid is 64 CTAs anyway)
+    ("inkg_ctrl_down_w", 255, 0),
     ("inkg_router_w", 128, 64),
     // ctrl_up: plus the selected controller's pointers; <= 112 keeps four CTAs per SM
     ("inkg_ctrl_up", 112, 4 * 1024 + 192),
