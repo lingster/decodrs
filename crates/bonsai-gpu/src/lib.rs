@@ -323,6 +323,15 @@ pub struct QMat {
     pub scale: Option<Buf>,
 }
 
+/// One product of [`Backend::linear_q_many`]: `y = W x` for a single
+/// matrix (`n_mat == 1`).
+#[derive(Clone, Copy, Debug)]
+pub struct QLinear {
+    pub w: QMat,
+    pub x: View,
+    pub y: View,
+}
+
 /// The op-level GPU adapter. A different vendor implements this trait with
 /// its own kernels; model code is written against it only.
 pub trait Backend {
@@ -759,6 +768,17 @@ pub trait Backend {
     fn linear_q(&mut self, w: &QMat, x: View, y: View, n_rows: usize) -> Result<()> {
         let _ = (w, x, y, n_rows);
         Err(Error::Unavailable(format!("{}: Q8_0 / NVFP4 matrices are not implemented", self.name())))
+    }
+
+    /// Several single-matrix products of `n_rows` rows each (the
+    /// projections of an attention layer; inputs may be shared or not):
+    /// every result is exactly what [`Backend::linear_q`] gives for it. A
+    /// GPU backend may run them in one launch.
+    fn linear_q_many(&mut self, ops: &[QLinear], n_rows: usize) -> Result<()> {
+        for o in ops {
+            self.linear_q(&o.w, o.x, o.y, n_rows)?;
+        }
+        Ok(())
     }
 
     /// The expert products of a MoE layer: for each row `t < n_rows` and

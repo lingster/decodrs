@@ -91,5 +91,36 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
             nv.free(s).unwrap();
         }
     }
+    if only.is_none_or(|o| "q8/attn_proj5".contains(o)) {
+        bench_proj5(nv, rep, rs, ceiling);
+    }
     nv.set_q_kernels(QKernels::Auto);
+}
+
+/// An attention layer's five projections (q, gate, rel on one input; k
+/// and v on their own, as in a full-attention layer) in one
+/// `linear_q_many` call.
+fn bench_proj5(nv: &mut NvBackend, rep: &mut Report, rs: &[usize], ceiling: f64) {
+    let name = "q8/attn_proj5 q+gate+rel+k+v";
+    let (cols, rows) = (2304usize, [3072usize, 3072, 384, 1024, 1024]);
+    let mut rng = Rng(77);
+    let mats: Vec<_> = rows.iter().map(|&r| nv.load_qmat(QFmt::Q8_0, &random_matrix(QFmt::Q8_0, &mut rng, r, cols, 1), r, cols, 1, None).unwrap()).collect();
+    let mb: f64 = rows.iter().map(|&r| QFmt::Q8_0.mat_bytes(r, cols, 1) as f64).sum();
+    for &r in rs {
+        let xs: Vec<_> = (0..3).map(|_| nv.alloc_f32(&rng.normals(r * cols, 1.0)).unwrap()).collect();
+        let ys: Vec<_> = rows.iter().map(|&m| nv.alloc(r * m * 4).unwrap()).collect();
+        let which = [0usize, 0, 0, 1, 2];
+        let ops: Vec<bonsai_gpu::QLinear> = (0..5).map(|j| bonsai_gpu::QLinear { w: mats[j], x: xs[which[j]].into(), y: ys[j].into() }).collect();
+        let secs = rep.time(nv, 100, |nv| nv.linear_q_many(&ops, r).unwrap());
+        let gbs = mb / secs / 1e9;
+        let gflops = 2.0 * (r * rows.iter().sum::<usize>() * cols) as f64 / secs / 1e9;
+        println!("{:<32} {:>5} {:>10.1} {:>9.1} {:>7.0} {:>5.0}% {:>9.0}", name, r, secs * 1e6, mb / 1e6, gbs, gbs / ceiling * 100.0, gflops);
+        rep.recs.push(Rec { name: format!("{name}/r{r}"), n_tok: r, us: secs * 1e6 });
+        for b in xs.into_iter().chain(ys) {
+            nv.free(b).unwrap();
+        }
+    }
+    for m in mats {
+        nv.free(m.buf).unwrap();
+    }
 }

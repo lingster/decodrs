@@ -26,17 +26,19 @@ pub enum QKernels {
 }
 
 /// Groups (128 columns) per warp of the few-row kernel.
-const MV_GROUPS_PER_WARP: usize = 2;
+pub(crate) const MV_GROUPS_PER_WARP: usize = 2;
 /// Calls of up to this many rows round their activations inside the
 /// few-row kernel instead of launching `q8_act`.
-const MV_FUSED_MAX: usize = 2;
+pub(crate) const MV_FUSED_MAX: usize = 2;
 /// Pairs per pass over a dense matrix's weights in the few-row kernel (at
 /// most 18: the staging covers 6 passes of 3 pairs).
-const MV_CHUNK: usize = 16;
+pub(crate) const MV_CHUNK: usize = 16;
 /// Pairs per pass of an expert call (more pairs on one expert: more passes).
 const MV_CHUNK_EXPERT: usize = 4;
 /// From this many rows a dense call takes the tensor-core kernel.
 const MMA_MIN_ROWS: usize = 24;
+/// Matrix rows from which a dense call of 8+ rows takes the tensor cores.
+const MMA_MANY_MATRIX_ROWS: usize = 32768;
 /// From this many rows an expert call takes the (grouped) tensor-core
 /// kernel: below it an expert gets too few rows for a tile to pay.
 const MMA_MIN_ROWS_EXPERTS: usize = 48;
@@ -73,12 +75,29 @@ impl NvBackend {
         Ok(QMat { fmt, buf, rows, cols, n_mat, scale })
     }
 
+    /// The kernel family for a call of `rows` rows on a matrix of `m_rows`.
+    pub(crate) fn q_kind(&self, m_rows: usize, experts: bool, rows: usize) -> QKernels {
+        match self.q_kernels {
+            QKernels::Auto if rows >= if experts { MMA_MIN_ROWS_EXPERTS } else { MMA_MIN_ROWS } => QKernels::Mma,
+            // a matrix with enough 64-row blocks to fill the card several
+            // times over (the output head) pays from 8 rows
+            QKernels::Auto if !experts && rows >= 8 && m_rows >= MMA_MANY_MATRIX_ROWS => QKernels::Mma,
+            QKernels::Auto => QKernels::Mv,
+            k => k,
+        }
+    }
+
     /// Round `n` rows of `cols` f32 at `x` to int8 (scratch): (codes, scales).
-    fn q_act(&mut self, x: View, n: usize, cols: usize) -> Result<(u64, u64)> {
+    pub(crate) fn q_act(&mut self, x: View, n: usize, cols: usize) -> Result<(u64, u64)> {
+        self.q_act_at(x, n, cols, 0, n)
+    }
+
+    /// [`Self::q_act`] into rows `r0..r0 + n` of a scratch of `total` rows.
+    pub(crate) fn q_act_at(&mut self, x: View, n: usize, cols: usize, r0: usize, total: usize) -> Result<(u64, u64)> {
         let px = self.ptr_f32(x, n * cols)?;
-        let bq = self.scratch("q_act_q", n * cols)?;
-        let bd = self.scratch("q_act_d", n * cols / 8)?;
-        let (pq, pd) = (self.ptr(bq.into(), n * cols)?, self.ptr(bd.into(), n * cols / 8)?);
+        let bq = self.scratch("q_act_q", total * cols)?;
+        let bd = self.scratch("q_act_d", total * cols / 8)?;
+        let (pq, pd) = (self.ptr(bq.into(), total * cols)? + (r0 * cols) as u64, self.ptr(bd.into(), total * cols / 8)? + (r0 * cols / 8) as u64);
         let nblk = n * cols / 32;
         self.launch_1d("q8_act", nblk * 32, 256, &[Arg::Ptr(px), Arg::Ptr(pq), Arg::Ptr(pd), Arg::U32(nblk as u32)])?;
         Ok((pq, pd))
@@ -87,11 +106,7 @@ impl NvBackend {
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
     /// `n_x` rows.
     fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
-        let kind = match self.q_kernels {
-            QKernels::Auto if pairs.rows >= if pairs.ids == 0 { MMA_MIN_ROWS } else { MMA_MIN_ROWS_EXPERTS } => QKernels::Mma,
-            QKernels::Auto => QKernels::Mv,
-            k => k,
-        };
+        let kind = self.q_kind(w.rows, pairs.ids != 0, pairs.rows);
         // few rows: the kernel rounds the activations itself (no launch)
         let fused = kind == QKernels::Mv && pairs.rows <= MV_FUSED_MAX;
         let (xq, xd) = if fused { (0, self.ptr_f32(x, n_x * w.cols)?) } else { self.q_act(x, n_x, w.cols)? };

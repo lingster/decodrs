@@ -119,6 +119,7 @@ mod rows_rec;
 mod paged;
 pub mod qmat;
 mod qmma;
+mod qmany;
 mod stage;
 mod tuned;
 
@@ -291,6 +292,7 @@ pub struct NvBackend {
     pub(crate) q6_kc: u32,
     pub(crate) q_kernels: qmat::QKernels,
     pub(crate) q_mv_smem_set: bool,
+    pub(crate) q_mv_many_smem_set: bool,
     pub(crate) attn_pair_off: bool,
     /// current threshold distance below the maximum of `top_candidates`
     pub(crate) top_delta: f32,
@@ -434,6 +436,7 @@ impl NvBackend {
                 q6_kc: 0,
                 q_kernels: Default::default(),
                 q_mv_smem_set: false,
+                q_mv_many_smem_set: false,
                 attn_pair_off: std::env::var("BONSAI_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,
                 // multi-sequence serving
@@ -633,9 +636,9 @@ impl NvBackend {
         }
         let f = self.func(name)?;
         // storage for the argument values; cuLaunchKernel wants void*[] to them
-        let mut store = [0u64; 24];
-        let mut ptrs = [std::ptr::null_mut::<c_void>(); 24];
-        assert!(args.len() <= 24);
+        let mut store = [0u64; 32];
+        let mut ptrs = [std::ptr::null_mut::<c_void>(); 32];
+        assert!(args.len() <= 32);
         for (i, a) in args.iter().enumerate() {
             match a {
                 Arg::Ptr(p) => store[i] = *p,

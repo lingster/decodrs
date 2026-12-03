@@ -199,3 +199,36 @@ fn large_expert_call_is_sliced() {
         }
     }
 }
+
+/// Several products in one call (an attention layer's projections: three
+/// share an input, two have their own): every result is the bits of the
+/// host definition, at the row counts of each kernel family.
+#[test]
+fn many_products_in_one_call() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(9);
+    for fmt in FMTS {
+        let cols = 384;
+        let shapes = [100usize, 64, 7, 33, 96, 40];
+        let ws: Vec<Vec<u8>> = shapes.iter().map(|&r| random_matrix(fmt, &mut rng, r, cols, 1)).collect();
+        for n in [1usize, 2, 3, 16, 30] {
+            let xs: Vec<Vec<f32>> = (0..3).map(|_| x_for(&mut rng, n, cols)).collect();
+            // product j reads input [0, 0, 0, 1, 2, 0][j]
+            let which = [0usize, 0, 0, 1, 2, 0];
+            let mats: Vec<_> = ws.iter().zip(&shapes).map(|(w, &r)| nv.load_qmat(fmt, w, r, cols, 1, None).unwrap()).collect();
+            let bxs: Vec<_> = xs.iter().map(|x| nv.alloc_f32(x).unwrap()).collect();
+            let bys: Vec<_> = shapes.iter().map(|&r| nv.alloc(n * r * 4).unwrap()).collect();
+            let ops: Vec<bonsai_gpu::QLinear> = (0..shapes.len()).map(|j| bonsai_gpu::QLinear { w: mats[j], x: bxs[which[j]].into(), y: bys[j].into() }).collect();
+            nv.linear_q_many(&ops, n).unwrap();
+            for j in 0..shapes.len() {
+                let got = nv.download_f32(bys[j].into(), n * shapes[j]).unwrap();
+                let pairs: Vec<(usize, usize)> = (0..n).map(|t| (t, 0)).collect();
+                let want = bonsai_gpu::qmat::arith::reference(fmt, &ws[j], shapes[j], cols, None, &xs[which[j]], &pairs);
+                same_bits(&format!("{fmt:?} n={n} product {j}"), &got, &want);
+            }
+            for b in mats.iter().map(|m| m.buf).chain(bxs).chain(bys) {
+                nv.free(b).unwrap();
+            }
+        }
+    }
+}

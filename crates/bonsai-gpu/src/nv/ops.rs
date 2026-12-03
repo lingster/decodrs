@@ -588,6 +588,11 @@ impl Backend for NvBackend {
         self.linear_q_impl(w, x, y, n_rows)
     }
 
+    fn linear_q_many(&mut self, ops: &[crate::QLinear], n_rows: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_q_many_impl(ops, n_rows)
+    }
+
     fn linear_q_experts(&mut self, w: &QMat, x: View, x_per_slot: bool, ids: View, k: usize, y: View, n_rows: usize) -> Result<()> {
         self.enter()?;
         self.linear_q_experts_impl(w, x, x_per_slot, ids, k, y, n_rows)

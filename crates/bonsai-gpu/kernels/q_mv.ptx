@@ -32,6 +32,16 @@
 
 .extern .shared .align 16 .b8 qmv_sm[];
 
+#macro MV_MANY_PARAMS name
+.visible .entry $(name)(
+    .param .u32 p_cols, .param .u32 p_np, .param .u32 p_nt,
+    .param .u64 p_o0, .param .u64 p_w0, .param .u64 p_q0, .param .u64 p_d0, .param .u64 p_y0,
+    .param .u64 p_o1, .param .u64 p_w1, .param .u64 p_q1, .param .u64 p_d1, .param .u64 p_y1,
+    .param .u64 p_o2, .param .u64 p_w2, .param .u64 p_q2, .param .u64 p_d2, .param .u64 p_y2,
+    .param .u64 p_o3, .param .u64 p_w3, .param .u64 p_q3, .param .u64 p_d3, .param .u64 p_y3,
+    .param .u64 p_o4, .param .u64 p_w4, .param .u64 p_q4, .param .u64 p_d4, .param .u64 p_y4)
+#endmacro
+
 #macro MV_PARAMS name
 .visible .entry $(name)(
     .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
@@ -55,14 +65,15 @@ L_u$(UID)_cmp:
 L_u$(UID)_done:
 #endmacro
 
-#macro MV_PROLOGUE CELL
+#macro MV_PROLOGUE CELL, MANY
     .reg .pred %p, %m, %dense;
     .reg .b32 %t, %u, %v, %warp, %lane, %S, %tile, %e, %nm1, %np, %nt, %ng, %cols, %rows;
     .reg .b32 %xdiv, %cur, %L, %q, %bal, %rank, %need, %g, %tk, %lst, %lsx, %part, %pair, %xr;
     .reg .b32 %stg, %lt, %lc, %xs, %dst, %q<4>;
     .reg .f32 %f<4>, %am, %fd;
     .reg .pred %ps, %pq;
-    .reg .b64 %a, %off, %ids, %wbase, %wp, %xq, %xd;
+    .reg .b64 %a, %off, %ids, %wbase, %wp, %xq, %xd, %wb0, %ms, %ysel, %scl;
+    .reg .pred %pf, %psel;
     .reg .f32 %acc, %tot, %fi, %pr, %fs;
 
     mov.u32 %t, %tid.x;
@@ -74,12 +85,46 @@ L_u$(UID)_done:
     ld.param.u32 %np, [p_np];
     ld.param.u32 %nt, [p_nt];
     ld.param.u32 %cols, [p_cols];
+    shr.u32 %ng, %cols, 7;
+#if MANY == 0
     ld.param.u32 %rows, [p_rows];
     ld.param.u32 %xdiv, [p_xdiv];
-    shr.u32 %ng, %cols, 7;
     ld.param.u32 %nm1, [p_nmat];
     sub.u32 %nm1, %nm1, 1;
     ld.param.u64 %ids, [p_ids];
+    ld.param.u64 %wb0, [p_w];
+    ld.param.u64 %ms, [p_ms];
+    ld.param.u64 %xq, [p_xq];
+    ld.param.u64 %xd, [p_xd];
+    ld.param.u64 %ysel, [p_y];
+    ld.param.u64 %scl, [p_sc];
+#else
+    // several single-matrix products: ctaid.x runs over the tiles of all;
+    // product j has tiles [end_{j-1}, end_j) (p_o: end | rows << 32)
+    mov.u32 %xdiv, 1;
+    mov.u32 %nm1, 0;
+    mov.u64 %ids, 0;
+    mov.u64 %ms, 0;
+    mov.u64 %scl, 0;
+    mov.u32 %u, 0;
+    setp.ne.u32 %pf, 0, 0;
+#rep j 0 5
+    ld.param.u64 %a, [p_o$(j)];
+    cvt.u32.u64 %v, %a;
+    setp.lt.u32 %psel, %tile, %v;
+    setp.eq.and.u32 %psel, 0, 0, %psel;
+    @%pf setp.ne.u32 %psel, 0, 0;
+    @%psel shr.u64 %a, %a, 32;
+    @%psel cvt.u32.u64 %rows, %a;
+    @%psel ld.param.u64 %wb0, [p_w$(j)];
+    @%psel ld.param.u64 %xq, [p_q$(j)];
+    @%psel ld.param.u64 %xd, [p_d$(j)];
+    @%psel ld.param.u64 %ysel, [p_y$(j)];
+    @%psel sub.u32 %tile, %tile, %u;
+    @%psel setp.eq.u32 %pf, 0, 0;
+    mov.u32 %u, %v;
+#endrep
+#endif
     setp.eq.u64 %dense, %ids, 0;
     mov.u32 %e, 0;
     mov.u32 %cur, 0;
@@ -103,8 +148,8 @@ L_lower:
     bra.uni L_lower;
 L_owner:
     // matrix and tile base
-    ld.param.u64 %wbase, [p_w];
-    ld.param.u64 %off, [p_ms];
+    mov.u64 %wbase, %wb0;
+    mov.u64 %off, %ms;
     cvt.u64.u32 %a, %e;
     mul.lo.u64 %off, %off, %a;
     add.u64 %wbase, %wbase, %off;
@@ -113,8 +158,6 @@ L_owner:
     add.u64 %wbase, %wbase, %off;
     mul.wide.u32 %off, %lane, 16;
     add.u64 %wbase, %wbase, %off;
-    ld.param.u64 %xq, [p_xq];
-    ld.param.u64 %xd, [p_xd];
     // shared: lists of this warp, group sums
     mad.lo.u32 %u, %nt, 144, 256;
     mov.u32 %lst, qmv_sm;
@@ -200,7 +243,7 @@ L_sum_g:
     add.u32 %g, %g, 1;
     setp.lt.u32 %p, %g, %ng;
     @%p bra L_sum_g;
-    ld.param.u64 %a, [p_sc];
+    mov.u64 %a, %scl;
     setp.eq.u64 %p, %a, 0;
     @%p bra L_noscale;
     mul.wide.u32 %off, %e, 4;
@@ -215,7 +258,7 @@ L_noscale:
     add.u32 %u, %u, %lst;
     ld.shared.u32 %pair, [%u];
     mad.lo.u32 %t, %pair, %rows, %t;
-    ld.param.u64 %a, [p_y];
+    mov.u64 %a, %ysel;
     mul.wide.u32 %off, %t, 4;
     add.u64 %a, %a, %off;
     st.global.f32 [%a], %tot;
@@ -338,12 +381,11 @@ L_tok:
     @%p bra L_tok;
 #endmacro
 
-#MV_PARAMS q8_mv
-{
+#macro Q8_MV_BODY MANY
     .reg .b32 %w<32>, %sc<2>, %x<4>, %I;
     .reg .f32 %dw<4>, %dx<4>;
     .reg .b16 %h<4>;
-    #MV_PROLOGUE 4352
+    #MV_PROLOGUE 4352, $(MANY)
     // the group's weights: 8 planes of 16 bytes, 4 f16 scales
     mul.wide.u32 %off, %g, 4352;
     add.u64 %wp, %wbase, %off;
@@ -376,16 +418,25 @@ L_tok:
 #endrep
     #TOK_TAIL
     #MV_EPILOGUE
+#endmacro
+
+#MV_PARAMS q8_mv
+{
+    #Q8_MV_BODY 0
 }
 
-#MV_PARAMS fp4_mv
+#MV_MANY_PARAMS q8_mv_many
 {
+    #Q8_MV_BODY 1
+}
+
+#macro FP4_MV_BODY MANY
     .reg .pred %pz, %pe;
     .reg .b32 %w<16>, %sc<2>, %x<8>, %I, %sb;
     .reg .b32 %dl<16>, %dh<16>, %tb<4>, %sel, %hs, %ta, %tbb, %tc;
     .reg .f32 %ws<8>, %dx<4>;
     #FP4_TABLE
-    #MV_PROLOGUE 2304
+    #MV_PROLOGUE 2304, $(MANY)
     mul.wide.u32 %off, %g, 2304;
     add.u64 %wp, %wbase, %off;
 #rep pl 0 4
@@ -421,4 +472,14 @@ L_tok:
 #endrep
     #TOK_TAIL
     #MV_EPILOGUE
+#endmacro
+
+#MV_PARAMS fp4_mv
+{
+    #FP4_MV_BODY 0
+}
+
+#MV_MANY_PARAMS fp4_mv_many
+{
+    #FP4_MV_BODY 1
 }
