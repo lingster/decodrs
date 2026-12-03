@@ -3,10 +3,12 @@
 // of src/qmat/arith.rs bit for bit (so a row gets the bits q_mv and the
 // plain kernels give it, whatever else is in the launch).
 //
-// CTA = 64 matrix rows (two 32-row device tiles, ctaid.x) x up to 32 pairs
-// (ctaid.y: dense, pairs 32y..; grouped, tile y of the table moe_sort
-// wrote: one expert, a run of its pairs). 4 warps; warp w owns rows
-// 16w..16w+15 and all 32 pairs (four n8 sub-tiles).
+// CTA = 64 matrix rows (two 32-row device tiles, ctaid.x) x up to TN = 8 NJ
+// pairs (ctaid.y: dense, pairs TN y..; grouped, tile y of the table
+// moe_sort wrote: one expert, a run of its pairs). 4 warps; warp w owns
+// rows 16w..16w+15 and all TN pairs (NJ n8 sub-tiles, NJ = 1, 2, 4: entry
+// points *_j1, *_j2, *_j4, so that a tile of an expert call is mostly full
+// and no sub-tile is branched over).
 //
 // Per 128-column group, double-buffered with cp.async: the two cells of
 // weights exactly as stored, and the pairs' int8 activations + 4 scales
@@ -28,7 +30,7 @@
 
 .extern .shared .align 16 .b8 qmma_sm[];
 
-// shared layout per buffer: W (2 cells) | A (32 x 144); then tok[32] pair
+// shared layout per buffer: W (2 cells) | A (TN x 144); then tok[32] pair
 // ids, xo[32] x offsets (x row * cols)
 #macro MMA_PARAMS name
 .visible .entry $(name)(
@@ -38,7 +40,7 @@
     .param .u64 p_list, .param .u64 p_tiles)
 #endmacro
 
-#macro MMA_PROLOGUE CELL, NPASS
+#macro MMA_PROLOGUE CELL, NPASS, TN
     .reg .pred %p, %pv<3>, %pt1;
     .reg .b32 %t, %u, %v, %th, %warp, %lane, %bx, %by, %ng, %cols, %rows, %np, %xdiv, %e, %nm1;
     .reg .b32 %start, %ntok, %g, %buf, %wsm, %asm, %tok, %xo, %ntile, %q4, %r4, %row0;
@@ -75,17 +77,17 @@
     ld.global.u32 %ntok, [%a + 8];
     bra.uni L_tiled;
 L_dense:
-    shl.b32 %start, %by, 5;
+    mul.lo.u32 %start, %by, $(TN);
     sub.u32 %ntok, %np, %start;
-    min.u32 %ntok, %ntok, 32;
+    min.u32 %ntok, %ntok, $(TN);
 L_tiled:
     // shared areas
     mov.u32 %wsm, qmma_sm;
-    mov.u32 %t, $(2 * (2 * CELL + 32 * 144));
+    mov.u32 %t, $(2 * (2 * CELL + TN * 144));
     add.u32 %tok, %wsm, %t;
     add.u32 %xo, %tok, 128;
     // pair ids and x offsets of the tile
-    setp.ge.u32 %p, %th, 32;
+    setp.ge.u32 %p, %th, $(TN);
     @%p bra L_listed;
     setp.lt.u32 %p, %th, %ntok;
     @!%p bra L_listed;
@@ -164,7 +166,7 @@ L_ak$(k):
     // stage group 0
     mov.u32 %g, 0;
     mov.u32 %buf, 0;
-    #MMA_STAGE $(CELL), $(NPASS)
+    #MMA_STAGE $(CELL), $(NPASS), $(TN)
     cp.async.commit_group;
 L_group:
     add.u32 %t, %g, 1;
@@ -173,7 +175,7 @@ L_group:
     // stage group g + 1 into the other buffer
     add.u32 %g, %g, 1;
     xor.b32 %buf, %buf, 1;
-    #MMA_STAGE $(CELL), $(NPASS)
+    #MMA_STAGE $(CELL), $(NPASS), $(TN)
     cp.async.commit_group;
     sub.u32 %g, %g, 1;
     xor.b32 %buf, %buf, 1;
@@ -184,15 +186,15 @@ L_last:
 L_staged:
     bar.sync 0;
     // buffers of group g
-    mul.lo.u32 %t, %buf, $(2 * CELL + 32 * 144);
+    mul.lo.u32 %t, %buf, $(2 * CELL + TN * 144);
     add.u32 %bsm, %wsm, %t;
     add.u32 %asm, %bsm, $(2 * CELL);
     add.u32 %bsm, %bsm, %wrow;
 #endmacro
 
 // issue the cp.async copies of group %g into buffer %buf
-#macro MMA_STAGE CELL, NPASS
-    mul.lo.u32 %v, %buf, $(2 * CELL + 32 * 144);
+#macro MMA_STAGE CELL, NPASS, TN
+    mul.lo.u32 %v, %buf, $(2 * CELL + TN * 144);
     add.u32 %v, %v, %wsm;
     mul.wide.u32 %off, %g, $(CELL);
 #rep k 0 NPASS
@@ -230,7 +232,7 @@ L_as$(UID)_$(k):
 
 // next group, then the store of tot (rows row0 + r4 (+8), pairs 8j + 2 q4
 // (+1)) times the matrix scale
-#macro MMA_EPILOGUE
+#macro MMA_EPILOGUE NJ
     bar.sync 0;
     add.u32 %g, %g, 1;
     xor.b32 %buf, %buf, 1;
@@ -250,7 +252,7 @@ L_ns:
     shl.b32 %t, %warp, 4;
     add.u32 %u, %u, %t;
     add.u32 %u, %u, %r4;
-#rep j 0 4
+#rep j 0 NJ
 #rep i 0 4
     shl.b32 %t, %q4, 1;
     add.u32 %t, %t, $(8 * j + (i % 2));
@@ -276,17 +278,16 @@ L_exit:
     ret;
 #endmacro
 
-#MMA_PARAMS q8_mma
-{
+#macro Q8_MMA_BODY NJ
     .reg .b32 %c<4>, %a<4>, %b<2>;
     .reg .f32 %tot<16>, %acc<16>, %dw<8>, %dx<2>;
     .reg .b16 %h<4>;
-#rep j 0 4
+#rep j 0 NJ
 #rep i 0 4
     mov.f32 %tot$(j * 4 + i), 0f00000000;
 #endrep
 #endrep
-    #MMA_PROLOGUE 4352, 5
+    #MMA_PROLOGUE 4352, 5, $(8 * NJ)
     // weight scales of rows row0 + r4 and + 8, blocks 0..3
 #rep r 0 2
     add.u32 %t, %row0, $(8 * r);
@@ -300,7 +301,7 @@ L_exit:
     cvt.f32.f16 %dw$(r * 4 + b), %h$(b);
 #endrep
 #endrep
-#rep j 0 4
+#rep j 0 NJ
 #rep i 0 4
     mov.f32 %acc$(j * 4 + i), 0f00000000;
 #endrep
@@ -319,10 +320,7 @@ L_exit:
     shl.b32 %u, %u, 4;
     add.u32 %u, %u, %bsm;
     ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0, %a1, %a2, %a3}, [%u];
-#rep j 0 4
-    // sub-tiles past the tile's pairs are not computed (nothing is stored)
-    setp.le.u32 %p, %ntok, $(8 * j);
-    @%p bra L_nj$(b)_$(j);
+#rep j 0 NJ
     // B: pair 8j + r4, bytes 32b + 4 q4 (+16)
     mad.lo.u32 %t, %r4, 144, %asm;
     shl.b32 %u, %q4, 2;
@@ -340,29 +338,42 @@ L_exit:
     cvt.rn.f32.s32 %fi, %c$(i);
     fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
 #endrep
-L_nj$(b)_$(j):
 #endrep
 #endrep
-#rep j 0 4
+#rep j 0 NJ
 #rep i 0 4
     add.rn.f32 %tot$(j * 4 + i), %tot$(j * 4 + i), %acc$(j * 4 + i);
 #endrep
 #endrep
-    #MMA_EPILOGUE
+    #MMA_EPILOGUE $(NJ)
+#endmacro
+
+#MMA_PARAMS q8_mma_j1
+{
+    #Q8_MMA_BODY 1
 }
 
-#MMA_PARAMS fp4_mma
+#MMA_PARAMS q8_mma_j2
 {
+    #Q8_MMA_BODY 2
+}
+
+#MMA_PARAMS q8_mma_j4
+{
+    #Q8_MMA_BODY 4
+}
+
+#macro FP4_MMA_BODY NJ
     .reg .pred %pz, %pe;
     .reg .b32 %c<4>, %a<2>, %b0, %tb<4>, %sel, %hs, %d0, %d1, %sc<4>, %sb;
     .reg .f32 %tot<16>, %acc<16>, %ws<2>, %dx<2>;
     #FP4_TABLE
-#rep j 0 4
+#rep j 0 NJ
 #rep i 0 4
     mov.f32 %tot$(j * 4 + i), 0f00000000;
 #endrep
 #endrep
-    #MMA_PROLOGUE 2304, 3
+    #MMA_PROLOGUE 2304, 3, $(8 * NJ)
     // scale bytes of rows row0 + r4 and + 8 (8 sub-blocks each)
 #rep r 0 2
     add.u32 %t, %row0, $(8 * r);
@@ -371,7 +382,7 @@ L_nj$(b)_$(j):
     add.u32 %t, %t, %bsm;
     ld.shared.v2.u32 {%sc$(r * 2), %sc$(r * 2 + 1)}, [%t + 2048];
 #endrep
-#rep j 0 4
+#rep j 0 NJ
 #rep i 0 4
     mov.f32 %acc$(j * 4 + i), 0f00000000;
 #endrep
@@ -395,9 +406,7 @@ L_nj$(b)_$(j):
     shr.u32 %sb, %sc$(r * 2 + s / 4), $((s % 4) * 8);
     #UE4M3 %ws$(r), %sb, %t, %fs, %pz, %pe
 #endrep
-#rep j 0 4
-    setp.le.u32 %p, %ntok, $(8 * j);
-    @%p bra L_nj$(s)_$(j);
+#rep j 0 NJ
     // B: pair 8j + r4, columns 2 q4, 2 q4 + 8, 2 q4 + 1, 2 q4 + 9 of sub-block s
     mad.lo.u32 %t, %r4, 144, %asm;
     shl.b32 %u, %q4, 1;
@@ -415,13 +424,27 @@ L_nj$(b)_$(j):
     cvt.rn.f32.s32 %fi, %c$(i);
     fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
 #endrep
-L_nj$(s)_$(j):
 #endrep
 #endrep
-#rep j 0 4
+#rep j 0 NJ
 #rep i 0 4
     add.rn.f32 %tot$(j * 4 + i), %tot$(j * 4 + i), %acc$(j * 4 + i);
 #endrep
 #endrep
-    #MMA_EPILOGUE
+    #MMA_EPILOGUE $(NJ)
+#endmacro
+
+#MMA_PARAMS fp4_mma_j1
+{
+    #FP4_MMA_BODY 1
+}
+
+#MMA_PARAMS fp4_mma_j2
+{
+    #FP4_MMA_BODY 2
+}
+
+#MMA_PARAMS fp4_mma_j4
+{
+    #FP4_MMA_BODY 4
 }
