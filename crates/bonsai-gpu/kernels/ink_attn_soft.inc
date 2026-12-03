@@ -34,6 +34,8 @@
     add.f32 %ps, %ps, %qf3;
     #WARPSUM %ps, %d, %f
     st.shared.v4.f32 [%e + $(SC_OFF)], {%qf0, %qf1, %qf2, %qf3};
+    // every lane has read m (above) before lane 0 overwrites it
+    bar.warp.sync 0xffffffff;
     setp.ne.u32 %p, %lane, 0;
     @%p bra L_sm_$(z);
     ld.shared.f32 %f, [%k + $(STL_OFF)];

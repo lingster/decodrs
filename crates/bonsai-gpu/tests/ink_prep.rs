@@ -11,13 +11,13 @@
 
 mod common;
 #[path = "ink_attn_common/mod.rs"]
-mod ink_common;
+mod ink_attn_common;
 
 use bonsai_gpu::cpu::CpuBackend;
 use bonsai_gpu::nv::NvBackend;
 use bonsai_gpu::Backend;
 use common::{assert_close, backends, worst};
-use ink_common::{attention, pool_f32, prep, upload, Cfg, Host, HD, NH, NREL};
+use ink_attn_common::{attention, pool_f32, prep, upload, Cfg, Host, HD, NH, NREL};
 
 fn check_prep(cpu: &mut CpuBackend, nv: &mut NvBackend, cfg: Cfg, seqs: &[(usize, usize)]) {
     let cfg = Cfg { prefill_rows: false, ..cfg };
