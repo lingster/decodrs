@@ -1,9 +1,7 @@
-//! [`InklingOps`] on the NVIDIA backend. The glue ops run the kernels of
-//! `ink_glue*.rs`; the attention ops are placeholders returning
-//! [`unimplemented_on_device`] until their kernels land.
+//! [`InklingOps`] on the NVIDIA backend: the glue ops run the kernels of
+//! `ink_glue*.rs`, attention prep `ink_prep.rs`, attention `ink_attn.rs`.
 
 use super::NvBackend;
-use crate::ink::unimplemented_on_device as u;
 use crate::ink::{InkAttn, InkAttnPrep, InkControl, InkConv, InkDense, InkMix, InkRouter, InklingOps};
 use crate::{Result, View};
 
@@ -26,11 +24,11 @@ impl InklingOps for NvBackend {
     fn ink_conv(&mut self, a: &InkConv) -> Result<()> {
         self.ink_conv_impl(a)
     }
-    fn ink_attn_prep(&mut self, _a: &InkAttnPrep) -> Result<()> {
-        Err(u("ink_attn_prep"))
+    fn ink_attn_prep(&mut self, a: &InkAttnPrep) -> Result<()> {
+        self.ink_attn_prep_nv(a)
     }
-    fn ink_attention(&mut self, _a: &InkAttn) -> Result<()> {
-        Err(u("ink_attention"))
+    fn ink_attention(&mut self, a: &InkAttn) -> Result<()> {
+        self.ink_attention_nv(a)
     }
     fn ink_softcap(&mut self, x: View, x_stride: usize, y: View, n_rows: usize, n: usize, cap: f32) -> Result<()> {
         self.ink_softcap_impl(x, x_stride, y, n_rows, n, cap)

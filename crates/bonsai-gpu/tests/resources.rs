@@ -65,6 +65,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("attn_mma_pg", 255, 0),
     ("attn_mma_ck", 255, 0),
     ("attn_merge_ns", 42, 0),
+    // Inkling attention (128-thread CTAs, 20 KiB of shared memory: 4 per
+    // SM by shared memory) at <= 168 regs runs 3 per SM; the prep
+    // (one CTA per 8 rows and KV head) runs 6 CTAs per SM at <= 80
+    ("ink_attn", 168, 21 * 1024),
+    // its one-row tiles (decode): 6 KiB of shared memory, 5 CTAs per SM at <= 96 regs
+    ("ink_attn_r1", 96, 6 * 1024),
+    ("ink_prep", 96, 256),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),
