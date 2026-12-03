@@ -23,7 +23,12 @@ pub enum QKernels {
 /// Groups (128 columns) per warp of the few-row kernel.
 const MV_GROUPS_PER_WARP: usize = 2;
 /// Pairs per pass over a matrix's weights in the few-row kernel.
-const MV_CHUNK: usize = 16; // at most 18: the staging covers 6 passes of 3 pairs
+/// Calls of up to this many rows round their activations inside the
+/// few-row kernel instead of launching `q8_act`.
+const MV_FUSED_MAX: usize = 2;
+const MV_CHUNK: usize = 16;
+/// Pairs per pass of an expert call (more pairs on one expert: more passes).
+const MV_CHUNK_EXPERT: usize = 4; // at most 18: the staging covers 6 passes of 3 pairs
 
 /// A call's (activation row, matrix) pairs, as the kernels read them.
 pub(crate) struct Pairs {
@@ -32,6 +37,8 @@ pub(crate) struct Pairs {
     pub n: usize,
     /// activation row of pair p = p / xdiv
     pub xdiv: usize,
+    /// rows of the call (tokens)
+    pub rows: usize,
 }
 
 impl NvBackend {
@@ -66,8 +73,12 @@ impl NvBackend {
         Ok((pq, pd))
     }
 
-    /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs.
-    fn q_run(&mut self, w: &QMat, xq: u64, xd: u64, pairs: &Pairs, py: u64) -> Result<()> {
+    /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
+    /// `n_x` rows.
+    fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
+        // few rows: the kernel rounds the activations itself (no launch)
+        let fused = self.q_kernels == QKernels::Auto && pairs.rows <= MV_FUSED_MAX;
+        let (xq, xd) = if fused { (0, self.ptr_f32(x, n_x * w.cols)?) } else { self.q_act(x, n_x, w.cols)? };
         let mb = w.fmt.device_mat_bytes(w.rows, w.cols);
         let pw = self.ptr(w.buf.into(), w.n_mat * mb)?;
         let psc = match w.scale {
@@ -109,7 +120,9 @@ impl NvBackend {
     fn q_mv(&mut self, w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, pairs: &Pairs, py: u64) -> Result<()> {
         let ng = w.cols / qmat::GROUP;
         let warps = ng.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
-        let nt = pairs.n.min(MV_CHUNK);
+        // an expert rarely gets more than a few of the rows: a small chunk
+        // keeps the shared memory (and so the CTAs per SM) of expert calls
+        let nt = if pairs.ids == 0 { pairs.n.min(MV_CHUNK) } else { pairs.rows.clamp(1, MV_CHUNK_EXPERT) };
         let smem = warps * (256 + nt * 144) + ng * nt * 128;
         let name = match w.fmt {
             QFmt::Q8_0 => "q8_mv",
@@ -153,8 +166,7 @@ impl NvBackend {
             return Ok(());
         }
         let py = self.ptr_f32(y, n_rows * w.rows)?;
-        let (xq, xd) = self.q_act(x, n_rows, w.cols)?;
-        self.q_run(w, xq, xd, &Pairs { ids: 0, n: n_rows, xdiv: 1 }, py)
+        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows }, py)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -166,9 +178,8 @@ impl NvBackend {
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(y, n * w.rows)?;
         let n_x = if x_per_slot { n } else { n_rows };
-        let (xq, xd) = self.q_act(x, n_x, w.cols)?;
-        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k } };
-        self.q_run(w, xq, xd, &pairs, py)
+        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows };
+        self.q_run(w, x, n_x, &pairs, py)
     }
 
     pub(crate) fn embed_q_impl(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
