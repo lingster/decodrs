@@ -4,6 +4,8 @@
 #![allow(dead_code)]
 
 pub mod fixtures;
+pub mod ink_driver;
+pub mod inkling;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

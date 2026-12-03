@@ -22,6 +22,7 @@
 //! | [`forward`] | [`bonsai_api::Forward`] with snapshots |
 
 pub mod attention;
+pub mod batch;
 pub mod conv;
 pub mod forward;
 pub mod hparams;
@@ -49,6 +50,10 @@ pub enum Numerics {
     /// front of BF16 matmuls, f16 keys, values and queries in attention.
     /// For debugging against tensor dumps layer by layer.
     GgmlCpu,
+    /// Plain f32 with the keys and values rounded to f16 as the device
+    /// cache stores them (`inkling::batch`): the reference the batched pass
+    /// is checked against to rounding level.
+    F16Cache,
 }
 
 /// One intermediate activation handed to a trace callback.
