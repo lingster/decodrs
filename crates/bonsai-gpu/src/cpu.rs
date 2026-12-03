@@ -11,6 +11,8 @@ use crate::{AttnArgs, Backend, Buf, DType, Error, GdnArgs, NormKind, PtqMat, Q6M
 
 #[path = "cpu_q.rs"]
 mod q;
+#[path = "cpu_ink/mod.rs"]
+mod ink;
 pub(crate) use q::check_load as check_qmat_load;
 
 /// Plain-Rust backend. Buffers are host `Vec<u8>`s.

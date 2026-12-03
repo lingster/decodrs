@@ -29,6 +29,7 @@
 
 pub mod cpu;
 pub mod host;
+pub mod ink;
 pub mod nv;
 pub mod nv2;
 pub mod ptq;

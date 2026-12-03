@@ -122,6 +122,7 @@ mod qmma;
 mod qmany;
 mod stage;
 mod tuned;
+mod ink_stub;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};

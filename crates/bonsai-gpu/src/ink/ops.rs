@@ -1,0 +1,52 @@
+//! [`InklingOps`]: the `inkling2_loop` ops a backend provides on top of
+//! [`Backend`]. Semantics are on the argument types in [`super`]; the CPU
+//! backend implements them plainly (`cpu_ink/`), the NVIDIA backend will
+//! run them as PTX kernels.
+
+use super::{InkAttn, InkAttnPrep, InkControl, InkConv, InkDense, InkMix, InkRouter};
+use crate::{Backend, Error, Result, View};
+
+/// What a backend not (yet) implementing an op returns.
+pub fn unimplemented_on_device(op: &str) -> Error {
+    Error::Unavailable(format!("{op} is unimplemented on device"))
+}
+
+/// Ops of the Inkling-2 pass. Every op takes the rows of a pass; a row's
+/// result never depends on the other rows of the call except, for the
+/// sequence-dependent ops (`ink_conv`, `ink_attn_prep`, `ink_attention`),
+/// earlier rows of its own sequence.
+pub trait InklingOps: Backend {
+    /// Router: logits, sigmoid, biased top-`k`, normalised weights
+    /// ([`InkRouter`]). The ids stay on the device.
+    fn ink_router(&mut self, a: &InkRouter) -> Result<()>;
+
+    /// `y[i][j] = beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta)` with
+    /// `g = gu[i][j]`, `u = gu[i][nff + j]`: `gu: [n][2 nff]`, `y: [n][nff]`
+    /// (`n` = rows x slots of an expert gate/up product).
+    #[allow(clippy::too_many_arguments)]
+    fn ink_situ(&mut self, gu: View, y: View, n: usize, nff: usize, beta: f32, lbeta: f32) -> Result<()>;
+
+    /// Several small F32 / BF16 products of the same `n_rows` rows
+    /// ([`InkDense`]), possibly in one launch.
+    fn ink_linear_small(&mut self, ops: &[InkDense], n_rows: usize) -> Result<()>;
+
+    /// Depth attention with optional weighted norms ([`InkMix`]).
+    fn ink_mix(&mut self, a: &InkMix) -> Result<()>;
+
+    /// Loop controller with optional weighted norm ([`InkControl`]).
+    fn ink_control(&mut self, a: &InkControl) -> Result<()>;
+
+    /// Short conv with history, residual and the MoE weighted sum ([`super::InkConv`]).
+    fn ink_conv(&mut self, a: &InkConv) -> Result<()>;
+
+    /// Conv, clips, norms, tau and the K/V append of an attention layer ([`InkAttnPrep`]).
+    fn ink_attn_prep(&mut self, a: &InkAttnPrep) -> Result<()>;
+
+    /// Attention with relative bias and sink over paged K/V, gated ([`InkAttn`]).
+    fn ink_attention(&mut self, a: &InkAttn) -> Result<()>;
+
+    /// `y[t][i] = cap tanh(x[t * x_stride + i] / cap)` for `i < n`, `y: [n_rows][n]`
+    /// (soft-capped logits, dropping a padded vocabulary's tail).
+    #[allow(clippy::too_many_arguments)]
+    fn ink_softcap(&mut self, x: View, x_stride: usize, y: View, n_rows: usize, n: usize, cap: f32) -> Result<()>;
+}
