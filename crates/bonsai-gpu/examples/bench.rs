@@ -36,6 +36,9 @@ mod serving_fx;
 // Inkling-2-Mini's Q8_0 / NVFP4 products (`bench -- q`)
 #[path = "serving/qmat.rs"]
 mod serving_qmat;
+// Inkling-2-Mini's attention ops (`bench -- ink`)
+#[path = "serving/ink_attn.rs"]
+mod serving_ink;
 
 const N_EMBD: usize = 5120;
 const N_FF: usize = 17408;
@@ -1030,6 +1033,14 @@ fn main() {
     // times only the rows-per-pass entries whose name contains SUBSTR
     if has("fxprof") {
         serving_fx::profile(&mut nv, &rep, val("--only").as_deref());
+        return;
+    }
+    if has("ink") {
+        // bench -- ink [--only SUBSTR] [--json F]
+        serving_ink::bench(&mut nv, &mut rep, val("--only").as_deref());
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
         return;
     }
     if has("fx") {

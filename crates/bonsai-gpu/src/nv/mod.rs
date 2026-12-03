@@ -123,6 +123,8 @@ mod qmany;
 mod stage;
 mod tuned;
 mod ink_stub;
+pub mod ink_attn;
+mod ink_prep;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};

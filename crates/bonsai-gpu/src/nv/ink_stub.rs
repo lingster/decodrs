@@ -25,11 +25,11 @@ impl InklingOps for NvBackend {
     fn ink_conv(&mut self, _a: &InkConv) -> Result<()> {
         Err(u("ink_conv"))
     }
-    fn ink_attn_prep(&mut self, _a: &InkAttnPrep) -> Result<()> {
-        Err(u("ink_attn_prep"))
+    fn ink_attn_prep(&mut self, a: &InkAttnPrep) -> Result<()> {
+        self.ink_attn_prep_nv(a)
     }
-    fn ink_attention(&mut self, _a: &InkAttn) -> Result<()> {
-        Err(u("ink_attention"))
+    fn ink_attention(&mut self, a: &InkAttn) -> Result<()> {
+        self.ink_attention_nv(a)
     }
     fn ink_softcap(&mut self, _x: View, _x_stride: usize, _y: View, _n_rows: usize, _n: usize, _cap: f32) -> Result<()> {
         Err(u("ink_softcap"))

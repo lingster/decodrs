@@ -1,0 +1,105 @@
+// ink_attn_merge: folds the chunk records of ink_attn_part (kernels/ink_attn.ptx)
+// per (row, head) in chunk order with the zero sink logit, then the gate.
+// grid (head, row), 128 threads.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def G 3
+#def HD 128
+#def NREL 16
+#def CK 256
+#def REC $(HD + 2)
+// shared: q[G][HD] | r[G][NREL] | s[G][CK] | key row offsets u64[CK] | max[4][G] | sum[4][G]
+#def QS_OFF 0
+#def RS_OFF $(G * HD * 4)
+#def SC_OFF $(RS_OFF + G * NREL * 4)
+#def AD_OFF $(SC_OFF + G * CK * 4)
+#def RD_OFF $(AD_OFF + CK * 8)
+#def RD2_OFF $(RD_OFF + 4 * G * 4)
+#def SM_BYTES $(RD2_OFF + 4 * G * 4)
+
+.visible .entry ink_attn_merge(
+    .param .u64 p_part, .param .u64 p_out, .param .u64 p_gate, .param .u64 p_pos,
+    .param .u32 p_nh, .param .u32 p_window, .param .u32 p_maxch)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %me, %rh, %pos, %u, %e, %win, %nch, %i;
+    .reg .b64 %a, %b, %off, %step, %gp;
+    .reg .f32 %mx, %f, %ex, %num, %den, %o;
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %u, %ctaid.y;
+    ld.param.u64 %a, [p_pos];
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %pos, [%a];
+    ld.param.u32 %e, [p_nh];
+    mov.u32 %i, %ctaid.x;
+    mad.lo.u32 %rh, %u, %e, %i;      // row * n_head + head
+    // chunks of the row: ceil(keys / CK)
+    ld.param.u32 %win, [p_window];
+    add.u32 %u, %pos, 1;
+    min.u32 %e, %u, %win;
+    setp.ne.u32 %p, %win, 0;
+    selp.b32 %u, %e, %u, %p;
+    add.u32 %u, %u, $(CK - 1);
+    shr.u32 %nch, %u, $(8);
+    ld.param.u32 %e, [p_maxch];
+    mul.lo.u32 %e, %rh, %e;
+    mul.lo.u32 %e, %e, $(REC);
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;            // first record
+    mov.u64 %step, $(REC * 4);
+
+    mov.f32 %mx, 0f00000000;         // the sink logit
+    mov.u64 %b, %a;
+    mov.u32 %i, 0;
+L_max:
+    ld.global.f32 %f, [%b];
+    max.f32 %mx, %mx, %f;
+    add.u64 %b, %b, %step;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nch;
+    @%p bra L_max;
+
+    #EXPNEG %den, %mx
+    mov.f32 %num, 0f00000000;
+    mul.wide.u32 %off, %me, 4;
+    mov.u32 %i, 0;
+L_sum:
+    ld.global.f32 %f, [%a];
+    sub.f32 %ex, %f, %mx;
+    #EXP %ex, %ex
+    ld.global.f32 %f, [%a + 4];
+    fma.rn.f32 %den, %f, %ex, %den;
+    add.u64 %b, %a, %off;
+    ld.global.f32 %f, [%b + 8];
+    fma.rn.f32 %num, %f, %ex, %num;
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %nch;
+    @%p bra L_sum;
+    div.rn.f32 %o, %num, %den;
+
+    mul.lo.u32 %e, %rh, $(HD);
+    add.u32 %e, %e, %me;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %gp, [p_gate];
+    setp.ne.u64 %q, %gp, 0;
+    @!%q bra L_store;
+    add.u64 %gp, %gp, %off;
+    ld.global.f32 %f, [%gp];
+    #EXPNEG %ex, %f
+    add.f32 %ex, %ex, 0f3F800000;
+    rcp.rn.f32 %ex, %ex;
+    mul.f32 %o, %o, %ex;
+L_store:
+    ld.param.u64 %b, [p_out];
+    add.u64 %b, %b, %off;
+    st.global.f32 [%b], %o;
+    ret;
+}
