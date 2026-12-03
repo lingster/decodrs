@@ -53,10 +53,10 @@ Ltot_$(UID):
     @%l0 st.shared.f32 [%red + $(slot * 128)], $(f);
 #endmacro
 
-// v = 1 / sqrt(v / n + EPS)
+// v = 1 / sqrt(v (1 / n) + EPS)   (1 / n, 1 / sqrt(n): f32 from the host)
 #macro RSQ EPS
-    cvt.rn.f32.u32 %f, %n;
-    div.rn.f32 %v, %v, %f;
+    ld.param.f32 %f, [p_invn];
+    mul.rn.f32 %v, %v, %f;
     add.rn.f32 %v, %v, $(EPS);
     sqrt.rn.f32 %v, %v;
     rcp.rn.f32 %v, %v;
@@ -71,7 +71,7 @@ Ltot_$(UID):
 #rep q 0 4
     .param .u64 p_post$(q),
 #endrep
-    .param .f32 p_peps)
+    .param .f32 p_peps, .param .f32 p_invn, .param .f32 p_isqn)
 {
     .reg .pred %p, %act, %l0, %w0, %ok;
     .reg .b32 %me, %lane, %warp, %nw, %n, %ns, %nq, %c, %a, %b, %red, %r, %li;
@@ -162,9 +162,7 @@ L_sc_skip:
     shfl.sync.idx.b32 %r, %r, %li, 31, 0xffffffff;
     mov.b32 %e, %r;
     mul.rn.f32 %v, %v, %e;
-    cvt.rn.f32.u32 %f, %n;
-    sqrt.rn.f32 %f, %f;
-    rcp.rn.f32 %f, %f;
+    ld.param.f32 %f, [p_isqn];
     mul.rn.f32 %v, %v, %f;
     shr.u32 %b, %lane, 3;
     setp.lt.u32 %ok, %li, %ns;
