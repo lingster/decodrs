@@ -67,6 +67,15 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
   a 4K one; 67% of that time had one request in flight, at 50-58 tok/s. One run per setting;
   section 11 has the numbers, the bug in the result and what was not checked.
 
+## Inkling-2-Mini (2026-12-03)
+
+`bonsai-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -np 8 -c 65536` serves Inkling-2-Mini
+(`inkling2_loop`: NVFP4 / Q8_0 MoE, a looped core of 48 layer visits) through the agentic
+scheduler on one RTX 3090 (`--backend gpu2`: a replica per card). Single stream 1,260-2,064 tok/s
+prefill and 111-116 tok/s decode against llama.cpp's 373-1,558 and 74-78; the agentbench trace
+in 40 s against 101-103 s. Built, checked and measured: `docs/inkling2-port.md`; the model:
+`docs/inkling2-architecture.md`. No vision input, no drafting.
+
 ## Porting another GGUF
 
 Other models do not load yet: each needs a forward pass for its architecture and kernels for its
