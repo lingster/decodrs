@@ -49,8 +49,8 @@
 <text class="ink val" x="639.6" y="219">75.9</text>
 <text class="ink" x="320" y="254.0" text-anchor="end">Qwen3.8-Flash-Next (GSQ-RCO Q2_0)</text>
 <text class="sub" x="320" y="269.0" text-anchor="end">2x RTX 3090, split · vs llama.cpp</text>
-<path class="s-one" d="M330,242h362.4a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-362.4z"/>
-<text class="ink val" x="702.4" y="253">91.6</text>
+<path class="s-one" d="M330,242h377.6a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-377.6z"/>
+<text class="ink val" x="717.6" y="253">95.4</text>
 <path class="s-ref" d="M330,258h298.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-298.8z"/>
 <text class="ink val" x="638.8" y="269">75.7</text>
 <text class="ink" x="320" y="304.0" text-anchor="end">Qwen3.8-Flash-Next Coder (256 experts)</text>
@@ -59,8 +59,9 @@
 <path class="s-ref" d="M330,308h272.4a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-272.4z"/>
 <text class="ink val" x="612.4" y="319">69.1</text>
 <text class="ink" x="320" y="354.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
-<text class="sub" x="320" y="369.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
-<text class="sub note" x="336" y="353">decodrs, single-request server: bring-up in progress</text>
+<text class="sub" x="320" y="369.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
+<path class="s-one" d="M330,342h503.6a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-503.6z"/>
+<text class="ink val" x="843.6" y="353">126.9</text>
 <path class="s-ref" d="M330,358h432.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-432.0z"/>
 <text class="ink val" x="772.0" y="369">109</text>
 <text class="ink title" x="16" y="418">Prefill, tok/s (higher is better)</text>
@@ -98,8 +99,8 @@
 <text class="ink val" x="567.0" y="559">1,386</text>
 <text class="ink" x="320" y="594.0" text-anchor="end">Qwen3.8-Flash-Next (GSQ-RCO Q2_0)</text>
 <text class="sub" x="320" y="609.0" text-anchor="end">2x RTX 3090, split · vs llama.cpp</text>
-<path class="s-one" d="M330,582h451.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-451.0z"/>
-<text class="ink val" x="791.0" y="593">2,730</text>
+<path class="s-one" d="M330,582h537.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-537.2z"/>
+<text class="ink val" x="877.2" y="593">3,247</text>
 <path class="s-ref" d="M330,598h287.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-287.8z"/>
 <text class="ink val" x="627.8" y="609">1,751</text>
 <text class="ink" x="320" y="644.0" text-anchor="end">Qwen3.8-Flash-Next Coder (256 experts)</text>
@@ -108,8 +109,9 @@
 <path class="s-ref" d="M330,648h265.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-265.2z"/>
 <text class="ink val" x="605.2" y="659">1,615</text>
 <text class="ink" x="320" y="694.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
-<text class="sub" x="320" y="709.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
-<text class="sub note" x="336" y="693">decodrs, single-request server: bring-up in progress</text>
+<text class="sub" x="320" y="709.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
+<path class="s-one" d="M330,682h508.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-508.8z"/>
+<text class="ink val" x="848.8" y="693">3,077</text>
 <path class="s-ref" d="M330,698h456.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-456.0z"/>
 <text class="ink val" x="796.0" y="709">2,760</text>
 </svg>
