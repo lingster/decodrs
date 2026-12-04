@@ -1,0 +1,20 @@
+// The tiled up projection, gates and stream mean under the two-part
+// activation definition (P1, DECODRS_Q4_MIX_P1; see q4g_tc_up.ptx): A, B
+// and B-low double buffers in dynamic shared memory (61440 bytes). A
+// separate module so the default kernel's shared memory stays as it was.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+#include "q4g_tc_mma.inc"
+
+.extern .shared .align 16 .b8 tu_dyn[];
+#include "q4g_tc_up.inc"
+// P1 (DECODRS_Q4_MIX_P1): silu(lo / 4) in two f16 parts (61440 bytes of
+// dynamic shared memory; the g tile still aliases the A buffers)
+#def P1 1
+#TC_UP q4g_tc_up_p1
+#def P1 0

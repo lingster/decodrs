@@ -5,7 +5,8 @@
 //! never written. Many rows: the unfused pair through a scratch buffer.
 //! Either way the bits of `linear_q_experts` then `ink_situ`.
 
-use super::qmat::{Pairs, QKernels};
+use super::qmat::{Epi, Pairs, QKernels};
+use super::qnames::{kernel, QVar};
 use super::NvBackend;
 use crate::{QMat, Result, View};
 
@@ -18,7 +19,7 @@ impl NvBackend {
         }
         self.enter()?;
         let nff = w.rows / 2;
-        let few = self.q_kind(w.rows, true, n_rows) == QKernels::Mv && w.rows % 64 == 0;
+        let few = self.q_kind(w.fmt, w.rows, true, n_rows) == QKernels::Mv && w.rows % 64 == 0 && kernel(w.fmt, QVar::MvSitu).is_some();
         if !few {
             let gu = self.scratch("q_situ_gu", n * w.rows * 4)?;
             self.linear_q_experts_impl(w, x, false, ids, k, gu.into(), n_rows)?;
@@ -26,7 +27,7 @@ impl NvBackend {
         }
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(act, n * nff)?;
-        let pairs = Pairs { ids: pid, n, xdiv: k, rows: n_rows, situ: Some((beta, lbeta)) };
+        let pairs = Pairs { ids: pid, n, xdiv: k, rows: n_rows, epi: Epi::Situ(beta, lbeta), gin: false, act: None };
         self.q_run(w, x, n_rows, &pairs, py)
     }
 }

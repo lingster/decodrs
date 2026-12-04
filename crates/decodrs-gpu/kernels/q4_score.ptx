@@ -1,0 +1,24 @@
+// Qwen3.8-Flash-Next indexer scores (Qwen4Ops::q4_select, first launch):
+// score[t][j] = (sum_{h < 4 in order} max(<q[t][h], pooled_j>, 0)) * inv
+// for every visible pool j < (p_t + 1) / ratio of a row with more than
+// n_top of them (other rows: nothing).
+//
+// A thread per pool for a tile of RT rows of one sequence
+// (kernels/q4_score_body.inc): each row's dots are fma chains over dims
+// 0..127 in order from 0, a function of the row's query and the pool's key
+// only, so q4_score (tiles of one row, decode) and q4_score_t8 (tiles of 8
+// rows, prompts) give the same bits.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// 4 indexer heads (the model); q4_score_h2.ptx: 2 (test models)
+#def IH 4
+#def RT 1
+#def ENTRY q4_score
+#include "q4_score_body.inc"
+#def RT 8
+#def ENTRY q4_score_t8
+#include "q4_score_body.inc"

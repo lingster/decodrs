@@ -2,6 +2,11 @@
 // owner check and chunk lists, staging of activations, the ordered sums.
 // Expects common.inc and qmat.inc, and qmv_sm declared.
 
+// RIDE (ride_mv.ptx): the several-products CTAs come after the routed
+// pairs' rows of the grid; MVP: the name prefix of their cols / np / nt.
+#def RIDE 0
+#def MVP p_
+
 #macro MV_MANY_PARAMS name
 .visible .entry $(name)(
     .param .u32 p_cols, .param .u32 p_np, .param .u32 p_nt,
@@ -34,6 +39,22 @@
     .param .f32 p_ilbeta)
 #endmacro
 
+// MV_MANY_D_PARAMS plus the products' formats (qmix_mv.ptx: byte j of p_fmt
+// is product j's format code)
+#macro MV_MIX_PARAMS name
+.visible .entry $(name)(
+    .param .u32 p_cols, .param .u32 p_np, .param .u32 p_nt,
+    .param .u64 p_o0, .param .u64 p_w0, .param .u64 p_q0, .param .u64 p_d0, .param .u64 p_y0,
+    .param .u64 p_o1, .param .u64 p_w1, .param .u64 p_q1, .param .u64 p_d1, .param .u64 p_y1,
+    .param .u64 p_o2, .param .u64 p_w2, .param .u64 p_q2, .param .u64 p_d2, .param .u64 p_y2,
+    .param .u64 p_o3, .param .u64 p_w3, .param .u64 p_q3, .param .u64 p_d3, .param .u64 p_y3,
+    .param .u64 p_o4, .param .u64 p_w4, .param .u64 p_q4, .param .u64 p_d4, .param .u64 p_y4,
+    .param .u64 p_de0, .param .u64 p_dw0, .param .u64 p_dx0, .param .u64 p_dy0, .param .u64 p_dc0,
+    .param .u64 p_de1, .param .u64 p_dw1, .param .u64 p_dx1, .param .u64 p_dy1, .param .u64 p_dc1,
+    .param .u64 p_de2, .param .u64 p_dw2, .param .u64 p_dx2, .param .u64 p_dy2, .param .u64 p_dc2,
+    .param .u64 p_fmt)
+#endmacro
+
 #macro MV_PARAMS name
 .visible .entry $(name)(
     .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
@@ -42,11 +63,32 @@
     .param .u32 p_nt)
 #endmacro
 
+// %wp = this lane's weights of group %g (MANY >= 2: groups ng.. are the up
+// tile's), %ga = the activation group
+#macro GROUP_BASE CELL
+    mov.u32 %ga, %g;
+    mov.u64 %wp, %wbase;
+    setp.lt.u32 %p, %g, %ng;
+    @%p bra L_gb$(UID);
+    sub.u32 %ga, %g, %ng;
+    mov.u64 %wp, %wbase2;
+L_gb$(UID):
+    mul.wide.u32 %off, %ga, $(CELL);
+    add.u64 %wp, %wp, %off;
+#endmacro
+
 // %m = this lane's pair q matches the CTA's matrix (dense: always)
 #macro MATCH
     setp.lt.u32 %m, %q, %np;
     @%dense bra L_u$(UID)_done;
     mov.u32 %t, %e;
+#if MV_FAST
+    // pairs of the first window come from %idl (no load)
+    shfl.sync.idx.b32 %t, %idl, %q, 31, 0xffffffff;
+    setp.lt.u32 %pw, %q, 32;
+    @%pw bra L_u$(UID)_cmp;
+    mov.u32 %t, %e;
+#endif
     @!%m bra L_u$(UID)_cmp;
     mul.wide.u32 %off, %q, 4;
     add.u64 %a, %ids, %off;
@@ -59,7 +101,8 @@ L_u$(UID)_done:
 
 #macro MV_PROLOGUE CELL, MANY, DENSE
     // MANY: 0 one matrix or experts, 1 several products, 2 experts with
-    // the SITU epilogue (gate tile t and up tile t + T, T = rows / 64)
+    // the SITU epilogue (gate tile t and up tile t + T, T = rows / 64),
+    // 3 the same with the SiLU-GLU epilogue
     .reg .pred %p, %m, %dense;
     .reg .b32 %t, %u, %v, %warp, %lane, %S, %tile, %e, %nm1, %np, %nt, %ng, %cols, %rows, %ngl, %ga;
     .reg .b64 %wbase2;
@@ -72,7 +115,7 @@ L_u$(UID)_done:
     .reg .pred %pf, %psel;
     .reg .f32 %acc, %tot, %fi, %pr, %fs;
 
-#if DENSE
+#if DENSE == 1
     // the first CTAs run the dense products (they then share the first
     // wave instead of trailing it); the quantized tiles come after
     ld.param.u64 %a, [p_de2];
@@ -92,9 +135,9 @@ L_u$(UID)_done:
     cvt.u32.u64 %t, %a;
     sub.u32 %tile, %tile, %t;
 #endif
-    ld.param.u32 %np, [p_np];
-    ld.param.u32 %nt, [p_nt];
-    ld.param.u32 %cols, [p_cols];
+    ld.param.u32 %np, [$(MVP)np];
+    ld.param.u32 %nt, [$(MVP)nt];
+    ld.param.u32 %cols, [$(MVP)cols];
     shr.u32 %ng, %cols, 7;
     mov.u32 %ngl, %ng;
 #if MANY != 1
@@ -112,6 +155,14 @@ L_u$(UID)_done:
 #else
     // several single-matrix products: ctaid.x runs over the tiles of all;
     // product j has tiles [end_{j-1}, end_j) (p_o: end | rows << 32)
+#if RIDE
+    // ride_mv.ptx: tile (ctaid.y - routed pairs) * nctaid.x + ctaid.x
+    ld.param.u32 %t, [p_np];
+    mov.u32 %u, %ctaid.y;
+    sub.u32 %u, %u, %t;
+    mov.u32 %v, %nctaid.x;
+    mad.lo.u32 %tile, %u, %v, %tile;
+#endif
     mov.u32 %xdiv, 1;
     mov.u32 %nm1, 0;
     mov.u64 %ids, 0;
@@ -142,10 +193,28 @@ L_u$(UID)_done:
     @%dense bra L_owner;
     // the owner pair, its matrix, and whether a lower pair has it
     mov.u32 %cur, %ctaid.y;
+#if MV_FAST
+    // one load for the first window of ids (pair = lane; past the end: an
+    // id no pair has) serves e, the owner check and the first gather
+    .reg .b32 %idl;
+    .reg .pred %pw;
+    mov.u32 %idl, 0xFFFFFFFF;
+    setp.lt.u32 %p, %lane, %np;
+    mul.wide.u32 %off, %lane, 4;
+    add.u64 %a, %ids, %off;
+    @%p ld.global.nc.u32 %idl, [%a];
+    @%p min.u32 %idl, %idl, %nm1;
+    shfl.sync.idx.b32 %e, %idl, %cur, 31, 0xffffffff;
+    setp.lt.u32 %p, %cur, 32;
+    @%p bra L_e_known;
+#endif
     mul.wide.u32 %off, %cur, 4;
     add.u64 %a, %ids, %off;
     ld.global.nc.u32 %e, [%a];
     min.u32 %e, %e, %nm1;
+#if MV_FAST
+L_e_known:
+#endif
     mov.u32 %u, 0;
 L_lower:
     setp.ge.u32 %p, %u, %cur;
@@ -164,7 +233,7 @@ L_owner:
     cvt.u64.u32 %a, %e;
     mul.lo.u64 %off, %off, %a;
     add.u64 %wbase, %wbase, %off;
-#if MANY == 2
+#if MANY >= 2
     // up tile: T = rows / 64 tiles further
     shl.b32 %ngl, %ng, 1;
     shr.u32 %t, %rows, 6;
@@ -265,7 +334,7 @@ L_sum_g:
     add.u32 %g, %g, 1;
     setp.lt.u32 %p, %g, %ng;
     @%p bra L_sum_g;
-#if MANY == 2
+#if MANY >= 2
     // the up half: groups ng .. 2 ng - 1, in order
     mov.f32 %totu, 0f00000000;
 L_sum_u:
@@ -283,13 +352,17 @@ L_sum_u:
     add.u64 %a, %a, %off;
     ld.global.nc.f32 %fi, [%a];
     mul.rn.f32 %tot, %tot, %fi;
-#if MANY == 2
+#if MANY >= 2
     mul.rn.f32 %totu, %totu, %fi;
 #endif
 L_noscale:
 #if MANY == 2
     // SITU of (gate, up), inkg_situ's instructions: act[pair][j], j < rows / 2
     #MV_SITU
+#else
+#if MANY == 3
+    // silu(gate) * up, silu_mul's instructions: act[pair][j], j < rows / 2
+    #MV_GLU
 #else
     mad.lo.u32 %t, %tile, 32, %lane;
     setp.ge.u32 %p, %t, %rows;
@@ -302,6 +375,7 @@ L_noscale:
     mul.wide.u32 %off, %t, 4;
     add.u64 %a, %a, %off;
     st.global.f32 [%a], %tot;
+#endif
 #endif
 L_sum_next:
     add.u32 %tk, %tk, %S;
@@ -342,6 +416,28 @@ L_exit:
     mul.wide.u32 %off, %t, 4;
     add.u64 %a, %a, %off;
     st.global.f32 [%a], %sy;
+#endmacro
+
+// tot = silu(tot) * totu exactly as elem.ptx's silu_mul computes it, stored
+// at act[pair][tile * 32 + lane] (row stride rows / 2)
+#macro MV_GLU
+    .reg .f32 %ge;
+    #EXPNEG %ge, %tot
+    add.f32 %ge, %ge, $(f32 1.0);
+    div.rn.f32 %tot, %tot, %ge;
+    mul.f32 %tot, %tot, %totu;
+    shr.u32 %v, %rows, 1;
+    mad.lo.u32 %t, %tile, 32, %lane;
+    setp.ge.u32 %p, %t, %v;
+    @%p bra L_sum_next;
+    shl.b32 %u, %tk, 2;
+    add.u32 %u, %u, %lst;
+    ld.shared.u32 %pair, [%u];
+    mad.lo.u32 %t, %pair, %v, %t;
+    mov.u64 %a, %ysel;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %tot;
 #endmacro
 
 // The dense products of a *_many_d launch (ink_linear_small's arithmetic:

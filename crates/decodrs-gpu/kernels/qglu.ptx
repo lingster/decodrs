@@ -1,0 +1,97 @@
+// The GLU step of a stacked [gate ; up] product (linear_q_experts_glu,
+// linear_q_glu when the fused few-row kernel does not serve the call).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+
+// glu_split(gu, act, nff, n): act[p][i] = silu_mul(gu[p][i], gu[p][nff + i])
+// for i < nff, element e = p * nff + i < n; the instructions of elem.ptx's
+// silu_mul (y = g / (1 + exp(-g)) * u), so the fused kernels match it.
+.visible .entry glu_split(
+    .param .u64 p_gu, .param .u64 p_act, .param .u32 p_nff, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %nff, %pr, %c;
+    .reg .b64 %g, %y, %off;
+    .reg .f32 %fg, %fx, %fe;
+    ld.param.u64 %g, [p_gu];
+    ld.param.u64 %y, [p_act];
+    ld.param.u32 %nff, [p_nff];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    div.u32 %pr, %i, %nff;
+    rem.u32 %c, %i, %nff;
+    // gate at pr * 2 nff + c, up nff further
+    shl.b32 %t, %nff, 1;
+    mad.lo.u32 %t, %pr, %t, %c;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %g, %g, %off;
+    ld.global.f32 %fg, [%g];
+    mul.wide.u32 %off, %nff, 4;
+    add.u64 %g, %g, %off;
+    ld.global.f32 %fx, [%g];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %y, %y, %off;
+    #EXPNEG %fe, %fg
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %fg, %fg, %fe;
+    mul.f32 %fg, %fg, %fx;
+    st.global.f32 [%y], %fg;
+L_done:
+    ret;
+}
+
+// q8_act_glu(gu, q, d, nblk, nu): q8_act of x = silu_mul(g, u), g = gu[i],
+// u = gu[nu + i] (the [gate rows ; up rows] of linear_q_glu_down): the
+// instructions of silu_mul, then q8_act's, so a product of the result is
+// the bits of silu_mul followed by the product.
+.visible .entry q8_act_glu(.param .u64 p_x, .param .u64 p_q, .param .u64 p_d, .param .u32 p_nblk, .param .u32 p_nu)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %blk, %n, %lane, %q, %r, %nu;
+    .reg .b64 %a, %off;
+    .reg .f32 %x, %amax, %ft, %d, %v, %u, %e;
+
+    #GIDX %i, %t
+    shr.u32 %blk, %i, 5;
+    ld.param.u32 %n, [p_nblk];
+    setp.ge.u32 %p, %blk, %n;
+    @%p bra L_done;
+    ld.param.u64 %a, [p_x];
+    ld.param.u32 %nu, [p_nu];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x, [%a];
+    mul.wide.u32 %off, %nu, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %u, [%a];
+    #EXPNEG %e, %x
+    add.f32 %e, %e, $(f32 1.0);
+    div.rn.f32 %x, %x, %e;
+    mul.f32 %x, %x, %u;
+    abs.f32 %amax, %x;
+    #WARPMAX %amax, %r, %ft
+    div.rn.f32 %d, %amax, $(ACT_QMAX_F32);
+    div.rn.f32 %v, %x, %d;
+    cvt.rni.s32.f32 %q, %v;
+    setp.gt.f32 %p, %amax, 0f00000000;
+    selp.b32 %q, %q, 0, %p;
+    ld.param.u64 %a, [p_q];
+    cvt.u64.u32 %off, %i;
+    add.u64 %a, %a, %off;
+    st.global.u8 [%a], %q;
+    and.b32 %lane, %i, 31;
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    ld.param.u64 %a, [p_d];
+    mul.wide.u32 %off, %blk, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %d;
+L_done:
+    ret;
+}

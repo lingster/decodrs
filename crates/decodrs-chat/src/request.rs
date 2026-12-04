@@ -379,6 +379,24 @@ impl ChatFormatter {
         } else {
             EffortLevels::default()
         };
+        // a server-wide default effort this template raises on (e.g. `medium`
+        // for a template that takes xhigh / high / low / off) would fail every
+        // request that names none: leave the choice to the template instead
+        let mut defaults = defaults;
+        if let Some(e) = defaults.template_kwargs.get("reasoning_effort").cloned() {
+            let probe = |kw: &Map<String, Value>| {
+                let mut ctx = kw.clone();
+                ctx.insert("messages".into(), serde_json::json!([{"role": "user", "content": "hi"}]));
+                ctx.insert("add_generation_prompt".into(), true.into());
+                template.render(&Value::Object(ctx)).is_ok()
+            };
+            let mut without = defaults.template_kwargs.clone();
+            without.remove("reasoning_effort");
+            if !probe(&defaults.template_kwargs) && probe(&without) {
+                eprintln!("chat: the template rejects the default reasoning effort {e}; using the template's own default");
+                defaults.template_kwargs = without;
+            }
+        }
         Ok(Self {
             template,
             format,

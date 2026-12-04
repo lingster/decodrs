@@ -1,0 +1,55 @@
+// Code-plane products (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q4_0, Q5_0, IQ4_NL)
+// for a few rows: the
+// few-row kernel of q_mv.ptx (q_mv.inc, q_mv_stage.inc) with the K decode
+// stage of kq.inc. Per group a lane loads its planes, meta and d, decodes
+// 32 int8 words and the unit scales once, then per pair: per unit the
+// exact integer dot I (and, Q4_K / Q5_K, S = sum of the activations),
+// acc = fma(I, scale * dx, acc) [acc = fma(S, off * dx, acc)], as
+// src/qmat/arith.rs defines it.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+#include "kq.inc"
+
+.extern .shared .align 16 .b8 qmv_sm[];
+
+#def MV_FAST 1
+#include "q_mv.inc"
+#include "q_mv_stage.inc"
+
+#include "kq_mv.inc"
+
+// (LO, HI, UNIT, MIN, BIAS, TABLE, DSEC) per format
+#macro KQ_ENTRIES name, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
+#MV_PARAMS $(name)_mv
+{
+    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
+}
+
+#MV_MANY_PARAMS $(name)_mv_many
+{
+    #KQ_MV_BODY 1, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
+}
+
+#MV_PARAMS $(name)_mv_gin
+{
+    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 1
+}
+
+#MV_PARAMS $(name)_mv_glu
+{
+    #KQ_MV_BODY 3, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
+}
+#endmacro
+
+#KQ_ENTRIES q3k, 2, 1, 16, 0, 4, 0, 1
+#KQ_ENTRIES q4k, 4, 0, 32, 1, 0, 0, 1
+#KQ_ENTRIES q5k, 4, 1, 32, 1, 0, 0, 1
+#KQ_ENTRIES q6k, 4, 2, 16, 0, 32, 0, 1
+#KQ_ENTRIES iq4xs, 4, 0, 32, 0, 0, 1, 1
+#KQ_ENTRIES q4_0, 4, 0, 32, 0, 8, 0, 0
+#KQ_ENTRIES q5_0, 4, 1, 32, 0, 16, 0, 0
+#KQ_ENTRIES iq4nl, 4, 0, 32, 0, 0, 1, 0

@@ -146,16 +146,26 @@ pub enum PreType {
     /// Inkling 2 (`inkling2`): llama.cpp's GPT4O regex, no BOS, and a word
     /// that is already a vocab entry is emitted whole (`ignore_merges`).
     Inkling2,
+    /// Qwen4 (`qwen4`, Qwen4-35B-A3B): the Qwen3.5 matcher with
+    /// `ignore_merges` (upstream llama.cpp 1579b02: `LLAMA_VOCAB_PRE_TYPE_QWEN35`,
+    /// `ignore_merges = true`, `clean_spaces = false`).
+    Qwen4,
 }
 
 impl PreType {
+    /// A word that is already a vocab entry is emitted whole.
+    fn ignore_merges(self) -> bool {
+        matches!(self, Self::Inkling2 | Self::Qwen4)
+    }
+
     pub fn from_gguf(pre: &str) -> Result<Self, String> {
         match pre {
             "qwen35" => Ok(Self::Qwen35),
             "qwen2" => Ok(Self::Qwen2),
             "inkling2" => Ok(Self::Inkling2),
+            "qwen4" => Ok(Self::Qwen4),
             other => Err(format!(
-                "unsupported pre-tokenizer '{other}' (implemented: qwen35, qwen2, inkling2)"
+                "unsupported pre-tokenizer '{other}' (implemented: qwen35, qwen2, qwen4, inkling2)"
             )),
         }
     }
@@ -607,6 +617,7 @@ impl Tokenizer {
         match self.pre {
             PreType::Qwen35 => pretok::split_qwen35(&cpts, lens),
             PreType::Qwen2 => pretok::split_qwen2(&cpts, lens),
+            PreType::Qwen35 | PreType::Qwen4 => pretok::split_qwen35(&cpts, lens),
             PreType::Inkling2 => pretok_gpt4o::split_gpt4o(&cpts, lens),
         }
         let mut start = 0usize;
@@ -637,7 +648,7 @@ impl Tokenizer {
     fn bpe_word(&self, word: &[u8], out: &mut Vec<u32>) {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
-        if self.pre == PreType::Inkling2 && self.whole_word_token(word, out) {
+        if self.pre.ignore_merges() && self.whole_word_token(word, out) {
             return; // ignore_merges: the word is already a vocab entry
         }
         let n = word.len();

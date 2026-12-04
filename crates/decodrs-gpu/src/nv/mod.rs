@@ -123,9 +123,22 @@ pub mod qmat;
 mod qmma;
 mod qmany;
 mod qsitu;
+mod qglu;
+mod qride;
+mod qmv;
+mod qnames;
 mod stage;
 mod tuned;
 mod ink_stub;
+mod q4_stub;
+mod q4_glue;
+mod q4_glue_dense;
+mod q4_glue_dump;
+mod q4_glue_tc;
+mod q4_glue_ple;
+mod q4_glue_router;
+mod q4_hc;
+mod q4_gdn;
 mod ink_glue;
 mod ink_glue_conv;
 mod ink_glue_mix;
@@ -135,6 +148,10 @@ mod q3;
 mod q3_attn_pf;
 mod q3_attn_dm;
 mod q3_linear;
+mod q4_attn;
+mod q4_attn_prep;
+mod q4_select;
+pub mod q4_attention;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -310,6 +327,9 @@ pub struct NvBackend {
     pub(crate) verify_uploads: bool,
     pub(crate) upload_label: String,
     pub(crate) q_mv_many_smem_set: bool,
+    /// `moe_sort` may use more than 48 KiB of dynamic shared memory (512
+    /// experts)
+    pub(crate) q_sort_smem_set: bool,
     pub(crate) attn_pair_off: bool,
     /// current threshold distance below the maximum of `top_candidates`
     pub(crate) top_delta: f32,
@@ -469,6 +489,7 @@ impl NvBackend {
                 verify_uploads: false,
                 upload_label: String::new(),
                 q_mv_many_smem_set: false,
+                q_sort_smem_set: false,
                 attn_pair_off: std::env::var("DECODRS_ATTN_PAIR").is_ok_and(|v| v == "0"),
                 top_delta: 8.0,
                 // multi-sequence serving

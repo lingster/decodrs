@@ -123,7 +123,7 @@ fn a_late_sibling_checkpoints_the_divergence_for_the_next_one() {
 }
 
 #[test]
-fn system_checkpoint_survives_tight_memory() {
+fn the_system_prompt_survives_tight_memory() {
     // room for the live sequence plus about three more states
     let mut fc = fake_cfg(true);
     fc.budget_bytes = 4 * 1000 + 40 * 160;
@@ -142,9 +142,11 @@ fn system_checkpoint_survives_tight_memory() {
         s.submit(p.clone(), greedy(5), sk).unwrap();
         run_all(&mut s, &mut fake);
         assert_eq!(h.tokens(), reference(&fc, &p, &greedy(5), None).0);
-        assert!(s.checkpoints().contains(&(101, CkptKind::System)), "turn {i}: {:?}", s.checkpoints());
+        // every later conversation resumes in the system prompt, at worst
+        // from the Chunk checkpoint before its end
         if i > 0 {
-            assert_eq!(h.finished().counters.cached_tokens, 101);
+            let cached = h.finished().counters.cached_tokens;
+            assert!((96..=101).contains(&cached), "turn {i}: resumed at {cached}, {:?}", s.checkpoints());
         }
         s.check().unwrap();
     }
@@ -419,4 +421,51 @@ fn engine_metrics_follow_the_scheduler() {
     assert_eq!(value("decodrs_sched_live_sequences"), 0.0);
     assert!(value("decodrs_sched_passes_total") > 0.0);
     assert!(value("decodrs_sched_pool_free_bytes") > 0.0);
+}
+
+/// One agentic run: `n_agents` conversations with their own system prompt
+/// (seeded by `salt`), `turns` turns each, the agents' turns interleaved.
+/// Returns the prompt rows evaluated.
+fn agent_run(s: &mut Scheduler, f: &mut FakeBatchForward, fc: &FakeConfig, log: &std::sync::Mutex<decodrs_sched::fake::FakeLog>, salt: u32, n_agents: u32, turns: u32) -> usize {
+    let before = log.lock().unwrap().prefill_rows;
+    let mut convs: Vec<Vec<u32>> = (0..n_agents)
+        .map(|a| {
+            let mut p = seq(salt * 100 + a, 120);
+            p.push(BND);
+            p
+        })
+        .collect();
+    for t in 0..turns {
+        let mut hs = Vec::new();
+        for (a, c) in convs.iter_mut().enumerate() {
+            c.extend(seq(salt * 1000 + t * 10 + a as u32, 30));
+            c.push(BND);
+            let (sk, h) = sink(None);
+            s.submit(c.clone(), greedy(6), sk).unwrap();
+            hs.push((c.clone(), h));
+        }
+        run_all(s, f);
+        for (p, h) in hs {
+            assert_eq!(h.tokens(), reference(fc, &p, &greedy(6), None).0);
+        }
+        s.check().unwrap();
+    }
+    log.lock().unwrap().prefill_rows - before
+}
+
+#[test]
+fn a_second_run_with_new_prompts_reuses_its_own_prefixes() {
+    // The first run's checkpoints (System ones included) fill the pool; the
+    // second run, under another salt, never hits them. Stale checkpoints must
+    // give way to the new run's, or the second run recomputes its prefixes.
+    let mut fc = fake_cfg(true);
+    fc.budget_bytes = 20_000;
+    let (mut fake, log) = FakeBatchForward::new(fc.clone());
+    let mut cfg = sched_cfg();
+    cfg.max_live = 3;
+    let mut s = Scheduler::new(fake.caps(), cfg, eog_fn(), vclock());
+    let first = agent_run(&mut s, &mut fake, &fc, &log, 1, 3, 5);
+    let second = agent_run(&mut s, &mut fake, &fc, &log, 2, 3, 5);
+    eprintln!("prompt rows evaluated: first run {first}, second run {second}; {:?}", s.stats());
+    assert!(second as f64 <= first as f64 * 1.1, "second run {second} rows, first {first}");
 }

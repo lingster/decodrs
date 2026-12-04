@@ -268,6 +268,7 @@ pub mod inkling;
 pub mod mtp;
 pub mod ops;
 pub mod qwen3;
+pub mod qwen4;
 
 pub use cpu::{CpuModel, CpuState, LayerState, Numerics, TraceItem};
 pub use gpu::batch::{Batch, BatchEntry, BatchLayout, BatchOptions};
@@ -275,3 +276,4 @@ pub use gpu::{mem_plan, mem_plan_with, GpuModel, GpuOptions, LoadReport, MemPlan
 pub use hparams::{architecture, Hadamard, Hparams, ModelError, ModelHparams};
 pub use inkling::{InklingForward, InklingModel};
 pub use mtp::{CpuMtp, MtpState};
+pub use qwen4::{Qwen4Forward, Qwen4Model};

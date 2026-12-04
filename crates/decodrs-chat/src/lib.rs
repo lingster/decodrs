@@ -14,6 +14,7 @@ mod inkling_tool;
 mod json_span;
 pub mod parser;
 mod qwen3_format;
+pub mod qwen4;
 pub mod request;
 mod shim;
 pub mod stream;
@@ -23,6 +24,7 @@ pub use format::{detect_format, ChatFormat, ContinueKind, MessageParser, ParseSt
 pub use inkling::InklingFormat;
 pub use inkling_parser::InklingParser;
 pub use qwen3_format::Qwen3Format;
+pub use qwen4::Qwen4Format;
 pub use parser::{random_id, Delta, OutputParser, ParsedMessage, ParserConfig, ToolCall, ToolSpec};
 pub use request::{ChatDefaults, ChatError, ChatFormatter, PreparedChat, ToolChoice, GEN_PREFIX};
 pub use stream::{StopMatcher, Utf8Decoder};

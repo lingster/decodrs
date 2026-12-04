@@ -15,7 +15,10 @@ mod q;
 mod ink;
 #[path = "cpu_q3/mod.rs"]
 mod q3;
+#[path = "cpu_q4/mod.rs"]
+mod qwen4;
 pub(crate) use q::check_load as check_qmat_load;
+pub(crate) use qwen4::mix_p1;
 
 /// Plain-Rust backend. Buffers are host `Vec<u8>`s.
 #[derive(Default)]

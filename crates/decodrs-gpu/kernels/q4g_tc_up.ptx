@@ -1,0 +1,27 @@
+// Qwen3.8-Flash-Next glue, tensor cores (experimental, definition under
+// review): the mixer's up projection, gates and stream mean for many rows.
+// The TC dot of q4g_tc_down.ptx over K = rank (lo rounded to f16; one
+// group). g_s[t][i] = <up[s n + i], lo[t]>, then
+// cur[t][i] = (((0 + xn_0 sig(g_0)) + ...) + xn_3 sig(g_3)) * inv.
+//
+// q4g_tc_up(n, rank, nrows, lo, up, xn, cur, inv)
+// grid (ceil(n / 16), ceil(R / 64)), 128 threads: warp s computes stream s
+// of channels i0 .. i0 + 15 (A rows s 16 + c = up row s n + i0 + c) for 64
+// rows; g goes to shared memory, then each thread forms cur of 8
+// (channel, row) pairs.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+#include "q4g_tc_mma.inc"
+
+#def TR 64
+#def SS 80
+.shared .align 16 .b16 tu_a[$(2 * 64 * SS)];
+.shared .align 16 .b16 tu_b[$(2 * TR * SS)];
+#include "q4g_tc_up.inc"
+
+#TC_UP q4g_tc_up

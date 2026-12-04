@@ -1,0 +1,44 @@
+// Q2_0 products for a few rows (decode, the expert products of a decode
+// pass): q_mv.ptx's kernel (q_mv.inc, q_mv_stage.inc: CTA per (tile,
+// matrix), K split over warps, chunks of pairs, ordered group sums) with a
+// Q2_0 decode stage. The arithmetic of src/qmat/arith.rs bit for bit.
+//
+// Cell (src/qmat/small.rs): per lane 2 planes of 16 bytes (block p = 64
+// columns, word k = 16 columns in crumb order) + 2 f16 scales. A word
+// decodes with four prmt from the table 0x020100FF (code c -> c - 1) into
+// four int8 words of 4 consecutive columns; then the Q8_0 inner loop
+// (units of 32 columns, block b's scale is the f16 of its 64-column block).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+
+.extern .shared .align 16 .b8 qmv_sm[];
+
+#def MV_FAST 1
+#include "q_mv.inc"
+#include "q_mv_stage.inc"
+
+#include "q2_mv.inc"
+
+#MV_PARAMS q2_mv
+{
+    #Q2_MV_BODY 0, 0, 0
+}
+
+#MV_MANY_PARAMS q2_mv_many
+{
+    #Q2_MV_BODY 1, 0, 0
+}
+
+#MV_PARAMS q2_mv_glu
+{
+    #Q2_MV_BODY 3, 0, 0
+}
+
+#MV_PARAMS q2_mv_gin
+{
+    #Q2_MV_BODY 0, 0, 1
+}

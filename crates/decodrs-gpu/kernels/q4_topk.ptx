@@ -1,0 +1,92 @@
+// Qwen3.8-Flash-Next indexer selection (Qwen4Ops::q4_select, second launch):
+// for a row with n_vis > n_top visible pools, the n_top pools of highest
+// score (kernels/q4_score.ptx), ties to the lower pool index, written in
+// ascending order to sel[t][0..n_top].
+//
+// grid (row t), 512 threads. Scores are >= +0, so their bits order them as
+// u32. Rows of up to NT * KPT pools keep their keys in registers (thread i:
+// pools KPT i .. KPT i + KPT - 1), loaded once; longer rows read them from
+// global memory in every pass. A radix select over bits 31..21, 20..10, 9..0 (2048-bin shared
+// histograms, integer counts) finds the n_top-th largest key T and how many
+// keys equal to T are taken (need); then one ascending pass takes every key
+// > T and the first `need` keys == T, compacted by ballot prefix sums. All
+// of it integer: the result is a function of the row's scores only.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def NT 512
+#def KPT 32
+#def NW $(NT / 32)
+#def NB 2048
+// shared: hist[NB] | found bin, need | warp counts eq[NW], sel[NW]
+#def FD_OFF $(NB * 4)
+#def WE_OFF $(FD_OFF + 16)
+#def WS_OFF $(WE_OFF + NW * 4)
+.shared .align 16 .b8 q4_topk_sm[$(WS_OFF + NW * 4)];
+
+.visible .entry q4_topk(
+    .param .u64 p_sc, .param .u32 p_scs, .param .u64 p_pos,
+    .param .u32 p_ratio, .param .u32 p_ntop, .param .u64 p_sel)
+    .maxntid 512, 1, 1
+{
+    .reg .pred %p, %q, %eq, %gt, %take, %inreg, %wempty;
+    .reg .b32 %kr<$(KPT)>;
+    .reg .b32 %me, %lane, %warp, %t, %pos, %nvis, %ntop, %need, %prefix, %mask, %j, %j0, %key, %e, %u, %w, %base;
+    .reg .b32 %c, %x, %v, %run, %b, %lt, %bal, %pre, %ebase, %obase, %tot, %off32;
+    .reg .b64 %a, %off, %row, %row2;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %t, %ctaid.x;
+    mov.u32 %base, q4_topk_sm;
+    ld.param.u64 %a, [p_pos];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %pos, [%a];
+    ld.param.u32 %u, [p_ratio];
+    add.u32 %nvis, %pos, 1;
+    div.u32 %nvis, %nvis, %u;
+    ld.param.u32 %ntop, [p_ntop];
+    setp.le.u32 %p, %nvis, %ntop;
+    @%p bra L_exit;
+    ld.param.u32 %e, [p_scs];
+    mul.lo.u32 %e, %e, %t;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %row, [p_sc];
+    add.u64 %row, %row, %off;
+    // the row's keys -> registers when they fit (16-byte loads; a row of
+    // scores is a multiple of 32 long), zero past nvis; %wempty: this warp
+    // owns no pool (it skips the per-key loops)
+    setp.le.u32 %inreg, %nvis, $(NT * KPT);
+    mul.lo.u32 %j, %warp, $(32 * KPT);
+    setp.ge.u32 %wempty, %j, %nvis;
+#rep k 0 KPT
+    mov.u32 %kr$(k), 0;
+#endrep
+    @!%inreg bra L_noreg;
+    mul.lo.u32 %j, %me, $(KPT);
+    setp.ge.u32 %p, %j, %nvis;
+    @%p bra L_noreg;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %row, %off;
+#rep k 0 KPT / 4
+    ld.global.v4.u32 {%kr$(4 * k), %kr$(4 * k + 1), %kr$(4 * k + 2), %kr$(4 * k + 3)}, [%a + $(16 * k)];
+#endrep
+#rep k 0 KPT
+    add.u32 %u, %j, $(k);
+    setp.ge.u32 %p, %u, %nvis;
+    @%p mov.u32 %kr$(k), 0;
+#endrep
+L_noreg:
+    mov.u32 %need, %ntop;
+    mov.u32 %prefix, 0;
+    mov.u32 %mask, 0;
+#include "q4_topk_radix.inc"
+#include "q4_topk_out.inc"
+L_exit:
+    ret;
+}

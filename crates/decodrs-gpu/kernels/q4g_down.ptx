@@ -1,0 +1,184 @@
+// Qwen3.8-Flash-Next glue: the mixer's down projection and inject logits
+// (q4_mix, second launch; host side src/nv/q4_glue.rs). The dense kernel of
+// inkg_dense.ptx (same row tiling, same inkg_dot.inc summation order, so a
+// row's bits do not depend on the variant or the other rows) with the
+// mixer's epilogue:
+//   o < rank:  lo[t][o]         = silu(<down[o], xn[t]> * inv)
+//   o >= rank: inj[t][o - rank] = <inject[o - rank], xn[t]> * inv
+// q4g_down: tiles of 8 rows, a warp per output, WPC per CTA;
+// q4g_down_s (few rows): tiles of 2 rows, a CTA of NSL warps per output.
+// Requires K % 4 == 0, weight rows 8-byte (BF16) / 16-byte (F32) aligned.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "inkg_dot.inc"
+#include "q4g_common.inc"
+#include "q4g_topk.inc"
+
+// q4g_down(nrows, K, rank, nout, down, inject, bf, xn, lo, inj, inv, raw)
+// raw != 0: no silu (with inv = 1 the plain products: the router).
+#macro DOWN_KERNEL NAME, POST
+#if SMALL
+.shared .align 16 .f32 $(NAME)_red[$(RT * NSL * 32)];
+#endif
+#if POST
+.shared .u32 $(NAME)_last;
+#endif
+.visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
+    .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject, .param .u32 p_bf,
+    .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv,
+    .param .u32 p_raw
+#if POST
+    , .param .u32 p_kk, .param .u64 p_ids, .param .u64 p_wts, .param .u64 p_sg, .param .u64 p_cnt
+#endif
+    )
+{
+    #DOT_REGS
+#if POST
+    #TOPK_REGS
+    .reg .b32 %t;
+#endif
+    .reg .b32 %rank, %nout, %red, %ostr, %oo;
+    .reg .b64 %y;
+    .reg .f32 %res, %inv, %e, %sv;
+    .reg .pred %isd, %raw;
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    ld.param.u32 %cols, [p_k];
+    ld.param.u32 %rank, [p_rank];
+    ld.param.u32 %nout, [p_nout];
+    ld.param.u32 %c, [p_bf];
+    setp.ne.u32 %isbf, %c, 0;
+    mov.u32 %o, %ctaid.x;
+#if SMALL
+    mov.u32 %s, %warp;
+#else
+    mad.lo.u32 %o, %o, $(WPC), %warp;
+    setp.ge.u32 %p, %o, %nout;
+    @%p bra L_done;
+#endif
+    // W row: down o, or inject o - rank
+    setp.lt.u32 %isd, %o, %rank;
+    ld.param.u64 %wp, [p_inject];
+    sub.u32 %oo, %o, %rank;
+    @%isd ld.param.u64 %wp, [p_down];
+    @%isd mov.u32 %oo, %o;
+    mul.wide.u32 %wa, %oo, %cols;
+    shl.b64 %wa, %wa, 2;
+    @%isbf shr.b64 %wa, %wa, 1;
+    add.u64 %wp, %wp, %wa;
+    // out: lo[t][o] (stride rank) or inj[t][o - rank] (stride nout - rank)
+    ld.param.u64 %y, [p_inj];
+    sub.u32 %ostr, %nout, %rank;
+    @%isd ld.param.u64 %y, [p_lo];
+    @%isd mov.u32 %ostr, %rank;
+    ld.param.f32 %inv, [p_inv];
+    ld.param.u32 %c, [p_raw];
+    setp.ne.u32 %raw, %c, 0;
+    ld.param.u64 %x, [p_xn];
+    ld.param.u32 %nr, [p_nrows];
+    mov.u32 %c, %ctaid.y;
+    mul.lo.u32 %t0, %c, $(RT);
+    #ROW_PREDS %cols
+    #SLICE_GEOM
+#if SMALL
+    mov.u32 %red, $(NAME)_red;
+    #DOT_SMALL_SLICE L_d, 0, %red
+    bar.sync 0;
+    setp.ge.u32 %p, %warp, $(RT);
+    @%p bra L_done;
+    add.u32 %t0, %t0, %warp;
+    setp.ge.u32 %p, %t0, %nr;
+    @%p bra L_done;
+    #DOT_SMALL_ROW %res, %red, 0
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    mul.rn.f32 %res, %res, %inv;
+    ld.param.u32 %c, [p_raw];
+    setp.ne.u32 %p, %c, 0;
+    @%p bra L_ns;
+    @!%isd bra L_ns;
+    mov.f32 %sv, %res;
+    #SILU %res, %sv, %e
+L_ns:
+    mad.lo.u32 %c, %t0, %ostr, %oo;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %y, %wa;
+    st.global.f32 [%wa], %res;
+#else
+    #DOT_BIG L_d, 0
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    mad.lo.u32 %c, %t0, %ostr, %oo;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %y, %wa;
+    mul.wide.u32 %xa, %ostr, 4;
+#rep r 0 RT
+    mul.rn.f32 %res, %tot$(r), %inv;
+    @%raw bra L_ns$(r);
+    @!%isd bra L_ns$(r);
+    mov.f32 %sv, %res;
+    #SILU %res, %sv, %e
+L_ns$(r):
+    @%pr$(r) st.global.f32 [%wa], %res;
+    add.u64 %wa, %wa, %xa;
+#endrep
+#endif
+L_done:
+#if POST
+    // the last CTA of the row tile to finish (an arrival count it resets)
+    // runs the router's selection, a warp per row
+    membar.gl;
+    bar.sync 0;
+    mov.u32 %c, %tid.x;
+    setp.ne.u32 %p, %c, 0;
+    @%p bra L_pw;
+    ld.param.u64 %wa, [p_cnt];
+    mov.u32 %c, %ctaid.y;
+    mul.wide.u32 %xa, %c, 4;
+    add.u64 %wa, %wa, %xa;
+    atom.global.add.u32 %c, [%wa], 1;
+    mov.u32 %oo, %nctaid.x;
+    sub.u32 %oo, %oo, 1;
+    setp.eq.u32 %p, %c, %oo;
+    selp.u32 %c, 1, 0, %p;
+    st.shared.u32 [$(NAME)_last], %c;
+    @%p st.global.u32 [%wa], 0;
+L_pw:
+    bar.sync 0;
+    ld.shared.u32 %c, [$(NAME)_last];
+    setp.eq.u32 %p, %c, 0;
+    @%p bra L_ret;
+    membar.gl;
+    setp.ge.u32 %p, %warp, $(RT);
+    @%p bra L_ret;
+    mov.u32 %c, %ctaid.y;
+    mad.lo.u32 %t, %c, $(RT), %warp;
+    setp.ge.u32 %p, %t, %nr;
+    @%p bra L_ret;
+    #TOPK_ROW L_k, p_rank, p_kk, p_lo, p_inj, p_ids, p_wts, p_sg
+L_ret:
+#endif
+    ret;
+}
+#endmacro
+
+#def SMALL 0
+#def RT 8
+#def U 1
+#DOWN_KERNEL q4g_down, 0
+
+#def SMALL 1
+#def RT 2
+#def U 3
+#DOWN_KERNEL q4g_down_s, 0
+
+// q4g_router1 (the router at 1 or 2 rows, one launch): q4g_down_s's
+// products with the raw epilogue (rank = n_exp logits, then the shared
+// logit), then the selection by the last CTA (q4g_topk.inc).
+// (.., raw, k, ids, wts, sgate, cnt)
+#DOWN_KERNEL q4g_router1, 1

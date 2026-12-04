@@ -1,0 +1,275 @@
+// Qwen3.8-Flash-Next glue, tensor cores: the mixer's down + inject
+// products for 1 .. 32 rows (q4_mix, second launch; host side
+// src/nv/q4_glue_tc.rs). The TC dot of q4g_tc_down.ptx bit for bit: f16
+// operands (k slots permuted as q4g_tc_down.ptx says), a segment = 16 chunks of one mma each chained from 0, a group's
+// sum = ((0 + seg_0) + seg_1) + ..., the dot = the groups added in order
+// from the first; output o at mma row o % 16, row t at mma column t % 8.
+//
+// q4g_tcv_down<NT>(nrows, K, rank, nout, down, inject, xn, part, cnt, lo, inj, inv, raw)
+// grid (ceil(nout / 16), G * ceil(R / (8 NT))), 10 warps: warp s = segment
+// s of group g for 16 outputs x 8 NT rows (fragments straight from global
+// memory, UC chunks in flight); the segments' results meet in shared
+// memory and warp 0 adds them in order; G > 1: as q4g_tc_down (group sums
+// to part, the last CTA of the tile adds them and runs the epilogue).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+#include "q4g_tcv_pre.inc"
+
+
+#macro TCV_DOWN NAME, FUSED
+.shared .align 16 .f32 $(NAME)_seg[$(10 * 32 * 4 * NT)];
+.shared .u32 $(NAME)_last;
+#if FUSED
+.shared .align 16 .f32 $(NAME)_px[$(2 * 2560)];
+.shared .align 16 .f32 $(NAME)_pr[$(2 * 2560)];
+.shared .align 16 .f32 $(NAME)_pw[24];
+#endif
+.visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
+    .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject, .param .u64 p_xn,
+    .param .u64 p_part, .param .u64 p_cnt, .param .u64 p_lo, .param .u64 p_inj,
+    .param .f32 p_inv, .param .u32 p_raw
+#if FUSED
+    , .param .u64 p_res, .param .u64 p_out, .param .u64 p_wts, .param .u32 p_kslot,
+    .param .u64 p_sh, .param .u64 p_sg, .param .u64 p_injin, .param .u64 p_norm,
+    .param .f32 p_eps, .param .u64 p_cntp
+#endif
+    )
+{
+#if FUSED
+    .reg .pred %hadd, %hmoe, %pk<10>;
+    .reg .f32 %pkw<10>, %pkv<40>;
+    .reg .b32 %pq, %pi4, %pj, %kslots, %xsa;
+    .reg .b64 %pout, %pwts;
+    .reg .f32 %pr<8>, %po<4>, %pv<8>, %pss<2>, %pg, %pwt, %eps;
+#endif
+    .reg .pred %p, %q, %pc<$(UC)>;
+    .reg .b32 %c, %u, %lane, %warp, %g8, %tig, %kk, %rank, %nout, %nr, %o0, %t0, %gi, %ng, %nch, %ch0, %ch1, %ch, %nseg, %row, %col, %rt;
+    .reg .b32 %wq<$(4 * UC)>, %fa<4>, %fb<$(2 * NT * UC)>;
+    .reg .b64 %a, %w0, %w1, %xp<$(NT)>, %pdn, %pin, %pa64, %wst;
+    .reg .f32 %acc<$(4 * NT)>, %xv<$(4 * NT * UC)>, %f, %e, %inv, %res, %lw, %hw;
+#if P1
+    .reg .b16 %lh<2>;
+    .reg .f32 %lp<2>;
+#endif
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    shr.u32 %g8, %lane, 2;
+    and.b32 %tig, %lane, 3;
+    ld.param.u32 %kk, [p_k];
+    ld.param.u32 %rank, [p_rank];
+    ld.param.u32 %nout, [p_nout];
+    ld.param.u32 %nr, [p_nrows];
+    add.u32 %ng, %kk, 2559;
+    div.u32 %ng, %ng, 2560;
+    mov.u32 %c, %ctaid.y;
+    div.u32 %rt, %c, %ng;
+    rem.u32 %gi, %c, %ng;
+    mul.lo.u32 %t0, %rt, $(8 * NT);
+    mov.u32 %c, %ctaid.x;
+    shl.b32 %o0, %c, 4;
+    // this warp's chunks: segment 10 gi + warp
+    shr.u32 %nch, %kk, 4;
+    mad.lo.u32 %ch0, %gi, 10, %warp;
+    shl.b32 %ch0, %ch0, 4;
+    add.u32 %ch1, %ch0, 16;
+    min.u32 %ch1, %ch1, %nch;
+    // segments of this group
+    mul.lo.u32 %c, %gi, 160;
+    sub.u32 %nseg, %nch, %c;
+    add.u32 %nseg, %nseg, 15;
+    shr.u32 %nseg, %nseg, 4;
+    min.u32 %nseg, %nseg, 10;
+    // weight rows o0 + g8 and o0 + g8 + 8 (clamped; a 16-row tile is all
+    // down or all inject: rank % 16 == 0), column 2 tig
+    ld.param.u64 %pdn, [p_down];
+    ld.param.u64 %pin, [p_inject];
+    // lim = rank (down tile) or nout (inject tile), base 0 or rank
+    setp.lt.u32 %q, %o0, %rank;
+    selp.b32 %row, %rank, %nout, %q;
+    sub.u32 %row, %row, 1;
+    selp.b32 %u, 0, %rank, %q;
+    selp.b64 %a, %pdn, %pin, %q;
+    add.u32 %c, %o0, %g8;
+    min.u32 %c, %c, %row;
+    sub.u32 %c, %c, %u;
+    mul.wide.u32 %w0, %c, %kk;
+    shl.b64 %w0, %w0, 1;
+    add.u64 %w0, %w0, %a;
+    add.u32 %c, %o0, %g8;
+    add.u32 %c, %c, 8;
+    min.u32 %c, %c, %row;
+    sub.u32 %c, %c, %u;
+    mul.wide.u32 %w1, %c, %kk;
+    shl.b64 %w1, %w1, 1;
+    add.u64 %w1, %w1, %a;
+    // permuted k slots: thread tig holds columns 4 tig .. 4 tig + 3 of a chunk
+    shl.b32 %c, %tig, 3;
+    cvt.u64.u32 %wst, %c;
+    add.u64 %w0, %w0, %wst;
+    add.u64 %w1, %w1, %wst;
+    // activation rows t0 + 8 j + g8 (clamped to R - 1), column 2 tig
+    ld.param.u64 %a, [p_xn];
+#rep j 0 NT
+    add.u32 %c, %t0, $(8 * j);
+    add.u32 %c, %c, %g8;
+    sub.u32 %u, %nr, 1;
+    min.u32 %c, %c, %u;
+    mul.lo.u32 %c, %c, %kk;
+    shl.b32 %u, %tig, 2;
+    add.u32 %c, %c, %u;
+    mul.wide.u32 %xp$(j), %c, 4;
+    add.u64 %xp$(j), %xp$(j), %a;
+    mov.f32 %acc$(4*j), 0f00000000;
+    mov.f32 %acc$(4*j+1), 0f00000000;
+    mov.f32 %acc$(4*j+2), 0f00000000;
+    mov.f32 %acc$(4*j+3), 0f00000000;
+#endrep
+#if FUSED
+    // the warp's weight rows of its segment (16 rows x 512 bytes) into L2
+    // while phase P runs: lane l, lines l and l + 32 (4 per row)
+    setp.lt.u32 %p, %ch0, %ch1;
+    @!%p bra L_nopf;
+    shr.u32 %c, %lane, 2;
+    and.b32 %u, %lane, 3;
+    shl.b32 %u, %u, 7;
+    shl.b32 %row, %ch0, 5;
+    add.u32 %u, %u, %row;
+    shl.b32 %row, %tig, 3;
+    sub.u32 %u, %u, %row;
+    cvt.u64.u32 %wst, %u;
+    // rows g8 (w0) and g8 + 8 (w1); lanes split by tig cover 4 lines a row
+    add.u64 %a, %w0, %wst;
+    prefetch.global.L2 [%a];
+    add.u64 %a, %w1, %wst;
+    prefetch.global.L2 [%a];
+L_nopf:
+    #TCV_PRE $(NAME)_px, $(NAME)_pr, $(NAME)_pw
+    // B from shared: row min(8 j + g8, R - 1) (t0 = 0), column of the group
+    add.u32 %c, %g8, 0;
+    sub.u32 %u, %nr, 1;
+    min.u32 %c, %c, %u;
+    mov.u32 %xsa, $(NAME)_px;
+    mad.lo.u32 %xsa, %c, 10240, %xsa;
+    mad.lo.u32 %xsa, %tig, 16, %xsa;
+    mul.lo.u32 %c, %gi, 10240;
+    sub.u32 %xsa, %xsa, %c;
+#endif
+    mov.u32 %ch, %ch0;
+L_ch:
+    setp.ge.u32 %p, %ch, %ch1;
+    @%p bra L_ch_end;
+#rep v 0 UC
+    add.u32 %c, %ch, $(v);
+    setp.lt.u32 %pc$(v), %c, %ch1;
+    shl.b32 %c, %c, 5;
+    cvt.u64.u32 %wst, %c;
+    add.u64 %a, %w0, %wst;
+    @%pc$(v) ld.global.nc.v2.b32 {%wq$(4*v), %wq$(4*v+2)}, [%a];
+    add.u64 %a, %w1, %wst;
+    @%pc$(v) ld.global.nc.v2.b32 {%wq$(4*v+1), %wq$(4*v+3)}, [%a];
+    shl.b64 %wst, %wst, 1;
+#if FUSED
+    cvt.u32.u64 %c, %wst;
+    add.u32 %c, %c, %xsa;
+    @%pc$(v) ld.shared.v4.f32 {%xv$(4*v), %xv$(4*v+1), %xv$(4*v+2), %xv$(4*v+3)}, [%c];
+#else
+#rep j 0 NT
+    add.u64 %a, %xp$(j), %wst;
+    @%pc$(v) ld.global.v4.f32 {%xv$(4*(v*NT+j)), %xv$(4*(v*NT+j)+1), %xv$(4*(v*NT+j)+2), %xv$(4*(v*NT+j)+3)}, [%a];
+#endrep
+#endif
+#endrep
+#rep v 0 UC
+    @!%pc$(v) bra L_sk$(v);
+#rep h 0 4
+    mov.b32 %u, %wq$(4*v+h);
+    shl.b32 %c, %u, 16;
+    mov.b32 %lw, %c;
+    and.b32 %c, %u, 0xffff0000;
+    mov.b32 %hw, %c;
+    cvt.rn.f16x2.f32 %fa$(h), %hw, %lw;
+#endrep
+#rep j 0 NT
+    #TC_MMA_X %acc, $(4*j), %xv$(4*(v*NT+j)), %xv$(4*(v*NT+j)+1), %xv$(4*(v*NT+j)+2), %xv$(4*(v*NT+j)+3)
+#endrep
+L_sk$(v):
+#endrep
+    add.u32 %ch, %ch, $(UC);
+    bra L_ch;
+L_ch_end:
+    // segment results to shared [warp][4 NT][lane]
+    mov.u32 %u, $(NAME)_seg;
+    mad.lo.u32 %c, %warp, $(4 * NT * 32), %lane;
+    shl.b32 %c, %c, 2;
+    add.u32 %u, %u, %c;
+#rep z 0 4 * NT
+    st.shared.f32 [%u + $(z * 128)], %acc$(z);
+#endrep
+    bar.sync 0;
+    setp.ne.u32 %p, %warp, 0;
+    @%p bra L_end;
+    // warp 0: grp = ((0 + seg_0) + seg_1) + ... -> acc
+    mov.u32 %u, $(NAME)_seg;
+    shl.b32 %c, %lane, 2;
+    add.u32 %u, %u, %c;
+#rep z 0 4 * NT
+    mov.f32 %acc$(z), 0f00000000;
+#endrep
+    mov.u32 %ch, 0;
+L_sum:
+    setp.ge.u32 %p, %ch, %nseg;
+    @%p bra L_sum_end;
+#rep z 0 4 * NT
+    ld.shared.f32 %f, [%u + $(z * 128)];
+    add.rn.f32 %acc$(z), %acc$(z), %f;
+#endrep
+    add.u32 %u, %u, $(4 * NT * 128);
+    add.u32 %ch, %ch, 1;
+    bra L_sum;
+L_sum_end:
+#include "q4g_tcv_down_end.inc"
+L_end:
+    ret;
+}
+#endmacro
+
+#def P1 0
+#def NT 1
+#def UC 8
+#TCV_DOWN q4g_tcv_down1, 0
+#def NT 2
+#def UC 4
+#TCV_DOWN q4g_tcv_down2, 0
+#def NT 4
+#def UC 2
+#TCV_DOWN q4g_tcv_down4, 0
+
+// q4g_tcv_downp: 1 .. 2 rows with the pre kernel fused (n = 2560, K =
+// 10240: group g = stream g; q4g_tcv_pre.inc). Inject outputs go to a
+// scratch (inj may alias the combine's inj); q4g_tcv_up copies them.
+#def NT 1
+#def UC 8
+#TCV_DOWN q4g_tcv_downp, 1
+
+// P1 (DECODRS_Q4_MIX_P1): xn in two f16 parts, a high and a low mma per
+// chunk into the same accumulators (TC_MMA_X)
+#def P1 1
+#def NT 1
+#def UC 8
+#TCV_DOWN q4g_tcv_down1_p1, 0
+#def NT 2
+#def UC 4
+#TCV_DOWN q4g_tcv_down2_p1, 0
+#def NT 4
+#def UC 2
+#TCV_DOWN q4g_tcv_down4_p1, 0
+#def NT 1
+#def UC 8
+#TCV_DOWN q4g_tcv_downp_p1, 1
+#def P1 0

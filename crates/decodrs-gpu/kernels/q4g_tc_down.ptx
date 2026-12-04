@@ -1,0 +1,46 @@
+// Qwen3.8-Flash-Next glue, tensor cores (experimental, P2/P1 definition
+// under review): the mixer's down + inject products for many rows.
+//
+// THE TC DOT (every row count must reproduce it): weights bf16 -> f16
+// (cvt.rn), activations f32 -> f16 (cvt.rn; with LOP also the remainder
+// x - f16(x) as a second f16 operand). Per 16-column chunk one
+// mma.m16n8k16 (f32 accumulate; LOP: then the remainder's mma into the same
+// accumulator); a segment = 16 chunks (256 columns) chained from 0; a group
+// = 10 segments (2560 columns): grp = ((0 + seg_0) + seg_1) + ...; the dot =
+// ((grp_0 + grp_1) + ...) from the first group. Output o sits at mma row
+// o % 16, row t at mma column t % 8 in every variant.
+//
+// q4g_tc_down(nrows, K, rank, nout, down, inject, xn, part, cnt, lo, inj, inv, raw)
+// grid (ceil(nout / 64), ceil(R / 64) * G), 256 threads: warp w owns
+// outputs 16 (w % 4) .. + 15 and rows 32 (w / 4) .. + 31 of the tile; the
+// CTA of group g walks its 40 blocks of 64 columns through shared memory.
+// G > 1: group sums to part [G][R][nout]; the last CTA of the tile (count
+// in cnt, reset by it) adds them in order and runs the epilogue
+// (lo = silu(dot inv) for o < rank, inj = dot inv; raw: no silu).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+#include "q4g_tc_mma.inc"
+
+#def TO 64
+#def TR 64
+#def SS 80
+.shared .align 16 .b16 tc_a[$(2 * TO * SS)];
+.shared .align 16 .b16 tc_b[$(2 * TR * SS)];
+.shared .u32 tc_last;
+#include "q4g_tc_down.inc"
+
+#def P1 0
+#def CPA 0
+#def BH 0
+#TC_DOWN q4g_tc_down
+#def BH 1
+#TC_DOWN q4g_tc_down_h
+// CPA = 1 (q4g_tc_down_hc): the f16 rows staged by cp.async (candidate,
+// DECODRS_Q4G_CPA=1)
+#def CPA 1
+#TC_DOWN q4g_tc_down_hc

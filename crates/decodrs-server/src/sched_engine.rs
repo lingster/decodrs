@@ -134,6 +134,16 @@ pub fn load(a: &SchedArgs) -> Result<Arc<dyn Engine>, String> {
     Ok(Arc::new(Router { cards: Arc::new(cards), route: a.route, mirror: a.mirror }))
 }
 
+/// One engine per card behind the request router (`a.route`, `a.mirror`),
+/// for replicas built elsewhere; a single engine is returned as it is.
+pub fn route_over(mut engines: Vec<Arc<dyn Engine>>, a: &SchedArgs) -> Arc<dyn Engine> {
+    if engines.len() == 1 {
+        return engines.pop().unwrap();
+    }
+    let cards = engines.into_iter().map(|engine| Card { engine, busy: AtomicUsize::new(0), recent: Mutex::new(Vec::new()) }).collect();
+    Arc::new(Router { cards: Arc::new(cards), route: a.route, mirror: a.mirror })
+}
+
 struct Card {
     engine: Arc<dyn Engine>,
     /// requests in flight

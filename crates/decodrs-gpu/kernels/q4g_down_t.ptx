@@ -1,0 +1,261 @@
+// Qwen3.8-Flash-Next glue: the mixer's down projection and inject logits
+// for many rows, tiled through shared memory (q4_mix, second launch; host
+// side src/nv/q4_glue.rs). Same products, epilogue and bits as
+// q4g_down.ptx (inkg_dot.inc order), so a row does not depend on the
+// variant that ran it.
+//
+// q4g_down_t[_f](nrows, K, rank, nout, down, inject, xn, lo, inj, inv, raw)
+// raw != 0: no silu (with inv = 1 the plain products: the router).
+// grid (ceil(nout / TN), ceil(R / TM)), 16 warps: warp w owns rows
+// 4 (w % 4) .. + 3 and outputs 8 (w / 4) .. + 7 of the CTA's tile; lane l
+// plays lane l of the dense order: per 128-column step it takes columns
+// 4 l .. 4 l + 3 of every (output, row) pair: a = fma chain within the
+// slice (from 0), c += a at each slice end (slices of ceil(ns / 8) steps),
+// then the butterfly over lanes, done here by recursive halving (lane z
+// ends with pair z = 4 o + r). Tiles are zero past R, nout and K, which
+// adds exact zeros (a sum from +0 never is -0). Per step the CTA stages
+// xn [TM][128] and W [TN][128] (as f32) in one of two shared buffers; the
+// next step's loads are in registers while the current one is computed.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+
+#def TM 16
+#def TN 32
+#def NSL 8
+
+// recursive halving of 2H values a0 .. over lane bit M (see q4g_mix_upr.ptx)
+#macro HALVE H, M
+    and.b32 %c, %lane, $(M);
+    setp.ne.u32 %hb, %c, 0;
+#rep j 0 H
+    selp.f32 %ft, %cc$(j), %cc$(j + H), %hb;
+    mov.b32 %c, %ft;
+    shfl.sync.bfly.b32 %c, %c, $(M), 31, 0xffffffff;
+    mov.b32 %ft, %c;
+    selp.f32 %f, %cc$(j + H), %cc$(j), %hb;
+    add.rn.f32 %cc$(j), %f, %ft;
+#endrep
+#endmacro
+
+#macro DOWN_T NAME, F32
+.shared .align 16 .f32 $(NAME)_x[$(2 * TM * 128)];
+.shared .align 16 .f32 $(NAME)_w[$(2 * TN * 128)];
+.visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
+    .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject,
+    .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv,
+    .param .u32 p_raw)
+    .maxntid 512, 1, 1
+{
+    .reg .pred %p, %q, %hb, %px, %pw;
+    .reg .b32 %bt, %c, %tx, %lane, %warp, %kk, %rank, %nout, %nr, %ns, %sl, %i, %col, %t0, %o0, %xr, %wo, %wc, %xs, %ws, %u, %ob, %rb, %pr, %po, %oo, %ostr;
+    .reg .b32 %wq<4>;
+    .reg .b64 %a, %xa, %wa, %wrow, %pdn, %pin, %y;
+    .reg .f32 %aa<32>, %cc<32>, %xv<16>, %wv<4>, %nx<4>, %nw<8>, %f, %ft, %e, %res, %inv;
+    mov.u32 %tx, %tid.x;
+    and.b32 %lane, %tx, 31;
+    shr.u32 %warp, %tx, 5;
+    ld.param.u32 %kk, [p_k];
+    ld.param.u32 %rank, [p_rank];
+    ld.param.u32 %nout, [p_nout];
+    ld.param.u32 %nr, [p_nrows];
+    ld.param.u64 %pdn, [p_down];
+    ld.param.u64 %pin, [p_inject];
+    mov.u32 %c, %ctaid.x;
+    mul.lo.u32 %o0, %c, $(TN);
+    mov.u32 %c, %ctaid.y;
+    mul.lo.u32 %t0, %c, $(TM);
+    add.u32 %ns, %kk, 127;
+    shr.u32 %ns, %ns, 7;
+    add.u32 %sl, %ns, $(NSL - 1);
+    shr.u32 %sl, %sl, 3;
+    // staging roles: xn row xr = tid / 32, columns 4 (tid % 32); W output
+    // wo = tid / 16, columns 8 (tid % 16)
+    shr.u32 %xr, %tx, 5;
+    shl.b32 %c, %lane, 2;
+    mov.u32 %xs, $(NAME)_x;
+    mad.lo.u32 %u, %xr, 512, %xs;
+    shl.b32 %c, %c, 2;
+    add.u32 %xs, %u, %c;
+    add.u32 %c, %t0, %xr;
+    setp.lt.u32 %px, %c, %nr;
+    mul.lo.u32 %c, %c, %kk;
+    mul.wide.u32 %xa, %c, 4;
+    ld.param.u64 %a, [p_xn];
+    add.u64 %xa, %xa, %a;
+    shr.u32 %wo, %tx, 4;
+    and.b32 %wc, %tx, 15;
+    shl.b32 %wc, %wc, 3;
+    mov.u32 %ws, $(NAME)_w;
+    mad.lo.u32 %u, %wo, 512, %ws;
+    shl.b32 %c, %wc, 2;
+    add.u32 %ws, %u, %c;
+    add.u32 %c, %o0, %wo;
+    setp.lt.u32 %pw, %c, %nout;
+    // W row of output c: down c or inject c - rank
+    setp.lt.u32 %q, %c, %rank;
+    sub.u32 %u, %c, %rank;
+    selp.b32 %u, %c, %u, %q;
+    selp.b64 %wa, %pdn, %pin, %q;
+#if F32
+    mul.wide.u32 %wrow, %u, %kk;
+    shl.b64 %wrow, %wrow, 2;
+#else
+    mul.wide.u32 %wrow, %u, %kk;
+    shl.b64 %wrow, %wrow, 1;
+#endif
+    add.u64 %wa, %wa, %wrow;
+    // compute roles: rows rb .. rb + 3, outputs ob .. ob + 7
+    and.b32 %rb, %warp, 3;
+    shl.b32 %rb, %rb, 2;
+    shr.u32 %ob, %warp, 2;
+    shl.b32 %ob, %ob, 3;
+#rep z 0 32
+    mov.f32 %aa$(z), 0f00000000;
+    mov.f32 %cc$(z), 0f00000000;
+#endrep
+    // double buffer: step j computes from buffer j % 2 while step j + 1's
+    // loads (in registers) go to the other one; one barrier per step
+    mov.u32 %i, 0;
+    #STAGE_LOAD
+    st.shared.v4.f32 [%xs], {%nx0, %nx1, %nx2, %nx3};
+    st.shared.v4.f32 [%ws], {%nw0, %nw1, %nw2, %nw3};
+    st.shared.v4.f32 [%ws + 16], {%nw4, %nw5, %nw6, %nw7};
+    bar.sync 0;
+    mov.u32 %bt, 0;
+    mov.u32 %i, 1;
+    #STAGE_LOAD
+L_step:
+    setp.gt.u32 %p, %i, %ns;
+    @%p bra L_end;
+    // step i - 1 from buffer bt: x of the warp's 4 rows, per output 4 x 4 fma
+    mov.u32 %u, $(NAME)_x;
+    mad.lo.u32 %u, %bt, $(TM * 512), %u;
+    mad.lo.u32 %u, %rb, 512, %u;
+    shl.b32 %c, %lane, 4;
+    add.u32 %u, %u, %c;
+#rep r 0 4
+    ld.shared.v4.f32 {%xv$(4*r), %xv$(4*r+1), %xv$(4*r+2), %xv$(4*r+3)}, [%u + $(512 * r)];
+#endrep
+    mov.u32 %u, $(NAME)_w;
+    mad.lo.u32 %u, %bt, $(TN * 512), %u;
+    mad.lo.u32 %u, %ob, 512, %u;
+    add.u32 %u, %u, %c;
+#rep o 0 8
+    ld.shared.v4.f32 {%wv0, %wv1, %wv2, %wv3}, [%u + $(512 * o)];
+#rep r 0 4
+#rep h 0 4
+    fma.rn.f32 %aa$(4*o+r), %wv$(h), %xv$(4*r+h), %aa$(4*o+r);
+#endrep
+#endrep
+#endrep
+    // step i into the other buffer
+    xor.b32 %bt, %bt, 1;
+    mad.lo.u32 %u, %bt, $(TM * 512), %xs;
+    st.shared.v4.f32 [%u], {%nx0, %nx1, %nx2, %nx3};
+    mad.lo.u32 %u, %bt, $(TN * 512), %ws;
+    st.shared.v4.f32 [%u], {%nw0, %nw1, %nw2, %nw3};
+    st.shared.v4.f32 [%u + 16], {%nw4, %nw5, %nw6, %nw7};
+    bar.sync 0;
+    add.u32 %i, %i, 1;
+    #STAGE_LOAD
+    // slice end (step i - 2 done): c += a, a = 0
+    sub.u32 %c, %i, 1;
+    rem.u32 %c, %c, %sl;
+    setp.eq.u32 %p, %c, 0;
+    sub.u32 %c, %i, 1;
+    setp.eq.or.u32 %p, %c, %ns, %p;
+    @!%p bra L_step;
+#rep z 0 32
+    add.rn.f32 %cc$(z), %cc$(z), %aa$(z);
+    mov.f32 %aa$(z), 0f00000000;
+#endrep
+    bra L_step;
+L_end:
+    #HALVE 16, 16
+    #HALVE 8, 8
+    #HALVE 4, 4
+    #HALVE 2, 2
+    #HALVE 1, 1
+    // lane z: output ob + z / 4, row rb + z % 4
+    shr.u32 %po, %lane, 2;
+    add.u32 %po, %po, %ob;
+    add.u32 %po, %po, %o0;
+    and.b32 %pr, %lane, 3;
+    add.u32 %pr, %pr, %rb;
+    add.u32 %pr, %pr, %t0;
+    setp.ge.u32 %p, %po, %nout;
+    setp.ge.or.u32 %p, %pr, %nr, %p;
+    @%p bra L_done;
+    ld.param.f32 %inv, [p_inv];
+    mul.rn.f32 %res, %cc0, %inv;
+    setp.lt.u32 %q, %po, %rank;
+    @!%q bra L_inj;
+    ld.param.u32 %c, [p_raw];
+    setp.ne.u32 %p, %c, 0;
+    @%p bra L_lo;
+    mov.f32 %f, %res;
+    #SILU %res, %f, %e
+L_lo:
+    ld.param.u64 %y, [p_lo];
+    mov.u32 %oo, %po;
+    mov.u32 %ostr, %rank;
+    bra L_st;
+L_inj:
+    ld.param.u64 %y, [p_inj];
+    sub.u32 %oo, %po, %rank;
+    sub.u32 %ostr, %nout, %rank;
+L_st:
+    mad.lo.u32 %c, %pr, %ostr, %oo;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %y, %a;
+    st.global.f32 [%a], %res;
+L_done:
+    ret;
+}
+#endmacro
+
+// next step's tile into registers (0 past R, nout, K): step i, column
+// 128 i + 4 (tid % 32) of xn row xr; 128 i + wc .. + 7 of W row wo
+#macro STAGE_LOAD
+#rep z 0 4
+    mov.f32 %nx$(z), 0f00000000;
+#endrep
+#rep z 0 8
+    mov.f32 %nw$(z), 0f00000000;
+#endrep
+    setp.lt.u32 %p, %i, %ns;
+    shl.b32 %col, %i, 7;
+    shl.b32 %c, %lane, 2;
+    add.u32 %c, %col, %c;
+    setp.lt.and.u32 %q, %c, %kk, %p;
+    and.pred %q, %q, %px;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %xa, %a;
+    @%q ld.global.nc.v4.f32 {%nx0, %nx1, %nx2, %nx3}, [%a];
+    add.u32 %c, %col, %wc;
+    setp.lt.and.u32 %q, %c, %kk, %p;
+    and.pred %q, %q, %pw;
+#if F32
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %wa, %a;
+    @%q ld.global.nc.v4.f32 {%nw0, %nw1, %nw2, %nw3}, [%a];
+    @%q ld.global.nc.v4.f32 {%nw4, %nw5, %nw6, %nw7}, [%a + 16];
+#else
+    mul.wide.u32 %a, %c, 2;
+    add.u64 %a, %wa, %a;
+    @%q ld.global.nc.v4.u32 {%wq0, %wq1, %wq2, %wq3}, [%a];
+    @!%q bra Lsl_$(UID);
+#rep h 0 4
+    #BF2 %nw$(2*h), %nw$(2*h+1), %wq$(h), %u
+#endrep
+Lsl_$(UID):
+#endif
+#endmacro
+
+#DOWN_T q4g_down_t, 0
+#DOWN_T q4g_down_t_f, 1

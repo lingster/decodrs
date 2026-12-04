@@ -53,6 +53,7 @@ pub enum ModelHparams {
     Qwen35(Hparams),
     Inkling2Loop(crate::inkling::InklingHparams),
     Qwen3(crate::qwen3::Qwen3Hparams),
+    Qwen4Exp(crate::qwen4::Qwen4Hparams),
 }
 
 impl ModelHparams {
@@ -60,6 +61,7 @@ impl ModelHparams {
         match architecture(g)? {
             crate::inkling::hparams::ARCH => Ok(ModelHparams::Inkling2Loop(crate::inkling::InklingHparams::from_gguf(g)?)),
             crate::qwen3::ARCH => Ok(ModelHparams::Qwen3(crate::qwen3::Qwen3Hparams::from_gguf(g)?)),
+            crate::qwen4::hparams::ARCH => Ok(ModelHparams::Qwen4Exp(crate::qwen4::Qwen4Hparams::from_gguf(g)?)),
             _ => Ok(ModelHparams::Qwen35(Hparams::from_gguf(g)?)),
         }
     }

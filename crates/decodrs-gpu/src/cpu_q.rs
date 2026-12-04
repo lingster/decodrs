@@ -6,7 +6,7 @@
 
 use super::CpuBackend;
 use crate::host::f32_bytes;
-use crate::qmat::{dequantize_row, QFmt, GROUP};
+use crate::qmat::{dequantize_row, QFmt};
 use crate::{Backend, Error, QMat, Result, View};
 
 impl CpuBackend {
@@ -99,7 +99,7 @@ impl CpuBackend {
 
 /// Shape checks shared by the backends' `load_qmat`.
 pub(crate) fn check_load(fmt: QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<()> {
-    if cols % GROUP != 0 || rows == 0 || n_mat == 0 || data.len() != fmt.mat_bytes(rows, cols, n_mat) || scale.is_some_and(|s| s.len() != n_mat) {
+    if cols % fmt.col_multiple() != 0 || rows == 0 || n_mat == 0 || data.len() != fmt.mat_bytes(rows, cols, n_mat) || scale.is_some_and(|s| s.len() != n_mat) {
         return Err(Error::Shape(format!("{:?} {} x {} x {}: {} bytes, {:?} scales", fmt, rows, cols, n_mat, data.len(), scale.map(|s| s.len()))));
     }
     Ok(())

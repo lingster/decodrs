@@ -33,6 +33,8 @@
 mod ops;
 mod ops_fused;
 mod ops_q;
+mod ops_q4;
+mod args_q4;
 mod replica;
 mod route;
 pub(crate) mod valid;

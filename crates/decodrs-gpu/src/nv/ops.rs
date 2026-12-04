@@ -611,6 +611,26 @@ impl Backend for NvBackend {
         self.embed_q_impl(w, ids, y)
     }
 
+    fn linear_q_experts_glu(&mut self, w: &QMat, x: View, ids: View, k: usize, act: View, n_rows: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_q_experts_glu_impl(w, x, ids, k, act, n_rows)
+    }
+
+    fn linear_q_glu(&mut self, w: &QMat, x: View, act: View, n_rows: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_q_glu_impl(w, x, act, n_rows)
+    }
+
+    fn linear_q_glu_down(&mut self, gate: &QMat, up: &QMat, down: &QMat, x: View, gu: View, y: View, n_rows: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_q_glu_down_impl(gate, up, down, x, gu, y, n_rows)
+    }
+
+    fn linear_q_moe(&mut self, m: &crate::QMoe) -> Result<()> {
+        self.enter()?;
+        self.linear_q_moe_impl(m)
+    }
+
     fn argmax(&mut self, x: View, n: usize) -> Result<u32> {
         self.enter()?;
         self.argmax_impl(x, n)

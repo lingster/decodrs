@@ -116,6 +116,7 @@ enum ParamKind {
 }
 
 const THINK_CLOSE: &str = "</think>";
+const THINK_CLOSE_NL: &str = "\n</think>";
 const TOOL_CALL_OPEN: &str = "<tool_call>";
 const TOOL_CALL_CLOSE: &str = "</tool_call>";
 const FUNC_OPEN: &str = "<function=";
@@ -149,6 +150,9 @@ pub struct OutputParser {
     open_think: bool,
     /// JSON-style tool calls keep `arguments` as written (Qwen3, Hermes style).
     raw_args: bool,
+    /// Newer llama.cpp: the newline the template puts before `</think>` is not
+    /// part of the reasoning (`\n</think>` closes the block).
+    trim_think_newline: bool,
 }
 
 impl OutputParser {
@@ -177,6 +181,7 @@ impl OutputParser {
             id_gen: IdGen::new(),
             open_think: false,
             raw_args: false,
+            trim_think_newline: false,
         }
     }
 
@@ -185,6 +190,13 @@ impl OutputParser {
     pub fn qwen3(mut self) -> Self {
         self.open_think = true;
         self.raw_args = true;
+        self
+    }
+
+    /// Leave the newline before `</think>` out of the reasoning (the newer
+    /// llama.cpp `qwen3-coder` parser; Qwen3.8-Flash-Next).
+    pub fn with_think_newline_trimmed(mut self) -> Self {
+        self.trim_think_newline = true;
         self
     }
 
@@ -353,12 +365,14 @@ impl OutputParser {
             }
             self.section_started = true;
         }
-        let triggers = [THINK_CLOSE, TOOL_CALL_OPEN];
+        let close = if self.trim_think_newline { THINK_CLOSE_NL } else { THINK_CLOSE };
+        // `</think>` alone still closes when no newline precedes it.
+        let triggers = [close, THINK_CLOSE, TOOL_CALL_OPEN];
         if let Some((pos, which)) = find_first(&self.buf, &triggers) {
             let text = self.consume(pos);
             self.emit(out, Delta::Reasoning(text));
-            if which == 0 {
-                self.consume(THINK_CLOSE.len());
+            if which < 2 {
+                self.consume(triggers[which].len());
             }
             self.state = State::Content;
             self.section_started = false;

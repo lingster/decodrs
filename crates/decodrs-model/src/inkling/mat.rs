@@ -1,4 +1,5 @@
-//! Weight matrices kept packed in the mmap and decoded one row at a time.
+//! Weight matrices kept packed in the mmap and decoded one row at a time
+//! (any type with a host dequantiser; shared by the `qwen4exp` reference).
 //!
 //! A matrix with GGUF dims `[n_in, n_out]` (or one expert of
 //! `[n_in, n_out, n_expert]`) is `n_out` rows of `n_in`; `W(x)[r] = sum_i
@@ -54,11 +55,10 @@ impl Mat {
         if t.dims.iter().map(|&d| d as usize).collect::<Vec<_>>() != dims {
             return Err(ModelError::Unsupported(format!("{name}: dims {:?}, expected {dims:?}", t.dims)));
         }
-        use ggml_type::*;
-        if ![F32, F16, BF16, Q8_0, NVFP4].contains(&t.ggml_type) {
+        // every type with a host dequantiser (decodrs_gguf::dequant)
+        let Some((blk, blk_bytes)) = type_block(t.ggml_type).filter(|_| dequant_supported(t.ggml_type)) else {
             return Err(ModelError::Unsupported(format!("{name}: type {} not supported", t.ggml_type)));
-        }
-        let (blk, blk_bytes) = type_block(t.ggml_type).expect("known type");
+        };
         if !(n_in as u64).is_multiple_of(blk) {
             return Err(ModelError::Unsupported(format!("{name}: row length {n_in} not a multiple of {blk}")));
         }
@@ -103,6 +103,18 @@ impl Mat {
         Mat { row0: e * self.n_out, scale, ..self.clone() }
     }
 
+    /// Rows `start .. start + n` of this matrix (a fused projection's part).
+    pub fn rows(&self, start: usize, n: usize) -> Mat {
+        assert!(start + n <= self.n_out, "{}: rows {start}+{n} of {}", self.name(), self.n_out);
+        Mat { row0: self.row0 + start, n_out: n, ..self.clone() }
+    }
+
+    /// Raw bytes of this matrix's rows (all of a 2-D tensor, or a [`Mat::rows`] part).
+    pub fn rows_bytes(&self) -> &[u8] {
+        let all = self.gguf.tensor_bytes(&self.info);
+        &all[self.row0 * self.row_bytes..(self.row0 + self.n_out) * self.row_bytes]
+    }
+
     pub fn ggml_type(&self) -> u32 {
         self.info.ggml_type
     }
@@ -111,6 +123,17 @@ impl Mat {
     /// The GGUF tensor's name.
     pub fn name(&self) -> &str {
         &self.info.name
+    }
+
+    /// Page-cache hint for the whole tensor ([`GgufFile::advise`]).
+    pub fn advise(&self, random: bool) {
+        self.gguf.advise(&self.info, random);
+    }
+
+    /// Read the whole tensor into the page cache ([`GgufFile::prefetch`]);
+    /// blocks until done, returns the bytes read.
+    pub fn prefetch(&self) -> usize {
+        self.gguf.prefetch(&self.info)
     }
 
     pub fn tensor_bytes(&self) -> &[u8] {
@@ -146,11 +169,16 @@ impl Mat {
         // [n_out][n_tok], then transposed
         let mut yt = vec![0.0f32; self.n_out * n_tok];
         yt.par_chunks_mut(ROWS_PER_TASK * n_tok).enumerate().for_each(|(task, out)| {
-            let mut row = vec![0.0f32; n_in];
-            for (i, ys) in out.chunks_exact_mut(n_tok).enumerate() {
-                self.decode_row(task * ROWS_PER_TASK + i, &mut row);
-                for (y, xt) in ys.iter_mut().zip(x.chunks_exact(n_in)) {
-                    *y = dot(&row, xt) * self.scale;
+            // decode the task's rows once, then stream the inputs once for all of
+            // them (each output is the same `dot` as row by row: bit-identical)
+            let n_rows = out.len() / n_tok;
+            let mut rows = vec![0.0f32; n_rows * n_in];
+            for (i, row) in rows.chunks_exact_mut(n_in).enumerate() {
+                self.decode_row(task * ROWS_PER_TASK + i, row);
+            }
+            for (t, xt) in x.chunks_exact(n_in).enumerate() {
+                for (i, row) in rows.chunks_exact(n_in).enumerate() {
+                    out[i * n_tok + t] = dot(row, xt) * self.scale;
                 }
             }
         });
@@ -188,8 +216,15 @@ pub fn decode(ty: u32, bytes: &[u8], out: &mut [f32]) {
         }
         Q8_0 => dequantize_q8_0(bytes, out),
         NVFP4 => dequantize_nvfp4(bytes, out),
-        other => panic!("decode: unsupported type {other}"),
+        other => assert!(decodrs_gguf::dequant::dequantize(other, bytes, out), "decode: unsupported type {other}"),
     }
+}
+
+/// A host dequantiser exists for `ty`.
+fn dequant_supported(ty: u32) -> bool {
+    let Some((blk, bytes)) = type_block(ty) else { return false };
+    let mut out = vec![0f32; blk as usize];
+    decodrs_gguf::dequant::dequantize(ty, &vec![0u8; bytes as usize], &mut out)
 }
 
 /// A small F32 tensor read whole, with an element-count check.

@@ -1,0 +1,284 @@
+// Qwen3.8-Flash-Next glue, tensor cores: the mixer's up projection, gates
+// and stream mean for 1 .. 32 rows (q4_mix, third launch; host side
+// src/nv/q4_glue_tc.rs). The TC dot of q4g_tc_up.ptx bit for bit (f16
+// operands; segments of 16 chunks chained from 0; grp = ((0 + seg_0) +
+// seg_1) + ...; channel i of stream s at mma row (s n + i) % 16 = i % 16
+// when n % 16 == 0, row t at mma column t % 8).
+//
+// q4g_tcv_up<NT>(n, rank, nrows, lo, up, xn, cur, inv, ijs, injo)
+// injo != 0: CTA (0, 0) first copies inj = ijs (4 R values; the fused
+// down's inject outputs).
+// grid (ceil(n / 16), ceil(R / (8 NT))), 4 warps: warp s = stream s of
+// channels i0 .. i0 + 15 for 8 NT rows; g to shared memory, then
+// cur = (((0 + xn_0 sig(g_0)) + ...) + xn_3 sig(g_3)) * inv.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+
+#def GS 68
+
+#macro TCV_UP NAME
+.shared .align 16 .f32 $(NAME)_g[$(8 * NT * GS)];
+.visible .entry $(NAME)(.param .u32 p_n, .param .u32 p_rank, .param .u32 p_nrows,
+    .param .u64 p_lo, .param .u64 p_up, .param .u64 p_xn, .param .u64 p_cur, .param .f32 p_inv,
+    .param .u64 p_ijs, .param .u64 p_injo)
+{
+    .reg .pred %p, %q, %pc<$(UC)>;
+    .reg .b32 %c, %u, %tx, %lane, %warp, %g8, %tig, %kk, %n, %nr, %i0, %t0, %nch, %ch, %row, %col, %s;
+    .reg .b32 %wq<$(4 * UC)>, %fa<4>, %fb<2>;
+    .reg .b64 %a, %w0, %w1, %xp<$(NT)>, %wst, %b;
+    .reg .f32 %acc<$(4 * NT)>, %grp<$(4 * NT)>, %xv<$(4 * NT * UC)>, %f, %e, %inv, %cur, %x, %lw, %hw;
+#if P1
+    .reg .b16 %lh<2>;
+    .reg .f32 %lp<2>;
+#endif
+#if XPF
+    .reg .f32 %xq<$(4 * NT)>;
+#endif
+    mov.u32 %tx, %tid.x;
+    and.b32 %lane, %tx, 31;
+    shr.u32 %warp, %tx, 5;
+    shr.u32 %g8, %lane, 2;
+    and.b32 %tig, %lane, 3;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %kk, [p_rank];
+    ld.param.u32 %nr, [p_nrows];
+    ld.param.f32 %inv, [p_inv];
+    // fused path: the inject outputs from their scratch (CTA (0, 0))
+    ld.param.u64 %a, [p_injo];
+    setp.eq.u64 %p, %a, 0;
+    mov.u32 %c, %ctaid.x;
+    mov.u32 %u, %ctaid.y;
+    or.b32 %c, %c, %u;
+    setp.ne.or.u32 %p, %c, 0, %p;
+    shl.b32 %u, %nr, 2;
+    setp.ge.or.u32 %p, %tx, %u, %p;
+    @%p bra L_noij;
+    mul.wide.u32 %wst, %tx, 4;
+    add.u64 %a, %a, %wst;
+    ld.param.u64 %b, [p_ijs];
+    add.u64 %b, %b, %wst;
+    ld.global.f32 %f, [%b];
+    st.global.f32 [%a], %f;
+L_noij:
+    mov.u32 %c, %ctaid.x;
+    shl.b32 %i0, %c, 4;
+    mov.u32 %c, %ctaid.y;
+    mul.lo.u32 %t0, %c, $(8 * NT);
+#if XPF
+    // XPF: the epilogue's xn values (independent of g) loaded before the
+    // products, so their round trip overlaps the weight stream
+    and.b32 %c, %tx, 15;
+    add.u32 %col, %i0, %c;
+    setp.lt.u32 %q, %col, %n;
+    shr.u32 %s, %tx, 4;
+    ld.param.u64 %b, [p_xn];
+    mul.wide.u32 %wst, %n, 4;
+#rep m 0 NT
+    add.u32 %ch, %t0, %s;
+    add.u32 %ch, %ch, $(8 * m);
+    setp.lt.u32 %p, %ch, %nr;
+    and.pred %p, %p, %q;
+    shl.b32 %c, %ch, 2;
+    mad.lo.u32 %c, %c, %n, %col;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %a, %b;
+#rep q4 0 4
+    @%p ld.global.f32 %xq$(4 * m + q4), [%a];
+    add.u64 %a, %a, %wst;
+#endrep
+#endrep
+#endif
+    shr.u32 %nch, %kk, 4;
+    // up rows s n + min(i0 + g8 (+8), n - 1), column 2 tig
+    ld.param.u64 %a, [p_up];
+    sub.u32 %u, %n, 1;
+    add.u32 %c, %i0, %g8;
+    min.u32 %c, %c, %u;
+    mad.lo.u32 %c, %warp, %n, %c;
+    mul.wide.u32 %w0, %c, %kk;
+    shl.b64 %w0, %w0, 1;
+    add.u64 %w0, %w0, %a;
+    add.u32 %c, %i0, %g8;
+    add.u32 %c, %c, 8;
+    min.u32 %c, %c, %u;
+    mad.lo.u32 %c, %warp, %n, %c;
+    mul.wide.u32 %w1, %c, %kk;
+    shl.b64 %w1, %w1, 1;
+    add.u64 %w1, %w1, %a;
+    // permuted k slots: thread tig holds columns 4 tig .. 4 tig + 3 of a chunk
+    shl.b32 %c, %tig, 3;
+    cvt.u64.u32 %wst, %c;
+    add.u64 %w0, %w0, %wst;
+    add.u64 %w1, %w1, %wst;
+    ld.param.u64 %a, [p_lo];
+#rep j 0 NT
+    add.u32 %c, %t0, $(8 * j);
+    add.u32 %c, %c, %g8;
+    sub.u32 %u, %nr, 1;
+    min.u32 %c, %c, %u;
+    mul.lo.u32 %c, %c, %kk;
+    shl.b32 %u, %tig, 2;
+    add.u32 %c, %c, %u;
+    mul.wide.u32 %xp$(j), %c, 4;
+    add.u64 %xp$(j), %xp$(j), %a;
+#endrep
+#rep z 0 4 * NT
+    mov.f32 %acc$(z), 0f00000000;
+    mov.f32 %grp$(z), 0f00000000;
+#endrep
+    mov.u32 %ch, 0;
+L_ch:
+    setp.ge.u32 %p, %ch, %nch;
+    @%p bra L_ch_end;
+#rep v 0 UC
+    add.u32 %c, %ch, $(v);
+    setp.lt.u32 %pc$(v), %c, %nch;
+    shl.b32 %c, %c, 5;
+    cvt.u64.u32 %wst, %c;
+    add.u64 %a, %w0, %wst;
+    @%pc$(v) ld.global.nc.v2.b32 {%wq$(4*v), %wq$(4*v+2)}, [%a];
+    add.u64 %a, %w1, %wst;
+    @%pc$(v) ld.global.nc.v2.b32 {%wq$(4*v+1), %wq$(4*v+3)}, [%a];
+    shl.b64 %wst, %wst, 1;
+#rep j 0 NT
+    add.u64 %a, %xp$(j), %wst;
+    @%pc$(v) ld.global.v4.f32 {%xv$(4*(v*NT+j)), %xv$(4*(v*NT+j)+1), %xv$(4*(v*NT+j)+2), %xv$(4*(v*NT+j)+3)}, [%a];
+#endrep
+#endrep
+#rep v 0 UC
+    @!%pc$(v) bra L_sk$(v);
+#rep h 0 4
+    mov.b32 %u, %wq$(4*v+h);
+    shl.b32 %c, %u, 16;
+    mov.b32 %lw, %c;
+    and.b32 %c, %u, 0xffff0000;
+    mov.b32 %hw, %c;
+    cvt.rn.f16x2.f32 %fa$(h), %hw, %lw;
+#endrep
+#rep j 0 NT
+    #TC_MMA_X %acc, $(4*j), %xv$(4*(v*NT+j)), %xv$(4*(v*NT+j)+1), %xv$(4*(v*NT+j)+2), %xv$(4*(v*NT+j)+3)
+#endrep
+    // segment end after chunk ch + v (every 16 chunks, or the last)
+    add.u32 %c, %ch, $(v + 1);
+    and.b32 %u, %c, 15;
+    setp.eq.u32 %p, %u, 0;
+    setp.eq.or.u32 %p, %c, %nch, %p;
+    @!%p bra L_sk$(v);
+#rep z 0 4 * NT
+    add.rn.f32 %grp$(z), %grp$(z), %acc$(z);
+    mov.f32 %acc$(z), 0f00000000;
+#endrep
+L_sk$(v):
+#endrep
+    add.u32 %ch, %ch, $(UC);
+    bra L_ch;
+L_ch_end:
+    // g to shared: element (j, e): channel g8 + 8 (e / 2) of stream warp,
+    // row 8 j + 2 tig + e % 2 -> [row][16 warp + channel]
+    mov.u32 %u, $(NAME)_g;
+#rep j 0 NT
+#rep e 0 4
+    mad.lo.u32 %row, %tig, 2, $(8 * j + e % 2);
+    mad.lo.u32 %col, %warp, 16, %g8;
+    add.u32 %col, %col, $(8 * (e / 2));
+    mad.lo.u32 %c, %row, $(GS), %col;
+    shl.b32 %c, %c, 2;
+    add.u32 %c, %c, %u;
+    st.shared.f32 [%c], %grp$(4*j+e);
+#endrep
+#endrep
+    bar.sync 0;
+    // cur of (channel c = tx % 16, rows tx / 16 + 8 m)
+    and.b32 %c, %tx, 15;
+    add.u32 %col, %i0, %c;
+    setp.lt.u32 %q, %col, %n;
+    shr.u32 %s, %tx, 4;
+#rep m 0 NT
+    add.u32 %row, %s, $(8 * m);
+    add.u32 %ch, %t0, %row;
+    setp.lt.u32 %p, %ch, %nr;
+    and.pred %p, %p, %q;
+    @!%p bra L_c$(m);
+    shl.b32 %c, %ch, 2;
+    mad.lo.u32 %c, %c, %n, %col;
+    mul.wide.u32 %a, %c, 4;
+    ld.param.u64 %b, [p_xn];
+    add.u64 %a, %a, %b;
+    mul.wide.u32 %b, %n, 4;
+    mov.f32 %cur, 0f00000000;
+    and.b32 %c, %tx, 15;
+    mad.lo.u32 %c, %row, $(GS), %c;
+    shl.b32 %c, %c, 2;
+    add.u32 %c, %c, %u;
+#rep q4 0 4
+    ld.shared.f32 %f, [%c + $(64 * q4)];
+    #SIGMOID %f, %f, %e
+#if XPF
+    mov.f32 %x, %xq$(4 * m + q4);
+#else
+    ld.global.f32 %x, [%a];
+#endif
+    mul.rn.f32 %x, %x, %f;
+    add.rn.f32 %cur, %cur, %x;
+    add.u64 %a, %a, %b;
+#endrep
+    mul.rn.f32 %cur, %cur, %inv;
+    mad.lo.u32 %c, %ch, %n, %col;
+    mul.wide.u32 %a, %c, 4;
+    ld.param.u64 %b, [p_cur];
+    add.u64 %a, %a, %b;
+    st.global.f32 [%a], %cur;
+L_c$(m):
+#endrep
+    ret;
+}
+#endmacro
+
+#def P1 0
+#def XPF 0
+#def NT 1
+#def UC 8
+#TCV_UP q4g_tcv_up1
+#def NT 2
+#def UC 4
+#TCV_UP q4g_tcv_up2
+#def NT 4
+#def UC 2
+#TCV_UP q4g_tcv_up4
+// XPF = 1: xn prefetched before the products (same bits; the host's
+// default, DECODRS_Q4G_UPX=0 picks the kernels above)
+#def XPF 1
+#def NT 1
+#def UC 8
+#TCV_UP q4g_tcv_up1x
+#def NT 2
+#def UC 4
+#TCV_UP q4g_tcv_up2x
+#def NT 4
+#def UC 2
+#TCV_UP q4g_tcv_up4x
+// candidates (DECODRS_Q4G_UC): 1 row with 10 / 5 chunks per load batch
+#def XPF 1
+#def NT 1
+#def UC 10
+#TCV_UP q4g_tcv_up1x_uc10
+#def UC 5
+#TCV_UP q4g_tcv_up1x_uc5
+// P1 (DECODRS_Q4_MIX_P1): silu(lo / 4) in two f16 parts (TC_MMA_X)
+#def P1 1
+#def XPF 1
+#def NT 1
+#def UC 8
+#TCV_UP q4g_tcv_up1x_p1
+#def NT 2
+#def UC 4
+#TCV_UP q4g_tcv_up2x_p1
+#def NT 4
+#def UC 2
+#TCV_UP q4g_tcv_up4x_p1
+#def P1 0

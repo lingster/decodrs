@@ -4,7 +4,8 @@
 //! of kernel for a call. Every kernel computes the arithmetic of
 //! [`crate::qmat::arith`] bit for bit.
 
-use super::qmma::SORT_MAX;
+use super::qmma::sort_max;
+use super::qnames::{kernel, QVar};
 use super::{Arg, NvBackend};
 use crate::cpu::check_qmat_load;
 use crate::qmat::{self, QFmt};
@@ -33,8 +34,6 @@ pub(crate) const MV_FUSED_MAX: usize = 2;
 /// Pairs per pass over a dense matrix's weights in the few-row kernel (at
 /// most 18: the staging covers 6 passes of 3 pairs).
 pub(crate) const MV_CHUNK: usize = 16;
-/// Pairs per pass of an expert call (more pairs on one expert: more passes).
-const MV_CHUNK_EXPERT: usize = 4;
 /// From this many rows a dense call takes the tensor-core kernel.
 const MMA_MIN_ROWS: usize = 24;
 /// Matrix rows from which a dense call of 8+ rows takes the tensor cores.
@@ -52,9 +51,26 @@ pub(crate) struct Pairs {
     pub xdiv: usize,
     /// rows of the call (tokens)
     pub rows: usize,
-    /// SITU epilogue (beta, lbeta): the output is `act[p][rows / 2]`
-    /// (few-row kernel only)
-    pub situ: Option<(f32, f32)>,
+    /// epilogue of a gate/up product (few-row kernel only)
+    pub epi: Epi,
+    /// the input is a `[gate rows ; up rows]` pair, `x = silu_mul(g, u)`
+    /// (`linear_q_glu_down`; u at `+ n_x * cols`)
+    pub gin: bool,
+    /// the activations already rounded (`q8_act` codes and scales): one
+    /// rounding shared by several products of the same input
+    pub act: Option<(u64, u64)>,
+}
+
+/// The epilogue of a stacked `[gate ; up]` product: the output is
+/// `act[p][rows / 2]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Epi {
+    /// the products themselves
+    None,
+    /// Inkling's SITU (beta, lbeta)
+    Situ(f32, f32),
+    /// ggml's SiLU GLU (`silu_mul`)
+    Glu,
 }
 
 impl NvBackend {
@@ -64,6 +80,9 @@ impl NvBackend {
 
     pub(crate) fn load_qmat_impl(&mut self, fmt: QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat> {
         check_qmat_load(fmt, data, rows, cols, n_mat, scale)?;
+        if kernel(fmt, QVar::Mv).is_none() {
+            return Err(Error::Unavailable(format!("{fmt:?} matrices have no device kernels yet")));
+        }
         let dev = qmat::to_device(fmt, data, rows, cols, n_mat);
         let buf = self.alloc_weights(dev.len())?;
         let what = format!("{} ({:?} {} x {} x {}, device image)", self.upload_label, fmt, rows, cols, n_mat);
@@ -88,10 +107,21 @@ impl NvBackend {
         }
     }
 
-    /// The kernel family for a call of `rows` rows on a matrix of `m_rows`.
-    pub(crate) fn q_kind(&self, m_rows: usize, experts: bool, rows: usize) -> QKernels {
+    /// The kernel family for a call of `rows` rows on a matrix of `m_rows`
+    /// in format `fmt`.
+    pub(crate) fn q_kind(&self, fmt: QFmt, m_rows: usize, experts: bool, rows: usize) -> QKernels {
+        let min_rows = match (experts, fmt) {
+            (true, _) => MMA_MIN_ROWS_EXPERTS,
+            (false, QFmt::Q8_0 | QFmt::Nvfp4) => MMA_MIN_ROWS,
+            // the qwen4exp formats: the few-row kernel's per-pair cost grows
+            // with the decode, so a matrix with enough 64-row blocks to fill
+            // the card takes the tensor cores from fewer rows (bench -- qw)
+            (false, _) if m_rows >= 8192 => 8,
+            (false, _) if m_rows >= 6144 => 12,
+            (false, _) => MMA_MIN_ROWS,
+        };
         match self.q_kernels {
-            QKernels::Auto if rows >= if experts { MMA_MIN_ROWS_EXPERTS } else { MMA_MIN_ROWS } => QKernels::Mma,
+            QKernels::Auto if rows >= min_rows => QKernels::Mma,
             // a matrix with enough 64-row blocks to fill the card several
             // times over (the output head) pays from 8 rows
             QKernels::Auto if !experts && rows >= 8 && m_rows >= MMA_MANY_MATRIX_ROWS => QKernels::Mma,
@@ -116,13 +146,41 @@ impl NvBackend {
         Ok((pq, pd))
     }
 
+    /// [`Self::q_act`] of `x = silu_mul(g, u)`, `g` the `n` rows at `x`, `u`
+    /// the `n` rows after them (`q8_act_glu`).
+    pub(crate) fn q_act_glu(&mut self, x: View, n: usize, cols: usize) -> Result<(u64, u64)> {
+        self.q_act_glu_in(x, n, cols, ["q_act_q", "q_act_d"])
+    }
+
+    /// [`Self::q_act_glu`] into the scratch buffers named `bufs` (codes,
+    /// scales).
+    pub(crate) fn q_act_glu_in(&mut self, x: View, n: usize, cols: usize, bufs: [&'static str; 2]) -> Result<(u64, u64)> {
+        let px = self.ptr_f32(x, 2 * n * cols)?;
+        let bq = self.scratch(bufs[0], n * cols)?;
+        let bd = self.scratch(bufs[1], n * cols / 8)?;
+        let (pq, pd) = (self.ptr(bq.into(), n * cols)?, self.ptr(bd.into(), n * cols / 8)?);
+        let nblk = n * cols / 32;
+        self.launch_1d("q8_act_glu", nblk * 32, 256, &[Arg::Ptr(px), Arg::Ptr(pq), Arg::Ptr(pd), Arg::U32(nblk as u32), Arg::U32((n * cols) as u32)])?;
+        Ok((pq, pd))
+    }
+
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
     /// `n_x` rows.
     pub(crate) fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
-        let kind = if pairs.situ.is_some() { QKernels::Mv } else { self.q_kind(w.rows, pairs.ids != 0, pairs.rows) };
+        let kind = match self.q_kind(w.fmt, w.rows, pairs.ids != 0, pairs.rows) {
+            _ if pairs.epi != Epi::None => QKernels::Mv,
+            QKernels::Plain if kernel(w.fmt, QVar::Plain).is_none() => QKernels::Mv,
+            k => k,
+        };
         // few rows: the kernel rounds the activations itself (no launch)
         let fused = kind == QKernels::Mv && pairs.rows <= MV_FUSED_MAX;
-        let (xq, xd) = if fused { (0, self.ptr_f32(x, n_x * w.cols)?) } else { self.q_act(x, n_x, w.cols)? };
+        let fused = fused && pairs.act.is_none();
+        let (xq, xd) = match (fused, pairs.gin) {
+            _ if pairs.act.is_some() => pairs.act.unwrap(),
+            (true, gin) => (0, self.ptr_f32(x, if gin { 2 } else { 1 } * n_x * w.cols)?),
+            (false, false) => self.q_act(x, n_x, w.cols)?,
+            (false, true) => self.q_act_glu(x, n_x, w.cols)?,
+        };
         let mb = w.fmt.device_mat_bytes(w.rows, w.cols);
         let pw = self.ptr(w.buf.into(), w.n_mat * mb)?;
         let psc = match w.scale {
@@ -132,14 +190,14 @@ impl NvBackend {
         match kind {
             QKernels::Mv => return self.q_mv(w, pw, mb, psc, xq, xd, pairs, py),
             QKernels::Mma => {
-                // an expert call sorts at most SORT_MAX pairs at a time: slices of rows
+                // an expert call sorts at most sort_max pairs at a time: slices of rows
                 let k = pairs.n / pairs.rows;
-                let per = if pairs.ids == 0 { pairs.rows } else { (SORT_MAX / k).max(1) };
+                let per = if pairs.ids == 0 { pairs.rows } else { (sort_max(w.fmt, w.n_mat) / k).max(1) };
                 let mut r0 = 0;
                 while r0 < pairs.rows {
                     let r = per.min(pairs.rows - r0);
                     let x_row0 = r0 * k / pairs.xdiv;
-                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r, situ: None };
+                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r, epi: Epi::None, gin: false, act: None };
                     let (q0, d0) = ((x_row0 * w.cols) as u64, (x_row0 * w.cols / 8) as u64);
                     self.q_mma(w, pw, mb, psc, xq + q0, xd + d0, &sl, py + (r0 * k * w.rows * 4) as u64)?;
                     r0 += r;
@@ -148,10 +206,7 @@ impl NvBackend {
             }
             _ => {}
         }
-        let name = match w.fmt {
-            QFmt::Q8_0 => "q8_plain",
-            QFmt::Nvfp4 => "fp4_plain",
-        };
+        let name = kernel(w.fmt, QVar::Plain).expect("plain kernel");
         self.launch(
             name,
             (w.rows.div_ceil(128) as u32, pairs.n as u32),
@@ -173,57 +228,6 @@ impl NvBackend {
         )
     }
 
-    /// The few-row kernel (`kernels/q_mv.ptx`): a CTA per (tile, matrix),
-    /// the groups split over its warps, up to [`MV_CHUNK`] pairs per pass
-    /// over the weights.
-    #[allow(clippy::too_many_arguments)]
-    fn q_mv(&mut self, w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, pairs: &Pairs, py: u64) -> Result<()> {
-        let ng = w.cols / qmat::GROUP;
-        // SITU: a CTA computes the gate tile and the up tile (2 ng groups)
-        let ngl = if pairs.situ.is_some() { 2 * ng } else { ng };
-        // (SITU: three groups per warp, so that two 12-warp CTAs fit an SM)
-        let per_warp = if pairs.situ.is_some() { 3 } else { MV_GROUPS_PER_WARP };
-        let warps = ngl.div_ceil(per_warp).clamp(1, 16);
-        // an expert rarely gets more than a few of the rows: a small chunk
-        // keeps the shared memory (and so the CTAs per SM) of expert calls
-        let nt = if pairs.ids == 0 { pairs.n.min(MV_CHUNK) } else { pairs.rows.clamp(1, MV_CHUNK_EXPERT) };
-        let smem = warps * (256 + nt * 144) + ngl * nt * 128;
-        let name = match (w.fmt, pairs.situ.is_some()) {
-            (QFmt::Q8_0, false) => "q8_mv",
-            (QFmt::Nvfp4, false) => "fp4_mv",
-            (QFmt::Q8_0, true) => "q8_mv_situ",
-            (QFmt::Nvfp4, true) => "fp4_mv_situ",
-        };
-        if !self.q_mv_smem_set {
-            for n in ["q8_mv", "fp4_mv", "q8_mv_situ", "fp4_mv_situ"] {
-                self.set_max_smem(n, 96 * 1024)?;
-            }
-            self.q_mv_smem_set = true;
-        }
-        let grid_y = if pairs.ids == 0 { 1 } else { pairs.n };
-        let tiles = if pairs.situ.is_some() { w.rows / 2 / qmat::TILE } else { w.rows.div_ceil(qmat::TILE) };
-        let mut args = vec![
-                Arg::Ptr(pw),
-                Arg::Ptr(mb as u64),
-                Arg::Ptr(pairs.ids),
-                Arg::U32(w.n_mat as u32),
-                Arg::Ptr(xq),
-                Arg::Ptr(xd),
-                Arg::U32(pairs.xdiv as u32),
-                Arg::Ptr(psc),
-                Arg::Ptr(py),
-                Arg::U32(w.rows as u32),
-                Arg::U32(w.cols as u32),
-                Arg::U32(pairs.n as u32),
-                Arg::U32(nt as u32),
-            ];
-        if let Some((beta, lbeta)) = pairs.situ {
-            // the parameters inkg_situ gets
-            args.extend([Arg::F32(beta), Arg::F32(1.0 / beta), Arg::F32(lbeta), Arg::F32(if lbeta > 0.0 { 1.0 / lbeta } else { 0.0 })]);
-        }
-        self.launch(name, (tiles as u32, grid_y as u32), (warps * 32) as u32, smem as u32, &args)
-    }
-
     pub(crate) fn linear_q_impl(&mut self, w: &QMat, x: View, y: View, n_rows: usize) -> Result<()> {
         if w.n_mat != 1 {
             return Err(Error::Shape("linear_q: an expert stack needs linear_q_experts".into()));
@@ -232,7 +236,7 @@ impl NvBackend {
             return Ok(());
         }
         let py = self.ptr_f32(y, n_rows * w.rows)?;
-        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, situ: None }, py)
+        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None, gin: false, act: None }, py)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -244,12 +248,12 @@ impl NvBackend {
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(y, n * w.rows)?;
         let n_x = if x_per_slot { n } else { n_rows };
-        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows, situ: None };
+        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows, epi: Epi::None, gin: false, act: None };
         self.q_run(w, x, n_x, &pairs, py)
     }
 
     pub(crate) fn embed_q_impl(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
-        if w.n_mat != 1 || w.fmt != QFmt::Q8_0 {
+        if w.n_mat != 1 || w.fmt.image() != QFmt::Q8_0 {
             return Err(Error::Shape("embed_q: a single Q8_0 table".into()));
         }
         if let Some(id) = ids.iter().find(|&&i| i as usize >= w.rows) {

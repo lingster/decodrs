@@ -1,0 +1,117 @@
+// Q2_0 products for many rows (prefill, grouped expert products): the
+// tensor-core kernel of q_mma.ptx (q_mma.inc: CTA = 64 matrix rows x up to
+// 8 NJ pairs, cells and activations double-buffered with cp.async), with
+// the A fragments decoded from the staged Q2_0 cells: thread (r4, q4) of
+// m16n8k32 needs columns 4 q4..+3 and 16 + 4 q4..+3 of rows r4, r4 + 8;
+// in a 16-column word those are prmt(table, (w >> 2 (q4 >> 1)) & 0x33333333
+// >> 16 (q4 & 1)). Units of 32 columns as Q8_0; the arithmetic of
+// src/qmat/arith.rs bit for bit.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+
+.extern .shared .align 16 .b8 qmma_sm[];
+
+#include "q_mma.inc"
+
+#macro Q2_MMA_BODY NJ
+    .reg .b32 %c<4>, %a<4>, %b<2>, %T, %s1, %s2, %wd;
+    .reg .f32 %tot<$(4 * NJ)>, %acc<$(4 * NJ)>, %dw<4>, %dx<2>;
+    .reg .b16 %h<2>;
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %tot$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+    #MMA_PROLOGUE 1152, 2, $(8 * NJ)
+    mov.b32 %T, 0x020100FF;
+    // this thread's crumb shifts: 2 (q4 >> 1), then 16 (q4 & 1)
+    shr.u32 %s1, %q4, 1;
+    shl.b32 %s1, %s1, 1;
+    and.b32 %s2, %q4, 1;
+    shl.b32 %s2, %s2, 4;
+    // scales of rows row0 + r4 and + 8: blocks 0, 1 (at 1024 + row * 4)
+#rep r 0 2
+    add.u32 %t, %row0, $(8 * r);
+    add.u32 %t, %t, %r4;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %bsm;
+    ld.shared.u32 %u, [%t + 1024];
+    mov.b32 {%h0, %h1}, %u;
+    cvt.f32.f16 %dw$(2 * r), %h0;
+    cvt.f32.f16 %dw$(2 * r + 1), %h1;
+#endrep
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %acc$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+#rep b 0 4
+    // A: a_i = row row0 + r4 + 8 (i % 2), columns 16 (i / 2) + 4 q4 of block
+    // b: word 2b + i / 2 of the group = plane b / 2, word (2b + i / 2) % 4
+#rep i 0 4
+    add.u32 %t, %row0, $(8 * (i % 2));
+    add.u32 %t, %t, %r4;
+    mad.lo.u32 %t, %t, 16, %bsm;
+    ld.shared.u32 %wd, [%t + $((b / 2) * 512 + 4 * ((2 * b + i / 2) % 4))];
+    shr.u32 %wd, %wd, %s1;
+    and.b32 %wd, %wd, 0x33333333;
+    shr.u32 %wd, %wd, %s2;
+    prmt.b32 %a$(i), %T, %T, %wd;
+#endrep
+#rep j 0 NJ
+    // B: pair 8j + r4, bytes 32b + 4 q4 (+16)
+    mad.lo.u32 %t, %r4, 144, %asm;
+    shl.b32 %u, %q4, 2;
+    add.u32 %t, %t, %u;
+    ld.shared.u32 %b0, [%t + $(j * 8 * 144 + 32 * b)];
+    ld.shared.u32 %b1, [%t + $(j * 8 * 144 + 32 * b + 16)];
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {0, 0, 0, 0};
+    // activation scales of pairs 8j + 2 q4, + 1
+    shl.b32 %t, %q4, 1;
+    mad.lo.u32 %t, %t, 144, %asm;
+    ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * b)];
+    ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * b)];
+#rep i 0 4
+    mul.rn.f32 %pr, %dw$((i / 2) * 2 + b / 2), %dx$(i % 2);
+    cvt.rn.f32.s32 %fi, %c$(i);
+    fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#endrep
+#endrep
+#endrep
+#rep j 0 NJ
+#rep i 0 4
+    add.rn.f32 %tot$(j * 4 + i), %tot$(j * 4 + i), %acc$(j * 4 + i);
+#endrep
+#endrep
+    #MMA_EPILOGUE $(NJ)
+#endmacro
+
+#MMA_PARAMS q2_mma_j1
+{
+    #Q2_MMA_BODY 1
+}
+
+#MMA_PARAMS q2_mma_j2
+{
+    #Q2_MMA_BODY 2
+}
+
+#MMA_PARAMS q2_mma_j3
+{
+    #Q2_MMA_BODY 3
+}
+
+#MMA_PARAMS q2_mma_j4
+{
+    #Q2_MMA_BODY 4
+}
+
+// 64 pairs per tile: wide dense calls (a prompt chunk's projections)
+#MMA_PARAMS q2_mma_j8
+{
+    #Q2_MMA_BODY 8
+}

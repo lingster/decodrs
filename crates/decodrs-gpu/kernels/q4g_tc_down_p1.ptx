@@ -1,0 +1,30 @@
+// The tiled down + inject products under the two-part activation
+// definition (P1, DECODRS_Q4_MIX_P1; see q4g_tc_down.ptx and
+// q4g_tc_mma.inc): A, B and B-low double buffers in dynamic shared memory
+// (61440 bytes, host side q4_glue_tc.rs). A separate module so the default
+// kernels' shared memory layout stays as it was.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+#include "q4g_tc_mma.inc"
+
+.shared .u32 tc_last;
+.extern .shared .align 16 .b8 tc_dyn[];
+#include "q4g_tc_down.inc"
+// P1 (DECODRS_Q4_MIX_P1): xn in two f16 parts (f32 staging; 61440 bytes
+// of dynamic shared memory)
+#def CPA 0
+#def BH 0
+#def P1 1
+#TC_DOWN q4g_tc_down_p1
+#def P1 0
+// BH = 1 (q4g_tc_down_h_p1): both parts of xn as f16 from q4g_mix_pre_h2
+#def BH 1
+#def P1 1
+#TC_DOWN q4g_tc_down_h_p1
+#def P1 0
+#def BH 0

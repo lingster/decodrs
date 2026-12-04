@@ -53,13 +53,14 @@
 //!    passes, it is checkpointed on the spot. Without recurrent state (b) is
 //!    unnecessary: a sequence forks from another live sequence's pages at any
 //!    position.
-//! 6. **Eviction**: `Session`'s classes (superseded End/Tail/Finish first,
-//!    then Chunk checkpoints with a deeper one, then the rest), plus a last
-//!    class for System. "No live descendants" is a preference inside a class,
-//!    not an exclusion: as an exclusion it makes every Chunk checkpoint on a
-//!    long prefill unevictable, which deadlocks admission in exactly the
-//!    6 x 15K case. Only the checkpoint an admission is forking from is
-//!    pinned. A new non-System checkpoint never evicts a System one.
+//! 6. **Eviction** (`tree/evict.rs`): the checkpoint that saves the fewest
+//!    prompt tokens over the nearest checkpoint above it goes first, and a
+//!    checkpoint not used again is overtaken by newer ones once the pool has
+//!    given up as many tokens as it saves (GreedyDual). No kind is special
+//!    and no checkpoint is excluded for having live descendants: as an
+//!    exclusion that makes every Chunk checkpoint on a long prefill
+//!    unevictable, which deadlocks admission in exactly the 6 x 15K case.
+//!    Only the checkpoint an admission is forking from is pinned.
 //! 7. **Admission** reserves the prompt plus `decode_reserve` generated
 //!    tokens (not `max_tokens`, which agent harnesses set to tens of
 //!    thousands). Admission is first-come-first-served: when the oldest
@@ -90,6 +91,7 @@
 pub mod alloc;
 pub mod clock;
 pub mod engine;
+mod evict_trace;
 pub mod fake;
 pub mod forward;
 pub mod gauges;
@@ -99,6 +101,7 @@ pub mod null;
 pub mod pass;
 pub mod profile;
 pub mod q3;
+pub mod q4;
 pub mod sched;
 pub mod tree;
 
@@ -110,6 +113,7 @@ pub use gpu::GpuBatch;
 pub use ink::InkBatch;
 pub use null::NullForward;
 pub use q3::Q3Batch;
+pub use q4::Q4Batch;
 pub use forward::{BatchCaps, BatchForward, PageId, RowKind, SeqId, SeqOut, SeqRows, SlotId};
 pub use pass::{build_pass, PassLimits, RowPlan, SeqPhase, SeqState};
 pub use sched::{Finished, ReqCounters, SchedConfig, SchedStats, Scheduler, StepReport, StepTiming, TokenSink};
