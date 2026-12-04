@@ -41,6 +41,14 @@ fn backends_pf(pf: bool) -> Option<(decodrs_gpu::cpu::CpuBackend, decodrs_gpu::n
     Some((cpu, nv))
 }
 
+/// Both backends, the NVIDIA one with its decode rows on the tensor-core
+/// kernel `q3_attn_dm` (`mma`, the default) or on the f32 kernel `q3_attn_dec`.
+fn backends_dec(mma: bool) -> Option<(decodrs_gpu::cpu::CpuBackend, decodrs_gpu::nv::NvBackend)> {
+    let (cpu, mut nv) = backends_pf(true)?;
+    nv.set_q3_attn_dec(Some(mma));
+    Some((cpu, nv))
+}
+
 /// Rows of the first `nd` sequences (decode rows) at the f32 tolerance, the rest at the prompt one.
 fn check_split(what: &str, got: &[f32], want: &[f32], h: &Host, nd: usize) {
     let n: usize = h.seqs[..nd].iter().map(|s| s.1).sum::<usize>() * QW;
@@ -188,34 +196,38 @@ impl<B: Qwen3Ops> Qwen3OpsDyn for B {
 
 #[test]
 fn decode_rows_match_cpu_and_do_not_depend_on_the_call() {
-    let Some((mut cpu, mut nv)) = backends_pf(true) else { return };
-    // three decode rows (one at a page and step boundary, one deep), then prompt rows
-    let seqs = [(0, 1), (31, 1), (1500, 1), (300, 17), (40, 5)];
-    let h = Host::new(&seqs, 16, QW, 6);
-    let want = attention_dec(&mut cpu, &h, 0, 3);
-    let got = attention_dec(&mut nv, &h, 0, 3);
-    check_split("q3_attention decode rows", &got, &want, &h, 3);
-    // the decode rows alone (a call of decode rows only) give the same bits
-    let dec = [(0, 1), (31, 1), (1500, 1)];
-    let mut d = Host::new(&seqs, 16, QW, 6);
-    let blocks: Vec<u32> = (0..3).flat_map(|i| h.words[2 * h.n_rows + 2 * seqs.len()..][i * h.stride..(i + 1) * h.stride].to_vec()).collect();
-    d.seqs = dec.to_vec();
-    d.n_rows = 3;
-    d.x = h.x[..3 * QW].to_vec();
-    d.words = [0u32, 31, 1500, 0, 1, 2, 0, 1, 1, 1, 2, 1].into_iter().chain(blocks).collect();
-    let alone = attention_dec(&mut nv, &d, 0, 3);
-    assert!(alone[..] == got[..3 * QW], "decode rows alone differ from decode rows in a mixed call");
+    for mma in [true, false] {
+        let Some((mut cpu, mut nv)) = backends_dec(mma) else { return };
+        // three decode rows (one at a page and step boundary, one deep), then prompt rows
+        let seqs = [(0, 1), (31, 1), (1500, 1), (300, 17), (40, 5)];
+        let h = Host::new(&seqs, 16, QW, 6);
+        let want = attention_dec(&mut cpu, &h, 0, 3);
+        let got = attention_dec(&mut nv, &h, 0, 3);
+        check_split(&format!("q3_attention decode rows (mma {mma})"), &got, &want, &h, 3);
+        // the decode rows alone (a call of decode rows only) give the same bits
+        let dec = [(0, 1), (31, 1), (1500, 1)];
+        let mut d = Host::new(&seqs, 16, QW, 6);
+        let blocks: Vec<u32> = (0..3).flat_map(|i| h.words[2 * h.n_rows + 2 * seqs.len()..][i * h.stride..(i + 1) * h.stride].to_vec()).collect();
+        d.seqs = dec.to_vec();
+        d.n_rows = 3;
+        d.x = h.x[..3 * QW].to_vec();
+        d.words = [0u32, 31, 1500, 0, 1, 2, 0, 1, 1, 1, 2, 1].into_iter().chain(blocks).collect();
+        let alone = attention_dec(&mut nv, &d, 0, 3);
+        assert!(alone[..] == got[..3 * QW], "mma {mma}: decode rows alone differ from decode rows in a mixed call");
+    }
 }
 
 #[test]
 fn decode_rows_at_chunk_edges_match_cpu() {
-    let Some((mut cpu, mut nv)) = backends_pf(true) else { return };
-    // positions around the 512-key chunks of the decode kernel
-    let seqs = [(254, 1), (511, 1), (512, 1), (1023, 1), (1024, 1), (2000, 1)];
-    let h = Host::new(&seqs, 16, QW, 8);
-    let want = attention_dec(&mut cpu, &h, 0, seqs.len());
-    let got = attention_dec(&mut nv, &h, 0, seqs.len());
-    assert_close("q3_attention decode rows at chunk edges", &got, &want, 2e-4, 2e-5);
+    for mma in [true, false] {
+        let Some((mut cpu, mut nv)) = backends_dec(mma) else { return };
+        // positions around the 512-key chunks of the decode kernels
+        let seqs = [(254, 1), (511, 1), (512, 1), (1023, 1), (1024, 1), (2000, 1)];
+        let h = Host::new(&seqs, 16, QW, 8);
+        let want = attention_dec(&mut cpu, &h, 0, seqs.len());
+        let got = attention_dec(&mut nv, &h, 0, seqs.len());
+        assert_close(&format!("q3_attention decode rows at chunk edges (mma {mma})"), &got, &want, 2e-4, 2e-5);
+    }
 }
 
 /// A row's bits under any cut of its prompt: one sequence's rows evaluated

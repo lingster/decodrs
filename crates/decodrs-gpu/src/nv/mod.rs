@@ -329,7 +329,7 @@ pub struct NvBackend {
     /// `None` = the default (`DECODRS_Q3_ATTN_PF`, on unless `0`).
     pub(crate) q3_attn_pf: Option<bool>,
     /// Decode rows of `q3_attention` on the tensor cores (`q3_attn_dm`):
-    /// `None` = the default (`DECODRS_Q3_ATTN_DEC=mma`, else the f32 kernel).
+    /// `None` = the default (on unless `DECODRS_Q3_ATTN_DEC=old`: the f32 kernel).
     pub(crate) q3_attn_dm: Option<bool>,
     pub(crate) attn_mma_ck_smem_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)

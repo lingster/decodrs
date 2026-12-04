@@ -1,6 +1,6 @@
 // Qwen3 decode attention on the tensor cores (Qwen3Ops::q3_attention for the
-// leading Q3Attn::decode_rows rows, one per sequence; selected with
-// NvBackend::set_q3_attn_dec / DECODRS_Q3_ATTN_DEC=mma). Head dim 128, G = 2
+// leading Q3Attn::decode_rows rows, one per sequence; the default, the f32
+// kernel with NvBackend::set_q3_attn_dec / DECODRS_Q3_ATTN_DEC=old). Head dim 128, G = 2
 // query heads per KV head, f16 K and V through per-sequence page tables.
 //
 // The arithmetic of a decode row at position p (head h, KV head g), the same

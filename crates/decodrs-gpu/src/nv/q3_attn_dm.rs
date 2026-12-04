@@ -2,9 +2,10 @@
 //! the tensor cores (`kernels/q3_attn_dm.ptx`): keys in chunks of 512
 //! absolute positions, q and the probabilities as two f16 parts each; a key
 //! chunk that every decode row holds in the same pages (below
-//! `Q3Attn::shared_keys`) is read once for groups of 8 rows. Selected per
-//! backend with [`NvBackend::set_q3_attn_dec`] or for the process with
-//! `DECODRS_Q3_ATTN_DEC=mma`; the default is the f32 kernel `q3_attn_dec`.
+//! `Q3Attn::shared_keys`) is read once for groups of 8 rows. The default;
+//! the f32 kernel `q3_attn_dec` is selected per backend with
+//! [`NvBackend::set_q3_attn_dec`] or for the process with
+//! `DECODRS_Q3_ATTN_DEC=old`.
 
 use super::{Arg, NvBackend};
 use crate::Result;
@@ -14,9 +15,9 @@ pub(crate) const DM_CHUNK: usize = 512;
 /// Decode rows per CTA on shared chunks (16 query vectors: one mma tile).
 const DM_GROUP: usize = 8;
 
-/// The process-wide default: the tensor-core kernel iff `DECODRS_Q3_ATTN_DEC=mma`.
+/// The process-wide default: the tensor-core kernel unless `DECODRS_Q3_ATTN_DEC=old`.
 fn dm_default() -> bool {
-    std::env::var("DECODRS_Q3_ATTN_DEC").is_ok_and(|v| v == "mma")
+    !std::env::var("DECODRS_Q3_ATTN_DEC").is_ok_and(|v| v == "old")
 }
 
 /// Pointers and sizes of one launch.
@@ -44,8 +45,8 @@ pub(crate) struct DmArgs {
 
 impl NvBackend {
     /// Decode rows on the tensor cores (`Some(true)`), on the f32 kernel
-    /// `q3_attn_dec` (`Some(false)`), or the default (`None`:
-    /// `DECODRS_Q3_ATTN_DEC`, `mma` or the f32 kernel). Per backend, for
+    /// `q3_attn_dec` (`Some(false)`), or the default (`None`: the tensor
+    /// cores unless `DECODRS_Q3_ATTN_DEC=old`). Per backend, for
     /// tests and comparisons.
     pub fn set_q3_attn_dec(&mut self, mma: Option<bool>) {
         self.q3_attn_dm = mma;

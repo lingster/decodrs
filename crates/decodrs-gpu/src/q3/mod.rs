@@ -149,9 +149,9 @@ pub struct Q3Prep<'a> {
 /// row whatever else is in the call; the other rows (prompt rows) keep
 /// theirs, the same at any cut of the prompt.
 ///
-/// On the NVIDIA backend decode rows take `q3_attn_dec` (f32 throughout),
-/// or with `NvBackend::set_q3_attn_dec(Some(true))` / `DECODRS_Q3_ATTN_DEC=mma`
-/// `q3_attn_dm`: the same two-part f16 tensor-core arithmetic as prompt rows
+/// On the NVIDIA backend decode rows take `q3_attn_dec` (f32 throughout)
+/// with `NvBackend::set_q3_attn_dec(Some(false))` / `DECODRS_Q3_ATTN_DEC=old`,
+/// and by default `q3_attn_dm`: the same two-part f16 tensor-core arithmetic as prompt rows
 /// (keys in chunks of 512 and blocks of 64 absolute positions, chunks merged
 /// in order; `kernels/q3_attn_dm.ptx`), within the f32 bound of the exact
 /// softmax; chunks below `shared_keys` are read once per group of 8 rows,
