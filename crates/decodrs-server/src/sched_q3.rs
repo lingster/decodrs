@@ -3,7 +3,7 @@
 //! per card. Every `-np` (1 included) goes through this path.
 //!
 //! Limits raised for this model (it is small and stateless): up to
-//! [`MAX_ROWS`] rows per pass, so `-np 256` decodes 256 rows per pass and
+//! [`DEFAULT_ROWS`] rows per pass (`DECODRS_Q3_ROWS`), so `-np 256` decodes 256 rows per pass and
 //! still has room for prompt rows; the rows per pass while sequences decode
 //! are at least `-np` plus [`PREFILL_ROOM`].
 
@@ -18,8 +18,15 @@ use crate::sched_engine::{vocab, SchedArgs};
 
 const MIB: usize = 1 << 20;
 
-/// Rows per pass.
-const MAX_ROWS: usize = 512;
+/// Rows per pass unless `DECODRS_Q3_ROWS` says otherwise.
+const DEFAULT_ROWS: usize = 512;
+
+/// Rows per pass (`DECODRS_Q3_ROWS`, default [`DEFAULT_ROWS`]): more rows
+/// make prompt passes more efficient and the first token come sooner, and
+/// every decode step of a mixed pass slower.
+fn max_rows() -> usize {
+    std::env::var("DECODRS_Q3_ROWS").ok().and_then(|v| v.parse().ok()).filter(|&r: &usize| r >= 16).unwrap_or(DEFAULT_ROWS)
+}
 /// Prompt rows a pass keeps for prefill while every live sequence decodes.
 const PREFILL_ROOM: usize = 128;
 /// Positions per page: the scheduler's sharing granularity; 16 keeps the
@@ -46,7 +53,7 @@ pub fn is_qwen3(path: &str) -> bool {
 }
 
 fn options(a: &SchedArgs, budget_bytes: usize) -> Q3BatchOptions {
-    Q3BatchOptions { n_ctx: a.n_ctx, page_rows: PAGE_ROWS, max_rows: MAX_ROWS, max_seqs: MAX_ROWS.min(a.parallel.max(1) + PREFILL_ROOM), budget_bytes, keep_free: KEEP_FREE }
+    Q3BatchOptions { n_ctx: a.n_ctx, page_rows: PAGE_ROWS, max_rows: max_rows(), max_seqs: max_rows().min(a.parallel.max(1) + PREFILL_ROOM), budget_bytes, keep_free: KEEP_FREE }
 }
 
 /// One replica on `be`; `what` names the device in the log.
@@ -54,12 +61,13 @@ pub fn replica<B: Qwen3Ops + Send + 'static>(a: &SchedArgs, be: B, what: &str, b
     let o = options(a, budget_bytes);
     let b = Qwen3Batch::load(a.path, be, &o)?;
     eprintln!("srv    load_model: {what}: qwen3, {}", b.memory_plan());
-    let live = a.parallel.max(1).min(MAX_ROWS);
-    let mixed = a.mixed_rows.max(live + PREFILL_ROOM).min(MAX_ROWS);
-    eprintln!("srv    load_model: {what}: {live} sequences at once, {MAX_ROWS} rows per pass ({mixed} while sequences decode), context up to {} positions per sequence", a.n_ctx);
+    let rows = max_rows();
+    let live = a.parallel.max(1).min(rows);
+    let mixed = a.mixed_rows.max(live + PREFILL_ROOM).min(rows);
+    eprintln!("srv    load_model: {what}: {live} sequences at once, {rows} rows per pass ({mixed} while sequences decode), context up to {} positions per sequence", a.n_ctx);
     let v = vocab(a.path)?;
     let boundary = v.eog_ids();
-    let cfg = SchedConfig { row_cap: MAX_ROWS, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, ..SchedConfig::default() };
+    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, ..SchedConfig::default() };
     Ok(Arc::new(SchedEngine::new(Box::new(Q3Batch::new(b)), v, cfg)))
 }
 
@@ -82,13 +90,14 @@ fn null_replica(a: &SchedArgs, ta: f64, tb: f64) -> Result<Arc<dyn Engine>, Stri
     let g = decodrs_gguf::GgufFile::open(std::path::Path::new(a.path)).map_err(|e| e.to_string())?;
     let hp = decodrs_model::qwen3::Qwen3Hparams::from_gguf(&g).map_err(|e| e.to_string())?;
     let page_bytes = (PAGE_ROWS * hp.kv_bytes_per_pos()) as u64;
-    let caps = decodrs_sched::BatchCaps { n_ctx: a.n_ctx, n_vocab: hp.n_vocab, max_rows: MAX_ROWS, page_size: PAGE_ROWS, page_bytes, state_bytes: 0, budget_bytes: pool_bytes() as u64 / page_bytes * page_bytes, draft: false };
+    let rows = max_rows();
+    let caps = decodrs_sched::BatchCaps { n_ctx: a.n_ctx, n_vocab: hp.n_vocab, max_rows: rows, page_size: PAGE_ROWS, page_bytes, state_bytes: 0, budget_bytes: pool_bytes() as u64 / page_bytes * page_bytes, draft: false };
     eprintln!("srv    load_model: NULL model ({ta} + {tb} x rows us per pass), qwen3 caps: {caps:?}");
-    let live = a.parallel.max(1).min(MAX_ROWS);
-    let mixed = a.mixed_rows.max(live + PREFILL_ROOM).min(MAX_ROWS);
+    let live = a.parallel.max(1).min(rows);
+    let mixed = a.mixed_rows.max(live + PREFILL_ROOM).min(rows);
     let v = vocab(a.path)?;
     let boundary = v.eog_ids();
-    let cfg = SchedConfig { row_cap: MAX_ROWS, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, ..SchedConfig::default() };
+    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, ..SchedConfig::default() };
     Ok(Arc::new(SchedEngine::new(Box::new(decodrs_sched::NullForward::new(caps, ta, tb)), v, cfg)))
 }
 
