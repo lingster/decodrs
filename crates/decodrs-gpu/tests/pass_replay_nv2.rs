@@ -5,7 +5,6 @@
 //! MB per card). DECODRS_REQUIRE_GPU=2 makes a missing second card a
 //! failure instead of a skip.
 mod common;
-use common::qfmt::x_for;
 use common::qmat::same_bits;
 use decodrs_gpu::host::Rng;
 use decodrs_gpu::nv2::Nv2Backend;
@@ -33,12 +32,12 @@ fn replayed_two_card_chain_has_the_bits_of_direct_launches() {
     // twelve products: three on card 0, three on card 1, and again (four
     // crossings, each card's run long enough to become a graph)
     for i in 0..12 {
-        let f = [QFmt::Q2_0, QFmt::Q4K, QFmt::Q3K][i % 3];
+        let f = [QFmt::Q8_0, QFmt::Nvfp4, QFmt::Q8_0][i % 3];
         nv.place_hint((i / 3) % 2, 2).unwrap();
         w.push(nv.load_qmat(f, &random_matrix(f, &mut rng, cols, cols, 1), cols, cols, 1, None).unwrap());
     }
     for n in [1usize, 8, 40] {
-        let x = x_for(&mut rng, n, cols);
+        let x = rng.normals(n * cols, 1.0);
         let bufs = [nv.alloc(n * cols * 4).unwrap(), nv.alloc(n * cols * 4).unwrap()];
         nv.set_pass_replay(false).unwrap();
         let direct = chain(&mut nv, &w, &x, &bufs, n, cols);

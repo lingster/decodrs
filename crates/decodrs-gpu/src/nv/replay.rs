@@ -11,6 +11,27 @@
 //! Determinism: a replay runs the same kernels, grids and argument values,
 //! in the same stream order, as the direct launches would; the results are
 //! the same bits (tests/pass_replay.rs). The models' op calls do not change.
+//!
+//! What a pass must guarantee:
+//!
+//! * For correctness: nothing outside the driver calls observes or feeds
+//!   the device between a launch and the next driver call (no host memory
+//!   mapped into kernels, no managed memory; decodrs has none), and every
+//!   stream-ordered or synchronising driver call goes through `cu!` (the
+//!   calls made outside it are the recorder's own, function lookups,
+//!   attributes, `mem_get_info`, peer access and `Drop`, which flushes
+//!   first). Argument values are copied when a launch is recorded, so a
+//!   pointer or scalar may change after it. Under these, any pass is safe.
+//! * For a pass to become ONE graph (the speed): no allocation or free of
+//!   device memory in the middle (it is a stream-ordered call: the pending
+//!   launches go out first and the pass is split in two) and the same
+//!   kernels and shapes each time (else a different graph: up to
+//!   [`CACHE_MAX`] are kept). Pointers may change between passes (the
+//!   changed arguments are rewritten), but fixed ones cost nothing.
+//!
+//! [`ReplayStats::mem_splits`] counts the flushes an allocation or a free
+//! forced; with [`NvBackend::set_pass_replay_strict`] a debug build panics
+//! on one (turn it on after warm-up: a first pass may grow scratch).
 
 use super::graph::{GraphChain, Launch};
 use super::{Arg, NvBackend};
@@ -39,6 +60,8 @@ pub struct Replay {
     /// signature -> flushes seen without a graph
     seen: HashMap<u64, u32>,
     flushes: u64,
+    /// debug builds: an allocation or free with launches pending panics
+    strict: bool,
     pub stats: ReplayStats,
 }
 
@@ -55,6 +78,9 @@ pub struct ReplayStats {
     pub direct: u64,
     /// graphs dropped from the cache
     pub evictions: u64,
+    /// flushes forced by an allocation or free of device memory with
+    /// launches pending (a pass split in two)
+    pub mem_splits: u64,
 }
 
 /// Whether a driver call must see the deferred launches first: everything
@@ -81,6 +107,26 @@ impl NvBackend {
         Ok(())
     }
 
+    /// Debug builds: panic when an allocation or free of device memory
+    /// splits a recorded pass (to verify that a steady pass allocates
+    /// nothing). No effect in release builds or with the recorder off.
+    pub fn set_pass_replay_strict(&mut self, on: bool) {
+        if let Some(r) = self.replay.as_mut() {
+            r.strict = on;
+        }
+    }
+
+    /// The `cu!` macro's flush before a stream-ordered driver call `call`.
+    pub(crate) fn flush_before(&mut self, call: &str) -> Result<()> {
+        if let Some(r) = self.replay.as_mut() {
+            if !r.pending.is_empty() && (call.contains("mem_alloc") || call.contains("mem_free")) {
+                r.stats.mem_splits += 1;
+                debug_assert!(!r.strict, "pass replay: `{}` with {} launches pending splits the pass (first pending: {})", call.split('(').next().unwrap_or(call), r.pending.len(), r.pending[0].name);
+            }
+        }
+        self.flush_deferred()
+    }
+
     /// What the recorder did so far (`None`: off).
     pub fn replay_stats(&self) -> Option<ReplayStats> {
         self.replay.as_ref().map(|r| r.stats)
@@ -104,9 +150,12 @@ impl NvBackend {
             return Ok(());
         }
         let pending = std::mem::take(&mut rep.pending);
-        // the launches go out with the recorder off (no recursion)
+        // the launches go out with the recorder off (no recursion); each
+        // was counted when it was recorded
         let mut rep = self.replay.take().unwrap();
+        let counted = self.launches;
         let r = self.issue(&mut rep, pending);
+        self.launches = counted;
         self.replay = Some(rep);
         r
     }

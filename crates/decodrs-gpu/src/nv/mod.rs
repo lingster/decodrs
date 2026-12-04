@@ -348,7 +348,7 @@ macro_rules! cu {
         // the recorded pass: deferred launches go out before any other
         // stream-ordered call (nv/replay.rs)
         if $crate::nv::replay::orders_stream(stringify!($call)) {
-            $self.flush_deferred()?;
+            $self.flush_before(stringify!($call))?;
         }
         let r = unsafe { $call };
         if r != $crate::nv::ffi::CUDA_SUCCESS {
@@ -714,6 +714,11 @@ impl NvBackend {
 
 impl Drop for NvBackend {
     fn drop(&mut self) {
+        // launches still recorded go out before the context goes
+        if self.replay.is_some() {
+            let _ = self.enter();
+            let _ = self.flush_deferred();
+        }
         unsafe {
             (self.cu.ctx_set_current)(self.ctx);
             (self.cu.ctx_synchronize)();
