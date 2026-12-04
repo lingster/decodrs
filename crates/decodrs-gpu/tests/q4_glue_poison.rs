@@ -81,7 +81,8 @@ fn q4_ple_poisoned() {
         for seqs in [vec![(0usize, 4usize, 1usize)], vec![(2, 0, 3), (0, 7, 1), (1, 9, 17)]] {
             let r: usize = seqs.iter().map(|s| s.2).sum();
             let (kr, v, res) = (rng.normals(r * w, 1.5), rng.normals(r * n, 1.0), rng.normals(r * w, 1.0));
-            let calls = [PleCall { seqs: &seqs, key_raw: &kr, value: &v, res: &res }];
+            let (out, inj) = (rng.normals(r * n, 0.5), rng.normals(r * 4, 1.0));
+            let calls = [PleCall { seqs: &seqs, add: Some((OutIn::Plain(&out), &inj[..])), key_raw: &kr, value: &v, res: &res }];
             let (want, wst) = run_ple(&mut cpu, &wt, &blocks, &init, &calls, true);
             let (got, gst) = run_ple(&mut nv, &wt, &blocks, &init, &calls, true);
             let what = format!("poisoned ple n={n} r={r}");

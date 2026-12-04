@@ -66,13 +66,10 @@ pub struct MixCase<'a> {
     pub inj_in_place: bool,
 }
 
-/// Run `q4_mix`; returns (res after, cur, inj).
-pub fn run_mix<B: Q4Be>(be: &mut B, c: &MixCase, poison: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let (n, r, hc) = (c.n, c.r, 4);
-    let w = hc * n;
-    let mut b = Bufs::default();
-    let res = b.guarded(be, &c.res[..r * w]);
-    let add = c.add.as_ref().map(|(o, inj)| {
+/// The pending combine `(out, inj)` of `r` rows as device views.
+fn add_view<B: Q4Be>(be: &mut B, b: &mut Bufs, add: Option<&(OutIn, &[f32])>, r: usize, n: usize) -> Option<Q4Add> {
+    let hc = 4;
+    add.map(|(o, inj)| {
         let out = match o {
             OutIn::Plain(v) => Q4Out::Plain(b.guarded(be, &v[..r * n])),
             OutIn::Moe { src, wts, k, shared, sgate } => Q4Out::Moe {
@@ -84,7 +81,16 @@ pub fn run_mix<B: Q4Be>(be: &mut B, c: &MixCase, poison: bool) -> (Vec<f32>, Vec
             },
         };
         Q4Add { out, inj: b.guarded(be, &inj[..r * hc]) }
-    });
+    })
+}
+
+/// Run `q4_mix`; returns (res after, cur, inj).
+pub fn run_mix<B: Q4Be>(be: &mut B, c: &MixCase, poison: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let (n, r, hc) = (c.n, c.r, 4);
+    let w = hc * n;
+    let mut b = Bufs::default();
+    let res = b.guarded(be, &c.res[..r * w]);
+    let add = add_view(be, &mut b, c.add.as_ref(), r, n);
     let inj = match (&add, c.inj_in_place) {
         (Some(a), true) => a.inj,
         _ => b.nan_out(be, r * hc),
@@ -170,6 +176,8 @@ pub struct PleW<'a> {
 /// One `q4_ple` call: (sequence, first position, rows) and the row inputs.
 pub struct PleCall<'a> {
     pub seqs: &'a [(usize, usize, usize)],
+    /// the pending combine (out, inj), applied to res first
+    pub add: Option<(OutIn<'a>, &'a [f32])>,
     pub key_raw: &'a [f32],
     pub value: &'a [f32],
     pub res: &'a [f32],
@@ -198,8 +206,10 @@ pub fn run_ple<B: Q4Be>(be: &mut B, wt: &PleW, blocks: &[u32], init: &[f32], cal
         let r = rows.n_rows;
         let blk: Vec<u32> = c.seqs.iter().map(|s| blocks[s.0]).collect();
         let hist = ConvState { pool, blocks: cb.u32(be, &blk), block_bytes: ple_block_floats(n) * 4, off: 8 };
+        let add = add_view(be, &mut cb, c.add.as_ref(), r, n);
         let a = Q4Ple {
             rows: &rows,
+            add,
             key_raw: cb.guarded(be, &c.key_raw[..r * w]),
             value: cb.guarded(be, &c.value[..r * n]),
             res: cb.guarded(be, &c.res[..r * w]),

@@ -62,7 +62,8 @@ fn q4_glue_ops_run_on_the_card_of_their_parameters() {
     let init = rng.normals(2 * q4::ple_block_floats(n), 1.0);
     let seqs = [(1usize, 3usize, 2usize), (0, 0, 3)];
     let (kr, v, pres) = (rng.normals(r * w, 1.5), rng.normals(r * n, 1.0), rng.normals(r * w, 1.0));
-    let calls = [PleCall { seqs: &seqs, key_raw: &kr, value: &v, res: &pres }];
+    let ple_add = || Some((OutIn::Moe { src: &src[..r * 10 * n], wts: &wts, k: 10, shared: &shared, sgate: &sgate }, &inj[..]));
+    let calls = [PleCall { seqs: &seqs, add: ple_add(), key_raw: &kr, value: &v, res: &pres }];
     let want = (run_mix(&mut cpu, &mix(r), false), run_router(&mut cpu, &router(r), false), run_ple(&mut cpu, &wt, &[1, 0], &init, &calls, false));
     let mut got = Vec::new();
     for card in [1usize, 0] {

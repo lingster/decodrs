@@ -30,7 +30,8 @@
 
 // ---------------------------------------------------------------------
 // q4g_mix_pre(n, res, out, wts, k, sh, sg, inj, norm, xn, eps)
-// out = 0: no combine (res is only read). wts = 0: out is a plain [R][n];
+// out = 0: no combine (res is only read). xn = 0: the combine only (no
+// norm; norm, eps unused). wts = 0: out is a plain [R][n];
 // else out = src [R][k][n], wts [R][k], sh [R][n], sg [R].
 // ---------------------------------------------------------------------
 .visible .entry q4g_mix_pre(
@@ -145,6 +146,10 @@ L_add:
     add.u64 %a, %a, %nb;
 #endrep
 L_sq:
+    // xn = 0: the combine only (q4_ple's pending combine); uniform exit
+    ld.param.u64 %wa, [p_xn];
+    setp.eq.u64 %p, %wa, 0;
+    @%p bra L_done;
 #rep s 0 4
     mov.f32 %ss$(s), 0f00000000;
 #endrep

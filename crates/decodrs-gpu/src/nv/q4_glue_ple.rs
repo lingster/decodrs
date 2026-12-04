@@ -1,5 +1,7 @@
 //! [`crate::q4::Qwen4Ops::q4_ple`] on the NVIDIA backend, host side
-//! (`kernels/q4g_ple.ptx`, two launches): `q4g_ple_gate` (one CTA per row:
+//! (`kernels/q4g_ple.ptx`, two launches; a third first when the pending
+//! combine `add` is given: `q4g_mix_pre` in its combine-only mode, the
+//! mixer's arithmetic): `q4g_ple_gate` (one CTA per row:
 //! the three grouped norms, the per-stream gates, the conv input `c` into
 //! scratch) and `q4g_ple_conv` (a thread per channel and sequence: the
 //! dilated causal conv over the sequence's rows and history, the residual
@@ -32,6 +34,13 @@ impl NvBackend {
             return Err(Error::Shape(format!("{what}: {} sequences exceed one grid", rows.n_seqs)));
         }
         let (r, w) = (rows.n_rows, hc * n);
+        if a.add.is_some() {
+            // the pending combine first: q4g_mix_pre with xn = 0 (combine only)
+            let mut args = vec![Arg::U32(n as u32), Arg::Ptr(self.ptr_f32x4(a.res, r * w, what)?)];
+            args.extend(self.mix_add_args(a.add.as_ref(), r, n, hc, what)?);
+            args.extend([Arg::Ptr(0), Arg::Ptr(0), Arg::F32(0.0)]);
+            self.launch("q4g_mix_pre", (r as u32, 1), row_threads(n), 0, &args)?;
+        }
         let c: View = self.scratch("q4g_ple_c", r * w * 4)?.into();
         let gate: View = self.scratch("q4g_ple_g", r * hc * 4)?.into();
         let (pc, pg) = (self.ptr_f32x4(c, r * w, what)?, self.ptr_f32x4(gate, r * hc, what)?);

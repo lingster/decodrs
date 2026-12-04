@@ -2,12 +2,13 @@
 //! `CpuBackend`: several sequences per call whose dilated-conv histories
 //! (9 positions) cross call boundaries in permuted history blocks, spans of
 //! 1 to 257 rows, sequences that start at position 0 (zero history) and
-//! ones that continue, the model's width and awkward ones.
+//! ones that continue, the model's width and awkward ones, without and with
+//! the pending combine of block 0's FFN (plain and MoE).
 #[path = "q4_common/mod.rs"]
 mod q4;
 
 use decodrs_gpu::host::Rng;
-use q4::{assert_rel, backends, ple_block_floats, run_ple, PleCall, PleW};
+use q4::{assert_rel, backends, ple_block_floats, run_ple, OutIn, PleCall, PleW};
 
 /// Relative tolerance of res and the history (f32 vs f64 sums, ex2.approx).
 const TOL: f32 = 2e-6;
@@ -37,14 +38,29 @@ fn case(n: usize, seed: u64) {
     // (the op reads the history whatever it holds)
     let init: Vec<f32> = (0..5 * bf).map(|i| if i / bf == 3 { 0.0 } else { rng.normal() }).collect();
     let plans = plans();
-    let data: Vec<[Vec<f32>; 3]> = plans
+    // per call: key_raw, value, res, then the pending combine's src (3 slots),
+    // wts, shared, sgate, inj
+    let data: Vec<[Vec<f32>; 8]> = plans
         .iter()
         .map(|p| {
             let r: usize = p.iter().map(|s| s.2).sum();
-            [rng.normals(r * w, 1.5), rng.normals(r * n, 1.0), rng.normals(r * w, 1.0)]
+            [rng.normals(r * w, 1.5), rng.normals(r * n, 1.0), rng.normals(r * w, 1.0), rng.normals(r * 3 * n, 0.5), rng.normals(r * 3, 0.3), rng.normals(r * n, 0.5), rng.normals(r, 0.3), rng.normals(r * 4, 1.0)]
         })
         .collect();
-    let calls: Vec<PleCall> = plans.iter().zip(&data).map(|(p, d)| PleCall { seqs: p, key_raw: &d[0], value: &d[1], res: &d[2] }).collect();
+    // calls alternate no combine, a plain one and an MoE one
+    let calls: Vec<PleCall> = plans
+        .iter()
+        .zip(&data)
+        .enumerate()
+        .map(|(i, (p, d))| {
+            let add = match i % 3 {
+                0 => None,
+                1 => Some((OutIn::Plain(&d[3][..]), &d[7][..])),
+                _ => Some((OutIn::Moe { src: &d[3], wts: &d[4], k: 3, shared: &d[5], sgate: &d[6] }, &d[7][..])),
+            };
+            PleCall { seqs: p, add, key_raw: &d[0], value: &d[1], res: &d[2] }
+        })
+        .collect();
     let (want, wst) = run_ple(&mut cpu, &wt, &blocks, &init, &calls, false);
     let (got, gst) = run_ple(&mut nv, &wt, &blocks, &init, &calls, false);
     for (i, (g, h)) in got.iter().zip(&want).enumerate() {

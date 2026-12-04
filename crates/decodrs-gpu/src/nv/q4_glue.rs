@@ -31,7 +31,7 @@
 
 use super::q4_glue_dense::Dense2;
 use super::{Arg, NvBackend};
-use crate::q4::{Q4Mix, Q4Out};
+use crate::q4::{Q4Add, Q4Mix, Q4Out};
 use crate::{DType, Error, Result, View};
 
 /// Rows per tile and channels (warps) per CTA of `q4g_mix_up` (`RT`, `WPC`).
@@ -84,12 +84,11 @@ impl NvBackend {
     }
 
     /// The combine's arguments of `q4g_mix_pre`: out, wts, k, shared, sgate, inj.
-    fn mix_add_args(&self, a: &Q4Mix) -> Result<[Arg; 6]> {
-        let (r, n, what) = (a.n_rows, a.n, "q4_mix");
-        let Some(add) = &a.add else {
+    pub(super) fn mix_add_args(&self, add: Option<&Q4Add>, r: usize, n: usize, hc: usize, what: &str) -> Result<[Arg; 6]> {
+        let Some(add) = add else {
             return Ok([Arg::Ptr(0), Arg::Ptr(0), Arg::U32(0), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0)]);
         };
-        let inj = self.ptr_f32x4(add.inj, r * a.hc, what)?;
+        let inj = self.ptr_f32x4(add.inj, r * hc, what)?;
         Ok(match add.out {
             Q4Out::Plain(v) => [Arg::Ptr(self.ptr_f32x4(v, r * n, what)?), Arg::Ptr(0), Arg::U32(0), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(inj)],
             Q4Out::Moe { src, wts, k, shared, sgate } => {
@@ -124,7 +123,7 @@ impl NvBackend {
         }
         let w = hc * n;
         let pres = self.ptr_f32x4(a.res, r * w, what)?;
-        let add = self.mix_add_args(a)?;
+        let add = self.mix_add_args(a.add.as_ref(), r, n, hc, what)?;
         let pnorm = self.ptr_f32x4(a.norm, w, what)?;
         let pcur = self.ptr_f32(a.cur, r * n)?;
         let pinj = match a.inject {

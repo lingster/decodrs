@@ -127,7 +127,7 @@ fn build(c: &mut Ctx, name: &str, r: usize) -> Op<'static> {
             let (key_raw, value, res) = (c.f32(r * w, 1.0), c.f32(r * N, 1.0), c.f32(r * w, 1.0));
             let (nk, nq, nc, taps) = (c.f32(w, 1.0), c.f32(w, 1.0), c.f32(w, 1.0), c.f32(w * 4, 0.5));
             Box::new(move |nv| {
-                let a = Q4Ple { rows: &rows, key_raw, value, res, norm_key: nk, norm_query: nq, norm_conv: nc, taps, hist, n: N, hc: HC, n_conv: 4, dil: 3, eps: 1e-6 };
+                let a = Q4Ple { rows: &rows, add: None, key_raw, value, res, norm_key: nk, norm_query: nq, norm_conv: nc, taps, hist, n: N, hc: HC, n_conv: 4, dil: 3, eps: 1e-6 };
                 nv.q4_ple(&a).unwrap()
             })
         }
