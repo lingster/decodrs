@@ -74,8 +74,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ink_prep", 96, 256),
     // Qwen3.8 attention (128-thread CTAs, 12 query heads x 8 dims of
     // accumulators per thread): at <= 255 regs 2 CTAs per SM; 19.2 KiB shared
-    ("q4_attn", 255, 20 * 1024),
+    ("q4_attn", 255, 32 * 1024),
     ("q4_attn_g2", 255, 20 * 1024),
+    ("q4_attn_h6", 255, 20 * 1024),
     ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),

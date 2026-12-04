@@ -1,8 +1,7 @@
 // q4_attn (kernels/q4_attn.ptx), inline: the G query vectors of kv head g ->
-// shared (12 KiB, contiguous in q), the running softmax state, zero
-// accumulators, the sequence's block ids, K / V bases of kv head g.
+// shared (contiguous in q), the sequence's block ids, K / V bases of kv head g.
     ld.param.u64 %a, [p_q];
-    mul.lo.u32 %e, %g, $(G);
+    mov.u32 %e, %h0;
     mad.lo.u32 %e, %t, %nh, %e;
     mul.wide.u32 %off, %e, $(HD * 4);
     add.u64 %a, %a, %off;
@@ -13,18 +12,6 @@
 #rep z 0 G * HD / 4 / 128
     ld.global.v4.f32 {%qf0, %qf1, %qf2, %qf3}, [%a + $(z * 2048)];
     st.shared.v4.f32 [%w + $(QS_OFF + z * 2048)], {%qf0, %qf1, %qf2, %qf3};
-#endrep
-    setp.ge.u32 %p, %me, $(G);
-    @%p bra L_ld_st;
-    shl.b32 %e, %me, 2;
-    add.u32 %e, %e, %base;
-    mov.f32 %f, 0fFF800000;
-    st.shared.f32 [%e + $(STM_OFF)], %f;
-    mov.f32 %f, 0f00000000;
-    st.shared.f32 [%e + $(STL_OFF)], %f;
-L_ld_st:
-#rep z 0 G * 8
-    mov.f32 %acc$(z), 0f00000000;
 #endrep
     ld.param.u64 %a, [p_seq];
     mul.wide.u32 %off, %t, 4;

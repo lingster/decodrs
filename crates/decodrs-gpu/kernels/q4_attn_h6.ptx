@@ -1,0 +1,11 @@
+// q4_attn (kernels/q4_attn.ptx) with 6 query heads per CTA (two CTAs per KV
+// head of the model): the same instructions per query vector.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def G 6
+#def ENTRY q4_attn_h6
+#include "q4_attn_body.inc"

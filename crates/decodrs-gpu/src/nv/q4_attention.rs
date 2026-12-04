@@ -5,16 +5,24 @@
 //! chunk order, then the gate).
 //!
 //! A row's list is dense (`0..=p`) or gathered (the selected pools' positions
-//! and the tail); chunks are fixed blocks of [`Q4_CHUNK`] entries of that
-//! list, so a row's bits depend on its query, its list and the cache only.
+//! and the tail); a record covers a fixed block of [`Q4_CHUNK`] entries of
+//! that list (its softmax restarted), so a row's bits depend on its query,
+//! its list and the cache only. How many consecutive records one CTA
+//! computes (`span`) is a choice per call that changes no bits.
 
 use super::q4_attn::{shape, Q4_GROUPS, Q4_HD};
 use super::{Arg, NvBackend};
 use crate::q4::Q4Attn;
 use crate::Result;
 
-/// Key-list entries per chunk (a multiple of the kernel's 128-entry sub-block).
-pub const Q4_CHUNK: usize = 256;
+/// Key-list entries per record (the kernel's `SUB`).
+pub const Q4_CHUNK: usize = 128;
+
+/// Records per CTA: `DECODRS_Q4_SPAN`, else 1 (measured: the time of a CTA
+/// grows with its records at every tested row count).
+fn span() -> usize {
+    std::env::var("DECODRS_Q4_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
+}
 /// f32 per record: m, l, padding, acc[256].
 const Q4_REC: usize = Q4_HD + 4;
 
@@ -22,10 +30,14 @@ impl NvBackend {
     pub(crate) fn q4_attention_nv(&mut self, a: &Q4Attn) -> Result<()> {
         const W: &str = "q4_attention";
         let (nr, nh, nkv) = (a.rows.n_rows, a.n_head, a.n_head_kv);
-        let entry = Q4_GROUPS.iter().find(|g| nkv > 0 && nh == g.0 * nkv).map(|g| g.1);
-        let Some(entry) = entry.filter(|_| a.hd == Q4_HD) else {
-            return Err(shape(W, format!("the kernels serve head dim {Q4_HD} and {:?} query heads per KV head (got {}, {nh} / {nkv})", Q4_GROUPS.map(|g| g.0), a.hd)));
-        };
+        let group = if nkv > 0 && nh % nkv == 0 { nh / nkv } else { 0 };
+        // the heads per CTA: a kernel's G dividing the group; 6 of the
+        // model's 12 (measured faster than 12 at 1-16 decode rows: half the
+        // serial work and registers per CTA); DECODRS_Q4_HEADS overrides
+        let fits: Vec<(usize, &'static str)> = Q4_GROUPS.iter().copied().filter(|g| group > 0 && group % g.0 == 0).collect();
+        if fits.is_empty() || a.hd != Q4_HD {
+            return Err(shape(W, format!("the kernels serve head dim {Q4_HD} and query heads per KV head in multiples of {:?} (got {}, {nh} / {nkv})", Q4_GROUPS.map(|g| g.0), a.hd)));
+        }
         if a.sel.is_some() && (a.ratio == 0 || a.n_top == 0) {
             return Err(shape(W, "a selection needs ratio > 0 and n_top > 0".into()));
         }
@@ -57,9 +69,16 @@ impl NvBackend {
         let part = self.scratch("q4_attn_part", part_bytes)?;
         let pp = self.ptr(part.into(), part_bytes)?;
         let [tbl, stride, prows, bb] = c.args();
+        let sp = span().max(1);
+        let want = std::env::var("DECODRS_Q4_HEADS").ok().and_then(|v| v.parse::<usize>().ok());
+        let (g, entry) = match want {
+            Some(w) => *fits.iter().find(|f| f.0 == w).unwrap_or(&fits[0]),
+            None => *fits.iter().find(|f| f.0 == 6).unwrap_or(&fits[0]),
+        };
+        let hs = group / g;
         self.launch(
             entry,
-            (maxch as u32, (nr * nkv) as u32),
+            (maxch.div_ceil(sp) as u32, (nr * nkv * hs) as u32),
             128,
             0,
             &[
@@ -80,7 +99,8 @@ impl NvBackend {
                 Arg::U32(nkv as u32),
                 Arg::F32(a.scale),
                 Arg::U32(maxch as u32),
-                Arg::U32(Q4_CHUNK as u32),
+                Arg::U32(sp as u32),
+                Arg::U32(hs as u32),
             ],
         )?;
         self.launch(
