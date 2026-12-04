@@ -144,6 +144,7 @@ pub struct Q4Router {
 /// arriving at block 1, per row `t` at position `p` (`N = hc * n`):
 ///
 /// ```text
+/// add:  res[t][s] += out[t] * 2 sigmoid(inj[t][s])   (the pending combine, as in Q4Mix)
 /// key   = gnorm_{norm_key}(key_raw[t])          q = gnorm_{norm_query}(res[t])      [hc][n]
 /// d_s   = <key_s, q_s> / sqrt(n);  gate_s = sigmoid(sgn(d_s) sqrt(max(|d_s|, 1e-6)))   sgn(0) = 0
 /// g_s   = value[t] * gate_s                     c = gnorm_{norm_conv}(g)              [N]
@@ -163,6 +164,9 @@ pub struct Q4Ple<'a> {
     pub value: View,
     /// `[R][hc][n]` streams, updated in place.
     pub res: View,
+    /// The combine of the previous block's FFN, applied first (block 1's
+    /// streams are not complete before it).
+    pub add: Option<Q4Add>,
     /// f32 `[N]` each.
     pub norm_key: View,
     pub norm_query: View,
