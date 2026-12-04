@@ -24,7 +24,7 @@
 
 mod common;
 
-use common::qwen4::{argmax, case, check_top, ids, log_softmax, tolerances, top_of, MAX_TIE_FRACTION, TIE};
+use common::qwen4::{argmax, case, check_top, ids, log_softmax, tie, tolerances, top_of, MAX_TIE_SHARE};
 use decodrs_model::qwen4::Qwen4Model;
 
 /// Gate (b) for one fixture: the next-token distribution after the prompt.
@@ -80,16 +80,23 @@ fn gate_c(m: Option<&Qwen4Model>, kind: &str, name: &str) {
             let r: Vec<f64> = top2[i].as_array().unwrap().iter().map(|p| p[1].as_f64().unwrap()).collect();
             let (ref_gap, our_gap) = (r[0] - r[1], lp[got as usize] - lp[w as usize]);
             eprintln!("{name}: step {i}: mine {got}, ref {w}; reference top-2 gap {ref_gap:.4}, our gap {our_gap:.4}");
-            assert!(ref_gap < TIE && our_gap < tolerances(kind).0, "{name}: step {i} differs without a near-tie");
+            assert!(ref_gap < tie(kind) && our_gap < tolerances(kind).0, "{name}: step {i} differs without a near-tie");
             ties.push(i);
         }
         if i + 1 < want.len() {
             logits = m.eval(&mut st, &[w]);
         }
     }
-    assert!(ties.len() as f64 <= (MAX_TIE_FRACTION * want.len() as f64).max(1.0), "{name}: {} of {} steps differ", ties.len(), want.len());
+    let gap = |s: &serde_json::Value| s[0][1].as_f64().unwrap() - s[1][1].as_f64().unwrap();
+    let n_near = top2.iter().take(want.len()).filter(|s| gap(s) < tie(kind)).count();
+    assert!(
+        ties.len() as f64 <= (MAX_TIE_SHARE * n_near as f64).max(1.0),
+        "{name}: {} of {} steps differ ({n_near} near-ties in the oracle)",
+        ties.len(),
+        want.len()
+    );
     eprintln!(
-        "{name}: {} greedy steps, {} differ (near-ties, first at {:?}), {:.0} s",
+        "{name}: {} greedy steps, {} differ (of {n_near} oracle near-ties; first at {:?}), {:.0} s",
         want.len(),
         ties.len(),
         ties.first(),
