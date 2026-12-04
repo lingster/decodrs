@@ -146,10 +146,13 @@ fn main() {
         }
         // decode
         let mut dec = 0.0;
+        let mut tok_hash = 0xcbf29ce484222325u64;
         for k in 0..steps {
             let nexts: Vec<[u32; 1]> = seqs.iter().map(|s| [s.next]).collect();
             let mut work: Vec<(&mut Seq, &[u32])> = seqs.iter_mut().zip(&nexts).map(|(s, n)| (s, &n[..])).collect();
             let dt = bench.pass(&mut work, true);
+            // the decoded tokens, hashed: replay on and off must agree
+            tok_hash = seqs.iter().fold(tok_hash, |h, s| (h ^ s.next as u64).wrapping_mul(0x100000001b3));
             if k >= 2 {
                 dec += dt;
             }
@@ -170,6 +173,9 @@ fn main() {
             }
         }
         println!("| {r} | {:.0} | {:.0} | {:.3} | {kern} |", (r * prompt) as f64 / pre, r as f64 * n_dec / dec, dec / n_dec * 1e3);
+        // DECODRS_PASS_REPLAY=1: the recorder's counts so far
+        let nv = bench.b.backend();
+        eprintln!("  R={r} tokens {tok_hash:016x} launches {} replay {:?}", nv.launch_count(), nv.replay_stats());
         for s in &seqs {
             bench.b.seq_close(s.id);
             bench.free.extend(&s.pages[full..]);
