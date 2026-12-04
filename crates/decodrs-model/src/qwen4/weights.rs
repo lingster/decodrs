@@ -115,14 +115,25 @@ impl Loader<'_> {
     fn vec(&self, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
         load_vec(self.s.get(name)?.0, name, len)
     }
+    /// Two projections of one input: stored apart (`a`, `b`) or fused (`ab`,
+    /// the rows of `a` then those of `b`, upstream's `create_merged`).
+    fn pair(&self, ab: &str, a: &str, b: &str, n_in: usize, n_a: usize, n_b: usize) -> Result<(Mat, Mat), ModelError> {
+        if self.s.find(ab).is_some() {
+            let m = self.mat(ab, n_in, n_a + n_b)?;
+            return Ok((m.rows(0, n_a), m.rows(n_a, n_b)));
+        }
+        Ok((self.mat(a, n_in, n_a)?, self.mat(b, n_in, n_b)?))
+    }
     fn hc(&self, p: &str, hp: &Qwen4Hparams, inject: bool) -> Result<HcWeights, ModelError> {
         let (d, lr) = (hp.hc_dim(), hp.hc_low_rank);
-        Ok(HcWeights {
-            norm: self.vec(&format!("{p}_norm.weight"), d)?,
-            down: self.mat(&format!("{p}_down.weight"), d, lr)?,
-            up: self.mat(&format!("{p}_up.weight"), lr, d)?,
-            inject: if inject { Some(self.mat(&format!("{p}_inject.weight"), d, hp.hc)?) } else { None },
-        })
+        let w = |s: &str| format!("{p}_{s}.weight");
+        let (down, inject) = if inject {
+            let (dn, inj) = self.pair(&w("down_inject"), &w("down"), &w("inject"), d, lr, hp.hc)?;
+            (dn, Some(inj))
+        } else {
+            (self.mat(&w("down"), d, lr)?, None)
+        };
+        Ok(HcWeights { norm: self.vec(&w("norm"), d)?, down, up: self.mat(&w("up"), lr, d)?, inject })
     }
 }
 
@@ -160,16 +171,15 @@ impl Qwen4Weights {
 fn load_block(l: &Loader<'_>, hp: &Qwen4Hparams, il: usize) -> Result<BlockWeights, ModelError> {
     let b = |s: &str| format!("blk.{il}.{s}");
     let ne = hp.n_embd;
-    if l.s.find(&b("hc_attn_down_inject.weight")).is_some() || l.s.find(&b("attn_qkv_gate.weight")).is_some() {
-        return Err(ModelError::Unsupported("merged projections (convert without --merge)".into()));
-    }
     let mixer = if hp.recurrent[il] {
         let (conv_dim, nv, inner) = (hp.gdn_conv_dim(), hp.gdn_v_heads(), hp.ssm_d_inner);
+        let (qkv, gate) = l.pair(&b("attn_qkv_gate.weight"), &b("attn_qkv.weight"), &b("attn_gate.weight"), ne, conv_dim, inner)?;
+        let (beta, alpha) = l.pair(&b("ssm_beta_alpha.weight"), &b("ssm_beta.weight"), &b("ssm_alpha.weight"), ne, nv, nv)?;
         Mixer::Gdn(GdnWeights {
-            qkv: l.mat(&b("attn_qkv.weight"), ne, conv_dim)?,
-            gate: l.mat(&b("attn_gate.weight"), ne, inner)?,
-            beta: l.mat(&b("ssm_beta.weight"), ne, nv)?,
-            alpha: l.mat(&b("ssm_alpha.weight"), ne, nv)?,
+            qkv,
+            gate,
+            beta,
+            alpha,
             conv: l.vec(&b("ssm_conv1d.weight"), conv_dim * hp.ssm_d_conv)?,
             dt_bias: l.vec(&b("ssm_dt.bias"), nv)?,
             a: l.vec(&b("ssm_a"), nv)?,

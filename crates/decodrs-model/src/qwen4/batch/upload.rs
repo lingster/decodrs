@@ -9,7 +9,7 @@ use decodrs_gpu::{Buf, DType, QMat};
 
 use super::super::weights::HcWeights;
 use super::memory::dev;
-use super::weights::{qfmt, Dense, DevHc, Glu};
+use super::weights::{qfmt, Dense, DevHc, Glu, HcProj, Proj};
 use crate::inkling::mat::Mat;
 
 pub struct Up<'a, B: Qwen4Ops> {
@@ -30,16 +30,26 @@ impl<B: Qwen4Ops> Up<'_, B> {
 
     pub fn qmat(&mut self, m: &Mat, n_mat: usize) -> Result<QMat, String> {
         let fmt = qfmt(m.ggml_type(), m.name())?;
-        self.bytes += m.tensor_bytes().len();
+        // an expert stack is the whole tensor; a 2-D matrix may be a fused projection's rows
+        let bytes = if n_mat > 1 { m.tensor_bytes() } else { m.rows_bytes() };
+        self.bytes += bytes.len();
         self.be.set_upload_label(m.name());
-        self.be.load_qmat(fmt, m.tensor_bytes(), m.n_out, m.n_in, n_mat, None).map_err(|e| format!("{}: {}", m.name(), dev(e)))
+        self.be.load_qmat(fmt, bytes, m.n_out, m.n_in, n_mat, None).map_err(|e| format!("{}: {}", m.name(), dev(e)))
+    }
+
+    /// A quantized matrix as a [`Proj::Q`], F32 / BF16 as a [`Proj::D`].
+    pub fn proj(&mut self, m: &Mat) -> Result<Proj, String> {
+        match m.ggml_type() {
+            ggml_type::F32 | ggml_type::BF16 | ggml_type::F16 => Ok(Proj::D(self.dense(m)?)),
+            _ => Ok(Proj::Q(self.qmat(m, 1)?)),
+        }
     }
 
     /// F32 / BF16 as stored, anything else as F32.
     pub fn dense(&mut self, m: &Mat) -> Result<Dense, String> {
         let (buf, dtype) = match m.ggml_type() {
-            ggml_type::F32 => (self.raw(m.tensor_bytes())?, DType::F32),
-            ggml_type::BF16 => (self.raw(m.tensor_bytes())?, DType::BF16),
+            ggml_type::F32 => (self.raw(m.rows_bytes())?, DType::F32),
+            ggml_type::BF16 => (self.raw(m.rows_bytes())?, DType::BF16),
             _ => (self.vec(&m.to_f32())?, DType::F32),
         };
         Ok(Dense { buf, dtype, rows: m.n_out, cols: m.n_in })
@@ -63,7 +73,7 @@ impl<B: Qwen4Ops> Up<'_, B> {
         let exact = shared.iter().all(|&x| bf16_to_f32(f32_to_bf16(x)).to_bits() == x.to_bits());
         if router.ggml_type() == ggml_type::BF16 && exact {
             let sb: Vec<u8> = shared.iter().flat_map(|&x| f32_to_bf16(x).to_le_bytes()).collect();
-            return Ok((self.raw(router.tensor_bytes())?, self.raw(&sb)?, DType::BF16));
+            return Ok((self.raw(router.rows_bytes())?, self.raw(&sb)?, DType::BF16));
         }
         Ok((self.vec(&router.to_f32())?, self.vec(shared)?, DType::F32))
     }
@@ -71,14 +81,17 @@ impl<B: Qwen4Ops> Up<'_, B> {
     pub fn hc(&mut self, w: &HcWeights) -> Result<DevHc, String> {
         let mats: Vec<&Mat> = [&w.down, &w.up].into_iter().chain(w.inject.as_ref()).collect();
         let t = mats[0].ggml_type();
-        let bf16 = t == ggml_type::BF16 && mats.iter().all(|m| m.ggml_type() == t);
-        let put = |up: &mut Self, m: &Mat| if bf16 { up.raw(m.tensor_bytes()) } else { up.vec(&m.to_f32()) };
-        Ok(DevHc {
-            norm: self.vec(&w.norm)?,
-            down: put(self, &w.down)?,
-            up: put(self, &w.up)?,
-            inject: w.inject.as_ref().map(|m| put(self, m)).transpose()?,
-            dtype: if bf16 { DType::BF16 } else { DType::F32 },
-        })
+        let same = mats.iter().all(|m| m.ggml_type() == t);
+        let norm = self.vec(&w.norm)?;
+        let proj = if same && matches!(t, ggml_type::BF16 | ggml_type::F32) {
+            let dtype = if t == ggml_type::BF16 { DType::BF16 } else { DType::F32 };
+            HcProj::Dense { down: self.raw(w.down.rows_bytes())?, up: self.raw(w.up.rows_bytes())?, inject: w.inject.as_ref().map(|m| self.raw(m.rows_bytes())).transpose()?, dtype }
+        } else if mats.iter().all(|m| qfmt(m.ggml_type(), m.name()).is_ok()) {
+            HcProj::Quant { down: self.qmat(&w.down, 1)?, up: self.qmat(&w.up, 1)?, inject: w.inject.as_ref().map(|m| self.qmat(m, 1)).transpose()? }
+        } else {
+            // mixed dense types: everything as F32
+            HcProj::Dense { down: self.vec(&w.down.to_f32())?, up: self.vec(&w.up.to_f32())?, inject: w.inject.as_ref().map(|m| self.vec(&m.to_f32())).transpose()?, dtype: DType::F32 }
+        };
+        Ok(DevHc { norm, proj })
     }
 }

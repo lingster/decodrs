@@ -4,7 +4,7 @@
 //! them as PTX kernels, the two-card backend forwards each to the card that
 //! holds its data.
 
-use super::{InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Ple, Q4Router, Q4Select};
+use super::{mix_q_composed, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4MixQ, Q4Ple, Q4Router, Q4Select};
 use crate::{Backend, Buf, QLinear, Result};
 
 /// Ops of the Qwen3.8-Flash-Next pass. Every op takes the rows of a pass;
@@ -48,6 +48,22 @@ pub trait Qwen4Ops: Backend {
 
     /// Combine (optional) and hyper-connection mixer ([`Q4Mix`]).
     fn q4_mix(&mut self, a: &Q4Mix) -> Result<()>;
+
+    /// The mixer on quantized projections ([`Q4MixQ`]): by default the
+    /// composition of `q4_hc_pre`, `linear_q_many`, `q4_hc_lo`, `linear_q`,
+    /// `q4_hc_post` ([`mix_q_composed`]); a backend may fuse it.
+    fn q4_mix_q(&mut self, a: &Q4MixQ) -> Result<()> {
+        mix_q_composed(self, a)
+    }
+
+    /// Combine (optional) and grouped norm of a quantized mixer ([`Q4HcPre`]).
+    fn q4_hc_pre(&mut self, a: &Q4HcPre) -> Result<()>;
+
+    /// `silu(lo / hc)` and `inj / hc` in place ([`Q4HcLo`]).
+    fn q4_hc_lo(&mut self, a: &Q4HcLo) -> Result<()>;
+
+    /// Gated stream mean of a quantized mixer ([`Q4HcPost`]).
+    fn q4_hc_post(&mut self, a: &Q4HcPost) -> Result<()>;
 
     /// Softmax router with top-`k` and the shared-expert gate ([`Q4Router`]).
     /// The ids stay on the device.

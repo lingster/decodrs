@@ -3,7 +3,7 @@
 //! blocks, page tables, combine inputs.
 
 use super::Nv2Backend;
-use crate::q4::{ConvState, InkRows, KvPages, Q4Add, Q4Out, Q4Pages};
+use crate::q4::{ConvState, InkRows, KvPages, Q4Add, Q4HcLo, Q4HcPost, Q4HcPre, Q4Out, Q4Pages, Qwen4Ops};
 use crate::{Backend, Buf, Result, View};
 
 impl Nv2Backend {
@@ -69,5 +69,42 @@ impl Nv2Backend {
             },
         };
         Ok(Q4Add { out, inj: self.rd(d, a.inj, n_rows * hc * 4)? })
+    }
+
+    /// The quantized mixer's glue ops: on the card of the gamma (pre), or
+    /// where their input is current (lo, post).
+    pub(crate) fn q4_hc_pre_fw(&mut self, a: &Q4HcPre) -> Result<()> {
+        let d = self.q4_dev(a.norm)?;
+        let (nr, w) = (a.n_rows, a.hc * a.n);
+        let add = match &a.add {
+            Some(x) => Some(self.q4_add(d, x, nr, a.n, a.hc)?),
+            None => None,
+        };
+        let res = if add.is_some() { self.rw(d, a.res, nr * w * 4)? } else { self.rd(d, a.res, nr * w * 4)? };
+        let norm = self.rd(d, a.norm, w * 4)?;
+        let xn = self.wr(d, a.xn, nr * w * 4)?;
+        self.cur = d;
+        self.nv[d].q4_hc_pre(&Q4HcPre { res, add, norm, xn, ..*a })
+    }
+
+    pub(crate) fn q4_hc_lo_fw(&mut self, a: &Q4HcLo) -> Result<()> {
+        let d = self.q4_dev(a.lo)?;
+        let lo = self.rw(d, a.lo, a.n_rows * a.rank * 4)?;
+        let inj = match a.inj {
+            Some(v) => Some(self.rw(d, v, a.n_rows * a.hc * 4)?),
+            None => None,
+        };
+        self.cur = d;
+        self.nv[d].q4_hc_lo(&Q4HcLo { lo, inj, ..*a })
+    }
+
+    pub(crate) fn q4_hc_post_fw(&mut self, a: &Q4HcPost) -> Result<()> {
+        let d = self.q4_dev(a.g)?;
+        let w = a.n_rows * a.hc * a.n * 4;
+        let xn = self.rd(d, a.xn, w)?;
+        let g = self.rd(d, a.g, w)?;
+        let cur = self.wr(d, a.cur, a.n_rows * a.n * 4)?;
+        self.cur = d;
+        self.nv[d].q4_hc_post(&Q4HcPost { xn, g, cur, ..*a })
     }
 }

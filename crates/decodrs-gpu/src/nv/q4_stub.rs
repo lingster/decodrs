@@ -6,7 +6,7 @@
 //! (`Nv2Backend` forwards straight to these).
 
 use super::NvBackend;
-use crate::q4::{InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use crate::q4::{Q4HcLo, Q4HcPost, Q4HcPre, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
 use crate::{QLinear, Result};
 
 impl Qwen4Ops for NvBackend {
@@ -21,6 +21,17 @@ impl Qwen4Ops for NvBackend {
     fn q4_mix(&mut self, a: &Q4Mix) -> Result<()> {
         self.enter()?;
         self.q4_mix_impl(a)
+    }
+    // the quantized mixer's glue: not on the device yet (the default q4_mix_q
+    // composition then fails here; tests/common/mixed.rs runs these on the CPU)
+    fn q4_hc_pre(&mut self, _a: &Q4HcPre) -> Result<()> {
+        Err(crate::ink::unimplemented_on_device("q4_hc_pre"))
+    }
+    fn q4_hc_lo(&mut self, _a: &Q4HcLo) -> Result<()> {
+        Err(crate::ink::unimplemented_on_device("q4_hc_lo"))
+    }
+    fn q4_hc_post(&mut self, _a: &Q4HcPost) -> Result<()> {
+        Err(crate::ink::unimplemented_on_device("q4_hc_post"))
     }
     fn q4_router(&mut self, a: &Q4Router) -> Result<()> {
         self.enter()?;

@@ -12,6 +12,12 @@ pub struct Arena {
     /// Mixer output `[R][n_embd]` and the combine logits of two mixers in turn `[R][hc]`.
     pub cur: View,
     pub inj: [View; 2],
+    /// Scratch of a mixer on quantized projections: normed streams, low-rank
+    /// activations, gate logits (untouched, so never allocated on a device,
+    /// by models with dense mixers).
+    pub hc_xn: View,
+    pub hc_lo: View,
+    pub hc_g: View,
     /// n-gram embedding `[R][n_embd]`, its key `[R][hc n_embd]` and value `[R][n_embd]`.
     pub emb: View,
     pub ple_key: View,
@@ -68,6 +74,9 @@ impl Arena {
             res: take(rows * hd)?,
             cur: take(rows * ne)?,
             inj: [take(rows * hp.hc)?, take(rows * hp.hc)?],
+            hc_xn: take(rows * hd)?,
+            hc_lo: take(rows * (hp.hc_low_rank + hp.hc))?,
+            hc_g: take(rows * hd)?,
             emb: take(rows * ne)?,
             ple_key: take(rows * hd)?,
             ple_value: take(rows * ne)?,
