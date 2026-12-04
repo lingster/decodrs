@@ -32,6 +32,24 @@ fn up_xpf() -> bool {
     *V.get_or_init(|| std::env::var("DECODRS_Q4G_UPX").map(|v| v != "0").unwrap_or(true))
 }
 
+/// `DECODRS_Q4G_CPA=1`: the tiled down on f16 xn stages it by cp.async
+/// (`q4g_tc_down_hc`, same bits). Candidate.
+fn cpa() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q4G_CPA").is_ok_and(|v| v == "1"))
+}
+
+/// `DECODRS_Q4G_UC=10` / `5`: the 1-row up with 10 / 5 chunks per load
+/// batch (default 8; same bits). Candidate.
+fn up1_uc() -> Option<&'static str> {
+    static V: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("DECODRS_Q4G_UC").as_deref() {
+        Ok("10") => Some("q4g_tcv_up1x_uc10"),
+        Ok("5") => Some("q4g_tcv_up1x_uc5"),
+        _ => None,
+    })
+}
+
 /// The pointers and sizes of the down + inject launch.
 pub(super) struct TcDown {
     pub r: usize,
@@ -65,7 +83,12 @@ impl NvBackend {
             let t = nt(d.r);
             (["q4g_tcv_down1", "q4g_tcv_down2", "", "q4g_tcv_down4"][t - 1], d.nout.div_ceil(16), d.r.div_ceil(8 * t), 320)
         } else {
-            (if d.xh { "q4g_tc_down_h" } else { "q4g_tc_down" }, d.nout.div_ceil(64), d.r.div_ceil(64), 256)
+            let name = match (d.xh, cpa()) {
+                (true, true) => "q4g_tc_down_hc",
+                (true, false) => "q4g_tc_down_h",
+                _ => "q4g_tc_down",
+            };
+            (name, d.nout.div_ceil(64), d.r.div_ceil(64), 256)
         };
         let part = self.scratch("q4g_tc_part", (ng * d.r * d.nout * 4).max(4))?;
         let pp = self.ptr(part.into(), 4)?;
@@ -94,6 +117,9 @@ impl NvBackend {
         let args = [Arg::U32(n as u32), Arg::U32(rank as u32), Arg::U32(r as u32), Arg::Ptr(plo), Arg::Ptr(pup), Arg::Ptr(pxn), Arg::Ptr(pcur), Arg::F32(inv), Arg::Ptr(ij.0), Arg::Ptr(ij.1)];
         if r < tiled_min() {
             let t = nt(r);
+            if let (1, true, Some(name)) = (t, up_xpf(), up1_uc()) {
+                return self.launch(name, (n.div_ceil(16) as u32, r.div_ceil(8) as u32), 128, 0, &args);
+            }
             let name = if up_xpf() { ["q4g_tcv_up1x", "q4g_tcv_up2x", "", "q4g_tcv_up4x"] } else { ["q4g_tcv_up1", "q4g_tcv_up2", "", "q4g_tcv_up4"] }[t - 1];
             return self.launch(name, (n.div_ceil(16) as u32, r.div_ceil(8 * t) as u32), 128, 0, &args);
         }

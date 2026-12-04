@@ -383,6 +383,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4g_mix_pre", 96, 512),
     // + the f16 copy of xn for the tiled down (2 more registers)
     ("q4g_mix_pre_h", 96, 512),
+    ("q4g_mix_pre4", 96, 512),
     ("q4g_ple_gate", 80, 2048),
     // tiled down: 512 threads, 32 (output, row) pairs x (chain + slice sum)
     // per lane: <= 128 (one CTA per SM); shared: two buffers of xn 16 x 128 + W 32 x 128
@@ -403,6 +404,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4g_tc_down", 128, 2 * 2 * 64 * 80 * 2 + 4),
     // the same with xn staged from f16 (q4g_mix_pre_h)
     ("q4g_tc_down_h", 128, 2 * 2 * 64 * 80 * 2 + 4),
+    ("q4g_tc_down_hc", 128, 2 * 2 * 64 * 80 * 2 + 4),
     ("q4g_tc_up", 168, 2 * 2 * 64 * 80 * 2),
     // few rows: 16 x 8 NT accumulators and 4 chunks of fragments in flight;
     // shared: the 10 segments' sums (down) or the g tile (up)
@@ -418,6 +420,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4g_tcv_up1x", 128, 8 * 68 * 4),
     ("q4g_tcv_up2x", 128, 16 * 68 * 4),
     ("q4g_tcv_up4x", 168, 32 * 68 * 4),
+    ("q4g_tcv_up1x_uc10", 168, 8 * 68 * 4),
+    ("q4g_tcv_up1x_uc5", 128, 8 * 68 * 4),
     ("q4g_down_w2", 128, 4 * 2 * 8 * 32 * 4),
     ("q4g_down_w4", 128, 4 * 4 * 8 * 32 * 4),
     // a warp per row holding 16 probabilities; a thread per channel and sequence

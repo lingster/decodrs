@@ -54,6 +54,22 @@ fn xn_f16() -> bool {
     *V.get_or_init(|| std::env::var("DECODRS_Q4G_XH").map(|v| v != "0").unwrap_or(true))
 }
 
+/// `DECODRS_Q4G_PRE4=1`: at <= 8 rows the pre runs a CTA per (row,
+/// stream) (`q4g_mix_pre4`, same bits). Candidate.
+fn pre4() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q4G_PRE4").is_ok_and(|v| v == "1"))
+}
+
+/// The plain pre kernel (no f16 copy) for `r` rows and its grid.
+pub(super) fn pre_kernel(r: usize) -> (&'static str, (u32, u32)) {
+    if r <= 8 && pre4() {
+        ("q4g_mix_pre4", (4 * r as u32, 1))
+    } else {
+        ("q4g_mix_pre", (r as u32, 1))
+    }
+}
+
 fn shape(msg: String) -> Error {
     Error::Shape(msg)
 }
@@ -158,7 +174,8 @@ impl NvBackend {
                 self.launch("q4g_mix_pre_h", (r as u32, 1), row_threads(n), 0, &args)?;
                 (d.px, d.xh) = (pxh, true);
             } else {
-                self.launch("q4g_mix_pre", (r as u32, 1), row_threads(n), 0, &args)?;
+                let (name, grid) = pre_kernel(r);
+                self.launch(name, grid, row_threads(n), 0, &args)?;
             }
             self.tc_down(&d)?;
         }

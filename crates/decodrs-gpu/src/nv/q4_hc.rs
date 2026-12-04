@@ -14,7 +14,7 @@
 //! norm's squares in f32 (cpu f64), `exp` in sigmoid / silu by
 //! `ex2.approx`; everything else is the cpu's operation order.
 
-use super::q4_glue::{check_width, row_threads};
+use super::q4_glue::{check_width, pre_kernel, row_threads};
 use super::{Arg, NvBackend};
 use crate::q4::{Q4HcLo, Q4HcPost, Q4HcPre};
 use crate::{Error, Result};
@@ -46,7 +46,9 @@ impl NvBackend {
         let mut args = vec![Arg::U32(n as u32), Arg::Ptr(pres)];
         args.extend(add);
         args.extend([Arg::Ptr(pnorm), Arg::Ptr(pxn), Arg::F32(a.eps)]);
-        self.launch("q4g_mix_pre", (count(r, what)?, 1), row_threads(n), 0, &args)
+        count(4 * r, what)?;
+        let (name, grid) = pre_kernel(r);
+        self.launch(name, grid, row_threads(n), 0, &args)
     }
 
     pub(crate) fn q4_hc_lo_nv(&mut self, a: &Q4HcLo) -> Result<()> {

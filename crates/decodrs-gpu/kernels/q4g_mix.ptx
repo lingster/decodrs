@@ -37,7 +37,7 @@
 // NAME, XH: XH = 1 also writes xn rounded to f16 (cvt.rn, the TC dot's
 // operand rounding) to xh [R][4][n] halves (q4g_mix_pre_h, for the tiled
 // down's f16 staging).
-#macro MIX_PRE NAME, XH
+#macro MIX_PRE NAME, XH, S4
 .visible .entry $(NAME)(
     .param .u32 p_n, .param .u64 p_res, .param .u64 p_out, .param .u64 p_wts,
     .param .u32 p_k, .param .u64 p_sh, .param .u64 p_sg, .param .u64 p_inj,
@@ -51,6 +51,9 @@
     .reg .pred %p, %ok, %bp, %hadd, %hmoe, %hpl, %pk<$(KG)>;
     .reg .f32 %kw<$(KG)>, %kv<$(4 * KG)>;
     .reg .b32 %c, %n, %lane, %warp, %nwarp, %bc, %ba, %bw, %t, %i4, %k, %j;
+#if S4
+    .reg .b32 %sx;
+#endif
     .reg .b64 %a, %rp, %out, %wts, %off, %nb, %wa, %roff;
     .reg .f32 %r<16>, %ss<4>, %o<4>, %v<4>, %g<4>, %f, %e, %bft, %fn, %eps, %wt;
 #if XH
@@ -60,10 +63,19 @@
     ld.param.u32 %n, [p_n];
     #ROW_GEOM
     mov.u32 %t, %ctaid.x;
+#if S4
+    // S4: a CTA per (row t, stream sx), ctaid.x = 4 t + sx; stream sx is
+    // its local stream 0 (same thread -> channel map, same sums)
+    and.b32 %sx, %t, 3;
+    shr.u32 %t, %t, 2;
+#endif
     // %rp = res + (4 t n + i4) floats; stream stride %nb = 4 n bytes
     mul.wide.u32 %nb, %n, 4;
     mul.lo.u32 %c, %t, %n;
     shl.b32 %c, %c, 2;
+#if S4
+    mad.lo.u32 %c, %sx, %n, %c;
+#endif
     add.u32 %c, %c, %i4;
     mul.wide.u32 %roff, %c, 4;
     ld.param.u64 %rp, [p_res];
@@ -80,14 +92,21 @@
     mov.f32 %r$(q), 0f00000000;
 #endrep
     mov.u64 %a, %rp;
-#rep s 0 4
+#rep s 0 4 - 3 * S4
     @%ok ld.global.v4.f32 {%r$(4*s), %r$(4*s+1), %r$(4*s+2), %r$(4*s+3)}, [%a];
     add.u64 %a, %a, %nb;
 #endrep
     ld.param.u64 %a, [p_inj];
+#if S4
+    mov.u32 %c, %ctaid.x;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %a, %a, %off;
+    @%hadd ld.global.f32 %g0, [%a];
+#else
     mul.wide.u32 %off, %t, 16;
     add.u64 %a, %a, %off;
     @%hadd ld.global.v4.f32 {%g0, %g1, %g2, %g3}, [%a];
+#endif
     // out / shared rows: t n + i4
     mul.lo.u32 %c, %t, %n;
     add.u32 %c, %c, %i4;
@@ -102,7 +121,7 @@
     add.u64 %a, %a, %wa;
     @%hmoe ld.global.f32 %wt, [%a];
     @!%hadd bra L_sq;
-#rep s 0 4
+#rep s 0 4 - 3 * S4
     #SIGMOID %g$(s), %g$(s), %e
     add.f32 %g$(s), %g$(s), %g$(s);
 #endrep
@@ -149,7 +168,7 @@ L_slots_done:
 L_add:
     // res_s += o * g_s, written back
     mov.u64 %a, %rp;
-#rep s 0 4
+#rep s 0 4 - 3 * S4
 #rep q 0 4
     mul.rn.f32 %e, %o$(q), %g$(s);
     add.rn.f32 %r$(4*s+q), %r$(4*s+q), %e;
@@ -162,23 +181,28 @@ L_sq:
     ld.param.u64 %wa, [p_xn];
     setp.eq.u64 %p, %wa, 0;
     @%p bra L_done;
-#rep s 0 4
+#rep s 0 4 - 3 * S4
     mov.f32 %ss$(s), 0f00000000;
 #endrep
-#rep s 0 4
+#rep s 0 4 - 3 * S4
 #rep q 0 4
     fma.rn.f32 %ss$(s), %r$(4*s+q), %r$(4*s+q), %ss$(s);
 #endrep
 #endrep
     // gamma loads in flight across the barrier
     ld.param.u64 %a, [p_norm];
+#if S4
+    mad.lo.u32 %c, %sx, %n, %i4;
+    mul.wide.u32 %off, %c, 4;
+#else
     mul.wide.u32 %off, %i4, 4;
+#endif
     add.u64 %a, %a, %off;
-#rep s 0 4
+#rep s 0 4 - 3 * S4
     @%ok ld.global.nc.v4.f32 {%kv$(4*s), %kv$(4*s+1), %kv$(4*s+2), %kv$(4*s+3)}, [%a];
     add.u64 %a, %a, %nb;
 #endrep
-    #BSUM 4, %ss, mp_red
+    #BSUM $(4 - 3 * S4), %ss, mp_red
     @!%ok bra L_done;
     cvt.rn.f32.u32 %fn, %n;
     ld.param.f32 %eps, [p_eps];
@@ -191,7 +215,7 @@ L_sq:
     add.u64 %wh, %wh, %nbh;
     shr.u64 %nbh, %nb, 1;
 #endif
-#rep s 0 4
+#rep s 0 4 - 3 * S4
     #RMS_SCALE %ss$(s), %fn, %eps
 #rep q 0 4
     mul.rn.f32 %r$(4*s+q), %r$(4*s+q), %ss$(s);
@@ -211,5 +235,9 @@ L_done:
 }
 #endmacro
 
-#MIX_PRE q4g_mix_pre, 0
-#MIX_PRE q4g_mix_pre_h, 1
+#MIX_PRE q4g_mix_pre, 0, 0
+#MIX_PRE q4g_mix_pre_h, 1, 0
+// S4 = 1 (q4g_mix_pre4): grid 4 R, a CTA per (row, stream): the same
+// arithmetic for each stream (the combine's MoE sum computed by each of a
+// row's 4 CTAs), 4x the CTAs for few rows. Candidate (DECODRS_Q4G_PRE4).
+#MIX_PRE q4g_mix_pre4, 0, 1

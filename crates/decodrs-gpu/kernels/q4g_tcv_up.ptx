@@ -259,3 +259,10 @@ L_c$(m):
 #def NT 4
 #def UC 2
 #TCV_UP q4g_tcv_up4x
+// candidates (DECODRS_Q4G_UC): 1 row with 10 / 5 chunks per load batch
+#def XPF 1
+#def NT 1
+#def UC 10
+#TCV_UP q4g_tcv_up1x_uc10
+#def UC 5
+#TCV_UP q4g_tcv_up1x_uc5

@@ -27,6 +27,7 @@
 #def NTW 8
 // B (lo) is f32, rounded in the staging
 #def BH 0
+#def CPA 0
 
 .shared .align 16 .b16 tu_a[$(2 * 64 * SS)];
 .shared .align 16 .b16 tu_b[$(2 * TR * SS)];

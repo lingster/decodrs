@@ -53,6 +53,9 @@
     .reg .pred %p, %q, %pa, %pb;
     .reg .b32 %wo, %wr, %wob, %wrb, %buf, %c, %u, %tx, %lane, %warp, %g8, %tig, %kk, %rank, %nout, %nr, %o0, %t0, %gi, %ng, %nkb, %kb, %kb0, %kb1, %sr, %scol, %wa_, %row, %col;
     .reg .b32 %aw<8>, %bw<8>, %fa<4>, %fb<2>, %as, %bs;
+#if CPA
+    .reg .b32 %nbuf;
+#endif
     .reg .b64 %a, %wrow, %xrow, %pa64, %pdn, %pin;
     .reg .f32 %acc<16>, %grp<16>, %xv<24>, %f, %e, %inv, %res;
     mov.u32 %tx, %tid.x;
@@ -124,7 +127,12 @@
 }
 #endmacro
 
+#def CPA 0
 #def BH 0
 #TC_DOWN q4g_tc_down
 #def BH 1
 #TC_DOWN q4g_tc_down_h
+// CPA = 1 (q4g_tc_down_hc): the f16 rows staged by cp.async (candidate,
+// DECODRS_Q4G_CPA=1)
+#def CPA 1
+#TC_DOWN q4g_tc_down_hc

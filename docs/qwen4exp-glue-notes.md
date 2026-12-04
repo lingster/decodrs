@@ -186,3 +186,10 @@ Not yet tried:
   UC = 8). Next idea there: software-pipeline the batches (issue batch i+1 before consuming i).
 - 35B quantized mixer at 1 row: pre 7.2, down+inject 10.8, lo 2.2, up 5.2, post 2.3 (27.4 whole).
 - Mixer now (MoE, us): 1/2/8/32/64/128/256 rows = 34.4/35.6/38.2/67.8/87.2/155.0/288.0.
+- Candidates committed off (bit-identical, tests and sanitizers green with each on; hash check:
+  `/data/cache/bonsai/kloop-q-glue2/zz_hash.rs` copied into `tests/` and run under each switch):
+  - `DECODRS_Q4G_CPA=1`: `q4g_tc_down_hc`, the f16 xn staged by cp.async (`CPA` in `q4g_tc_mma.inc`);
+  - `DECODRS_Q4G_UC=10|5`: the 1-row up with 10 / 5 chunks per load batch;
+  - `DECODRS_Q4G_PRE4=1`: `q4g_mix_pre4` at <= 8 rows, a CTA per (row, stream) (`S4` in `MIX_PRE`:
+    same thread -> channel map, so the same sums; each CTA recomputes the MoE sum).
+  - Measure with `/data/cache/bonsai/kloop-q-glue2/window2.sh GPU` in a card window.
