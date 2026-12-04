@@ -153,12 +153,14 @@ impl<B: Qwen4Ops> Pass<'_, B> {
     }
 
     /// The MoE of `a.cur`; returns the combine that adds it (to the next mixer).
-    pub fn moe(&mut self, m: &DevMoe, inj: View) -> Result<Q4Add, String> {
+    pub fn moe(&mut self, il: usize, m: &DevMoe, inj: View) -> Result<Q4Add, String> {
         let (hp, a, n) = (self.hp, self.a, self.n);
         let k = hp.n_expert_used;
         let r = Q4Router { n_rows: n, x: a.cur, w: m.router.into(), shared: m.shared_gate.into(), dtype: m.dtype, cols: hp.n_embd, n_exp: hp.n_expert, k, ids: a.ids, wts: a.wts, sgate: a.sgate };
         self.be.q4_router(&r).map_err(dev)?;
         self.tick("moe: router")?;
+        // u32 expert ids, handed over as their f32 bit patterns
+        self.emit(il, "moe_ids", a.ids, k)?;
         self.experts_glu(&m.experts, a.cur, a.ids, k, a.act, a.act_up, hp.n_ff_exp)?;
         self.tick("moe: experts gate/up")?;
         self.be.linear_q_experts(&m.down, a.act, true, a.ids, k, a.src, n).map_err(dev)?;

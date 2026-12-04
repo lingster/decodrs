@@ -34,6 +34,12 @@ impl<D: Qwen4Ops> Mixed<D> {
         Mixed { d, cpu: CpuBackend::new(), shadow: HashMap::new(), written: Vec::new(), force, log: HashMap::new() }
     }
 
+    /// Force `ops` onto their CPU definitions from now on (replaces
+    /// `DECODRS_Q4_CPU_OPS`).
+    pub fn set_forced(&mut self, ops: &[&str]) {
+        self.force = ops.iter().map(|s| s.to_string()).collect();
+    }
+
     /// Which ops ran where: `op: device calls / cpu calls`.
     pub fn report(&self) -> String {
         let mut v: Vec<String> = self.log.iter().map(|(k, (d, c))| format!("{k}: {d} on device / {c} on CPU")).collect();
