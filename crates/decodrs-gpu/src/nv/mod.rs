@@ -123,6 +123,8 @@ pub mod qmat;
 mod qmma;
 mod qmany;
 mod qsitu;
+pub mod graph;
+pub mod replay;
 mod stage;
 mod tuned;
 mod ink_stub;
@@ -294,6 +296,8 @@ pub struct NvBackend {
     owner: std::thread::ThreadId,
     /// pinned staging area for small host->device uploads (ids, tables)
     pub(crate) launches: u64,
+    /// the recorded pass, when on (nv/replay.rs)
+    pub(crate) replay: Option<replay::Replay>,
     pub(crate) mv_tune: linear::MatvecTune,
     pub(crate) gdn_smem_set: bool,
     pub(crate) attn_ungrouped: bool,
@@ -341,6 +345,11 @@ unsafe impl Send for NvBackend {}
 
 macro_rules! cu {
     ($self:expr, $call:expr) => {{
+        // the recorded pass: deferred launches go out before any other
+        // stream-ordered call (nv/replay.rs)
+        if $crate::nv::replay::orders_stream(stringify!($call)) {
+            $self.flush_deferred()?;
+        }
         let r = unsafe { $call };
         if r != $crate::nv::ffi::CUDA_SUCCESS {
             return Err($crate::Error::Device(format!("{}: {}", stringify!($call).split('(').next().unwrap_or(""), $self.cu.describe(r))));
@@ -453,6 +462,7 @@ impl NvBackend {
                 info,
                 owner: std::thread::current().id(),
                 launches: 0,
+                replay: std::env::var("DECODRS_PASS_REPLAY").is_ok_and(|v| v == "1").then(replay::Replay::default),
                 mv_tune: Default::default(),
                 gdn_smem_set: false,
                 attn_ungrouped: false,
@@ -666,6 +676,10 @@ impl NvBackend {
     /// Queue one kernel launch on the default stream (asynchronous).
     pub(crate) fn launch(&mut self, name: &'static str, grid: (u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
         if grid.0 == 0 || grid.1 == 0 {
+            return Ok(());
+        }
+        if self.defer_launch(name, grid, block, smem, args)? {
+            self.launches += 1;
             return Ok(());
         }
         let f = self.func(name)?;
