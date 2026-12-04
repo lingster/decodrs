@@ -13,5 +13,6 @@
 #def CBLK 4
 #def KREP 2
 #def LOOP 0
+#def NCH 1
 #def ENTRY q3_attn_dmf_k256
 #include "q3_attn_dm_body.inc"

@@ -31,7 +31,6 @@
     .reg .b32 %me, %lane, %warp, %g, %t, %kvh, %x, %nd, %nsc, %ngr, %c, %r0, %nr, %s, %u, %e, %d;
     .reg .b32 %span, %ce;
 #if LOOP
-    .reg .f32 %R<18>;
     .reg .pred %fo, %fq;
 #endif
     .reg .pred %hf, %hb;
@@ -181,7 +180,10 @@ L_item:
     add.u64 %vb, %vb, %off;
 
 
-L_chunk:
+// one copy of the chunk's code per chunk a CTA may walk (NCH; unrolled:
+// around a loop ptxas keeps 208 and more registers live instead of 168)
+#rep sp 0 NCH
+L_chunk_$(sp):
     // blocks of this chunk: CBLK, or up to the block of the (single) row
     shl.b32 %u, %c, $(CL);
     sub.u32 %u, %maxp, %u;
@@ -228,15 +230,15 @@ L_chunk:
     mov.u32 %bq, 0;
     mov.u32 %bn, 0;
     bar.sync 0;
-    bra L_copy;
-L_block:
+    bra L_copy_$(sp);
+L_block_$(sp):
     bar.sync 0;                      // every warp is done with the buffer of block b - 1
     add.u32 %bq, %b, 1;              // the next block's copies fly while this one computes
     setp.ge.u32 %p, %bq, %nb;
-    @%p bra L_last;
+    @%p bra L_last_$(sp);
     and.b32 %bn, %bq, 1;
     mul.lo.u32 %bn, %bn, 33280;
-L_copy:
+L_copy_$(sp):
 #rep i 0 8
     add.u32 %e, %me, $(128 * i);
     shr.u32 %key, %e, 4;
@@ -263,12 +265,12 @@ L_copy:
 #endrep
     cp.async.commit_group;
     setp.eq.u32 %p, %bq, 0;
-    @%p bra L_block;                 // block 0 is under way: now its successor
+    @%p bra L_block_$(sp);                 // block 0 is under way: now its successor
     cp.async.wait_group 1;
-    bra L_go;
-L_last:
+    bra L_go_$(sp);
+L_last_$(sp):
     cp.async.wait_group 0;
-L_go:
+L_go_$(sp):
     bar.sync 0;
     shl.b32 %u, %c, $(CL - 6);
     add.u32 %d, %u, %b;              // the absolute block
@@ -276,7 +278,7 @@ L_go:
     mul.lo.u32 %bo, %bo, 33280;      // its buffer
 #else
     mov.u32 %b, 0;
-L_block:
+L_block_$(sp):
     bar.sync 0;
     shl.b32 %u, %c, $(CL - 6);
     add.u32 %d, %u, %b;              // the absolute block
@@ -447,7 +449,7 @@ L_block:
 #endrep
     add.u32 %b, %b, 1;
     setp.lt.u32 %p, %b, %nb;
-    @%p bra L_block;
+    @%p bra L_block_$(sp);
 
     // the warps' states to shared: O [w][v][128], then m, l [w][v]
     bar.sync 0;
@@ -475,7 +477,7 @@ L_block:
     shr.u32 %v, %me, 3;
     shr.u32 %u, %v, 1;               // slot
     setp.ge.u32 %p, %u, %nr;
-    @%p bra L_next;
+    @%p bra L_next_$(sp);
     add.u32 %rlo, %r0, %u;           // its row
     and.b32 %hh, %v, 1;
     shl.b32 %head, %kvh, 1;
@@ -519,43 +521,49 @@ L_block:
 #if LOOP
     // A row of exactly two chunks, both walked by this CTA (a single row
     // from its chunk 0; nothing shared): merged here, with q3_attn_dec_merge's
-    // instructions, instead of two records and the merge launch. Chunk 0's
-    // (M, L, A) wait in registers for chunk 1.
+    // instructions, instead of the merge launch. Chunk 0's (M, L, A) are
+    // read back from its record (written before the next chunk's barriers).
     setp.eq.u32 %fo, %u, 1;
     setp.eq.u32 %fq, %nsc, 0;
     and.pred %fo, %fo, %fq;
     not.pred %fq, %grp;
     and.pred %fo, %fo, %fq;
-    @!%fo bra L_nofold;
-    setp.ne.u32 %fq, %c, 0;
-    @%fq bra L_fold;
-#rep i 0 18
-    mov.f32 %R$(i), %O$(i);
-#endrep
-    bra L_next;
-L_fold:
+    @!%fo bra L_nofold_$(sp);
+    setp.eq.u32 %fq, %c, 0;
+    @%fq bra L_record_$(sp);               // chunk 0: its record, read back below
+    // chunk 1: (M0, L0, A0) of this thread's vector and dims from the record
+    mad.lo.u32 %u, %rlo, %nh, %head;
+    mul.lo.u32 %u, %u, %maxch;
+    mul.lo.u32 %u, %u, $(HD + 4);
+    ld.param.u64 %a, [p_part];
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%rs0, %rs1}, [%a];
     mov.f32 %hx, 0fFF800000;
-    max.f32 %hx, %hx, %R16;
+    max.f32 %hx, %hx, %rs0;
     max.f32 %hx, %hx, %O16;          // the maximum of the two records
-    sub.f32 %hy, %R16, %hx;
+    sub.f32 %hy, %rs0, %hx;
     #EXP %hy, %hy
     mov.f32 %f, 0f00000000;
-    fma.rn.f32 %f, %R17, %hy, %f;
-#rep i 0 16
-    mov.f32 %rs0, 0f00000000;
-    fma.rn.f32 %R$(i), %R$(i), %hy, %rs0;
+    fma.rn.f32 %f, %rs1, %hy, %f;
+    sub.f32 %rs0, %O16, %hx;
+    #EXP %rs0, %rs0
+    fma.rn.f32 %O17, %O17, %rs0, %f;
+    cvt.u64.u32 %off, %d;
+    add.u64 %a, %a, %off;
+#rep i 0 4
+    ld.global.v4.f32 {%S0, %S1, %S2, %S3}, [%a + $(16 + 16 * i)];
+#rep j 0 4
+    mov.f32 %f, 0f00000000;
+    fma.rn.f32 %S$(j), %S$(j), %hy, %f;
+    fma.rn.f32 %O$(4 * i + j), %O$(4 * i + j), %rs0, %S$(j);
 #endrep
-    sub.f32 %hy, %O16, %hx;
-    #EXP %hy, %hy
-    fma.rn.f32 %O17, %O17, %hy, %f;
-#rep i 0 16
-    fma.rn.f32 %O$(i), %O$(i), %hy, %R$(i);
 #endrep
-    bra L_direct;
-L_nofold:
+    bra L_direct_$(sp);
+L_nofold_$(sp):
 #endif
-    @%p bra L_record;
-L_direct:
+    @%p bra L_record_$(sp);
+L_direct_$(sp):
 #rep i 0 16
     div.rn.f32 %O$(i), %O$(i), %O17;
 #endrep
@@ -568,14 +576,14 @@ L_direct:
     // f16 / bf16 into p_out as 16-bit, for the linear that reads it
     ld.param.u32 %x, [p_half];        // (%x, %u, %e, %d, %v: free here)
     setp.ne.u32 %hf, %x, 0;
-    @%hf bra L_out_half;
+    @%hf bra L_out_half_$(sp);
     mul.wide.u32 %off, %u, 4;
     add.u64 %a, %a, %off;
 #rep i 0 4
     st.global.v4.f32 [%a + $(16 * i)], {%O$(4 * i), %O$(4 * i + 1), %O$(4 * i + 2), %O$(4 * i + 3)};
 #endrep
-    bra L_next;
-L_out_half:
+    bra L_next_$(sp);
+L_out_half_$(sp):
     setp.eq.u32 %hb, %x, 2;
     mul.wide.u32 %off, %u, 2;
     add.u64 %a, %a, %off;
@@ -590,8 +598,8 @@ L_out_half:
     @!%hb cvt.rn.f16x2.f32 %v, %O$(8 * i + 7), %O$(8 * i + 6);
     st.global.v4.b32 [%a + $(16 * i)], {%u, %e, %d, %v};
 #endrep
-    bra L_next;
-L_record:
+    bra L_next_$(sp);
+L_record_$(sp):
     mad.lo.u32 %u, %rlo, %nh, %head;
     mad.lo.u32 %u, %u, %maxch, %c;
     mul.lo.u32 %u, %u, $(HD + 4);
@@ -606,14 +614,15 @@ L_record:
 #rep i 0 4
     st.global.v4.f32 [%a + $(16 + 16 * i)], {%O$(4 * i), %O$(4 * i + 1), %O$(4 * i + 2), %O$(4 * i + 3)};
 #endrep
-L_next:
+L_next_$(sp):
+#if LOOP
     // the CTA's next chunk (every thread comes through here: the barriers
     // of the next chunk's loads need them all)
-#if LOOP
     add.u32 %c, %c, 1;
-    setp.lt.u32 %p, %c, %ce;
-    @%p bra L_chunk;
+    setp.ge.u32 %p, %c, %ce;
+    @%p bra L_exit;
 #endif
+#endrep
 L_exit:
     ret;
 }

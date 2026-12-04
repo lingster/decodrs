@@ -104,8 +104,9 @@ x  += q3_linear(Wdown, a)
   / c8 5% / 8% faster with 256-key chunks: 349 / 2,165 against 333 / 2,001 tok/s), and more
   records per row. Which CTA computes a chunk is about loads only: calls of few rows give every
   chunk its own CTA; beyond `DECODRS_Q3_DM_SPAN1` CTAs (default 16 per SM) a CTA walks 512 keys'
-  worth of consecutive chunks, writing a record for each (`q3_attn_dm_k256s`: the chunk loop costs
-  208 instead of 168 registers per thread, hence a separate entry). A position-dependent chunk
+  worth of consecutive chunks, writing a record for each (`q3_attn_dm_k256s`: the chunk's code
+  once per chunk walked, unrolled, since around a loop ptxas kept 208-234 registers per thread
+  live instead of 168, i.e. two CTAs per SM instead of three). A position-dependent chunk
   size (256 below some position, 512 beyond, or doubling) would also be pass-independent but is
   not needed for the CTA count once CTAs may span chunks; it would only save records and merge
   reads for long rows. `tests/q3_attn_dm.rs`: every load choice gives a row's bits alone.
@@ -219,6 +220,16 @@ c32 4,599 / 4,720, c64 5,680 / 5,731, c128 6,196 / 6,190, c256 6,138 / 6,108; wi
 1000-token prefix c32 3,422 / 3,402, c64 4,023 / 3,989 (-0.9%), c128 4,253 / 4,193 (-1.4%), c256
 4,138 / 4,108 (-0.7%). So without a prefix the many-row cost of 256 is gone; with a shared prefix
 about 1% remains (attention of a 256-row pass 24.1 -> 24.6 ms), and the default stays 512.
+
+Window w13 (GPU 1, 2026-12-04 21:52-22:05, build 739f246: the spanning kernel unrolled, 168
+registers, three CTAs per SM; a foreign job loaded the host to 2-12 during the server runs).
+Gate output for 512 and 256 again identical line for line. In process, ms per decode pass, 512
+/ 256: 64 rows 6.57 / 6.48, 256 rows 19.4 / 19.7 (+1.6%; was +2.0% with the 234-register
+kernel); with the prefix 64 rows 9.01 / 9.11, 256 rows 31.3 / 31.9 (+1.7%). Served, 512 / 256:
+c32 4,584 / 4,729, c64 5,751 / 5,738, c128 6,229 / 6,212, c256 6,163 / 6,148; with the prefix
+(5 runs) c64 3,996 / 3,977, c128 4,225 / 4,199, c256 4,128 / 4,055. So 256-key chunks still cost
+about 1.5% of a 256-row pass: what is left is the second chunk end per CTA (the four warps'
+states merged once per chunk), which belongs to the definition. The default stays 512.
 
 ### Window w6 (GPU 1 exclusive, 2026-12-04 13:27-13:38, build 20ce785, bf16, 6 GiB pool)
 
@@ -361,6 +372,43 @@ What a one-row pass still spends above the 1.43 ms weight-read floor is kernel l
 launches: attention 0.75 ms for 28 launches reading almost nothing, and each of the four linears
 per layer about 0.3 ms above its weight read.
 
-Not done: a faster prefill (the GEMMs at 1024 rows run at 35-53
-TFLOPS); TTFT at 128-256 concurrent requests is 2-3x vLLM's (prefill throughput, not scheduling:
-larger row caps and smaller decode reservations changed nothing on a null model).
+### Next steps (decided 2026-12-04; none started)
+
+Where the time is, from the windows above and the saved per-request files:
+
+* One row past a 1000-token prefix (c1 357 against SGLang 388): 2.80 ms per token = the pass
+  2.64 ms + about 0.16 ms outside it (scheduler, sampling, uploads, readback, HTTP). Floor of the
+  pass 1.61 ms (weights 1.43, K/V of ~1,300 keys 0.18). Above it: attention 0.49 ms (per launch
+  fixed 0.16, loads 0.23, q K^T and softmax 0.11, P V 0.17; the two full chunks are serial
+  chains of 8 blocks), the four linears 0.38 (two normed prep launches 0.12, the GEMMs 0.26),
+  prep 0.07, logits read 0.04. 256-key chunks are the measured fix (2.64 -> 2.51 ms, c1 357 ->
+  380) and stay a switch.
+* Time to first token: at c256 the three engines' tails agree (p90 4.45 s here, 4.36 SGLang, 4.87
+  vLLM: a second wave waiting for memory); the medians differ through the first wave (p25 / p50
+  0.69 / 1.74 s here, 0.39 / 0.78 SGLang). At c128 (34k prompt tokens admitted at once) SGLang
+  has every first token by 0.73 s, decodrs by 1.70 s (p50 0.07 / 0.15, p90 0.60 / 1.24): 20k
+  tok/s effective against 37k tok/s of the prefill passes alone, because a mixed pass gives
+  prompts 128 rows once sequences decode. With 1,024 mixed rows (window w3): c128 p95 1.51 ->
+  1.01 s at -7% throughput; no change at c256, where the 56k-position pool admits.
+* A 1,024-row prefill pass, 27 ms: gate_up 7.2 (53 TFLOPS), down 5.7 (30), qkv 5.2 (49),
+  attn_output 4.1 (28), attention 2.5, prep 1.4, head and read 1.1; the kernels' own ceiling is
+  71 TFLOPS, where the linears would take 12.7 instead of 22.2 ms.
+
+In this order:
+
+1. Prefill-first while a prompt backlog exists (a mixed pass takes prompt rows up to the row
+   cap), a per-model setting like the admission reserve: the null-model check first, then TTFT
+   and throughput at c64-c256. Estimate at c128: last first token 1.7 -> 0.9-1.0 s, p90 1.24 ->
+   about 0.8 s, a few percent of throughput during the burst; little at c256.
+2. The 0.16 ms outside the pass at c1: measure with `DECODRS_SCHED_PROFILE`, then overlap what
+   does not need the device idle (the next pass's uploads). Estimate 0.05-0.08 ms, 2-3% at c1.
+3. Truncation profile of `down` and `attn_output` at many rows (few outputs, long K: 40% of the
+   ceiling). At 50 TFLOPS: -4.4 ms of the 27 ms prefill pass (37k -> 44k tok/s) and 2-3% of a
+   256-row decode pass.
+4. After those: a few-row attention variant for calls of 83-246 CTAs (c8 past a prefix: 136)
+   with only the page-table-once half of `q3_attn_dmf`. Estimate 2-3% at c8 with the prefix.
+
+All estimates, not measurements.
+
+Not done: Q8_0 timing of the current defaults; GEMMs beyond the 71 TFLOPS ceiling (another
+arithmetic for every linear).
