@@ -1,0 +1,177 @@
+// Qwen3.8-Flash-Next glue: the mixer's up projection, gates and stream mean
+// (q4_mix, third launch; the first two and the summation orders are in
+// q4g_mix.ptx; host side src/nv/q4_glue.rs).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+
+// ---------------------------------------------------------------------
+// q4g_mix_up(n, rank, nrows, lo, up, bf, xn, cur, ij, inj, inv)
+// grid (ceil(n / WPC), ceil(R / RT)); up [4 n][rank] (bf: BF16, else F32).
+// rank even, <= RMAX.
+// ---------------------------------------------------------------------
+#def RT 8
+#def WPC 8
+#def RMAX 512
+.shared .align 16 .f32 mu_lo[$(RT * RMAX)];
+
+.visible .entry q4g_mix_up(
+    .param .u32 p_n, .param .u32 p_rank, .param .u32 p_nrows, .param .u64 p_lo,
+    .param .u64 p_up, .param .u32 p_bf, .param .u64 p_xn, .param .u64 p_cur,
+    .param .u64 p_ij, .param .u64 p_inj, .param .f32 p_inv)
+{
+    .reg .pred %p, %q, %isbf, %bp;
+    .reg .b32 %lim, %c, %n, %rank, %nr, %lane, %warp, %t0, %t, %i, %idx, %rr, %cc, %pc, %u, %lb, %bc;
+    .reg .b64 %a, %lo, %wp, %wa, %rowb, %off;
+    .reg .f32 %acc<$(4 * RT)>, %w0, %w1, %l0, %l1, %f, %e, %inv, %cur, %x, %g, %bft;
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %rank, [p_rank];
+    ld.param.u32 %nr, [p_nrows];
+    ld.param.f32 %inv, [p_inv];
+    ld.param.u64 %lo, [p_lo];
+    mov.u32 %c, %ctaid.y;
+    mul.lo.u32 %t0, %c, $(RT);
+    // ---- silu(lo / 4) of the tile's rows into shared (0 past the rows)
+    mov.u32 %idx, %tid.x;
+    mul.lo.u32 %lim, %rank, $(RT);
+L_fill:
+    setp.ge.u32 %p, %idx, %lim;
+    @%p bra L_filled;
+    div.u32 %rr, %idx, %rank;
+    rem.u32 %cc, %idx, %rank;
+    mov.f32 %f, 0f00000000;
+    add.u32 %t, %t0, %rr;
+    setp.lt.u32 %q, %t, %nr;
+    @!%q bra L_fst;
+    mad.lo.u32 %c, %t, %rank, %cc;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %a, %lo, %off;
+    ld.global.f32 %x, [%a];
+    mul.rn.f32 %x, %x, %inv;
+    #SILU %f, %x, %e
+L_fst:
+    mad.lo.u32 %c, %rr, $(RMAX), %cc;
+    shl.b32 %c, %c, 2;
+    mov.u32 %u, mu_lo;
+    add.u32 %c, %c, %u;
+    st.shared.f32 [%c], %f;
+    mov.u32 %c, %ntid.x;
+    add.u32 %idx, %idx, %c;
+    bra L_fill;
+L_filled:
+    bar.sync 0;
+    // ---- inj = ij / 4 (CTAs of column 0)
+    ld.param.u64 %a, [p_inj];
+    setp.eq.u64 %p, %a, 0;
+    mov.u32 %c, %ctaid.x;
+    setp.ne.or.u32 %p, %c, 0, %p;
+    mov.u32 %c, %tid.x;
+    setp.ge.or.u32 %p, %c, $(4 * RT), %p;
+    shl.b32 %u, %nr, 2;
+    mad.lo.u32 %idx, %t0, 4, %c;
+    setp.ge.or.u32 %p, %idx, %u, %p;
+    @%p bra L_inj_done;
+    mul.wide.u32 %off, %idx, 4;
+    add.u64 %a, %a, %off;
+    ld.param.u64 %wa, [p_ij];
+    add.u64 %wa, %wa, %off;
+    ld.global.f32 %x, [%wa];
+    mul.rn.f32 %x, %x, %inv;
+    st.global.f32 [%a], %x;
+L_inj_done:
+    // ---- channel i = ctaid.x WPC + warp
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %i, %c, $(WPC), %warp;
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    ld.param.u32 %c, [p_bf];
+    setp.ne.u32 %isbf, %c, 0;
+    // up row i (stream 0); stream stride n rank elements
+    ld.param.u64 %wp, [p_up];
+    mul.wide.u32 %off, %i, %rank;
+    mul.wide.u32 %rowb, %n, %rank;
+    shl.b64 %off, %off, 1;
+    shl.b64 %rowb, %rowb, 1;
+    @!%isbf shl.b64 %off, %off, 1;
+    @!%isbf shl.b64 %rowb, %rowb, 1;
+    add.u64 %wp, %wp, %off;
+#rep z 0 4 * RT
+    mov.f32 %acc$(z), 0f00000000;
+#endrep
+    // pairs pc = lane, lane + 32, ...: columns 2 pc, 2 pc + 1
+    mov.u32 %pc, %lane;
+L_pair:
+    shl.b32 %cc, %pc, 1;
+    setp.ge.u32 %p, %cc, %rank;
+    @%p bra L_pairs_done;
+    shl.b32 %lb, %cc, 2;
+    mov.u32 %u, mu_lo;
+    add.u32 %lb, %lb, %u;
+    mul.wide.u32 %off, %cc, 2;
+    @!%isbf shl.b64 %off, %off, 1;
+    add.u64 %wa, %wp, %off;
+#rep s 0 4
+    @%isbf bra L_bf$(s);
+    ld.global.nc.v2.f32 {%w0, %w1}, [%wa];
+    bra L_w$(s);
+L_bf$(s):
+    ld.global.nc.u32 %u, [%wa];
+    shl.b32 %c, %u, 16;
+    mov.b32 %w0, %c;
+    and.b32 %c, %u, 0xffff0000;
+    mov.b32 %w1, %c;
+L_w$(s):
+#rep r 0 RT
+    ld.shared.v2.f32 {%l0, %l1}, [%lb + $(r * RMAX * 4)];
+    fma.rn.f32 %acc$(s * RT + r), %w0, %l0, %acc$(s * RT + r);
+    fma.rn.f32 %acc$(s * RT + r), %w1, %l1, %acc$(s * RT + r);
+#endrep
+    add.u64 %wa, %wa, %rowb;
+#endrep
+    add.u32 %pc, %pc, 32;
+    bra L_pair;
+L_pairs_done:
+#rep z 0 4 * RT
+    #BFLY_SUM %acc$(z), %bc, %bft
+#endrep
+    // lane r < RT: row t0 + r
+    add.u32 %t, %t0, %lane;
+    setp.ge.u32 %p, %lane, $(RT);
+    setp.ge.or.u32 %p, %t, %nr, %p;
+    @%p bra L_done;
+    // xn[t][s][i] at ((4 t + s) n + i)
+    shl.b32 %c, %t, 2;
+    mad.lo.u32 %c, %c, %n, %i;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %a, [p_xn];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %off, %n, 4;
+    mov.f32 %cur, 0f00000000;
+#rep s 0 4
+    mov.f32 %g, %acc$(s * RT);
+#rep r 1 RT
+    setp.eq.u32 %q, %lane, $(r);
+    @%q mov.f32 %g, %acc$(s * RT + r);
+#endrep
+    #SIGMOID %g, %g, %e
+    ld.global.f32 %x, [%a];
+    mul.rn.f32 %x, %x, %g;
+    add.rn.f32 %cur, %cur, %x;
+    add.u64 %a, %a, %off;
+#endrep
+    mul.rn.f32 %cur, %cur, %inv;
+    mad.lo.u32 %c, %t, %n, %i;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %a, [p_cur];
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %cur;
+L_done:
+    ret;
+}

@@ -11,6 +11,7 @@
 //! cargo run --release -p decodrs-gpu --example bench -- fixed             # where a decode mat-vec's time goes
 //! cargo run --release -p decodrs-gpu --example bench -- attn              # attention kernels vs cache depth
 //! cargo run --release -p decodrs-gpu --example bench -- q [--only S] [--rs 1,16] [--plain]  # Q8_0 / NVFP4 (Inkling)
+//! cargo run --release -p decodrs-gpu --example bench -- q4g [--only S] [--rs 1,8,256]       # Qwen3.8 glue ops
 //! ```
 //!
 //! The report has three parts: every PTQ1_0 matrix shape in both regimes
@@ -42,6 +43,9 @@ mod serving_qwen;
 // Inkling-2-Mini's glue ops (`bench -- ink`)
 #[path = "serving/ink_glue.rs"]
 mod serving_ink;
+// Qwen3.8-Flash-Next's glue ops (`bench -- q4g`)
+#[path = "serving/q4_glue.rs"]
+mod serving_q4g;
 // Inkling-2-Mini's attention ops (`bench -- ink-attn`)
 #[path = "serving/ink_attn.rs"]
 mod serving_ink_attn;
@@ -1080,6 +1084,15 @@ fn main() {
         use decodrs_gpu::nv::qmat::QKernels;
         let k = if has("--mv") { QKernels::Mv } else if has("--mma") { QKernels::Mma } else { QKernels::Auto };
         serving_qwen::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, k);
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
+    if has("q4g") {
+        // bench -- q4g [--only SUBSTR] [--rs 1,8,256] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,8,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        serving_q4g::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs);
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
         }

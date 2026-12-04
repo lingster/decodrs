@@ -330,6 +330,17 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // 4 queries and 4 outputs x 4 elements; <= 96 allows rows of 2560.
     // Shared: 40 partial slots x 32 warps, 48 scalars
     ("inkg_mix", 96, 40 * 128 + 192),
+    // --- Qwen3.8-Flash-Next glue (kernels/q4g_*.ptx) ---
+    // one CTA per row of up to 768 threads (widths <= 3072, 16 values of
+    // 4 streams per thread; ple_gate holds key and query): <= 80 (65536 / 768)
+    ("q4g_mix_pre", 80, 512),
+    ("q4g_ple_gate", 80, 2048),
+    // 256 threads, 4 streams x 8 rows of accumulators; shared: silu(lo) of
+    // 8 rows x rank <= 512. <= 64 keeps 4 CTAs per SM (shared allows 6)
+    ("q4g_mix_up", 64, 8 * 512 * 4),
+    // a warp per row holding 16 probabilities; a thread per channel and sequence
+    ("q4g_topk", 42, 0),
+    ("q4g_ple_conv", 42, 0),
     // fused decode glue: a fold block in shared memory, or the dense role's
     // 32 warp sums
     ("sigmoid_fold", 42, 4096),
