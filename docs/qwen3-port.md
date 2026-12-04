@@ -81,6 +81,11 @@ x  += q3_linear(Wdown, a)
   `DECODRS_Q3_ATTN_DEC=old` selects the earlier f32 kernel `q3_attn_dec.ptx`: one CTA per (row,
   KV head, chunk), 4 warps over interleaved 8-key slices, queries in registers; near bandwidth at
   256 rows without a prefix (11.4 ms for 8.8 GB of K/V), but it reads a shared prefix once per row.
+  `DECODRS_Q3_ATTN_FEW=1` (off until timed): calls of at most 16 decode rows take the variant
+  `q3_attn_dmf` (same body, `kernels/q3_attn_dm_body.inc`): the chunk's page-table entries read
+  once in one batch and the next block's K | V copies in flight during the current block's
+  arithmetic; loads only, so the bits of `q3_attn_dm` (`tests/q3_attn_dmf.rs`: every position
+  0..2047 in calls of 1-16 rows, shared-prefix groups, poisoned registers, 400 repetitions).
 * **Prompt rows**: `q3_attn_pf.ptx` on the tensor cores, tiles of 32 absolute positions, keys in
   blocks of 64 absolute positions, q and P each carried as two f16 parts (high + low, ~2^-22),
   f32 accumulation; a row's bits do not depend on how its prompt was cut (tested at cuts of
@@ -245,7 +250,9 @@ Measured (GPU 1, 2026-12-04 15:24-16:10, bf16, off -> on, same tokens): a decode
 process (287 launches, one graph, 1-3 nodes' arguments rewritten per pass): about 0.2 ms per pass
 whatever its size. Served with every pass recorded: c1 337 -> 361 tok/s but 1-3% slower at 64-256
 concurrent requests, where passes rarely repeat a shape (28,000 flushes: 8,430 replays, 1,426
-graphs built, 1,362 evicted); building graphs later (after 16 sightings) did not help. So the
+graphs built, 1,362 evicted); building graphs later (after 16 sightings) did not help. The loss is
+not explained: a graph of 287 nodes costs about 1 ms to build and an argument update 0.2 us, which
+together are well under 1% of that run, and in process replay never loses at any row count. So the
 Qwen3 ops record only passes of at most 16 rows (`Qwen3Ops::q3_begin_pass`,
 `DECODRS_Q3_REPLAY_ROWS`), and with that the server has it on by default (`DECODRS_Q3_REPLAY=0`
 turns it off; the backend-wide default stays off): off -> on, interleaved, c1 336 -> 353 (1000-token

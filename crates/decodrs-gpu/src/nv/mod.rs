@@ -335,6 +335,10 @@ pub struct NvBackend {
     /// Decode rows of `q3_attention` on the tensor cores (`q3_attn_dm`):
     /// `None` = the default (on unless `DECODRS_Q3_ATTN_DEC=old`: the f32 kernel).
     pub(crate) q3_attn_dm: Option<bool>,
+    /// Few decode rows on `q3_attn_dmf` (`None` = `DECODRS_Q3_ATTN_FEW=1`, else off).
+    pub(crate) q3_attn_few: Option<bool>,
+    pub(crate) q3_dmf_smem_set: bool,
+    pub(crate) q3_dmf_calls: u64,
     pub(crate) attn_mma_ck_smem_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
     pub(crate) stage: stage::Stage,
@@ -492,6 +496,9 @@ impl NvBackend {
                 attn_mma_pg_smem_set: false,
                 q3_attn_pf: None,
                 q3_attn_dm: None,
+                q3_attn_few: None,
+                q3_dmf_smem_set: false,
+                q3_dmf_calls: 0,
                 attn_mma_ck_smem_set: false,
                 stage: Default::default(),
             })

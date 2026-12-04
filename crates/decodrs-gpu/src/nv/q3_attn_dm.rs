@@ -20,6 +20,17 @@ fn dm_default() -> bool {
     !std::env::var("DECODRS_Q3_ATTN_DEC").is_ok_and(|v| v == "old")
 }
 
+/// Calls of at most this many decode rows may take the few-row variant
+/// `q3_attn_dmf` (`kernels/q3_attn_dm_body.inc`, FEW).
+const FEW_ROWS: usize = 16;
+/// Its shared memory per CTA: two K | V buffers, the chunk state, 512 key offsets.
+const FEW_SMEM: u32 = 2 * 33280 + 512 * 8;
+
+/// The process-wide default of the few-row variant: on iff `DECODRS_Q3_ATTN_FEW=1`.
+fn few_default() -> bool {
+    std::env::var("DECODRS_Q3_ATTN_FEW").is_ok_and(|v| v == "1")
+}
+
 /// Pointers and sizes of one launch.
 pub(crate) struct DmArgs {
     pub q: u64,
@@ -52,6 +63,33 @@ impl NvBackend {
         self.q3_attn_dm = mma;
     }
 
+    /// Calls of few decode rows on the variant kernel `q3_attn_dmf`
+    /// (`Some(true)`), never (`Some(false)`), or the default (`None`:
+    /// `DECODRS_Q3_ATTN_FEW=1`, else off). The same bits either way: the
+    /// variant reads the page table once per chunk and overlaps the next
+    /// block's K | V copies with the current block's arithmetic.
+    pub fn set_q3_attn_few(&mut self, on: Option<bool>) {
+        self.q3_attn_few = on;
+    }
+
+    /// The kernel for a call of `nd` decode rows.
+    fn dm_entry(&mut self, nd: usize) -> Result<(&'static str, u32)> {
+        if nd > FEW_ROWS || !self.q3_attn_few.unwrap_or_else(few_default) || FEW_SMEM > self.info.max_smem_optin {
+            return Ok(("q3_attn_dm", 0));
+        }
+        if !self.q3_dmf_smem_set {
+            self.set_max_smem("q3_attn_dmf", FEW_SMEM)?;
+            self.q3_dmf_smem_set = true;
+        }
+        self.q3_dmf_calls += 1;
+        Ok(("q3_attn_dmf", FEW_SMEM))
+    }
+
+    /// Calls that took the few-row variant so far (tests).
+    pub fn q3_attn_few_calls(&self) -> u64 {
+        self.q3_dmf_calls
+    }
+
     pub(crate) fn dm_enabled(&self) -> bool {
         self.q3_attn_dm.unwrap_or_else(dm_default)
     }
@@ -65,11 +103,12 @@ impl NvBackend {
         let rec = (super::q3::Q3_HD + 4) * 4;
         let part = self.scratch("q3_attn_dec_part", nd * a.n_head * maxch * rec)?;
         let pp = self.ptr(part.into(), nd * a.n_head * maxch * rec)?;
+        let (entry, smem) = self.dm_entry(nd)?;
         self.launch(
-            "q3_attn_dm",
+            entry,
             (items as u32, a.n_head_kv as u32),
             128,
-            0,
+            smem,
             &[
                 Arg::Ptr(a.q),
                 Arg::Ptr(a.out),
