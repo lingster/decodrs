@@ -41,6 +41,12 @@ const RANK_MAX: usize = 512;
 /// threads, which their register budgets (<= 80, tests/resources.rs) allow.
 pub(super) const N_MAX: usize = 2560;
 
+/// `DECODRS_Q4G_FUSE=0`: the separate pre launch at 1 .. 2 rows too.
+fn fuse_pre() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q4G_FUSE").map(|v| v != "0").unwrap_or(true))
+}
+
 fn shape(msg: String) -> Error {
     Error::Shape(msg)
 }
@@ -119,18 +125,29 @@ impl NvBackend {
         let xn: View = self.scratch("q4g_xn", r * w * 4)?.into();
         let lo: View = self.scratch("q4g_lo", r * rank * 4)?.into();
         let pxn = self.ptr_f32x4(xn, r * w, what)?;
-        let mut args = vec![Arg::U32(n as u32), Arg::Ptr(pres)];
-        args.extend(add);
-        args.extend([Arg::Ptr(pnorm), Arg::Ptr(pxn), Arg::F32(a.eps)]);
-        self.launch("q4g_mix_pre", (r as u32, 1), row_threads(n), 0, &args)?;
         let nout = rank + if a.inject.is_some() { hc } else { 0 };
         let plo = self.ptr_f32(lo, r * rank)?;
         let inv = 1.0 / hc as f32;
-        self.tc_down(&TcDown { r, k: w, rank, nout, pd, pi, px: pxn, plo, pinj, inv })?;
+        let d = TcDown { r, k: w, rank, nout, pd, pi, px: pxn, plo, pinj, inv };
+        let mut ij = (0, 0);
+        if r <= 2 && n == 2560 && fuse_pre() {
+            // the pre kernel inside the down launch (q4g_tcv_downp)
+            let ijs: View = self.scratch("q4g_ijs", r * hc * 4)?.into();
+            let pijs = self.ptr_f32(ijs, r * hc)?;
+            let pre = [Arg::Ptr(pres), add[0], add[1], add[2], add[3], add[4], add[5], Arg::Ptr(pnorm)];
+            self.tc_down_fused(&d, pre, a.eps, pxn, pijs)?;
+            ij = (pijs, pinj);
+        } else {
+            let mut args = vec![Arg::U32(n as u32), Arg::Ptr(pres)];
+            args.extend(add);
+            args.extend([Arg::Ptr(pnorm), Arg::Ptr(pxn), Arg::F32(a.eps)]);
+            self.launch("q4g_mix_pre", (r as u32, 1), row_threads(n), 0, &args)?;
+            self.tc_down(&d)?;
+        }
         if let Some(i) = self.q4_dump_slot(r) {
             self.q4_dump(i, r, "xn", xn, r * w)?;
             self.q4_dump(i, r, "lo", lo, r * rank)?;
         }
-        self.tc_up(n, rank, r, plo, pup, pxn, pcur, inv)
+        self.tc_up(n, rank, r, plo, pup, pxn, pcur, inv, ij)
     }
 }

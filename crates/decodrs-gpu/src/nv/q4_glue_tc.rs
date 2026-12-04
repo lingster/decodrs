@@ -77,14 +77,45 @@ impl NvBackend {
         self.launch(name, (ot as u32, (rt * ng) as u32), threads, 0, &args)
     }
 
+    /// `ij`: (scratch, inj) the fused down's inject outputs to copy, or (0, 0).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn tc_up(&mut self, n: usize, rank: usize, r: usize, plo: u64, pup: u64, pxn: u64, pcur: u64, inv: f32) -> Result<()> {
-        let args = [Arg::U32(n as u32), Arg::U32(rank as u32), Arg::U32(r as u32), Arg::Ptr(plo), Arg::Ptr(pup), Arg::Ptr(pxn), Arg::Ptr(pcur), Arg::F32(inv)];
+    pub(super) fn tc_up(&mut self, n: usize, rank: usize, r: usize, plo: u64, pup: u64, pxn: u64, pcur: u64, inv: f32, ij: (u64, u64)) -> Result<()> {
+        let args = [Arg::U32(n as u32), Arg::U32(rank as u32), Arg::U32(r as u32), Arg::Ptr(plo), Arg::Ptr(pup), Arg::Ptr(pxn), Arg::Ptr(pcur), Arg::F32(inv), Arg::Ptr(ij.0), Arg::Ptr(ij.1)];
         if r < tiled_min() {
             let t = nt(r);
             let name = ["q4g_tcv_up1", "q4g_tcv_up2", "", "q4g_tcv_up4"][t - 1];
             return self.launch(name, (n.div_ceil(16) as u32, r.div_ceil(8 * t) as u32), 128, 0, &args);
         }
         self.launch("q4g_tc_up", (n.div_ceil(16) as u32, r.div_ceil(64) as u32), 128, 0, &args)
+    }
+
+    /// 1 .. 2 rows, n = 2560: the pre kernel fused into the down launch
+    /// (`q4g_tcv_downp`, bit-identical). `pre` = the 8 pre arguments
+    /// (res, out, wts, k, sh, sg, inj, norm) and eps; inject outputs go to
+    /// `pijs`.
+    pub(super) fn tc_down_fused(&mut self, d: &TcDown, pre: [Arg; 8], eps: f32, pxn: u64, pijs: u64) -> Result<()> {
+        let ot = d.nout.div_ceil(16);
+        let part = self.scratch("q4g_tc_part", (4 * d.r * d.nout * 4).max(4))?;
+        let pp = self.ptr(part.into(), 4)?;
+        let pc = self.zeroed_scratch("q4g_tcv_cnt", ot * 4)?;
+        let pcp = self.zeroed_scratch("q4g_tcv_cntp", 4 * 4)?;
+        let mut args = vec![
+            Arg::U32(d.r as u32),
+            Arg::U32(d.k as u32),
+            Arg::U32(d.rank as u32),
+            Arg::U32(d.nout as u32),
+            Arg::Ptr(d.pd),
+            Arg::Ptr(d.pi),
+            Arg::Ptr(pxn),
+            Arg::Ptr(pp),
+            Arg::Ptr(pc),
+            Arg::Ptr(d.plo),
+            Arg::Ptr(pijs),
+            Arg::F32(d.inv),
+            Arg::U32(0),
+        ];
+        args.extend(pre);
+        args.extend([Arg::F32(eps), Arg::Ptr(pcp)]);
+        self.launch("q4g_tcv_downp", (ot as u32, 4), 320, 0, &args)
     }
 }

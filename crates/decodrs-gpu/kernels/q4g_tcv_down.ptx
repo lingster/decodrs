@@ -18,16 +18,34 @@
 #include "common.inc"
 #include "inkg_math.inc"
 #include "q4g_common.inc"
+#include "q4g_tcv_pre.inc"
 
 
-#macro TCV_DOWN NAME
+#macro TCV_DOWN NAME, FUSED
 .shared .align 16 .f32 $(NAME)_seg[$(10 * 32 * 4 * NT)];
 .shared .u32 $(NAME)_last;
+#if FUSED
+.shared .align 16 .f32 $(NAME)_px[$(2 * 2560)];
+.shared .align 16 .f32 $(NAME)_pr[$(2 * 2560)];
+.shared .align 16 .f32 $(NAME)_pw[24];
+#endif
 .visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
     .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject, .param .u64 p_xn,
     .param .u64 p_part, .param .u64 p_cnt, .param .u64 p_lo, .param .u64 p_inj,
-    .param .f32 p_inv, .param .u32 p_raw)
+    .param .f32 p_inv, .param .u32 p_raw
+#if FUSED
+    , .param .u64 p_res, .param .u64 p_out, .param .u64 p_wts, .param .u32 p_kslot,
+    .param .u64 p_sh, .param .u64 p_sg, .param .u64 p_injin, .param .u64 p_norm,
+    .param .f32 p_eps, .param .u64 p_cntp
+#endif
+    )
 {
+#if FUSED
+    .reg .pred %hadd, %hmoe;
+    .reg .b32 %pq, %pi4, %pj, %kslots, %xsa;
+    .reg .b64 %pout, %pwts;
+    .reg .f32 %pr<8>, %po<4>, %pv<8>, %pss<2>, %pg, %pwt, %eps;
+#endif
     .reg .pred %p, %q, %pc<$(UC)>;
     .reg .b32 %c, %u, %lane, %warp, %g8, %tig, %kk, %rank, %nout, %nr, %o0, %t0, %gi, %ng, %nch, %ch0, %ch1, %ch, %nseg, %row, %col, %rt;
     .reg .b32 %wq<$(4 * UC)>, %fa<4>, %fb<$(2 * NT * UC)>;
@@ -107,6 +125,18 @@
     mov.f32 %acc$(4*j+2), 0f00000000;
     mov.f32 %acc$(4*j+3), 0f00000000;
 #endrep
+#if FUSED
+    #TCV_PRE $(NAME)_px, $(NAME)_pr, $(NAME)_pw
+    // B from shared: row min(8 j + g8, R - 1) (t0 = 0), column of the group
+    add.u32 %c, %g8, 0;
+    sub.u32 %u, %nr, 1;
+    min.u32 %c, %c, %u;
+    mov.u32 %xsa, $(NAME)_px;
+    mad.lo.u32 %xsa, %c, 10240, %xsa;
+    mad.lo.u32 %xsa, %tig, 16, %xsa;
+    mul.lo.u32 %c, %gi, 10240;
+    sub.u32 %xsa, %xsa, %c;
+#endif
     mov.u32 %ch, %ch0;
 L_ch:
     setp.ge.u32 %p, %ch, %ch1;
@@ -121,10 +151,16 @@ L_ch:
     add.u64 %a, %w1, %wst;
     @%pc$(v) ld.global.nc.v2.b32 {%wq$(4*v+1), %wq$(4*v+3)}, [%a];
     shl.b64 %wst, %wst, 1;
+#if FUSED
+    cvt.u32.u64 %c, %wst;
+    add.u32 %c, %c, %xsa;
+    @%pc$(v) ld.shared.v4.f32 {%xv$(4*v), %xv$(4*v+1), %xv$(4*v+2), %xv$(4*v+3)}, [%c];
+#else
 #rep j 0 NT
     add.u64 %a, %xp$(j), %wst;
     @%pc$(v) ld.global.v4.f32 {%xv$(4*(v*NT+j)), %xv$(4*(v*NT+j)+1), %xv$(4*(v*NT+j)+2), %xv$(4*(v*NT+j)+3)}, [%a];
 #endrep
+#endif
 #endrep
 #rep v 0 UC
     @!%pc$(v) bra L_sk$(v);
@@ -184,10 +220,17 @@ L_end:
 
 #def NT 1
 #def UC 8
-#TCV_DOWN q4g_tcv_down1
+#TCV_DOWN q4g_tcv_down1, 0
 #def NT 2
 #def UC 4
-#TCV_DOWN q4g_tcv_down2
+#TCV_DOWN q4g_tcv_down2, 0
 #def NT 4
 #def UC 2
-#TCV_DOWN q4g_tcv_down4
+#TCV_DOWN q4g_tcv_down4, 0
+
+// q4g_tcv_downp: 1 .. 2 rows with the pre kernel fused (n = 2560, K =
+// 10240: group g = stream g; q4g_tcv_pre.inc). Inject outputs go to a
+// scratch (inj may alias the combine's inj); q4g_tcv_up copies them.
+#def NT 1
+#def UC 8
+#TCV_DOWN q4g_tcv_downp, 1

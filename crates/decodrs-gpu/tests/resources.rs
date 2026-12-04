@@ -371,6 +371,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4g_tcv_down1", 96, 10 * 32 * 4 * 4 + 4),
     ("q4g_tcv_down2", 128, 10 * 32 * 8 * 4 + 4),
     ("q4g_tcv_down4", 168, 10 * 32 * 16 * 4 + 4),
+    // 1 .. 2 rows with the pre fused: + xn and res of 2 rows of a stream
+    ("q4g_tcv_downp", 200, 10 * 32 * 4 * 4 + 16 + 2 * 2 * 2560 * 4 + 24 * 4),
     ("q4g_tcv_up1", 128, 8 * 68 * 4),
     ("q4g_tcv_up2", 128, 16 * 68 * 4),
     ("q4g_tcv_up4", 168, 32 * 68 * 4),

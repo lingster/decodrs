@@ -30,7 +30,8 @@
 .shared .align 16 .b16 tu_b[$(2 * TR * SS)];
 
 .visible .entry q4g_tc_up(.param .u32 p_n, .param .u32 p_rank, .param .u32 p_nrows,
-    .param .u64 p_lo, .param .u64 p_up, .param .u64 p_xn, .param .u64 p_cur, .param .f32 p_inv)
+    .param .u64 p_lo, .param .u64 p_up, .param .u64 p_xn, .param .u64 p_cur, .param .f32 p_inv,
+    .param .u64 p_ijs, .param .u64 p_injo)
     .maxntid 128, 1, 1
 {
     .reg .pred %p, %q, %pa, %pb;
