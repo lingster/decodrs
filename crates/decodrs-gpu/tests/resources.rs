@@ -207,6 +207,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("fp4_mma_j4", 136, 0),
     // the expert sort: one 1024-thread CTA, dynamic shared memory
     ("moe_sort", 32, 0),
+    // the two-table sort of the qwen4exp formats' expert prefill
+    ("moe_sort2", 32, 0),
     // --- qwen4exp weight formats ---
     // the few-row kernels with the SiLU GLU epilogue (gate and up tile per
     // CTA, as the SITU ones): <= 80

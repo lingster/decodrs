@@ -96,7 +96,12 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
             let nx = if op == Op::ExpDown { pairs } else { r };
             let x = nv.alloc_f32(&rng.normals(nx * cols, 1.0)).unwrap();
             let y = nv.alloc(pairs * rows * 4).unwrap();
-            let ids = route(&mut rng, r, n_mat.max(K));
+            // QW_IDS=file: the (row, slot) ids of a real block (q4_bench's
+            // routing dump) for the row count it has
+            let ids = match real_ids(r) {
+                Some(ids) if experts && n_mat >= 512 => ids,
+                _ => route(&mut rng, r, n_mat.max(K)),
+            };
             let mut d = ids.clone();
             d.sort();
             d.dedup();
@@ -223,4 +228,13 @@ fn bench_shared(nv: &mut NvBackend, rep: &mut Report, rs: &[usize]) {
             nv.free(b).unwrap();
         }
     }
+}
+
+/// The ids of `QW_IDS` (lines "row id id ..."; '#' comments) when the file
+/// has exactly `rows` rows of `K` ids.
+fn real_ids(rows: usize) -> Option<Vec<u32>> {
+    let path = std::env::var("QW_IDS").ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<Vec<u32>> = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.split_whitespace().skip(1).map(|v| v.parse().unwrap()).collect()).collect();
+    (lines.len() == rows && lines.iter().all(|l| l.len() == K)).then(|| lines.concat())
 }
