@@ -199,6 +199,21 @@ impl Nv2Backend {
         &mut self.nv[d]
     }
     /// Cross-device traffic since the last call.
+    /// The recorded pass on both cards (`NvBackend::set_pass_replay`):
+    /// each card defers its own launches; a cross-card copy drains both
+    /// cards first, which flushes both recorders in stream order.
+    pub fn set_pass_replay(&mut self, on: bool) -> crate::Result<()> {
+        for nv in self.nv.iter_mut() {
+            nv.set_pass_replay(on)?;
+        }
+        Ok(())
+    }
+
+    /// The two recorders' statistics (`None`: off).
+    pub fn replay_stats(&self) -> [Option<crate::nv::replay::ReplayStats>; 2] {
+        [self.nv[0].replay_stats(), self.nv[1].replay_stats()]
+    }
+
     pub fn take_stats(&mut self) -> Nv2Stats {
         std::mem::take(&mut self.stats)
     }

@@ -57,11 +57,13 @@ fn replayed_pass_has_the_bits_of_direct_launches() {
         nv.set_pass_replay(true).unwrap();
         let replayed = pass(&mut nv, &w, &x, &ids, n);
         let again = pass(&mut nv, &w, &x, &ids, n);
+        let third = pass(&mut nv, &w, &x, &ids, n);
+        same_bits(&format!("replayed third n={n}"), &third, &direct);
         let st = nv.replay_stats().unwrap();
         nv.set_pass_replay(false).unwrap();
         same_bits(&format!("replayed pass n={n}"), &replayed, &direct);
         same_bits(&format!("replayed again n={n}"), &again, &direct);
-        assert!(st.builds + st.replays + st.direct > 0, "the recorder did nothing: {st:?}");
+        assert!(st.replays > 0, "no graph replayed: {st:?}");
         eprintln!("n={n}: {st:?}");
     }
 }

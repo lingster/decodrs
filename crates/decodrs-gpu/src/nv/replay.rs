@@ -21,14 +21,24 @@ use std::hash::{Hash, Hasher};
 /// Shorter sequences are launched directly (a graph launch costs about as
 /// much as a few kernel launches).
 const MIN_GRAPH: usize = 4;
-/// Instantiated graphs kept (by sequence of kernels and shapes).
+/// Instantiated graphs kept (by sequence of kernels and shapes); the least
+/// recently replayed goes first.
 const CACHE_MAX: usize = 64;
+/// A sequence is instantiated only when it has been flushed this many
+/// times (a prompt chunk of a size seen once never pays the instantiation).
+const SEEN_BEFORE_GRAPH: u32 = 2;
+/// Sequences counted but not yet instantiated (forgotten beyond this).
+const SEEN_MAX: usize = 1024;
 
 /// State of the recorded pass.
 #[derive(Default)]
 pub struct Replay {
     pending: Vec<Launch>,
-    cache: HashMap<u64, GraphChain>,
+    /// signature -> (graph, last flush number it served)
+    cache: HashMap<u64, (GraphChain, u64)>,
+    /// signature -> flushes seen without a graph
+    seen: HashMap<u64, u32>,
+    flushes: u64,
     pub stats: ReplayStats,
 }
 
@@ -41,8 +51,10 @@ pub struct ReplayStats {
     pub builds: u64,
     /// kernel nodes whose arguments were updated before a replay
     pub updated_nodes: u64,
-    /// launches issued directly (short flushes)
+    /// launches issued directly (short flushes, sequences seen too few times)
     pub direct: u64,
+    /// graphs dropped from the cache
+    pub evictions: u64,
 }
 
 /// Whether a driver call must see the deferred launches first: everything
@@ -100,37 +112,46 @@ impl NvBackend {
     }
 
     fn issue(&mut self, rep: &mut Replay, pending: Vec<Launch>) -> Result<()> {
-        if pending.len() < MIN_GRAPH {
-            rep.stats.direct += pending.len() as u64;
-            for l in &pending {
-                let args: Vec<Arg> = l.args.iter().map(|v| Arg::Ptr(*v)).collect();
-                self.launch(l.name, l.grid, l.block, l.smem, &args)?;
-            }
-            return Ok(());
-        }
+        rep.flushes += 1;
         let key = signature(&pending);
-        if let Some(mut g) = rep.cache.remove(&key) {
-            for (i, l) in pending.into_iter().enumerate() {
-                if g.launches[i].args != l.args {
-                    self.graph_set_args(&mut g, i, l)?;
-                    rep.stats.updated_nodes += 1;
+        if pending.len() >= MIN_GRAPH {
+            if let Some((mut g, _)) = rep.cache.remove(&key) {
+                for (i, l) in pending.into_iter().enumerate() {
+                    if g.launches[i].args != l.args {
+                        self.graph_set_args(&mut g, i, l)?;
+                        rep.stats.updated_nodes += 1;
+                    }
                 }
+                self.graph_replay(&g)?;
+                rep.stats.replays += 1;
+                rep.cache.insert(key, (g, rep.flushes));
+                return Ok(());
             }
-            self.graph_replay(&g)?;
-            rep.stats.replays += 1;
-            rep.cache.insert(key, g);
-            return Ok(());
+            let n = rep.seen.entry(key).or_insert(0);
+            *n += 1;
+            if *n >= SEEN_BEFORE_GRAPH {
+                rep.seen.remove(&key);
+                let g = self.graph_chain(pending)?;
+                self.graph_replay(&g)?;
+                rep.stats.builds += 1;
+                if rep.cache.len() >= CACHE_MAX {
+                    let old = *rep.cache.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k).unwrap();
+                    let (g_old, _) = rep.cache.remove(&old).unwrap();
+                    self.graph_free(g_old)?;
+                    rep.stats.evictions += 1;
+                }
+                rep.cache.insert(key, (g, rep.flushes));
+                return Ok(());
+            }
+            if rep.seen.len() > SEEN_MAX {
+                rep.seen.clear();
+            }
         }
-        let g = self.graph_chain(pending)?;
-        self.graph_replay(&g)?;
-        rep.stats.builds += 1;
-        if rep.cache.len() >= CACHE_MAX {
-            // drop an arbitrary entry (its graph may still run: destroy after a sync)
-            let k = *rep.cache.keys().next().unwrap();
-            let old = rep.cache.remove(&k).unwrap();
-            self.graph_free(old)?;
+        rep.stats.direct += pending.len() as u64;
+        for l in &pending {
+            let args: Vec<Arg> = l.args.iter().map(|v| Arg::Ptr(*v)).collect();
+            self.launch(l.name, l.grid, l.block, l.smem, &args)?;
         }
-        rep.cache.insert(key, g);
         Ok(())
     }
 }
