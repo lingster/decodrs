@@ -21,6 +21,12 @@ use decodrs_gpu::q3::{Q3Attn, Qwen3Ops};
 use decodrs_gpu::Backend;
 use q3_common::*;
 
+/// `DECODRS_Q3_DMF_QUICK=1`: a reduced run for the (slow) compute-sanitizer:
+/// calls around every chunk and block edge instead of every position, few repetitions.
+fn quick() -> bool {
+    std::env::var("DECODRS_Q3_DMF_QUICK").is_ok_and(|v| v == "1")
+}
+
 fn attn(nv: &mut NvBackend, d: &Dev, n_rows: usize, shared_keys: usize, decode_rows: usize, few: bool, poison: bool) -> Vec<f32> {
     nv.set_q3_attn_dec(Some(true));
     nv.set_q3_attn_few(Some(few));
@@ -77,6 +83,14 @@ fn every_position_in_calls_of_1_to_16_rows_has_the_bits_of_q3_attn_dm() {
         calls += 1;
     };
     for n in [1usize, 2, 3, 5, 8, 9, 15, 16] {
+        if quick() {
+            // rows straddling position 0, a block edge and the chunk edges
+            for edge in [0usize, 64, 512, 1024, 2047] {
+                let p0 = edge.saturating_sub(n / 2);
+                call(&mut nv, &(p0..(p0 + n).min(2048)).collect::<Vec<_>>());
+            }
+            continue;
+        }
         let mut p0 = 0;
         while p0 < 2048 {
             let pos: Vec<usize> = (p0..(p0 + n).min(2048)).collect();
@@ -86,7 +100,7 @@ fn every_position_in_calls_of_1_to_16_rows_has_the_bits_of_q3_attn_dm() {
     }
     // positions far apart in one call (rows of 1 to 4 chunks together)
     let mut r2 = decodrs_gpu::host::Rng(53);
-    for _ in 0..200 {
+    for _ in 0..if quick() { 6 } else { 200 } {
         let n = 1 + (r2.next_u64() % 16) as usize;
         let pos: Vec<usize> = (0..n).map(|_| (r2.next_u64() % 2048) as usize).collect();
         call(&mut nv, &pos);
@@ -125,8 +139,8 @@ fn poisoned_registers_and_repetition_change_nothing() {
         let want = attn(&mut nv, &d, h.n_rows, shared, nd, false, false);
         assert!(want.iter().all(|x| x.is_finite()));
         assert!(attn(&mut nv, &d, h.n_rows, shared, nd, true, true) == want, "shared {shared}: poisoned registers change q3_attn_dmf");
-        for rep in 0..200 {
-            assert!(attn(&mut nv, &d, h.n_rows, shared, nd, true, rep % 50 == 7) == want, "shared {shared}: repetition {rep} of q3_attn_dmf differs");
+        for rep in 0..if quick() { 9 } else { 200 } {
+            assert!(attn(&mut nv, &d, h.n_rows, shared, nd, true, rep % 50 == 7 || (quick() && rep == 4)) == want, "shared {shared}: repetition {rep} of q3_attn_dmf differs");
         }
     }
 }
