@@ -81,11 +81,20 @@ x  += q3_linear(Wdown, a)
   `DECODRS_Q3_ATTN_DEC=old` selects the earlier f32 kernel `q3_attn_dec.ptx`: one CTA per (row,
   KV head, chunk), 4 warps over interleaved 8-key slices, queries in registers; near bandwidth at
   256 rows without a prefix (11.4 ms for 8.8 GB of K/V), but it reads a shared prefix once per row.
-  `DECODRS_Q3_ATTN_FEW=1` (off until timed): calls of at most 16 decode rows take the variant
-  `q3_attn_dmf` (same body, `kernels/q3_attn_dm_body.inc`): the chunk's page-table entries read
-  once in one batch and the next block's K | V copies in flight during the current block's
-  arithmetic; loads only, so the bits of `q3_attn_dm` (`tests/q3_attn_dmf.rs`: every position
-  0..2047 in calls of 1-16 rows, shared-prefix groups, poisoned registers, 400 repetitions).
+  `DECODRS_Q3_ATTN_FEW=1` (off by default): launches of at most one CTA per SM (1-8 rows without
+  a shared prefix, 1-3 rows past one) take the variant `q3_attn_dmf` (same body,
+  `kernels/q3_attn_dm_body.inc`): the chunk's page-table entries read once in one batch and the
+  next block's K | V copies in flight during the current block's arithmetic; loads only, so the
+  bits of `q3_attn_dm` (`tests/q3_attn_dmf.rs`: every position 0..2047 in calls of 1-16 rows,
+  shared-prefix groups, poisoned registers, 400 repetitions; compute-sanitizer racecheck,
+  initcheck, synccheck clean). Measured (GPU 1, 2026-12-04 18:15-18:22, with the recorded pass):
+  a decode pass of 1 / 8 rows 2.61 / 2.87 -> 2.49 / 2.72 ms, 1 row past a 1000-token prefix 2.95
+  -> 2.73 ms; served c1 364 -> 383 tok/s (prefix: 325 -> 350), c8 2,086 -> 2,115 (prefix: no
+  change). Larger grids stay on `q3_attn_dm`: 70 KB of shared memory lets one CTA run per SM, and
+  16 rows, or 8 rows past a prefix, were 2% slower on the variant.
+  Where one row's attention time goes (per pass of 28 launches at ~300 positions, per-op profile,
+  normal -> variant): launch, queries and chunk end 0.25 -> 0.26 ms, K | V loads 0.21 -> 0.13, S
+  and the softmax 0.20 -> 0.14, P V 0.08 -> 0.08.
 * **Prompt rows**: `q3_attn_pf.ptx` on the tensor cores, tiles of 32 absolute positions, keys in
   blocks of 64 absolute positions, q and P each carried as two f16 parts (high + low, ~2^-22),
   f32 accumulation; a row's bits do not depend on how its prompt was cut (tested at cuts of

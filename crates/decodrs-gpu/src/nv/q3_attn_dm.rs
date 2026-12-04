@@ -31,6 +31,14 @@ fn few_default() -> bool {
     std::env::var("DECODRS_Q3_ATTN_FEW").is_ok_and(|v| v == "1")
 }
 
+/// By default (`DECODRS_Q3_ATTN_FEW=1`) the variant serves only launches of
+/// at most one CTA per SM: its 70 KB of shared memory let one CTA run on an
+/// SM at a time, so a larger grid queues (measured: 16 rows, or 8 rows past
+/// a 1000-token prefix, were 2% slower on it; 1-8 rows 4-7% faster).
+fn few_fits(ctas: usize, sms: usize) -> bool {
+    ctas <= sms
+}
+
 /// Pointers and sizes of one launch.
 pub(crate) struct DmArgs {
     pub q: u64,
@@ -63,18 +71,23 @@ impl NvBackend {
         self.q3_attn_dm = mma;
     }
 
-    /// Calls of few decode rows on the variant kernel `q3_attn_dmf`
-    /// (`Some(true)`), never (`Some(false)`), or the default (`None`:
-    /// `DECODRS_Q3_ATTN_FEW=1`, else off). The same bits either way: the
+    /// Calls of at most 16 decode rows on the variant kernel `q3_attn_dmf`
+    /// whatever their grid (`Some(true)`: tests), never (`Some(false)`), or
+    /// the default (`None`: with `DECODRS_Q3_ATTN_FEW=1` the launches of at
+    /// most one CTA per SM, else off). The same bits either way: the
     /// variant reads the page table once per chunk and overlaps the next
     /// block's K | V copies with the current block's arithmetic.
     pub fn set_q3_attn_few(&mut self, on: Option<bool>) {
         self.q3_attn_few = on;
     }
 
-    /// The kernel for a call of `nd` decode rows.
-    fn dm_entry(&mut self, nd: usize) -> Result<(&'static str, u32)> {
-        if nd > FEW_ROWS || !self.q3_attn_few.unwrap_or_else(few_default) || FEW_SMEM > self.info.max_smem_optin {
+    /// The kernel for a call of `nd` decode rows in `ctas` CTAs.
+    fn dm_entry(&mut self, nd: usize, ctas: usize) -> Result<(&'static str, u32)> {
+        let on = match self.q3_attn_few {
+            Some(force) => force,
+            None => few_default() && few_fits(ctas, self.info.sm_count as usize),
+        };
+        if nd > FEW_ROWS || !on || FEW_SMEM > self.info.max_smem_optin {
             return Ok(("q3_attn_dm", 0));
         }
         if !self.q3_dmf_smem_set {
@@ -103,7 +116,7 @@ impl NvBackend {
         let rec = (super::q3::Q3_HD + 4) * 4;
         let part = self.scratch("q3_attn_dec_part", nd * a.n_head * maxch * rec)?;
         let pp = self.ptr(part.into(), nd * a.n_head * maxch * rec)?;
-        let (entry, smem) = self.dm_entry(nd)?;
+        let (entry, smem) = self.dm_entry(nd, items * a.n_head_kv)?;
         self.launch(
             entry,
             (items as u32, a.n_head_kv as u32),
