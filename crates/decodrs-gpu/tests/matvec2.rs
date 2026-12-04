@@ -72,7 +72,7 @@ fn check(nv: &mut NvBackend, what: &str, rows: usize, cols: usize, segs: &[usize
 fn two_columns_equal_two_launches_bitwise() {
     for layout in [PtqLayout::BlockMajor, PtqLayout::RowMajor] {
         let o = NvOptions { ptq_layout: layout, ..NvOptions::default() };
-        let Ok(mut nv) = NvBackend::with_options(o) else { return };
+        let Some(mut nv) = NvBackend::try_with_options(o) else { return };
         for (i, (rows, cols)) in [(1usize, 128usize), (3, 128), (48, 256), (700, 384), (513, 1280), (2049, 640), (5000, 256)].iter().enumerate() {
             check(&mut nv, &format!("{layout:?} {rows}x{cols}"), *rows, *cols, &[*rows], false, 500 + i as u64);
             check(&mut nv, &format!("{layout:?} {rows}x{cols} +res"), *rows, *cols, &[*rows], true, 600 + i as u64);
