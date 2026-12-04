@@ -20,9 +20,14 @@
 //! greedy step had a reference gap of 0.29 against our 0.01.
 
 mod common;
+#[path = "common/q3_driver.rs"]
+#[allow(dead_code)]
+mod q3_driver;
+#[path = "common/qwen3_fx.rs"]
+mod qwen3_fx;
 
-use common::q3_driver::{Driver, Seq};
-use common::qwen3_fx::*;
+use q3_driver::{Driver, Seq};
+use qwen3_fx::*;
 use decodrs_gpu::nv::NvBackend;
 use decodrs_model::qwen3::batch::{Q3BatchOptions, Qwen3Batch};
 

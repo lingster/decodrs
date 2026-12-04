@@ -9,10 +9,15 @@
 //! ```
 
 mod common;
+#[path = "common/q3_driver.rs"]
+#[allow(dead_code)]
+mod q3_driver;
+#[path = "common/qwen3_fx.rs"]
+mod qwen3_fx;
 
 use std::sync::OnceLock;
 
-use common::qwen3_fx::*;
+use qwen3_fx::*;
 use decodrs_model::qwen3::Qwen3Model;
 
 fn model() -> Option<&'static Qwen3Model> {

@@ -6,8 +6,7 @@
 pub mod fixtures;
 pub mod ink_driver;
 pub mod inkling;
-pub mod q3_driver;
-pub mod qwen3_fx;
+pub mod qwen3_tiny;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
