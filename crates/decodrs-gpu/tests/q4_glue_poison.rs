@@ -3,7 +3,8 @@
 //! (`poison_registers_for_tests`), every input sits between NaN guards and
 //! every output starts as NaN, so a register, shared word or byte read
 //! before it is written, or an output element left unwritten, shows up as
-//! NaN. Widths that leave lanes, warps and pairs without work.
+//! NaN. Widths that leave lanes, warps and pairs without work; row counts
+//! that reach every variant (1, 2, 3 .. 32, 33+ rows).
 #[path = "q4_common/mod.rs"]
 mod q4;
 
@@ -21,7 +22,7 @@ fn q4_mix_poisoned() {
     let mut rng = Rng(401);
     for (n, rank, dtype) in [(4usize, 4usize, DType::F32), (36, 4, DType::BF16), (100, 12, DType::F32), (516, 36, DType::BF16), (40, 508, DType::F32), (2560, 320, DType::BF16)] {
         let w = 4 * n;
-        for r in [1usize, 3, 17] {
+        for r in [1usize, 3, 17, 33] {
             for add in 0..3 {
                 let round = |v: Vec<f32>| if dtype == DType::BF16 { bf(v) } else { v };
                 let res = rng.normals(r * w, 1.0);
@@ -50,8 +51,8 @@ fn q4_mix_poisoned() {
 fn q4_router_poisoned() {
     let Some((mut cpu, mut nv)) = backends() else { return };
     let mut rng = Rng(402);
-    for (ne, cols, k, dtype) in [(512usize, 2560usize, 10usize, DType::BF16), (37, 260, 32, DType::F32), (33, 4, 3, DType::BF16), (100, 36, 5, DType::F32)] {
-        for r in [1usize, 3, 17] {
+    for (ne, cols, k, dtype) in [(512usize, 2560usize, 10usize, DType::BF16), (37, 264, 32, DType::F32), (33, 8, 3, DType::BF16), (100, 36, 5, DType::F32)] {
+        for r in [1usize, 2, 3, 17, 33] {
             let round = |v: Vec<f32>| if dtype == DType::BF16 { bf(v) } else { v };
             let (w, shared, x) = (round(rng.normals(ne * cols, 0.05)), round(rng.normals(cols, 0.05)), rng.normals(r * cols, 1.0));
             let c = RouterCase { r, cols, ne, k, dtype, x: &x, w: &w, shared: &shared };
