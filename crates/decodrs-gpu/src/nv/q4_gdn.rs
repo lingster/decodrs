@@ -1,12 +1,14 @@
-//! [`crate::q4::Qwen4Ops::q4_gdn`] on the NVIDIA backend: two launches for
-//! all rows of all sequences of a call.
+//! [`crate::q4::Qwen4Ops::q4_gdn`] on the NVIDIA backend: three launches
+//! for all rows of all sequences of a call.
 //!
 //! 1. `q4g_conv` (`kernels/q4_gdn_conv.ptx`): conv of width 4 with the
 //!    sequence's history, silu, per-head L2 norm of q and k, into the
 //!    scratch `y` (`[R][C]`); rewrites the history.
-//! 2. `q4g_rec` (`kernels/q4_gdn_rec.ptx`): one CTA per (value head,
-//!    sequence) with the head's state in registers; runs the sequence's rows
-//!    in order, then the gated RMS norm into `out`.
+//! 2. `q4g_rec` (`kernels/q4_gdn_rec.ptx`): 4 CTAs per (value head,
+//!    sequence), each with a quarter of the head's state in registers for
+//!    the call; runs the sequence's rows in order, raw outputs into `out`.
+//! 3. `q4g_norm` (same file): the per-head RMS norm with `norm` and the
+//!    sigmoid gate from `z`, in place.
 //!
 //! The work of a row never depends on the other rows of the call or on how
 //! a sequence's rows are cut into calls (the same instructions in the same
@@ -26,21 +28,6 @@ use crate::{Error, Result};
 const D: usize = 128;
 /// Rows of one sequence per conv thread (`CH` in q4_gdn_conv.ptx).
 const CH: usize = 8;
-/// Static shared memory of `q4g_rec` is below 48 KiB; threads per CTA.
-const REC_THREADS: u32 = 1024;
-
-/// Which form of the recurrence a call runs: `DECODRS_Q4_GDN=one|split`
-/// forces one; by default a call of one row takes one CTA per head
-/// (`q4g_rec`, two launches), any other the split form (`q4g_rec4` +
-/// `q4g_norm`: 4 CTAs per head fill the card). Both give the same bits, so
-/// the choice never changes a result (tests/q4_gdn_split.rs).
-fn split(n_rows: usize) -> bool {
-    match std::env::var("DECODRS_Q4_GDN").as_deref() {
-        Ok("split") => true,
-        Ok("one") => false,
-        _ => n_rows > 1,
-    }
-}
 
 fn shape(msg: String) -> Error {
     Error::Shape(msg)
@@ -65,11 +52,7 @@ impl NvBackend {
             self.ptr(b.into(), r * c * 4)?
         };
         self.q4_gdn_conv(a, ps, py, c)?;
-        if split(r) {
-            self.q4_gdn_rec4(a, ps, py)
-        } else {
-            self.q4_gdn_rec(a, ps, py)
-        }
+        self.q4_gdn_rec(a, ps, py)
     }
 
     fn q4_gdn_conv(&mut self, a: &Q4Gdn, ps: u64, py: u64, c: usize) -> Result<()> {
@@ -112,39 +95,6 @@ impl NvBackend {
         if (st.pool.off + st.off) % 16 != 0 || st.block_bytes % 16 != 0 {
             return Err(shape("q4_gdn: recurrent state must be 16-byte aligned".into()));
         }
-        if rows.n_seqs > 65535 {
-            return Err(shape(format!("q4_gdn: {} sequences exceed one grid", rows.n_seqs)));
-        }
-        let pool = self.dev(st.pool.buf)?.ptr + st.pool.off as u64;
-        let args = [
-            Arg::Ptr(ps),
-            Arg::Ptr(py),
-            Arg::Ptr(self.ptr_f32(a.alpha, r * hv)?),
-            Arg::Ptr(self.ptr_f32(a.beta, r * hv)?),
-            Arg::Ptr(self.ptr_f32(a.dt_bias, hv)?),
-            Arg::Ptr(self.ptr_f32(a.a, hv)?),
-            Arg::Ptr(self.ptr_f32x4(a.norm, D, "q4_gdn norm")?),
-            Arg::Ptr(self.ptr_f32x4(a.z, r * hv * D, "q4_gdn z")?),
-            Arg::Ptr(pool),
-            Arg::Ptr(self.ptr(st.blocks, rows.n_seqs * 4)?),
-            Arg::Ptr(st.block_bytes as u64),
-            Arg::Ptr(st.off as u64),
-            Arg::Ptr(self.ptr_f32x4(a.out, r * hv * D, "q4_gdn out")?),
-            Arg::U32(a.hk as u32),
-            Arg::U32(hv as u32),
-            Arg::F32(a.eps),
-            Arg::F32(1.0 / (D as f32).sqrt()),
-        ];
-        self.launch("q4g_rec", (hv as u32, rows.n_seqs as u32), REC_THREADS, 0, &args)
-    }
-
-    fn q4_gdn_rec4(&mut self, a: &Q4Gdn, ps: u64, py: u64) -> Result<()> {
-        let rows = a.rows;
-        let (r, hv) = (rows.n_rows, a.hv);
-        let st = &a.state;
-        if (st.pool.off + st.off) % 16 != 0 || st.block_bytes % 16 != 0 {
-            return Err(shape("q4_gdn: recurrent state must be 16-byte aligned".into()));
-        }
         if rows.n_seqs > 65535 || 4 * hv > u32::MAX as usize {
             return Err(shape(format!("q4_gdn: {} sequences exceed one grid", rows.n_seqs)));
         }
@@ -166,7 +116,7 @@ impl NvBackend {
             Arg::U32(hv as u32),
             Arg::F32(1.0 / (D as f32).sqrt()),
         ];
-        self.launch("q4g_rec4", ((4 * hv) as u32, rows.n_seqs as u32), 256, 0, &args)?;
+        self.launch("q4g_rec", ((4 * hv) as u32, rows.n_seqs as u32), 256, 0, &args)?;
         let args = [
             Arg::Ptr(self.ptr_f32x4(a.z, r * hv * D, "q4_gdn z")?),
             Arg::Ptr(self.ptr_f32x4(a.norm, D, "q4_gdn norm")?),

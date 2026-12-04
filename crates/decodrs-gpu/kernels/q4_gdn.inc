@@ -1,5 +1,6 @@
 // Macros of the qwen4exp gated delta net (kernels/q4_gdn_rec.ptx).
 
+
 // dst = 1 / (1 + e^-src)
 #macro SIGMOID dst, src
     #EXPNEG $(dst), $(src)
@@ -41,59 +42,7 @@
     #EXP $(eg), %f
 #endmacro
 
-// v0 = sum of v0..v3 over the 8 lanes of a state row: (v0 + v1) + (v2 + v3),
-// then butterflies 4, 2, 1. r (b32), ft (f32) scratch.
-#macro ROWSUM v, r, ft
-    add.f32 $(v)0, $(v)0, $(v)1;
-    add.f32 $(v)2, $(v)2, $(v)3;
-    add.f32 $(v)0, $(v)0, $(v)2;
-#rep rs_s 0 3
-    mov.b32 $(r), $(v)0;
-    shfl.sync.bfly.b32 $(r), $(r), $(4 >> rs_s), 31, 0xffffffff;
-    mov.b32 $(ft), $(r);
-    add.f32 $(v)0, $(v)0, $(ft);
-#endrep
-#endmacro
 
-// One row of the recurrence for the thread's state row (16 values %m0..15
-// in registers): gates from [%psc], v from [%pv], k^ | q^ from [%pk], the
-// output o_j (* oscale) to [%po] by the row's lead lane. Uses %k0..3,
-// %q0..3, %c0..3, %eg, %beta, %v, %d, %o, %os, %r, %ft.
-#macro ROW_STEP
-    ld.shared.v2.f32 {%eg, %beta}, [%psc];
-    ld.shared.f32 %v, [%pv];
-    // sweep 1: M *= eg, a = <M, k^>
-#rep j 0 4
-    ld.shared.v4.f32 {%k0, %k1, %k2, %k3}, [%pk + $(128 * j)];
-#rep i 0 4
-    mul.f32 %m$(4*j+i), %m$(4*j+i), %eg;
-#if j == 0
-    mul.f32 %c$(i), %m$(4*j+i), %k$(i);
-#else
-    fma.rn.f32 %c$(i), %m$(4*j+i), %k$(i), %c$(i);
-#endif
-#endrep
-#endrep
-    #ROWSUM %c, %r, %ft
-    sub.f32 %d, %v, %c0;
-    mul.f32 %d, %d, %beta;
-    // sweep 2: M += d k^, b = <M, q^>
-#rep j 0 4
-    ld.shared.v4.f32 {%k0, %k1, %k2, %k3}, [%pk + $(128 * j)];
-    ld.shared.v4.f32 {%q0, %q1, %q2, %q3}, [%pk + $(512 + 128 * j)];
-#rep i 0 4
-    fma.rn.f32 %m$(4*j+i), %d, %k$(i), %m$(4*j+i);
-#if j == 0
-    mul.f32 %c$(i), %m$(4*j+i), %q$(i);
-#else
-    fma.rn.f32 %c$(i), %m$(4*j+i), %q$(i), %c$(i);
-#endif
-#endrep
-#endrep
-    #ROWSUM %c, %r, %ft
-    mul.f32 %o, %c0, %os;
-    @%lead st.shared.f32 [%po], %o;
-#endmacro
 
 // %g = 1 / sqrt(mean(o^2) + %eps) of a head's 128 outputs, 4 per lane in
 // %c0..3 (fma chain per lane, then the warp butterfly).
@@ -116,5 +65,83 @@
     mul.f32 %c$(i), %c$(i), %g;
     mul.f32 %c$(i), %c$(i), %w$(i);
     mul.f32 %c$(i), %c$(i), %q$(i);
+#endrep
+#endmacro
+
+// One row of the recurrence (kernels/q4_gdn_rec.ptx) for a pair of state
+// rows, with a 2 x 8 tile per lane: 16 lanes (l16) share a pair of state
+// rows, lane l16 holds columns 64 j + 4 l16 + {0..3} (j = 0, 1) of both
+// (%m0..7 row 0, %m8..15 row 1), so each k^ / q^ value loaded serves two
+// rows. Sums: per row (c0 + c1) + (c2 + c3), then over the 16 lanes:
+// butterfly 8 exchanging the rows (a lane keeps row p8 = lane & 8 != 0),
+// then 4, 2, 1. The row's d goes back to the partner lane with one shuffle.
+// %pv / %po point at the lane's row p8. Uses %k0..3, %q0..3, %c0..3,
+// %e0..3, %eg, %beta, %v, %d, %dn, %o, %os, %r, %ft, %p8.
+#macro ROW_STEP2
+    ld.shared.v2.f32 {%eg, %beta}, [%psc];
+    ld.shared.f32 %v, [%pv];
+#rep j 0 2
+    ld.shared.v4.f32 {%k0, %k1, %k2, %k3}, [%pk + $(256 * j)];
+#rep i 0 4
+    mul.f32 %m$(4*j+i), %m$(4*j+i), %eg;
+    mul.f32 %m$(8+4*j+i), %m$(8+4*j+i), %eg;
+#if j == 0
+    mul.f32 %c$(i), %m$(4*j+i), %k$(i);
+    mul.f32 %s$(i), %m$(8+4*j+i), %k$(i);
+#else
+    fma.rn.f32 %c$(i), %m$(4*j+i), %k$(i), %c$(i);
+    fma.rn.f32 %s$(i), %m$(8+4*j+i), %k$(i), %s$(i);
+#endif
+#endrep
+#endrep
+    #PAIRSUM
+    sub.f32 %d, %v, %c0;
+    mul.f32 %d, %d, %beta;
+    mov.b32 %r, %d;
+    shfl.sync.bfly.b32 %r, %r, 8, 31, 0xffffffff;
+    mov.b32 %dn, %r;
+    selp.f32 %v, %dn, %d, %p8;       // d of row 0
+    selp.f32 %dn, %d, %dn, %p8;      // d of row 1
+#rep j 0 2
+    ld.shared.v4.f32 {%k0, %k1, %k2, %k3}, [%pk + $(256 * j)];
+    ld.shared.v4.f32 {%q0, %q1, %q2, %q3}, [%pk + $(512 + 256 * j)];
+#rep i 0 4
+    fma.rn.f32 %m$(4*j+i), %v, %k$(i), %m$(4*j+i);
+    fma.rn.f32 %m$(8+4*j+i), %dn, %k$(i), %m$(8+4*j+i);
+#endrep
+#rep i 0 4
+#if j == 0
+    mul.f32 %c$(i), %m$(4*j+i), %q$(i);
+    mul.f32 %s$(i), %m$(8+4*j+i), %q$(i);
+#else
+    fma.rn.f32 %c$(i), %m$(4*j+i), %q$(i), %c$(i);
+    fma.rn.f32 %s$(i), %m$(8+4*j+i), %q$(i), %s$(i);
+#endif
+#endrep
+#endrep
+    #PAIRSUM
+    mul.f32 %o, %c0, %os;
+    @%lead st.shared.f32 [%po], %o;
+#endmacro
+
+// %c0 = the full sum of row p8 (rows' partials in %c0..3, %s0..3).
+#macro PAIRSUM
+    add.f32 %c0, %c0, %c1;
+    add.f32 %c2, %c2, %c3;
+    add.f32 %c0, %c0, %c2;
+    add.f32 %s0, %s0, %s1;
+    add.f32 %s2, %s2, %s3;
+    add.f32 %s0, %s0, %s2;
+    selp.f32 %c1, %c0, %s0, %p8;     // sent: the other lane's row
+    selp.f32 %c0, %s0, %c0, %p8;     // kept
+    mov.b32 %r, %c1;
+    shfl.sync.bfly.b32 %r, %r, 8, 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %c0, %c0, %ft;
+#rep rs_s 0 3
+    mov.b32 %r, %c0;
+    shfl.sync.bfly.b32 %r, %r, $(4 >> rs_s), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    add.f32 %c0, %c0, %ft;
 #endrep
 #endmacro
