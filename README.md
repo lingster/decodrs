@@ -71,26 +71,29 @@ runs; decodrs used a 6 GiB cache pool. Measured 2026-12-04.
 | reference: vLLM, 16-bit | 358 | 2,068 | 3,928 | 5,072 | 6,087 | 5,847 |
 | reference: SGLang, 16-bit | 399 | 2,177 | 4,246 | 3,352 | 5,114 | 5,870 |
 | reference: llama.cpp, 16-bit | 325 | 1,192 | 1,158 | 1,206 | | |
-| decodrs, 16-bit | 338 | 1,986 | 4,485 | 5,605 | 6,094 | 6,034 |
-| change against vLLM | -6% | -4% | +14% | +11% | 0% | +3% |
-| change against SGLang | -15% | -9% | +6% | +67% | +19% | +3% |
+| decodrs, 16-bit | 390 | 2,133 | 4,572 | 5,727 | 6,221 | 6,157 |
+| change against vLLM | +9% | +3% | +16% | +13% | +2% | +5% |
+| change against SGLang | -2% | -2% | +8% | +71% | +22% | +5% |
 | reference: llama.cpp, Q8_0 | 425 | 1,248 | 1,256 | 1,227 | | |
 | decodrs, Q8_0 | 447 | 2,318 | 4,558 | 5,595 | 5,740 | 5,592 |
 | reference: vLLM, 1,000-token shared prefix | 335 | 1,465 | 2,442 | 2,784 | 2,985 | 2,812 |
 | reference: SGLang, 1,000-token shared prefix | 388 | 1,995 | 3,505 | 3,179 | 4,364 | 4,360 |
 | reference: llama.cpp, 16-bit, shared prefix | 310 | 1,031 | 976 | 798 | | |
-| decodrs, 16-bit, shared prefix | 304 | 1,764 | 3,370 | 3,979 | 4,169 | 4,088 |
-| change against vLLM | -9% | +20% | +38% | +43% | +40% | +45% |
-| change against SGLang | -22% | -12% | -4% | +25% | -4% | -6% |
+| decodrs, 16-bit, shared prefix | 357 | 1,885 | 3,417 | 4,037 | 4,271 | 4,147 |
+| change against vLLM | +7% | +29% | +40% | +45% | +43% | +47% |
+| change against SGLang | -8% | -6% | -3% | +27% | -2% | -5% |
 
-The decodrs 16-bit rows are the build on `main` (tensor-core decode attention that reads a
-shared prefix once per group of rows), measured in a later window than the references; in that
-window the previous kernel gave 333 and 2,005 at 1 and 8 requests against 347 and 2,152 in the
-morning, so the low-concurrency figures carry a few percent of host or build variation. SGLang
-is ahead with the shared prefix at every concurrency but 64, where SGLang's own throughput dips
-below its 32-stream figure in both runs (not investigated), and ahead at 1 and 8 requests
-without it. Median time to first token at 256 concurrent requests: SGLang 0.62 s, vLLM 0.71 s,
-decodrs 1.77 s (at 128: 0.07 s, 0.11 s and 0.16 s). llama.cpp was run up to 64 slots, the most this workload fits on a 24 GB
+The decodrs 16-bit rows are the build on `main` at the end of 2026-12-04 (tensor-core decode
+attention that reads a shared prefix once per group of rows, a variant of it for few rows,
+recorded small passes replayed as one graph, and rounded outputs handed from one kernel to the
+next), measured in a later window than the references, mean of two runs. decodrs is ahead of vLLM
+in every column and ahead of SGLang from 32 requests up without the prefix; SGLang is ahead by
+2% at 1 and 8 requests without it and by 2-8% with the shared prefix everywhere but 64, where
+SGLang's own throughput dips below its 32-stream figure in both runs (not investigated). A
+256-key decode chunk (a switch, not the default) gives 403 and about 2,260 at 1 and 8 requests,
+ahead of SGLang, for about 1% less at 64-256 with the prefix. Median time to first token at 256
+concurrent requests was last measured on the earlier build: SGLang 0.62 s, vLLM 0.71 s, decodrs
+1.77 s (at 128: 0.07 s, 0.11 s and 0.16 s).
 card; its two runs at 64 with the shared prefix were 936 and 660 tok/s. The Q8_0 file's
 accuracy gates pass at a later commit of the port, with limits set from llama.cpp's own CPU
 against GPU difference on that file; its speed row predates that commit and the new decode attention.
@@ -141,11 +144,6 @@ opencode game, two-card serving, how each number was taken, what was not measure
   took 38.9, 38.4 and 39.2 s, evaluating 32,714, 30,678 and 31,564 prompt tokens. Before, the
   second run took 60.6 s against 46.3 s for the first, because a new session's fresh checkpoints
   were evicted before a finished session's leftovers. The host was busy during the new runs.
-- **Qwen3-0.6B at one and eight requests** (branch `perf/pass-replay-q3`): replaying recorded
-  small passes and an attention kernel variant for few rows give 383 and 2,115 tok/s without a
-  prefix (SGLang 399 and 2,177, vLLM 358 and 2,068) and 350 and 1,853 with the 1,000-token prefix
-  (SGLang 388 and 1,995), with identical output. A smaller key-chunk size, which served these two
-  columns 5-8% faster in an earlier build, is being measured.
 - **Qwen3.8-Flash-Next Coder:** its real-model checks pass on both cards (4 next-token prompts,
   greedy differences at near-ties only). Its speed on decodrs has not been measured.
 - **SGLang for the other models:** only Qwen3-0.6B could be measured so far. A 4-bit AWQ build of
