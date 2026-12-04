@@ -26,8 +26,19 @@ const PREFILL_ROOM: usize = 128;
 /// half-empty last page of each of hundreds of short sequences cheap
 /// (0.9 MiB on average) and the per-pass page tables short.
 const PAGE_ROWS: usize = 16;
-/// Device memory left free after the pool (kernel scratch, driver).
+/// Device memory left free after the pool (kernel scratch, driver), when
+/// the pool takes what is free (`DECODRS_Q3_POOL_MIB=0`).
 const KEEP_FREE: usize = 1024 * MIB;
+/// The page pool when `DECODRS_Q3_POOL_MIB` is not set: 4 GiB = 37,449
+/// positions of 114,688 B (e.g. 256 sequences of 146), more than the
+/// throughput workload keeps live at once. The card is shared; the pool is
+/// sized explicitly, never from what happens to be free.
+const DEFAULT_POOL_MIB: usize = 4096;
+
+/// The pool budget in bytes (0 = what is free, less [`KEEP_FREE`]).
+fn pool_bytes() -> usize {
+    std::env::var("DECODRS_Q3_POOL_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_POOL_MIB) * MIB
+}
 
 /// Is the GGUF at `path` a Qwen3 model?
 pub fn is_qwen3(path: &str) -> bool {
@@ -52,11 +63,33 @@ pub fn replica<B: Qwen3Ops + Send + 'static>(a: &SchedArgs, be: B, what: &str, b
     Ok(Arc::new(SchedEngine::new(Box::new(Q3Batch::new(b)), v, cfg)))
 }
 
-/// The NVIDIA replica on `device`: every byte the card has left as the pool.
+/// The NVIDIA replica on `device`, its pool `DECODRS_Q3_POOL_MIB` (default
+/// [`DEFAULT_POOL_MIB`]). `DECODRS_Q3_NULL="a,b"`: no device at all, a model
+/// that takes `a + b * rows` microseconds per pass and computes nothing
+/// (measuring the host path, `decodrs_sched::NullForward`).
 pub fn nv_replica(a: &SchedArgs, device: i32) -> Result<Arc<dyn Engine>, String> {
     use decodrs_gpu::nv::{NvBackend, NvOptions};
+    if let Some((ta, tb)) = std::env::var("DECODRS_Q3_NULL").ok().and_then(|v| decodrs_sched::NullForward::parse_times(&v)) {
+        return null_replica(a, ta, tb);
+    }
     let be = NvBackend::with_options(NvOptions { device, ..NvOptions::default() }).map_err(|e| e.to_string())?;
-    replica(a, be, &format!("device {device}"), 0)
+    replica(a, be, &format!("device {device}"), pool_bytes())
+}
+
+/// The scheduler and server around [`decodrs_sched::NullForward`], with this
+/// model's caps (vocabulary, pages) and no weights.
+fn null_replica(a: &SchedArgs, ta: f64, tb: f64) -> Result<Arc<dyn Engine>, String> {
+    let g = decodrs_gguf::GgufFile::open(std::path::Path::new(a.path)).map_err(|e| e.to_string())?;
+    let hp = decodrs_model::qwen3::Qwen3Hparams::from_gguf(&g).map_err(|e| e.to_string())?;
+    let page_bytes = (PAGE_ROWS * hp.kv_bytes_per_pos()) as u64;
+    let caps = decodrs_sched::BatchCaps { n_ctx: a.n_ctx, n_vocab: hp.n_vocab, max_rows: MAX_ROWS, page_size: PAGE_ROWS, page_bytes, state_bytes: 0, budget_bytes: pool_bytes() as u64 / page_bytes * page_bytes, draft: false };
+    eprintln!("srv    load_model: NULL model ({ta} + {tb} x rows us per pass), qwen3 caps: {caps:?}");
+    let live = a.parallel.max(1).min(MAX_ROWS);
+    let mixed = a.mixed_rows.max(live + PREFILL_ROOM).min(MAX_ROWS);
+    let v = vocab(a.path)?;
+    let boundary = v.eog_ids();
+    let cfg = SchedConfig { row_cap: MAX_ROWS, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, ..SchedConfig::default() };
+    Ok(Arc::new(SchedEngine::new(Box::new(decodrs_sched::NullForward::new(caps, ta, tb)), v, cfg)))
 }
 
 /// The scalar CPU backend (smoke tests of the serving path).

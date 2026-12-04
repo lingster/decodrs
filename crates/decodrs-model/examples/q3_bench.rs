@@ -8,7 +8,7 @@
 //! op) and the rest.
 //!
 //! ```text
-//! cargo run --release -p decodrs-model --example q3_bench -- <gguf> [rows=1,8,32,64,128,256] [prompt=128] [steps=64] [--profile]
+//! cargo run --release -p decodrs-model --example q3_bench -- <gguf> [rows=1,8,32,64,128,256] [prompt=128] [steps=64] [--profile] [--pool-mib=4096]
 //! ```
 
 use std::time::Instant;
@@ -73,8 +73,10 @@ fn main() {
     let prompt: usize = pos.get(1).map_or(128, |d| d.parse().unwrap());
     let steps: usize = pos.get(2).map_or(64, |d| d.parse().unwrap());
     let profile = args.iter().any(|a| a == "--profile");
+    // the page pool, explicit (the card is shared): 4 GiB by default
+    let pool_mib: usize = args.iter().find_map(|a| a.strip_prefix("--pool-mib=")).map_or(4096, |v| v.parse().unwrap());
     let max_r = *rows.iter().max().unwrap();
-    let o = Q3BatchOptions { n_ctx: (prompt + steps + 16).next_multiple_of(16), page_rows: 16, max_rows: 256.max(max_r), max_seqs: max_r, budget_bytes: 0, keep_free: 1 << 30 };
+    let o = Q3BatchOptions { n_ctx: (prompt + steps + 16).next_multiple_of(16), page_rows: 16, max_rows: 256.max(max_r), max_seqs: max_r, budget_bytes: pool_mib << 20, keep_free: 0 };
     let t0 = Instant::now();
     let b = Qwen3Batch::load(path, NvBackend::new().unwrap(), &o).unwrap();
     eprintln!("loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), b.memory_plan());
