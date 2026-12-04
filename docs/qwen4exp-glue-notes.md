@@ -216,3 +216,11 @@ Not yet tried:
   (`/data/cache/bonsai/kloop-q-glue2/tools/mix_defs.py`, logs `kloop-q-glue2/mix_defs_p1_*.log`):
   P1 worst cur 1.5e-6 / 2.3e-6, inj 1.1e-7, rms ~1e-8, against P2 3.7e-3 worst / 3.9e-5 rms (the
   old f32 device's own lo error was 1.4e-6 worst).
+- Window 11:15 (GPU 0): the tiled two-part kernels are slow (MoE 256 rows 510 us against 308 for the
+  few-row two-part kernels), so under the two-part definition `tiled_min()` is "never" (the tiled
+  `_p1` kernels stay, tested with `DECODRS_Q4G_TILED=129`; same output hash either way). The
+  two-part XH copy is then unused (it was 8 us slower anyway). PRE4 is on by default (<= 8 rows).
+  MoE mixer now, rows 1/2/8/32/64/128/256: 32.4/33.8/36.4/68.5/92.6/164.5/307.8 us
+  (single f16 before: 34.25/35.7/38.0/67.8/87.3/154.1/287.9).
+- Open: why the tiled two-part kernels are slow (suspects: 60 KiB dynamic shared memory per CTA,
+  the LO2 conversions in the staging done by every thread before each barrier).
