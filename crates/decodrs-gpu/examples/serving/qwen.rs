@@ -96,7 +96,12 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
             let nx = if op == Op::ExpDown { pairs } else { r };
             let x = nv.alloc_f32(&rng.normals(nx * cols, 1.0)).unwrap();
             let y = nv.alloc(pairs * rows * 4).unwrap();
-            let ids = route(&mut rng, r, n_mat.max(K));
+            // QW_IDS=file: the (row, slot) ids of a real block (q4_bench's
+            // routing dump) for the row count it has
+            let ids = match real_ids(r) {
+                Some(ids) if experts && n_mat >= 512 => ids,
+                _ => route(&mut rng, r, n_mat.max(K)),
+            };
             let mut d = ids.clone();
             d.sort();
             d.dedup();
@@ -161,11 +166,16 @@ fn bench_gdn_proj(nv: &mut NvBackend, rep: &mut Report, rs: &[usize]) {
             let ys: Vec<_> = [10240usize, 6144, 48, 48].iter().map(|&m| nv.alloc(r * m * 4).unwrap()).collect();
             let ops = [decodrs_gpu::QLinear { w: mq, x: x.into(), y: ys[0].into() }, decodrs_gpu::QLinear { w: mg, x: x.into(), y: ys[1].into() }];
             let small: Vec<InkDense> = (0..2).map(|j| InkDense { w: dw[j].into(), dtype: decodrs_gpu::DType::BF16, rows: 48, cols, x: x.into(), y: ys[2 + j].into() }).collect();
-            for (kind, one) in [("separate", false), ("one call", true)] {
+            for (kind, one, synced) in [("separate", false, false), ("one call", true, false), ("one call, synced", true, true)] {
                 let name = format!("proj/gdn {fq:?}+{fg:?}+2bf16 {kind}");
+                // synced: a sync after every call, as the model's per-op
+                // profile does (launch latency no longer hidden)
                 let secs = rep.time(nv, 100, |nv| {
                     if one {
                         nv.q4_linear_q_many_small(&ops, &small, r).unwrap();
+                        if synced {
+                            nv.sync().unwrap();
+                        }
                     } else {
                         nv.linear_q(&mq, x.into(), ys[0].into(), r).unwrap();
                         nv.linear_q(&mg, x.into(), ys[1].into(), r).unwrap();
@@ -223,4 +233,13 @@ fn bench_shared(nv: &mut NvBackend, rep: &mut Report, rs: &[usize]) {
             nv.free(b).unwrap();
         }
     }
+}
+
+/// The ids of `QW_IDS` (lines "row id id ..."; '#' comments) when the file
+/// has exactly `rows` rows of `K` ids.
+fn real_ids(rows: usize) -> Option<Vec<u32>> {
+    let path = std::env::var("QW_IDS").ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<Vec<u32>> = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()).map(|l| l.split_whitespace().skip(1).map(|v| v.parse().unwrap()).collect()).collect();
+    (lines.len() == rows && lines.iter().all(|l| l.len() == K)).then(|| lines.concat())
 }
