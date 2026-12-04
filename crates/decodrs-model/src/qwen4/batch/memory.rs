@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use decodrs_gpu::q4::{ConvState, InkRows, KvPages, Q4Pages};
+use decodrs_gpu::q4::{ConvState, InkRows, KvPages, Q4Pages, Qwen4Ops};
 use decodrs_gpu::{Backend, Buf, View};
 
 use super::layout::{BlockPlace, Q4Layout};
@@ -35,10 +35,10 @@ pub struct Pool {
 impl Pool {
     /// Allocate each part's pool after announcing the part (`place_hint`),
     /// so a two-card backend keeps it on that part's card.
-    pub fn new<B: Backend>(be: &mut B, lay: &Q4Layout) -> Result<Pool, String> {
+    pub fn new<B: Qwen4Ops>(be: &mut B, lay: &Q4Layout) -> Result<Pool, String> {
         let mut part = |p: usize| -> Result<Buf, String> {
             be.place_hint(p, 2).map_err(dev)?;
-            be.alloc(lay.n_units * lay.unit_bytes).map_err(dev)
+            be.q4_alloc_placed(lay.n_units * lay.unit_bytes).map_err(dev)
         };
         let bufs = [part(0)?, part(1)?];
         Ok(Pool { bufs, free: (0..lay.n_units as u32).rev().collect(), pages: HashMap::new(), slots: HashMap::new(), units_per_slot: lay.units_per_slot })

@@ -11,6 +11,7 @@ pub struct Seq {
     pub id: u32,
     pub pos: usize,
     pub pages: Vec<u32>,
+    pub slot: u32,
 }
 
 /// Ids and recorded logits around an [`Qwen4Batch`].
@@ -43,7 +44,7 @@ impl<B: Qwen4Ops> Driver<B> {
     pub fn open(&mut self, id: u32) -> Seq {
         let slot = self.slot();
         self.b.seq_open(id, slot, None, 0).unwrap();
-        Seq { id, pos: 0, pages: Vec::new() }
+        Seq { id, pos: 0, pages: Vec::new(), slot }
     }
 
     /// A checkpoint of `s` in a new slot.
@@ -66,7 +67,14 @@ impl<B: Qwen4Ops> Driver<B> {
         }
         let slot = self.slot();
         self.b.seq_open(id, slot, Some(ckpt), src.pos).unwrap();
-        Seq { id, pos: src.pos, pages }
+        Seq { id, pos: src.pos, pages, slot }
+    }
+
+    /// Close a sequence that shares no page, and free its pages and slot.
+    pub fn close(&mut self, s: Seq) {
+        self.b.seq_close(s.id);
+        self.b.release(&s.pages, &[s.slot]);
+        self.out.retain(|k, _| k.0 != s.id);
     }
 
     fn page(&mut self) -> u32 {

@@ -14,6 +14,7 @@ use decodrs_server::{router, ServerConfig};
 
 mod sched_engine;
 mod sched_ink;
+mod sched_q4;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -233,6 +234,11 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     let Some(path) = &args.model else {
         return Err("--model <gguf> is required (or use --mock)".into());
     };
+    // Qwen3.8-Flash-Next: one replica over two cards, always through the scheduler
+    if sched_q4::is_qwen4(path) {
+        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices: &[], route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows };
+        return if args.backend == "cpu" { sched_q4::cpu_replica(&a) } else { sched_q4::nv2_replica(&a) };
+    }
     // Inkling-2 has no single-request engine: every -np goes through the scheduler
     let inkling = sched_ink::is_inkling(path);
     if (args.parallel > 1 || inkling) && args.backend != "cpu" {
@@ -289,7 +295,7 @@ fn default_params(args: &Args) -> GenParams {
 async fn main() {
     let args = Args::parse_from(normalize_args(std::env::args()));
 
-    let inkling = args.model.as_deref().is_some_and(sched_ink::is_inkling);
+    let inkling = args.model.as_deref().is_some_and(|p| sched_ink::is_inkling(p) || sched_q4::is_qwen4(p));
     if args.parallel > 1 && (args.backend == "cpu" || args.mock) && !(inkling && !args.mock) {
         eprintln!("srv  llama_server: warning: -np {} requested but this backend has 1 slot; using 1", args.parallel);
     }

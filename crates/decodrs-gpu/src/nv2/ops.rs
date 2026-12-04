@@ -81,7 +81,9 @@ impl Backend for Nv2Backend {
                 self.nv[d].zero(v, bytes)?;
             }
         }
-        self.entry_mut(dst.buf)?.valid.set(dst.off, dst.off + bytes, BOTH);
+        // a buffer living on one device (weights, placed pools) stays there
+        let on = self.entry(dst.buf)?.home.map_or(BOTH, |h| 1 << h);
+        self.entry_mut(dst.buf)?.valid.set(dst.off, dst.off + bytes, on);
         Ok(())
     }
 
