@@ -56,9 +56,11 @@ fn chunk_default() -> DmChunk {
 
 /// CTAs up to which every chunk gets a CTA of its own (span 1: the shortest
 /// chain); beyond, a CTA walks 512 keys of chunks. `DECODRS_Q3_DM_SPAN1`,
-/// default three CTAs per SM (what the kernel's shared memory lets co-reside).
+/// default 16 CTAs per SM: measured with 256-key chunks (RTX 3090, 2026-12-04),
+/// 64 rows at ~300 positions (1,024 CTAs) took 6.56 ms per pass with a CTA
+/// per chunk and 6.78 ms spanning, 256 rows (4,096 CTAs) 20.4 against 19.7.
 fn span1_max(sms: usize) -> usize {
-    std::env::var("DECODRS_Q3_DM_SPAN1").ok().and_then(|v| v.parse().ok()).unwrap_or(3 * sms)
+    std::env::var("DECODRS_Q3_DM_SPAN1").ok().and_then(|v| v.parse().ok()).unwrap_or(16 * sms)
 }
 /// Decode rows per CTA on shared chunks (16 query vectors: one mma tile).
 const DM_GROUP: usize = 8;

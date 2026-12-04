@@ -103,12 +103,22 @@ x  += q3_linear(Wdown, a)
   chain of 64-key blocks, which is what a call of few rows waits for (the old f32 kernel served c1
   / c8 5% / 8% faster with 256-key chunks: 349 / 2,165 against 333 / 2,001 tok/s), and more
   records per row. Which CTA computes a chunk is about loads only: calls of few rows give every
-  chunk its own CTA; beyond `DECODRS_Q3_DM_SPAN1` CTAs (default 3 per SM) a CTA walks 512 keys'
+  chunk its own CTA; beyond `DECODRS_Q3_DM_SPAN1` CTAs (default 16 per SM) a CTA walks 512 keys'
   worth of consecutive chunks, writing a record for each (`q3_attn_dm_k256s`: the chunk loop costs
   208 instead of 168 registers per thread, hence a separate entry). A position-dependent chunk
   size (256 below some position, 512 beyond, or doubling) would also be pass-independent but is
   not needed for the CTA count once CTAs may span chunks; it would only save records and merge
   reads for long rows. `tests/q3_attn_dm.rs`: every load choice gives a row's bits alone.
+  Measured (GPU 1, 2026-12-04 19:05-19:35, host quiet; gated replay, the few-row variant and the
+  carried activation on; both real-file gates pass for 256 and 128, greedy near-ties 2 / 4 / 3 on
+  bf16 and 10 / 13 / 11 on Q8_0 for 512 / 256 / 128), served tok/s for 512 / 256 / 128 keys:
+  c1 390 / 403 / 415, c8 2,145 / 2,290 / 2,312, c32 4,572 / 4,598 / 4,614, c64 5,727 / 5,682 /
+  5,590, c128 6,221 / 6,158 / 5,988, c256 6,157 / 6,094 / 5,891 (128: second run contended);
+  with the 1000-token prefix c1 357 / 380 / 376, c8 1,886 / 1,881 / 1,884, c32 3,417 / 3,379 /
+  3,278, c64 4,037 / 3,962 / 3,809, c128 4,271 / 4,165 / 4,023, c256 4,147 / 4,087 / 3,916. So
+  256 buys 3% at c1 and 6-7% at c8 (6% at c1 with the prefix) for 1-2.5% at 64-256 concurrent
+  requests; 128 buys 6% / 7% for 2.5-6%. The old f32 kernel with 256-key chunks is still the
+  fastest at c8 without a prefix (2,341) and the slowest with one (1,764).
 * **Prompt rows**: `q3_attn_pf.ptx` on the tensor cores, tiles of 32 absolute positions, keys in
   blocks of 64 absolute positions, q and P each carried as two f16 parts (high + low, ~2^-22),
   f32 accumulation; a row's bits do not depend on how its prompt was cut (tested at cuts of
@@ -259,7 +269,8 @@ Feed-forward activation carried rounded: `gate_up`'s GLU epilogue stores `silu(g
 already rounded to the matrix's 16-bit type for `down` (its only reader), which then needs no
 input-prep launch (`Q3Linear::y_carried` / `x_carried`; the same rounding of the same f32
 values, so the same bits: `tests/q3_linear_carry.rs`). 28 of a pass's 287 launches; the prep was
-measured at 1.6-2.5 us per launch at one row.
+measured at 1.6-2.5 us per launch at one row. Measured (same window, in process, off -> on): a
+decode pass of 1 / 8 / 64 / 256 rows 2.50 / 2.72 / 6.73 / 19.6 -> 2.44 / 2.67 / 6.65 / 19.5 ms.
 
 Knobs: `DECODRS_Q3_POOL_MIB` (default 4096), `DECODRS_Q3_ROWS` (rows per pass, 512),
 `DECODRS_Q3_RESERVE`, `DECODRS_Q3_ATTN_PF`, `DECODRS_Q3_ATTN_DEC` (`old`: the f32 decode kernel), `DECODRS_Q3_REPLAY=0` (server: the recorded pass below off; `DECODRS_PASS_REPLAY=1` turns it on for any NVIDIA backend, where it is off by default), `DECODRS_Q3_REPLAY_ROWS` (16), `DECODRS_Q3_SPLIT` (K split, off: measured slower),
