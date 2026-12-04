@@ -66,6 +66,10 @@ impl Qwen4Ops for Nv2Backend {
         let d = self.q4_dev(a.norm_key)?;
         let (nr, w) = (a.rows.n_rows, a.hc * a.n);
         let rows = self.q4_rows(d, a.rows)?;
+        let add = match &a.add {
+            Some(x) => Some(self.q4_add(d, x, nr, a.n, a.hc)?),
+            None => None,
+        };
         let key_raw = self.rd(d, a.key_raw, nr * w * 4)?;
         let value = self.rd(d, a.value, nr * a.n * 4)?;
         let res = self.rw(d, a.res, nr * w * 4)?;
@@ -75,7 +79,7 @@ impl Qwen4Ops for Nv2Backend {
         let taps = self.rd(d, a.taps, w * a.n_conv * 4)?;
         let hist = self.q4_state(d, &a.hist, rows.n_seqs)?;
         self.cur = d;
-        self.nv[d].q4_ple(&Q4Ple { rows: &rows, key_raw, value, res, norm_key, norm_query, norm_conv, taps, hist, ..*a })
+        self.nv[d].q4_ple(&Q4Ple { rows: &rows, add, key_raw, value, res, norm_key, norm_query, norm_conv, taps, hist, ..*a })
     }
 
     fn q4_gdn(&mut self, a: &Q4Gdn) -> Result<()> {
