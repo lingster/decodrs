@@ -30,7 +30,7 @@ step() { # name, command...: run, log, record pass/fail
     echo "$name: $r ($((SECONDS - t0)) s)" >>"$LOGS/summary.txt"
 }
 
-t() { cargo test --release -p decodrs-model --test "$@"; }
+T=(cargo test --release -p decodrs-model --test)
 
 serve() {
     local bin=$CARGO_TARGET_DIR/release/decodrs-server
@@ -61,13 +61,15 @@ for s in "${stages[@]}"; do
     case $s in
     build) step build cargo build --release --workspace --examples --tests ;;
     tiny)
-        step tiny-nv env DECODRS_Q4_BACKEND=nv t qwen4_batch -- --test-threads=1 --nocapture
-        step tiny-nv2 env DECODRS_Q4_BACKEND=nv2 t qwen4_batch -- --test-threads=1 --nocapture ;;
+        step tiny-nv env DECODRS_Q4_BACKEND=nv "${T[@]}" qwen4_batch -- --test-threads=1 --nocapture
+        step tiny-nv2 env DECODRS_Q4_BACKEND=nv2 "${T[@]}" qwen4_batch -- --test-threads=1 --nocapture ;;
     bench)
         step bench-512 cargo run --release -p decodrs-model --example q4_bench -- "$GEN" 512 1,8
         step bench-4096 cargo run --release -p decodrs-model --example q4_bench -- "$GEN" 4096 1,8 ;;
-    real) step real-general env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" t qwen4_batch_real -- --test-threads=1 --nocapture ;;
-    coder) step real-coder env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_CODER_MODEL="$CODER" t qwen4_batch_real -- --test-threads=1 --nocapture coder ;;
+    real)
+        step real-next env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture next_
+        step real-greedy env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture greedy_general ;;
+    coder) step real-coder env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_CODER_MODEL="$CODER" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture coder ;;
     serve) step serve serve ;;
     regress)
         step workspace cargo test --release --workspace --no-fail-fast
