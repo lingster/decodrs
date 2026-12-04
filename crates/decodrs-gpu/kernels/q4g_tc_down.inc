@@ -29,6 +29,7 @@
     .reg .b32 %nbuf;
 #endif
 #if P1
+    .reg .b64 %xlo;
     .reg .b32 %sa_r, %sb_r;
     .reg .b16 %lh<2>;
     .reg .f32 %lp<2>;
@@ -78,6 +79,11 @@
     setp.lt.u32 %pb, %row, %nr;
     mul.wide.u32 %xrow, %row, %kk;
     shl.b64 %xrow, %xrow, $(2 - BH);
+#if P1
+    // BH: the low parts follow the high parts' R K halves
+    mul.wide.u32 %xlo, %nr, %kk;
+    shl.b64 %xlo, %xlo, 1;
+#endif
     ld.param.u64 %a, [p_xn];
     add.u64 %xrow, %xrow, %a;
     // shared addresses of this thread's staging slots

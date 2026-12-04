@@ -207,3 +207,12 @@ Not yet tried:
 - Under P1 the pre's f16 copy (candidate (a)) is not used (it is one part); UC / UPX switches ignored.
 - Tests: run `q4_glue_mix` with the switch: cur / inj held to 5e-6 against the CPU (measured worst
   2e-6; P2: 3e-4), every row's bits equal across row counts (few-row and tiled kernels agree).
+- 2026-12-04 (PM decision): P1 is THE definition (default). `DECODRS_Q4_MIX_P1=0` = single f16 (P2),
+  `DECODRS_Q4_MIX_F32=1` = f32 (CPU). Prefill keeps candidate (a) in two-part form:
+  `q4g_mix_pre_h2` writes the high then the low f16 parts of xn ([R][4n] each), `q4g_tc_down_h_p1`
+  stages both (BH with P1 in `q4g_tc_mma.inc`); same bits as the f32-staged `q4g_tc_down_p1`.
+- Measured: device vs CPU (two-part, f64 sums) worst 2.4e-6 relative on cur / inj (tests hold 5e-6,
+  `q4_common::mix_tol`). Accuracy against exact f64 on the real dumps
+  (`/data/cache/bonsai/kloop-q-glue2/tools/mix_defs.py`, logs `kloop-q-glue2/mix_defs_p1_*.log`):
+  P1 worst cur 1.5e-6 / 2.3e-6, inj 1.1e-7, rms ~1e-8, against P2 3.7e-3 worst / 3.9e-5 rms (the
+  old f32 device's own lo error was 1.4e-6 worst).

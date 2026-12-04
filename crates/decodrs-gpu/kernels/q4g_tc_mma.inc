@@ -9,7 +9,8 @@
 // registers) while block kb is computed; one barrier per block.
 // k slots: in a 16-column chunk, thread tig's mma slots 2 tig, 2 tig + 1,
 // 2 tig + 8, 2 tig + 9 hold columns 4 tig .. 4 tig + 3 (both operands).
-// P1 (with BH = CPA = 0): B also as its low parts f16(x - f16(x)) in a
+// P1 (with CPA = 0; BH: the low parts come from global, %xlo bytes after
+// the high parts): B also as its low parts f16(x - f16(x)) in a
 // third pair of buffers 2 * 64 * SS halves after B's, each B fragment's
 // mma followed by its low part's (dynamic shared memory: 60 KiB).
 // CPA (with BH): B goes global -> shared by cp.async (register %nbuf).
@@ -55,6 +56,13 @@
 #rep h 0 SPT / 8
     @%p ld.global.nc.v4.f32 {%xv$(SPT/2+4*h), %xv$(SPT/2+4*h+1), %xv$(SPT/2+4*h+2), %xv$(SPT/2+4*h+3)}, [%a + $(16 * h)];
 #endrep
+#if P1
+    // and its low parts (%xlo bytes further: R K halves), SPT / 2 more words
+    add.u64 %a, %a, %xlo;
+#rep h 0 SPT / 8
+    @%p ld.global.nc.v4.f32 {%xv$(SPT+4*h), %xv$(SPT+4*h+1), %xv$(SPT+4*h+2), %xv$(SPT+4*h+3)}, [%a + $(16 * h)];
+#endrep
+#endif
 #else
     mul.wide.u32 %a, %col, 4;
     add.u64 %a, %xrow, %a;
@@ -95,7 +103,11 @@
 #if P1
     // P1: the low parts into the B-low buffers (2 * 64 * SS halves after B)
 #rep z 0 SPT / 2
+#if BH
+    mov.b32 %bw$(z), %xv$(SPT+z);
+#else
     #LO2 %bw$(z), %xv$(SPT/2+2*z), %xv$(SPT/2+2*z+1)
+#endif
 #endrep
 #rep h 0 SPT / 8
     st.shared.v4.b32 [%c + $(2 * 64 * SS * 2 + 16 * h)], {%bw$(4*h), %bw$(4*h+1), %bw$(4*h+2), %bw$(4*h+3)};

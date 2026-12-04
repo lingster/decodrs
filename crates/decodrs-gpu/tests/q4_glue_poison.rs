@@ -39,7 +39,7 @@ fn q4_mix_poisoned() {
                 let (want, got) = (run_mix(&mut cpu, &c1, true), run_mix(&mut nv, &c2, true));
                 let what = format!("poisoned mix n={n} rank={rank} r={r} add={add}");
                 // cur, inj: the f16-rounded operands (tests/q4_glue_mix.rs TOL)
-                for (g, h, tol) in [(&got.0, &want.0, 1e-6f32), (&got.1, &want.1, 3e-4), (&got.2, &want.2, 3e-4)] {
+                for (g, h, tol) in [(&got.0, &want.0, 1e-6f32), (&got.1, &want.1, q4::mix_tol()), (&got.2, &want.2, q4::mix_tol())] {
                     finite(&what, g);
                     assert_rel(&what, g, h, tol);
                 }

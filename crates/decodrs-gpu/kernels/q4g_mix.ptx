@@ -34,7 +34,7 @@
 // norm; norm, eps unused). wts = 0: out is a plain [R][n];
 // else out = src [R][k][n], wts [R][k], sh [R][n], sg [R].
 // ---------------------------------------------------------------------
-// NAME, XH: XH = 1 also writes xn rounded to f16 (cvt.rn, the TC dot's
+// NAME, XH: XH = 1 (2: and the low parts) also writes xn rounded to f16 (cvt.rn, the TC dot's
 // operand rounding) to xh [R][4][n] halves (q4g_mix_pre_h, for the tiled
 // down's f16 staging).
 #macro MIX_PRE NAME, XH, S4
@@ -59,6 +59,11 @@
 #if XH
     .reg .b32 %h<2>;
     .reg .b64 %wh, %nbh;
+#endif
+#if XH == 2
+    .reg .b16 %lh<2>;
+    .reg .f32 %lp<2>;
+    .reg .b64 %xlo;
 #endif
     ld.param.u32 %n, [p_n];
     #ROW_GEOM
@@ -215,6 +220,12 @@ L_sq:
     add.u64 %wh, %wh, %nbh;
     shr.u64 %nbh, %nb, 1;
 #endif
+#if XH == 2
+    // the low parts f16(x - f16(x)) after the high parts: + R 4 n halves
+    mov.u32 %c, %nctaid.x;
+    mul.wide.u32 %xlo, %c, %n;
+    shl.b64 %xlo, %xlo, 3;
+#endif
 #rep s 0 4 - 3 * S4
     #RMS_SCALE %ss$(s), %fn, %eps
 #rep q 0 4
@@ -227,6 +238,12 @@ L_sq:
     cvt.rn.f16x2.f32 %h0, %r$(4*s+1), %r$(4*s);
     cvt.rn.f16x2.f32 %h1, %r$(4*s+3), %r$(4*s+2);
     st.global.v2.b32 [%wh], {%h0, %h1};
+#if XH == 2
+    #LO2 %h0, %r$(4*s), %r$(4*s+1)
+    #LO2 %h1, %r$(4*s+2), %r$(4*s+3)
+    add.u64 %a, %wh, %xlo;
+    st.global.v2.b32 [%a], {%h0, %h1};
+#endif
     add.u64 %wh, %wh, %nbh;
 #endif
 #endrep
@@ -237,6 +254,9 @@ L_done:
 
 #MIX_PRE q4g_mix_pre, 0, 0
 #MIX_PRE q4g_mix_pre_h, 1, 0
+// XH = 2 (q4g_mix_pre_h2): both f16 parts of xn for the two-part tiled
+// down (q4g_tc_down_h_p1): high parts [R][4 n], then low parts [R][4 n]
+#MIX_PRE q4g_mix_pre_h2, 2, 0
 // S4 = 1 (q4g_mix_pre4): grid 4 R, a CTA per (row, stream): the same
 // arithmetic for each stream (the combine's MoE sum computed by each of a
 // row's 4 CTAs), 4x the CTAs for few rows. Candidate (DECODRS_Q4G_PRE4).

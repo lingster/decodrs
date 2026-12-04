@@ -63,8 +63,9 @@ pub(super) struct TcDown {
     pub plo: u64,
     pub pinj: u64,
     pub inv: f32,
-    /// `px` holds f16 halves (`q4g_mix_pre_h`): the tiled kernel stages
-    /// them as they are (`q4g_tc_down_h`); only for `r >= tiled_min()`.
+    /// `px` holds f16 halves (`q4g_mix_pre_h`; two-part definition:
+    /// `q4g_mix_pre_h2`, high then low parts): the tiled kernel stages them
+    /// as they are (`q4g_tc_down_h`, `_h_p1`); only for `r >= tiled_min()`.
     pub xh: bool,
 }
 
@@ -90,7 +91,8 @@ impl NvBackend {
             (names[t - 1], d.nout.div_ceil(16), d.r.div_ceil(8 * t), 320)
         } else {
             let name = match (d.xh, cpa(), mix_p1()) {
-                (_, _, true) => "q4g_tc_down_p1",
+                (true, _, true) => "q4g_tc_down_h_p1",
+                (false, _, true) => "q4g_tc_down_p1",
                 (true, true, _) => "q4g_tc_down_hc",
                 (true, false, _) => "q4g_tc_down_h",
                 _ => "q4g_tc_down",

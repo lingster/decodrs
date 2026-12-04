@@ -22,7 +22,8 @@ enum Add {
     Moe(usize),
 }
 
-/// Relative tolerances (of `assert_rel`) for res, cur and inj. res differs
+/// Relative tolerances (of `assert_rel`) for res, cur and inj under the
+/// single-f16 definition (`DECODRS_Q4_MIX_P1=0`). res differs
 /// only by the sigmoid of the combine. cur and inj by f32 vs f64 sums and,
 /// since the definition rounds operands to f16, by the rare operand whose
 /// f32 value differs by an ulp between cpu and device (norm sums f64 vs
@@ -32,17 +33,11 @@ enum Add {
 /// rms), one xn operand one inj / lo sum.
 const TOL: (f32, f32, f32) = (1e-6, 3e-4, 3e-4);
 
-/// `DECODRS_Q4_MIX_P1=1` (the two-part activation definition, on the CPU
-/// and the device alike): an operand that straddles an f16 boundary now
-/// moves its product by about 2^-22 instead of 2^-11, so cur and inj are
-/// held to 5e-6 (measured worst 2e-6 on these cases). Run this file with
-/// and without the switch.
+/// The tolerances in force: res as TOL; cur and inj by the definition
+/// (`q4::mix_tol`: two-part default 5e-6, single f16 3e-4). Run this file
+/// with and without `DECODRS_Q4_MIX_P1=0`.
 fn tol() -> (f32, f32, f32) {
-    if std::env::var("DECODRS_Q4_MIX_P1").is_ok_and(|v| v == "1") {
-        (1e-6, 5e-6, 5e-6)
-    } else {
-        TOL
-    }
+    (TOL.0, q4::mix_tol(), q4::mix_tol())
 }
 
 fn case(n: usize, rank: usize, dtype: DType, add: Add, inject: bool, rmax: usize, seed: u64) {

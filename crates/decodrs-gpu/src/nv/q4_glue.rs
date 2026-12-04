@@ -166,13 +166,15 @@ impl NvBackend {
             let mut args = vec![Arg::U32(n as u32), Arg::Ptr(pres)];
             args.extend(add);
             args.extend([Arg::Ptr(pnorm), Arg::Ptr(pxn), Arg::F32(a.eps)]);
-            // (the f16 copy is one part: not under the two-part definition)
-            if r >= tiled_min() && xn_f16() && !crate::cpu::mix_p1() {
+            if r >= tiled_min() && xn_f16() {
                 // the pre also writes xn as f16 for the tiled down's staging
-                let xh: View = self.scratch("q4g_xh", r * w * 2)?.into();
-                let pxh = self.ptr(xh, r * w * 2)?;
+                // (two-part definition: its high, then its low parts)
+                let parts = if crate::cpu::mix_p1() { 2 } else { 1 };
+                let xh: View = self.scratch("q4g_xh", parts * r * w * 2)?.into();
+                let pxh = self.ptr(xh, parts * r * w * 2)?;
                 args.push(Arg::Ptr(pxh));
-                self.launch("q4g_mix_pre_h", (r as u32, 1), row_threads(n), 0, &args)?;
+                let pre = if parts == 2 { "q4g_mix_pre_h2" } else { "q4g_mix_pre_h" };
+                self.launch(pre, (r as u32, 1), row_threads(n), 0, &args)?;
                 (d.px, d.xh) = (pxh, true);
             } else {
                 let (name, grid) = pre_kernel(r);

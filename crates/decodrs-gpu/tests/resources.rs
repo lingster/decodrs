@@ -384,6 +384,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // + the f16 copy of xn for the tiled down (2 more registers)
     ("q4g_mix_pre_h", 96, 512),
     ("q4g_mix_pre4", 96, 512),
+    ("q4g_mix_pre_h2", 96, 512),
     ("q4g_ple_gate", 80, 2048),
     // tiled down: 512 threads, 32 (output, row) pairs x (chain + slice sum)
     // per lane: <= 128 (one CTA per SM); shared: two buffers of xn 16 x 128 + W 32 x 128
@@ -408,6 +409,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // P1 (two-part activations): + the low parts' mma; A / B / B-low buffers
     // in dynamic shared memory (not counted here), tc_last static
     ("q4g_tc_down_p1", 128, 16),
+    ("q4g_tc_down_h_p1", 128, 16),
     ("q4g_tc_up_p1", 168, 0),
     ("q4g_tc_up", 168, 2 * 2 * 64 * 80 * 2),
     // few rows: 16 x 8 NT accumulators and 4 chunks of fragments in flight;
