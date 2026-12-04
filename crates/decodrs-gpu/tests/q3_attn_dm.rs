@@ -35,7 +35,10 @@ fn attention<B: Qwen3Ops>(be: &mut B, h: &Host, shared_keys: usize, decode_rows:
     let out = be.alloc(h.n_rows * QW * 4).unwrap();
     let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows, carry: None };
     be.q3_attention(&a).unwrap();
-    be.download_f32(out.into(), h.n_rows * QW).unwrap()
+    let v = be.download_f32(out.into(), h.n_rows * QW).unwrap();
+    be.free(out).unwrap();
+    release(be, d);
+    v
 }
 
 /// The table row of sequence `i` of `h`.
@@ -208,15 +211,22 @@ fn carried_attention_output_gives_the_bits_of_two_plain_calls() {
                 nv.q3_attention(&a).unwrap();
                 let l = Q3Linear { w: &wo, x: out.into(), n_rows: h.n_rows, norm: None, eps: 1e-6, add: true, y: y.into(), tmp: tmp.into(), y_carried: false, x_carried: carry };
                 nv.q3_linear(&l).unwrap();
-                nv.download_f32(y.into(), h.n_rows * 1024).unwrap()
+                let v = nv.download_f32(y.into(), h.n_rows * 1024).unwrap();
+                for b in [out, y, tmp] {
+                    nv.free(b).unwrap();
+                }
+                release(nv, d);
+                v
             };
             for chunk in [DmChunk::K512, DmChunk::K256] {
-                for few in [false, true] {
+                // (a CTA per chunk; the few-row variant; CTAs of 512 keys, which merge two-chunk rows themselves)
+                for (few, span1) in [(false, usize::MAX), (true, usize::MAX), (false, 0)] {
                     nv.set_q3_dm_chunk(Some(chunk));
                     nv.set_q3_attn_few(Some(few));
+                    nv.set_q3_dm_span1(Some(span1));
                     let plain = run(&mut nv, false);
                     assert!(plain.iter().all(|v| v.is_finite()), "{dt:?} {chunk:?}: non-finite output");
-                    assert!(run(&mut nv, true) == plain, "{dt:?} {chunk:?} few {few}, {} rows of which {nd} decode: the carried pair differs", h.n_rows);
+                    assert!(run(&mut nv, true) == plain, "{dt:?} {chunk:?} few {few} span1 {span1}, {} rows of which {nd} decode: the carried pair differs", h.n_rows);
                 }
             }
         }

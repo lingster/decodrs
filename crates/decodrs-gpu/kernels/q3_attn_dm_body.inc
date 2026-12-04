@@ -30,6 +30,10 @@
     .reg .pred %p, %vlo, %vhi, %ok, %inf, %grp;
     .reg .b32 %me, %lane, %warp, %g, %t, %kvh, %x, %nd, %nsc, %ngr, %c, %r0, %nr, %s, %u, %e, %d;
     .reg .b32 %span, %ce;
+#if LOOP
+    .reg .f32 %R<18>;
+    .reg .pred %fo, %fq;
+#endif
     .reg .pred %hf, %hb;
     .reg .b32 %slo, %shi, %plo, %phi, %rlo, %rhi, %hh, %head, %nh, %nkv, %prows, %rr, %nb, %b, %maxp;
     .reg .b32 %sm, %vsm, %rowoff, %rowoffv, %kl, %vl, %key, %j, %jl, %dc, %r, %nch, %v, %maxch;
@@ -512,7 +516,46 @@ L_block:
     ld.global.u32 %u, [%a];
     shr.u32 %u, %u, $(CL);
     setp.ne.u32 %p, %u, 0;
+#if LOOP
+    // A row of exactly two chunks, both walked by this CTA (a single row
+    // from its chunk 0; nothing shared): merged here, with q3_attn_dec_merge's
+    // instructions, instead of two records and the merge launch. Chunk 0's
+    // (M, L, A) wait in registers for chunk 1.
+    setp.eq.u32 %fo, %u, 1;
+    setp.eq.u32 %fq, %nsc, 0;
+    and.pred %fo, %fo, %fq;
+    not.pred %fq, %grp;
+    and.pred %fo, %fo, %fq;
+    @!%fo bra L_nofold;
+    setp.ne.u32 %fq, %c, 0;
+    @%fq bra L_fold;
+#rep i 0 18
+    mov.f32 %R$(i), %O$(i);
+#endrep
+    bra L_next;
+L_fold:
+    mov.f32 %hx, 0fFF800000;
+    max.f32 %hx, %hx, %R16;
+    max.f32 %hx, %hx, %O16;          // the maximum of the two records
+    sub.f32 %hy, %R16, %hx;
+    #EXP %hy, %hy
+    mov.f32 %f, 0f00000000;
+    fma.rn.f32 %f, %R17, %hy, %f;
+#rep i 0 16
+    mov.f32 %rs0, 0f00000000;
+    fma.rn.f32 %R$(i), %R$(i), %hy, %rs0;
+#endrep
+    sub.f32 %hy, %O16, %hx;
+    #EXP %hy, %hy
+    fma.rn.f32 %O17, %O17, %hy, %f;
+#rep i 0 16
+    fma.rn.f32 %O$(i), %O$(i), %hy, %R$(i);
+#endrep
+    bra L_direct;
+L_nofold:
+#endif
     @%p bra L_record;
+L_direct:
 #rep i 0 16
     div.rn.f32 %O$(i), %O$(i), %O17;
 #endrep

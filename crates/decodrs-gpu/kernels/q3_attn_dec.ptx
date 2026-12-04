@@ -337,7 +337,8 @@ L_record:
 // threads (2 dims each): rows with several chunks combine them in chunk order.
 .visible .entry q3_attn_dec_merge(
     .param .u64 p_out, .param .u64 p_part, .param .u64 p_pos,
-    .param .u32 p_nh, .param .u32 p_ckst, .param .u32 p_maxch, .param .u32 p_half)
+    .param .u32 p_nh, .param .u32 p_ckst, .param .u32 p_maxch, .param .u32 p_half,
+    .param .u32 p_skip)
 {
     .reg .pred %p, %hf, %hb;
     .reg .b32 %me, %t, %h, %nh, %pos, %nch, %c, %u, %maxch, %hm;
@@ -359,7 +360,10 @@ L_record:
     add.u32 %nch, %u, %c;
     sub.u32 %nch, %nch, 1;
     div.u32 %nch, %nch, %c;
-    setp.le.u32 %p, %nch, 1;
+    // rows of at most p_skip chunks have their output already (1: single
+    // chunks; 2: also the two-chunk rows a spanning q3_attn_dm CTA merged)
+    ld.param.u32 %u, [p_skip];
+    setp.le.u32 %p, %nch, %u;
     @%p bra L_done;
     mad.lo.u32 %u, %t, %nh, %h;
     mul.lo.u32 %u, %u, %maxch;

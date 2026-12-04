@@ -223,10 +223,12 @@ impl NvBackend {
                 Arg::U32(a.half),
             ],
         )?;
-        if maxch > 1 {
+        // rows of two chunks are merged inside a spanning CTA when nothing is shared
+        let done = if span > 1 && nsc == 0 { 2 } else { 1 };
+        if maxch > done {
             // the chunk in the merge kernel's terms: steps of 32 keys
             let ck = (chunk.keys() / 32) as u32;
-            self.launch("q3_attn_dec_merge", (nd as u32, a.n_head as u32), 64, 0, &[Arg::Ptr(a.out), Arg::Ptr(pp), Arg::Ptr(a.pos), Arg::U32(a.n_head as u32), Arg::U32(ck), Arg::U32(maxch as u32), Arg::U32(a.half)])?;
+            self.launch("q3_attn_dec_merge", (nd as u32, a.n_head as u32), 64, 0, &[Arg::Ptr(a.out), Arg::Ptr(pp), Arg::Ptr(a.pos), Arg::U32(a.n_head as u32), Arg::U32(ck), Arg::U32(maxch as u32), Arg::U32(a.half), Arg::U32(done as u32)])?;
         }
         Ok(())
     }

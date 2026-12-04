@@ -94,7 +94,10 @@ fn attention_dec<B: Qwen3Ops>(be: &mut B, h: &Host, shared_keys: usize, decode_r
     let out = be.alloc(h.n_rows * QW * 4).unwrap();
     let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows, carry: None };
     be.q3_attention(&a).unwrap();
-    be.download_f32(out.into(), h.n_rows * QW).unwrap()
+    let v = be.download_f32(out.into(), h.n_rows * QW).unwrap();
+    be.free(out).unwrap();
+    release(be, d);
+    v
 }
 
 #[test]

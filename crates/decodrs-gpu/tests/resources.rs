@@ -96,8 +96,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q3_attn_dmf_k256", 168, 0),
     ("q3_attn_dm_k128", 168, 33280),
     ("q3_attn_dmf_k128", 168, 0),
-    ("q3_attn_dm_k256s", 208, 33280),
-    ("q3_attn_dm_k128s", 208, 33280),
+    ("q3_attn_dm_k256s", 234, 33280),
+    ("q3_attn_dm_k128s", 234, 33280),
     ("q3_rms_rows", 32, 64),
     ("q3_embed_h", 24, 0),
     // Qwen3 16-bit tensor-core linears (q3_gemm.ptx; shared memory is

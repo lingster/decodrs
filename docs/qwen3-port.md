@@ -109,16 +109,11 @@ x  += q3_linear(Wdown, a)
   size (256 below some position, 512 beyond, or doubling) would also be pass-independent but is
   not needed for the CTA count once CTAs may span chunks; it would only save records and merge
   reads for long rows. `tests/q3_attn_dm.rs`: every load choice gives a row's bits alone.
-  Measured (GPU 1, 2026-12-04 19:05-19:35, host quiet; gated replay, the few-row variant and the
-  carried activation on; both real-file gates pass for 256 and 128, greedy near-ties 2 / 4 / 3 on
-  bf16 and 10 / 13 / 11 on Q8_0 for 512 / 256 / 128), served tok/s for 512 / 256 / 128 keys:
-  c1 390 / 403 / 415, c8 2,145 / 2,290 / 2,312, c32 4,572 / 4,598 / 4,614, c64 5,727 / 5,682 /
-  5,590, c128 6,221 / 6,158 / 5,988, c256 6,157 / 6,094 / 5,891 (128: second run contended);
-  with the 1000-token prefix c1 357 / 380 / 376, c8 1,886 / 1,881 / 1,884, c32 3,417 / 3,379 /
-  3,278, c64 4,037 / 3,962 / 3,809, c128 4,271 / 4,165 / 4,023, c256 4,147 / 4,087 / 3,916. So
-  256 buys 3% at c1 and 6-7% at c8 (6% at c1 with the prefix) for 1-2.5% at 64-256 concurrent
-  requests; 128 buys 6% / 7% for 2.5-6%. The old f32 kernel with 256-key chunks is still the
-  fastest at c8 without a prefix (2,341) and the slowest with one (1,764).
+  Measured in window w10 (section 5): 256 buys 3% at c1 and 6-7% at c8 for 1-2.5% at 64-256
+  concurrent requests; 128 buys 6% / 7% for 2.5-6%. The default stays 512 until the many-row
+  cost of 256 is gone: a spanning CTA now merges a two-chunk row itself (`q3_attn_dec_merge`'s
+  instructions on the two records, chunk 0's kept in registers), so rows between one chunk and
+  512 positions write no records and need no merge launch when nothing is shared.
 * **Prompt rows**: `q3_attn_pf.ptx` on the tensor cores, tiles of 32 absolute positions, keys in
   blocks of 64 absolute positions, q and P each carried as two f16 parts (high + low, ~2^-22),
   f32 accumulation; a row's bits do not depend on how its prompt was cut (tested at cuts of
@@ -166,7 +161,56 @@ generated, greedy, `ignore_eos`; aggregate tok/s and median time to first token.
 `--gpu-memory-utilization 0.35` (about the same memory as decodrs' 6 GiB pool plus weights),
 the PM's clean runs, mean of 2.
 
-### Current: window w6 (GPU 1 exclusive, 2026-12-04 13:27-13:38, build 20ce785, bf16, 6 GiB pool)
+### Current: window w10 (GPU 1 exclusive, 2026-12-04 19:05-19:35, build 2420e87, bf16, 6 GiB pool)
+
+Defaults of this build: tensor-core decode attention with 512-key chunks, its few-row variant,
+the recorded pass for passes of at most 16 rows, the feed-forward activation carried rounded.
+Host load 1.0-2.2 during the runs; 2 runs each (r1 / r2), 512 and 256 interleaved; values marked
+* ran while a foreign job loaded the host (3-12) and are contended. "old 256": the f32 decode
+kernel with 256-key chunks (`DECODRS_Q3_ATTN_DEC=old DECODRS_Q3_DEC_CHUNK=256`). SGLang and vLLM:
+the PM's runs on the same card, mean of 2.
+
+| no prefix, tok/s | 512 keys (default) | 256 keys | 128 keys | old 256 | SGLang | vLLM |
+|---|---|---|---|---|---|---|
+| c1 | 390 / 390 | 403 / 403 | 415 / 415 | 385 / 385 | 399 | 358 |
+| c8 | 2,150 / 2,116 | 2,287 / 2,234 | 2,311 / 2,315 | 2,341 / 2,341 | 2,177 | 2,068 |
+| c32 | 4,569 / 4,575 | 4,594 / 4,564 | 4,621 / 4,606 | | 4,246 | 3,928 |
+| c64 | 5,770 / 5,684 | 5,719 / 5,642 | 5,607 / 5,572 | | 3,352 | 5,072 |
+| c128 | 6,281 / 6,161 | 6,208 / 6,117 | 6,063 / 5,912 | | 5,114 | 6,087 |
+| c256 | 6,218 / 6,095 | 6,125 / 6,073 | 6,015 / 5,767* | | 5,870 | 5,847 |
+
+| 1000-token prefix, tok/s | 512 keys (default) | 256 keys | 128 keys | old 256 | SGLang | vLLM |
+|---|---|---|---|---|---|---|
+| c1 | 357 / 357 | 380 / 380 | 376 / 355* | 364 / 364 | 388 | 335 |
+| c8 | 1,885 / 1,884 | 1,874 / 1,879 | 1,884 / 1,798* | 1,764 / 1,764 | 1,995 | 1,465 |
+| c32 | 3,425 / 3,408 | 3,393 / 3,365 | 3,287 / 3,269* | | 3,505 | 2,442 |
+| c64 | 4,073 / 4,001 | 3,999 / 3,936 | 3,836 / 3,782* | | 3,179 | 2,784 |
+| c128 | 4,315 / 4,227 | 4,219 / 4,086 | 4,041 / 4,005* | | 4,364 | 2,985 |
+| c256 | 4,176 / 4,117 | 4,089 / 4,067 | 3,929 / 3,902* | | 4,360 | 2,812 |
+
+Median TTFT of the default, ms: no prefix 15 / 22 / 32 / 52 / 156 / 1,750; prefix 23 / 31 / 46 /
+75 / 212 / 2,430 (c128-c256 still 2-3x SGLang's).
+
+In process (`q3_bench`, prompt 256, 64 steps, recorded pass on), ms per decode pass. Rows sit at
+256-320 positions here, the worst case for a 256-key chunk (a nearly empty second one):
+
+| rows | 1 | 8 | 16 | 64 | 256 |
+|---|---|---|---|---|---|
+| 512 keys | 2.44 | 2.67 | 3.25 | 6.65 | 19.5 |
+| 512, activation not carried | 2.50 | 2.72 | 3.31 | 6.73 | 19.6 |
+| 256, a CTA per chunk | 2.44 | 2.88 | 3.38 | 6.55 | 20.4 |
+| 256, CTAs spanning 512 keys | 2.60 | 2.82 | 3.30 | 6.79 | 19.8 |
+| 128, a CTA per chunk | 2.34 | 2.86 | 3.36 | 6.65 | 21.1 |
+| 128, CTAs spanning 512 keys (from 246 CTAs) | 2.33 | 2.85 | 3.33 | 6.86 | 20.1 |
+
+With the 1000-token prefix, rows 1 / 8 / 64 / 256: 512 keys 2.69 / 3.34 / 8.96 / 31.1; 256 keys
+2.53 / 3.41 / 9.20 / 31.7; 128 keys 2.54 / 3.52 / 9.61 / 33.2.
+
+Gates at this build (`DECODRS_REQUIRE_GPU=1`, one thread): `qwen3_batch_real` 5/5 on both files
+for 512 (output identical line for line to window w6's), 256 and 128; greedy near-ties over
+6 x 300 steps 2 / 4 / 3 on bf16 and 10 / 13 / 11 on Q8_0 for 512 / 256 / 128.
+
+### Window w6 (GPU 1 exclusive, 2026-12-04 13:27-13:38, build 20ce785, bf16, 6 GiB pool)
 
 Decode attention old (`q3_attn_dec`, f32) against new (`q3_attn_dm`, tensor cores, the default
 from 71d1848), same server arguments, 2 runs each (they agree within 2%), mean tok/s; vLLM and

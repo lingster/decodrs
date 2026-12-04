@@ -24,7 +24,10 @@ fn run(nv: &mut decodrs_gpu::nv::NvBackend, h: &Host, poison: bool) -> Vec<f32> 
         nv.poison_registers_for_tests().unwrap();
     }
     nv.q3_attention(&a).unwrap();
-    nv.download_f32(out.into(), h.n_rows * QW).unwrap()
+    let v = nv.download_f32(out.into(), h.n_rows * QW).unwrap();
+    nv.free(out).unwrap();
+    release(nv, d);
+    v
 }
 
 #[test]
@@ -70,7 +73,10 @@ fn decode_rows_against_poisoned_registers() {
                 nv.poison_registers_for_tests().unwrap();
             }
             nv.q3_attention(&a).unwrap();
-            nv.download_f32(out.into(), h.n_rows * QW).unwrap()
+            let v = nv.download_f32(out.into(), h.n_rows * QW).unwrap();
+            nv.free(out).unwrap();
+            release(nv, d);
+            v
         };
         let clean = run_dec(&mut nv, false);
         assert!(clean.iter().all(|x| x.is_finite()), "shared {shared}: unwritten or non-finite output");

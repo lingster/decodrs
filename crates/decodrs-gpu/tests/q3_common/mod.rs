@@ -85,6 +85,13 @@ pub fn upload<B: Backend>(be: &mut B, h: &Host) -> Dev {
     Dev { rows, kv, x: x.into() }
 }
 
+/// Release what [`upload`] allocated (tests that upload many times stay small).
+pub fn release<B: Backend>(be: &mut B, d: Dev) {
+    for b in [d.rows.pos.buf, d.kv.pool.buf, d.x.buf] {
+        be.free(b).unwrap();
+    }
+}
+
 /// The f16 pool bytes read back.
 pub fn pool_bytes<B: Backend>(be: &mut B, d: &Dev, h: &Host) -> Vec<u8> {
     let mut b = vec![0u8; h.pool.len()];
