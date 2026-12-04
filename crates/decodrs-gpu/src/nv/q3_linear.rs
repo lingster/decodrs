@@ -138,15 +138,19 @@ pub(crate) fn choose(m: usize, n: usize, k: usize, glu: bool, _sms: usize) -> us
 /// segment order, the same arithmetic as one CTA doing all of K. For plain
 /// products of 2048 / 3072 columns into at most 1024 outputs (`attn_out`,
 /// `down`: too few tiles to fill the card) on a one-group variant, beyond
-/// 128 rows. `DECODRS_Q3_SPLIT=0|1`: never / whenever it can (tests).
+/// 128 rows, when asked: `DECODRS_Q3_SPLIT=1` (whenever it can; tests and
+/// timing). Off by default: measured 2026-12-04 (GPU 1 exclusive,
+/// `bench -- q3`), the split m tile was 0-15% slower than the unsplit one
+/// for attn_out and down at 128-1024 rows (and the l / n tiles slower still).
 pub(crate) fn split(t: &GemmTile, m: usize, n: usize, k: usize, glu: bool) -> usize {
     let s = k / 1024;
     let can = t.wk == 1 && !glu && k % 1024 == 0 && (2..=3).contains(&s);
     let on = match std::env::var("DECODRS_Q3_SPLIT").as_deref() {
         Ok("0") => false,
         Ok("1") => can,
-        _ => can && n <= 1024 && m > 128,
+        _ => false,
     };
+    let _ = (m, n);
     if on {
         s
     } else {
