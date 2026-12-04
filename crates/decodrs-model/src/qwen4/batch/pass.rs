@@ -4,14 +4,14 @@
 //! the output mixer, and the head for the rows that want logits.
 
 use decodrs_api::Logits;
-use decodrs_gpu::q4::{Q4Add, Q4Mix, Q4Out, Qwen4Ops};
+use decodrs_gpu::q4::{Q4Add, Q4Mix, Q4MixQ, Q4Out, Qwen4Ops};
 use decodrs_gpu::View;
 
 use super::super::hparams::Qwen4Hparams;
 use super::arena::Arena;
 use super::layout::Q4Layout;
 use super::memory::{dev, Pool, RowTable};
-use super::weights::{DevHc, DevMixer, DevWeights};
+use super::weights::{DevHc, DevMixer, DevWeights, HcProj};
 
 /// Seconds and calls per op name, accumulated over the profiled passes.
 #[derive(Default)]
@@ -70,23 +70,18 @@ impl<B: Qwen4Ops> Pass<'_, B> {
     /// `a.cur`, and the next combine logits in `inj` (when `hc` has them).
     pub fn mix(&mut self, hc: &DevHc, add: Option<Q4Add>, inj: View) -> Result<(), String> {
         let (hp, a) = (self.hp, self.a);
-        let m = Q4Mix {
-            n_rows: self.n,
-            n: hp.n_embd,
-            hc: hp.hc,
-            rank: hp.hc_low_rank,
-            res: a.res,
-            add,
-            norm: hc.norm.into(),
-            down: hc.down.into(),
-            up: hc.up.into(),
-            inject: hc.inject.map(Into::into),
-            dtype: hc.dtype,
-            cur: a.cur,
-            inj,
-            eps: hp.eps,
-        };
-        self.be.q4_mix(&m).map_err(dev)?;
+        let (n, nc, rank, norm, cur, eps) = (hp.n_embd, hp.hc, hp.hc_low_rank, hc.norm.into(), a.cur, hp.eps);
+        match &hc.proj {
+            HcProj::Dense { down, up, inject, dtype } => {
+                let m = Q4Mix { n_rows: self.n, n, hc: nc, rank, res: a.res, add, norm, down: (*down).into(), up: (*up).into(), inject: inject.map(Into::into), dtype: *dtype, cur, inj, eps };
+                self.be.q4_mix(&m)
+            }
+            HcProj::Quant { down, up, inject } => {
+                let m = Q4MixQ { n_rows: self.n, n, hc: nc, res: a.res, add, norm, down: *down, inject: *inject, up: *up, cur, inj, xn: a.hc_xn, lo: a.hc_lo, g: a.hc_g, eps };
+                self.be.q4_mix_q(&m)
+            }
+        }
+        .map_err(dev)?;
         self.tick("mix")
     }
 

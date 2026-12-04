@@ -5,7 +5,7 @@
 //! card). Caches and states are per-card pools (`q4_alloc_placed`).
 
 use super::Nv2Backend;
-use crate::q4::{InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4IdxPrep, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use crate::q4::{Q4HcLo, Q4HcPost, Q4HcPre, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4IdxPrep, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
 use crate::{Backend, Buf, Result};
 
 impl Qwen4Ops for Nv2Backend {
@@ -53,6 +53,16 @@ impl Qwen4Ops for Nv2Backend {
         let inj = if inject.is_some() { self.wr(d, a.inj, nr * a.hc * 4)? } else { cur };
         self.cur = d;
         self.nv[d].q4_mix(&Q4Mix { res, add, norm, down, up, inject, cur, inj, ..*a })
+    }
+
+    fn q4_hc_pre(&mut self, a: &Q4HcPre) -> Result<()> {
+        self.q4_hc_pre_fw(a)
+    }
+    fn q4_hc_lo(&mut self, a: &Q4HcLo) -> Result<()> {
+        self.q4_hc_lo_fw(a)
+    }
+    fn q4_hc_post(&mut self, a: &Q4HcPost) -> Result<()> {
+        self.q4_hc_post_fw(a)
     }
 
     fn q4_router(&mut self, a: &Q4Router) -> Result<()> {

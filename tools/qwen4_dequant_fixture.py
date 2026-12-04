@@ -42,7 +42,9 @@ for ty, t in sorted(by_type.items()):
         cases.append((t, n_rows - rows, rows))
 table = next((t for t in tensors if t.name == "per_layer_token_embd.weight"), None)
 if table is not None:
-    for off in (20000003, 300001275):
+    # the second and the last n-gram head (20000003 and 300001275 on Flash-Next)
+    offs = [int(x) for x in readers[0].fields["qwen4exp.ple.head_offsets"].contents()]
+    for off in (offs[1], offs[-1]):
         cases.append((table, off, 64))
 
 res = []

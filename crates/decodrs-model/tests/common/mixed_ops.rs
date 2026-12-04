@@ -2,7 +2,7 @@
 //! [`Qwen4Ops`] of [`Mixed`]: each op on the device, or its CPU definition
 //! on host copies of every buffer it reads (`r`) and writes (`w`).
 
-use decodrs_gpu::q4::{ConvState, InkDense, InkRows, KvPages, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4IdxPrep, Q4Mix, Q4Out, Q4Pages, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use decodrs_gpu::q4::{ConvState, InkDense, InkRows, KvPages, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4IdxPrep, Q4Mix, Q4Out, Q4Pages, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
 use decodrs_gpu::{Buf, QLinear, Result, View};
 
 use super::mixed::Mixed;
@@ -52,6 +52,33 @@ impl<D: Qwen4Ops> Qwen4Ops for Mixed<D> {
             let (norm, down, up, inject) = (m.r(a.norm)?, m.r(a.down)?, m.r(a.up)?, m.opt(a.inject)?);
             let (cur, inj) = (m.w(a.cur)?, if a.inject.is_some() { m.w(a.inj)? } else { m.r(a.inj)? });
             m.cpu.q4_mix(&Q4Mix { res, add, norm, down, up, inject, cur, inj, ..*a })
+        })
+    }
+
+    fn q4_hc_pre(&mut self, a: &Q4HcPre) -> Result<()> {
+        self.run("hc_pre", a, |d, a| d.q4_hc_pre(a), |m, a| {
+            let add = m.add(&a.add)?;
+            let res = if a.add.is_some() { m.w(a.res)? } else { m.r(a.res)? };
+            let (norm, xn) = (m.r(a.norm)?, m.w(a.xn)?);
+            m.cpu.q4_hc_pre(&Q4HcPre { res, add, norm, xn, ..*a })
+        })
+    }
+
+    fn q4_hc_lo(&mut self, a: &Q4HcLo) -> Result<()> {
+        self.run("hc_lo", a, |d, a| d.q4_hc_lo(a), |m, a| {
+            let lo = m.w(a.lo)?;
+            let inj = match a.inj {
+                Some(v) => Some(m.w(v)?),
+                None => None,
+            };
+            m.cpu.q4_hc_lo(&Q4HcLo { lo, inj, ..*a })
+        })
+    }
+
+    fn q4_hc_post(&mut self, a: &Q4HcPost) -> Result<()> {
+        self.run("hc_post", a, |d, a| d.q4_hc_post(a), |m, a| {
+            let (xn, g, cur) = (m.r(a.xn)?, m.r(a.g)?, m.w(a.cur)?);
+            m.cpu.q4_hc_post(&Q4HcPost { xn, g, cur, ..*a })
         })
     }
 

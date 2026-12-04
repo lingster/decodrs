@@ -65,3 +65,9 @@ pub fn qwen4_tokenizer() -> Option<Tokenizer> {
     let path = std::env::var("DECODRS_QWEN4_MODEL").ok()?;
     Some(load_tokenizer(&path))
 }
+
+/// Qwen4-35B-A3B (`DECODRS_QWEN4_35B_MODEL`, pre-tokenizer `qwen4`).
+pub fn qwen4_35b_tokenizer() -> Option<Tokenizer> {
+    let path = std::env::var("DECODRS_QWEN4_35B_MODEL").ok()?;
+    Some(load_tokenizer(&path))
+}

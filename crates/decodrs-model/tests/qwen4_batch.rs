@@ -21,7 +21,7 @@ mod common;
 
 use common::mixed::Mixed;
 use common::q4_driver::{tiny_options, Driver};
-use common::qwen4_tiny::{tiny_qwen4, EOS, VOCAB};
+use common::qwen4_tiny::{tiny_qwen4, tiny_qwen4_a3b, EOS, VOCAB};
 use decodrs_gpu::cpu::CpuBackend;
 use decodrs_gpu::q4::Qwen4Ops;
 use decodrs_model::qwen4::batch::Qwen4Batch;
@@ -46,17 +46,23 @@ fn backend() -> String {
 
 /// Run a generic test body on the selected backend.
 macro_rules! on_backend {
-    ($body:ident) => {
+    ($body:ident, $model:expr) => {
         match backend().as_str() {
-            "nv" => $body(&|| Mixed::new(decodrs_gpu::nv::NvBackend::new().unwrap())),
-            "nv2" => $body(&|| Mixed::new(decodrs_gpu::nv2::Nv2Backend::new().unwrap())),
-            _ => $body(&CpuBackend::new),
+            "nv" => $body(&|| Mixed::new(decodrs_gpu::nv::NvBackend::try_new().expect("NVIDIA backend")), $model),
+            "nv2" => $body(&|| Mixed::new(decodrs_gpu::nv2::Nv2Backend::try_new().expect("two-device NVIDIA backend")), $model),
+            _ => $body(&CpuBackend::new, $model),
         }
     };
 }
 
 fn driver<B: Qwen4Ops>(path: &std::path::Path, be: B) -> Driver<B> {
-    Driver::new(Qwen4Batch::load(path, be, &tiny_options()).unwrap())
+    let mut o = tiny_options();
+    // DECODRS_Q4_ONE_PART=1: every block on one part, 4-position pages (the
+    // single-device layout of a model served as a replica per card)
+    if std::env::var("DECODRS_Q4_ONE_PART").is_ok_and(|v| v == "1") {
+        (o.split, o.page_rows) = (Some(usize::MAX), 4);
+    }
+    Driver::new(Qwen4Batch::load(path, be, &o).unwrap())
 }
 
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {
@@ -74,11 +80,17 @@ const CUTS: [usize; 12] = [1, 1, 5, 12, 1, 9, 12, 3, 11, 1, 2, 2];
 
 #[test]
 fn batch_equals_reference() {
-    on_backend!(batch_equals_reference_on)
+    on_backend!(batch_equals_reference_on, tiny_qwen4)
 }
 
-fn batch_equals_reference_on<B: Qwen4Ops>(mk: &dyn Fn() -> B) {
-    let path = tiny_qwen4(1);
+/// The same on the 35B-A3B storage (quantized mixers, fused projections, MTP block).
+#[test]
+fn a3b_batch_equals_reference() {
+    on_backend!(batch_equals_reference_on, tiny_qwen4_a3b)
+}
+
+fn batch_equals_reference_on<B: Qwen4Ops>(mk: &dyn Fn() -> B, model: fn(u64) -> std::path::PathBuf) {
+    let path = model(1);
     let model = Qwen4Model::load(&path).unwrap();
     let mut d = driver(&path, mk());
     let toks = tokens(60, 1);
@@ -115,11 +127,16 @@ fn batch_equals_reference_on<B: Qwen4Ops>(mk: &dyn Fn() -> B) {
 /// passes, cut another way): every logit row recorded in both is identical.
 #[test]
 fn rows_independent_of_the_pass() {
-    on_backend!(rows_independent_on)
+    on_backend!(rows_independent_on, tiny_qwen4)
 }
 
-fn rows_independent_on<B: Qwen4Ops>(mk: &dyn Fn() -> B) {
-    let path = tiny_qwen4(2);
+#[test]
+fn a3b_rows_independent_of_the_pass() {
+    on_backend!(rows_independent_on, tiny_qwen4_a3b)
+}
+
+fn rows_independent_on<B: Qwen4Ops>(mk: &dyn Fn() -> B, model: fn(u64) -> std::path::PathBuf) {
+    let path = model(2);
     let seqs: Vec<Vec<u32>> = (0..3).map(|i| tokens(30, 10 + i)).collect();
     let mut alone = driver(&path, mk());
     for (i, t) in seqs.iter().enumerate() {
@@ -157,11 +174,16 @@ fn rows_independent_on<B: Qwen4Ops>(mk: &dyn Fn() -> B) {
 /// evaluated alone from scratch.
 #[test]
 fn forks_equal_sequences_alone() {
-    on_backend!(forks_on)
+    on_backend!(forks_on, tiny_qwen4)
 }
 
-fn forks_on<B: Qwen4Ops>(mk: &dyn Fn() -> B) {
-    let path = tiny_qwen4(3);
+#[test]
+fn a3b_forks_equal_sequences_alone() {
+    on_backend!(forks_on, tiny_qwen4_a3b)
+}
+
+fn forks_on<B: Qwen4Ops>(mk: &dyn Fn() -> B, model: fn(u64) -> std::path::PathBuf) {
+    let path = model(3);
     for prefix_len in [16usize, 23] {
         let prefix = tokens(prefix_len, 20);
         let tails: Vec<Vec<u32>> = (0..2).map(|i| tokens(9, 30 + i)).collect();

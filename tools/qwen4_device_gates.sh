@@ -3,7 +3,7 @@
 # real-file gates on the two-card backend, serving smoke and benchmarks, and
 # the two earlier models' GPU suites. Needs both cards to itself.
 #
-#   tools/qwen4_device_gates.sh [stage ...]     stages: build tiny bench real coder serve regress (default: all)
+#   tools/qwen4_device_gates.sh [stage ...]     stages: build tiny bench real coder a3b serve regress (default: all)
 #
 # Logs go to $LOGS (default /data/cache/bonsai/q-dev-logs/<date-time>/), one file per stage.
 set -u
@@ -11,14 +11,17 @@ cd "$(dirname "$0")/.."
 export CARGO_HOME=/data/cache/bonsai/cargo RUSTUP_HOME=/data/cache/bonsai/rustup
 export PATH=/data/cache/bonsai/cargo/bin:/opt/cuda/bin:$PATH
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/data/cache/bonsai/target-qwen-dev}
+# a device test that cannot open its GPU context fails instead of skipping (two cards: 2)
+export DECODRS_REQUIRE_GPU=${DECODRS_REQUIRE_GPU:-2}
 GEN=/data/cache/bonsai/qwen38-gguf/general/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf
 CODER=/data/cache/bonsai/qwen38-gguf/coder/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf
+A3B=/data/cache/bonsai/qwen4-35b/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 REF=/data/cache/bonsai/qwen38-ref
 LOGS=${LOGS:-/data/cache/bonsai/q-dev-logs/$(date +%Y%m%d-%H%M)}
 PORT=${PORT:-8093}
 mkdir -p "$LOGS"
 stages=("$@")
-[ ${#stages[@]} -eq 0 ] && stages=(build tiny bench real coder serve regress)
+[ ${#stages[@]} -eq 0 ] && stages=(build tiny bench real coder a3b serve regress)
 status=0
 
 step() { # name, command...: run, log, record pass/fail
@@ -70,6 +73,10 @@ for s in "${stages[@]}"; do
         step real-next env DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture next_
         step real-greedy env DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture greedy_general ;;
     coder) step real-coder env DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_CODER_MODEL="$CODER" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture coder ;;
+    a3b)
+        # Qwen4-35B-A3B: one replica on one card
+        step a3b-next env DECODRS_REQUIRE_GPU=1 DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv DECODRS_QWEN4_35B_MODEL="$A3B" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture a3b_next_
+        step a3b-greedy env DECODRS_REQUIRE_GPU=1 DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv DECODRS_QWEN4_35B_MODEL="$A3B" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture greedy_a3b ;;
     serve) step serve serve ;;
     regress)
         step workspace cargo test --release --workspace --no-fail-fast

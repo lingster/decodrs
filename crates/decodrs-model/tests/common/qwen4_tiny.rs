@@ -18,7 +18,7 @@ use super::{Builder, Kv, Tensor};
 
 pub const NE: usize = 256;
 pub const HC: usize = 4;
-pub const RANK: usize = 32;
+pub const RANK: usize = 128;
 pub const NH: usize = 12;
 pub const NKV: usize = 1;
 pub const HD: usize = 256;
@@ -63,12 +63,13 @@ fn f32v(b: &mut Builder, rng: &mut Rng, name: &str, dims: &[usize], base: f32, s
     b.f32_tensor(name, dims, &v);
 }
 
-fn metadata(b: &mut Builder) {
+fn metadata(b: &mut Builder, a3b: bool) {
     let a = "qwen4exp";
     b.kv("general.architecture", Kv::Str(a.into()));
     let u = |b: &mut Builder, k: &str, v: usize| b.kv(&format!("{a}.{k}"), Kv::U32(v as u32));
     for (k, v) in [
-        ("block_count", N_LAYER),
+        ("block_count", N_LAYER + a3b as usize),
+        ("nextn_predict_layers", a3b as usize),
         ("embedding_length", NE),
         ("attention.head_count", NH),
         ("attention.head_count_kv", NKV),
@@ -114,8 +115,18 @@ fn metadata(b: &mut Builder) {
     b.kv(&format!("{a}.ple.head_vocab_sizes"), Kv::I32Arr(SIZES.iter().map(|&s| s as i32).collect()));
 }
 
-fn hc(b: &mut Builder, r: &mut Rng, p: &str, inject: bool) {
+/// A mixer's tensors: BF16 down / inject / up (Flash-Next), or, with `quant`,
+/// Q8_0 and down + inject fused into one `_down_inject` tensor (35B-A3B).
+fn hc(b: &mut Builder, r: &mut Rng, p: &str, inject: bool, quant: bool) {
     f32v(b, r, &format!("{p}_norm.weight"), &[HC * NE], 1.0, 0.1);
+    if quant {
+        match inject {
+            true => q(b, r, &format!("{p}_down_inject.weight"), QFmt::Q8_0, HC * NE, RANK + HC, 1),
+            false => q(b, r, &format!("{p}_down.weight"), QFmt::Q8_0, HC * NE, RANK, 1),
+        }
+        q(b, r, &format!("{p}_up.weight"), QFmt::Q8_0, RANK, HC * NE, 1);
+        return;
+    }
     half(b, r, &format!("{p}_down.weight"), &[HC * NE, RANK], 0.05, true);
     half(b, r, &format!("{p}_up.weight"), &[RANK, HC * NE], 0.3, true);
     if inject {
@@ -125,25 +136,42 @@ fn hc(b: &mut Builder, r: &mut Rng, p: &str, inject: bool) {
 
 /// Write the model; `seed` varies the weights.
 pub fn tiny_qwen4(seed: u64) -> PathBuf {
+    build(seed, false)
+}
+
+/// The same geometry stored as Qwen4-35B-A3B stores it: quantized (Q8_0)
+/// mixers with fused down + inject, fused GDN `attn_qkv_gate` and
+/// `ssm_beta_alpha`, a BF16 n-gram key, an F32 router, and an MTP block
+/// after the last one (`nextn_predict_layers = 1`) that the pass skips.
+pub fn tiny_qwen4_a3b(seed: u64) -> PathBuf {
+    build(seed, true)
+}
+
+fn build(seed: u64, a3b: bool) -> PathBuf {
     let mut rng = Rng(0x5EED_0000_0000_0001 ^ seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut b = Builder::default();
-    metadata(&mut b);
+    metadata(&mut b, a3b);
     let r = &mut rng;
     q(&mut b, r, "token_embd.weight", QFmt::Q3K, NE, VOCAB, 1);
     q(&mut b, r, "output.weight", QFmt::Q8_0, NE, VOCAB, 1);
-    hc(&mut b, r, "output_hc", false);
+    hc(&mut b, r, "output_hc", false, a3b);
     q(&mut b, r, "per_layer_token_embd.weight", QFmt::Iq4Nl, NE / 4, 384, 1);
     let c = 2 * GHK * GD + GHV * GD;
     for il in 0..N_LAYER {
         let n = |s: &str| format!("blk.{il}.{s}");
-        hc(&mut b, r, &n("hc_attn"), true);
-        hc(&mut b, r, &n("hc_ffn"), true);
+        hc(&mut b, r, &n("hc_attn"), true, a3b);
+        hc(&mut b, r, &n("hc_ffn"), true, a3b);
         if (il + 1) % 4 != 0 {
             let qkv = [QFmt::Q4K, QFmt::Iq4Xs, QFmt::Q2_0][il % 3];
-            q(&mut b, r, &n("attn_qkv.weight"), qkv, NE, c, 1);
-            q(&mut b, r, &n("attn_gate.weight"), QFmt::Q3K, NE, GHV * GD, 1);
-            half(&mut b, r, &n("ssm_beta.weight"), &[NE, GHV], 0.1, true);
-            half(&mut b, r, &n("ssm_alpha.weight"), &[NE, GHV], 0.1, true);
+            if a3b {
+                q(&mut b, r, &n("attn_qkv_gate.weight"), QFmt::Q5K, NE, c + GHV * GD, 1);
+                q(&mut b, r, &n("ssm_beta_alpha.weight"), QFmt::Q8_0, NE, 2 * GHV, 1);
+            } else {
+                q(&mut b, r, &n("attn_qkv.weight"), qkv, NE, c, 1);
+                q(&mut b, r, &n("attn_gate.weight"), QFmt::Q3K, NE, GHV * GD, 1);
+                half(&mut b, r, &n("ssm_beta.weight"), &[NE, GHV], 0.1, true);
+                half(&mut b, r, &n("ssm_alpha.weight"), &[NE, GHV], 0.1, true);
+            }
             f32v(&mut b, r, &n("ssm_conv1d.weight"), &[4, c], 0.0, 0.4);
             f32v(&mut b, r, &n("ssm_dt.bias"), &[GHV], 0.0, 0.5);
             f32v(&mut b, r, &n("ssm_a"), &[GHV], -1.0, 0.3);
@@ -162,15 +190,24 @@ pub fn tiny_qwen4(seed: u64) -> PathBuf {
             f32v(&mut b, r, &n("indexer.k_norm.weight"), &[ID], 1.0, 0.1);
         }
         if il == 1 {
-            q(&mut b, r, &n("ple_key.weight"), QFmt::Q2_0, NE, HC * NE, 1);
+            if a3b {
+                half(&mut b, r, &n("ple_key.weight"), &[NE, HC * NE], 0.05, true);
+            } else {
+                q(&mut b, r, &n("ple_key.weight"), QFmt::Q2_0, NE, HC * NE, 1);
+            }
             half(&mut b, r, &n("ple_value.weight"), &[NE, NE], 0.1, true);
             for s in ["ple_norm_key", "ple_norm_query", "ple_norm_conv"] {
                 f32v(&mut b, r, &n(&format!("{s}.weight")), &[HC * NE], 1.0, 0.1);
             }
             half(&mut b, r, &n("ple_conv1d.weight"), &[4, HC * NE], 0.4, false);
         }
-        half(&mut b, r, &n("ffn_gate_inp.weight"), &[NE, NX], 0.2, true);
-        half(&mut b, r, &n("ffn_gate_inp_shexp.weight"), &[NE], 0.1, true);
+        if a3b {
+            f32v(&mut b, r, &n("ffn_gate_inp.weight"), &[NE, NX], 0.0, 0.2);
+            f32v(&mut b, r, &n("ffn_gate_inp_shexp.weight"), &[NE], 0.0, 0.1);
+        } else {
+            half(&mut b, r, &n("ffn_gate_inp.weight"), &[NE, NX], 0.2, true);
+            half(&mut b, r, &n("ffn_gate_inp_shexp.weight"), &[NE], 0.1, true);
+        }
         // block 5: gate and up of different formats (the split path), i-quants
         let (eg, eu, ed) = if il == 5 { (QFmt::Iq2S, QFmt::Iq3S, QFmt::Iq3Xxs) } else { (QFmt::Q2_0, QFmt::Q2_0, if il == 6 { QFmt::Iq4Nl } else { QFmt::Q2_0 }) };
         q(&mut b, r, &n("ffn_gate_exps.weight"), eg, NE, NFF, NX);
@@ -182,5 +219,9 @@ pub fn tiny_qwen4(seed: u64) -> PathBuf {
         let sd = [QFmt::Q2_0, QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl, QFmt::Q8_0][il % 5];
         q(&mut b, r, &n("ffn_down_shexp.weight"), sd, NFF, NE, 1);
     }
-    b.write(&format!("qwen4-{seed}"))
+    if a3b {
+        // the MTP block's tensors exist and are never read
+        f32v(&mut b, r, &format!("blk.{N_LAYER}.nextn.enorm.weight"), &[NE], 1.0, 0.1);
+    }
+    b.write(&format!("qwen4-{}{seed}", if a3b { "a3b-" } else { "" }))
 }

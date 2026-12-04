@@ -4,7 +4,7 @@
 //! shards, the n-gram table included), rows at its start and inside its last
 //! expert. Fixtures from `tools/qwen4_dequant_fixture.py` (gguf-py of
 //! upstream llama.cpp at `/data/cache/bonsai/ref/llama.cpp-up`). Skipped
-//! unless `DECODRS_QWEN4_MODEL` (general build) / `DECODRS_QWEN4_CODER_MODEL`
+//! unless `DECODRS_QWEN4_MODEL` (general build) / `DECODRS_QWEN4_CODER_MODEL` / `DECODRS_QWEN4_35B_MODEL` (Qwen4-35B-A3B)
 //! (coder build) point at the first shard.
 
 use decodrs_model::inkling::mat::Mat;
@@ -76,4 +76,11 @@ fn coder_build_matches_gguf_py() {
     // F32 F16 Q8_0 Q4_K Q5_K Q6_K IQ3_XXS IQ4_NL IQ3_S IQ2_S IQ4_XS BF16 Q2_0
     let types = [0, 1, 8, 12, 13, 14, 18, 20, 21, 22, 23, 30, 42];
     check("DECODRS_QWEN4_CODER_MODEL", include_str!("fixtures/qwen4exp/dequant_coder.json"), &types);
+}
+
+#[test]
+fn qwen4_35b_matches_gguf_py() {
+    // Qwen4-35B-A3B UD-IQ4_XS: F32 F16 Q8_0 Q4_K Q5_K Q6_K IQ4_NL IQ4_XS BF16
+    let types = [0, 1, 8, 12, 13, 14, 20, 23, 30];
+    check("DECODRS_QWEN4_35B_MODEL", include_str!("fixtures/qwen4_35b/dequant.json"), &types);
 }
