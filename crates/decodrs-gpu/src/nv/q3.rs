@@ -97,7 +97,13 @@ impl NvBackend {
         let pos = self.ptr(a.rows.pos, nr * 4)?;
         let seq = self.ptr(a.rows.seq, nr * 4)?;
         let [tbl, stride, _wrap, prows, bb] = kd.args();
-        if nd > 0 {
+        if a.shared_keys % kv.page_rows != 0 || a.shared_keys > a.rows.max_kv {
+            return Err(Error::Shape(format!("q3_attention: shared_keys {} is not a multiple of {} rows within max_kv", a.shared_keys, kv.page_rows)));
+        }
+        if nd > 0 && self.dm_enabled() {
+            let dm = super::q3_attn_dm::DmArgs { q, out, pos, seq, kbase: kd.kbase, vbase: kd.vbase, table: kd.table, stride: kv.table_stride as u32, page_rows: kv.page_rows as u32, block_bytes: kv.block_bytes as u64, n_head: nh, n_head_kv: nkv, scale: a.scale, n_dec: nd, max_kv: a.rows.max_kv, shared_keys: a.shared_keys };
+            self.q3_attn_dm(&dm)?;
+        } else if nd > 0 {
             // keys in chunks of DEC_CHUNK_STEPS x 32 (absolute), one CTA each
             let maxch = a.rows.max_kv.div_ceil(32).div_ceil(DEC_CHUNK_STEPS).max(1);
             let rec = (Q3_HD + 4) * 4;
