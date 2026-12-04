@@ -77,7 +77,6 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_attn", 255, 32 * 1024),
     ("q4_attn_g2", 255, 20 * 1024),
     ("q4_attn_h6", 255, 20 * 1024),
-    ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),
     // indexer: a thread per pool (4 dots, a key half in registers) with the

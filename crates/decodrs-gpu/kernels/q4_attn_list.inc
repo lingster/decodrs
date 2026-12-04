@@ -1,4 +1,4 @@
-// q4_attn / q4_attn_merge, inline: row t's key list. pos = p, nvis = (p + 1) /
+// q4_attn (kernels/q4_attn.ptx), inline: row t's key list. pos = p, nvis = (p + 1) /
 // ratio, gath = a selection exists and nvis > ntop; nkeys entries: p + 1
 // (dense) or ntr = ntop * ratio selected positions + the tail tail0 ..= p
 // (tail0 = nvis * ratio); selrow = &sel[t][0].

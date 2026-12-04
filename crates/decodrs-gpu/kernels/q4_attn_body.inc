@@ -16,7 +16,8 @@
 #def STM_OFF $(STA_OFF + G * 4)
 #def STL_OFF $(STM_OFF + G * 4)
 #def RED_OFF $((STL_OFF + G * 4 + 15) / 16 * 16)
-#def SM_BYTES $(RED_OFF + G * HD * 4)
+#def FL_OFF $(RED_OFF + G * HD * 4)
+#def SM_BYTES $(FL_OFF + 16)
 
 .shared .align 16 .b8 $(ENTRY)_sm[$(SM_BYTES)];
 
@@ -25,7 +26,8 @@
     .param .u32 p_tstride, .param .u32 p_prows, .param .u64 p_bb,
     .param .u64 p_pos, .param .u64 p_seq, .param .u64 p_sel, .param .u32 p_ratio, .param .u32 p_ntop,
     .param .u64 p_part, .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale,
-    .param .u32 p_maxch, .param .u32 p_span, .param .u32 p_hs)
+    .param .u32 p_maxch, .param .u32 p_span, .param .u32 p_hs,
+    .param .u64 p_cnt, .param .u64 p_gate, .param .u32 p_gstride, .param .u64 p_out)
 {
     .reg .pred %p, %q, %inr, %gath;
     .reg .b32 %me, %lane, %warp, %y, %g, %t, %s, %pos, %nkv, %nh, %ratio, %ntop, %nvis, %nkeys, %ntr, %tail0, %h0, %hs;
@@ -69,7 +71,7 @@
     mov.u32 %jsb, %ia;
 L_sb:
     setp.gt.u32 %p, %jsb, %iend;
-    @%p bra L_exit;
+    @%p bra L_done;
     // the record's entries [jsb, ib]; a fresh softmax state
     add.u32 %ib, %jsb, $(SUB - 1);
     min.u32 %ib, %ib, %iend;
@@ -93,6 +95,8 @@ L_sb:
     bar.sync 0;
     add.u32 %jsb, %jsb, $(SUB);
     bra L_sb;
+L_done:
+#include "q4_attn_last.inc"
 L_exit:
     ret;
 }
