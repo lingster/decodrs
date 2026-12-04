@@ -50,6 +50,15 @@
     .param .u64 p_fmt)
 #endmacro
 
+// MV_PARAMS plus a tile table (DENSE == 3: the light experts of moe_sort2)
+#macro MV_PARAMS_T name
+.visible .entry $(name)(
+    .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
+    .param .u64 p_xq, .param .u64 p_xd, .param .u32 p_xdiv, .param .u64 p_sc,
+    .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_np,
+    .param .u32 p_nt, .param .u64 p_list, .param .u64 p_tiles)
+#endmacro
+
 #macro MV_PARAMS name
 .visible .entry $(name)(
     .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
@@ -125,7 +134,7 @@ L_u$(UID)_done:
     mov.u32 %S, %ntid.x;
     shr.u32 %S, %S, 5;
     mov.u32 %tile, %ctaid.x;
-#if DENSE
+#if (DENSE == 1) | (DENSE == 2)
     ld.param.u64 %a, [p_de2];
     cvt.u32.u64 %t, %a;
     sub.u32 %tile, %tile, %t;
@@ -173,6 +182,28 @@ L_u$(UID)_done:
     @%psel setp.eq.u32 %pf, 0, 0;
     mov.u32 %u, %v;
 #endrep
+#endif
+#if DENSE == 3
+    // tile-table mode (a prompt chunk's light experts, moe_sort2's light
+    // table): CTA y = table entry y (expert, start in the list, length)
+    .reg .b64 %tlp, %tll;
+    .reg .b32 %tst, %tln;
+    ld.param.u64 %tlp, [p_tiles];
+    ld.param.u64 %tll, [p_list];
+    ld.global.u32 %t, [%tlp];
+    mov.u32 %cur, %ctaid.y;
+    setp.ge.u32 %p, %cur, %t;
+    @%p bra L_exit;
+    mad.lo.u32 %t, %cur, 3, 1;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %tlp, %off;
+    ld.global.u32 %e, [%a];
+    ld.global.u32 %tst, [%a + 4];
+    ld.global.u32 %tln, [%a + 8];
+    setp.ne.u32 %dense, 0, 0;
+    // %cur: the entry's pairs not yet listed
+    mov.u32 %cur, 0;
+    bra.uni L_owner;
 #endif
     setp.eq.u64 %dense, %ids, 0;
     mov.u32 %e, 0;
@@ -249,6 +280,28 @@ L_owner:
     rem.u32 %lc, %lane, 9;
 
 L_chunk:
+#if DENSE == 3
+    // the entry's pairs (at most nt) once, then done
+    setp.ne.u32 %p, %cur, 0;
+    @%p bra L_exit;
+    mov.u32 %cur, 1;
+    mov.u32 %L, %tln;
+    setp.lt.u32 %p, %lane, %tln;
+    @!%p bra L_tlisted;
+    add.u32 %t, %tst, %lane;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %tll, %off;
+    ld.global.u32 %q, [%a];
+    shl.b32 %t, %lane, 2;
+    add.u32 %v, %lst, %t;
+    st.shared.u32 [%v], %q;
+    div.u32 %xr, %q, %xdiv;
+    mul.lo.u32 %xr, %xr, %cols;
+    add.u32 %v, %lsx, %t;
+    st.shared.u32 [%v], %xr;
+L_tlisted:
+    bra.uni L_gathered;
+#endif
     // gather up to nt pairs from %cur on into the list (pair, x row * cols)
     mov.u32 %L, 0;
 L_gather:

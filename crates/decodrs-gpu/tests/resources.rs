@@ -335,6 +335,20 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_0_mma_j8", 255, 0),
     ("q5_0_mma_j8", 255, 0),
     ("iq4nl_mma_j8", 255, 0),
+    // few-row kernels over moe_sort2's light table (a prompt chunk's
+    // experts of at most 8 pairs): the few-row budget
+    ("q2_mv_t", 80, 0),
+    ("q3k_mv_t", 80, 0),
+    ("q4k_mv_t", 80, 0),
+    ("q5k_mv_t", 80, 0),
+    ("q6k_mv_t", 80, 0),
+    ("iq4xs_mv_t", 80, 0),
+    ("q4_0_mv_t", 80, 0),
+    ("q5_0_mv_t", 80, 0),
+    ("iq4nl_mv_t", 80, 0),
+    ("iq3xxs_mv_t", 80, 0),
+    ("iq2s_mv_t", 80, 0),
+    ("iq3s_mv_t", 80, 0),
     // the GLU of a stacked gate/up product (kernels/qglu.ptx): elementwise
     ("glu_split", 42, 0),
     // --- Inkling-2 glue (kernels/inkg_*.ptx) ---

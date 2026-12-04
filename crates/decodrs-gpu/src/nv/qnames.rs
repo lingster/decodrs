@@ -19,6 +19,8 @@ pub(crate) enum QVar {
     MvGlu,
     /// few rows, input `silu_mul` of a `[gate ; up]` pair (`*_mv_gin`)
     MvGin,
+    /// few rows over a tile table (`*_mv_t`, a prompt chunk's light experts)
+    MvTable,
     /// tensor cores, `NJ` 8-pair sub-tiles (`*_mma_j1..4`)
     Mma(usize),
     /// one thread per output (`*_plain`)
@@ -54,6 +56,7 @@ pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
         Mma(nj) => names[4 + nj.clamp(1, 4)],
         Plain => names[9],
         MvGin => return gin_kernel(fmt),
+        MvTable => return table_kernel(fmt),
     };
     (!n.is_empty()).then_some(n)
 }
@@ -111,6 +114,25 @@ fn wide_mma(fmt: QFmt) -> Option<&'static str> {
         QFmt::Q4_0 => "q4_0_mma_j8",
         QFmt::Q5_0 => "q5_0_mma_j8",
         QFmt::Iq4Nl => "iq4nl_mma_j8",
+        _ => return None,
+    })
+}
+
+/// The few-row entries over a tile table (moe_sort2's light experts).
+fn table_kernel(fmt: QFmt) -> Option<&'static str> {
+    Some(match fmt {
+        QFmt::Q2_0 => "q2_mv_t",
+        QFmt::Q3K => "q3k_mv_t",
+        QFmt::Q4K => "q4k_mv_t",
+        QFmt::Q5K => "q5k_mv_t",
+        QFmt::Q6K => "q6k_mv_t",
+        QFmt::Iq4Xs => "iq4xs_mv_t",
+        QFmt::Q4_0 => "q4_0_mv_t",
+        QFmt::Q5_0 => "q5_0_mv_t",
+        QFmt::Iq4Nl => "iq4nl_mv_t",
+        QFmt::Iq3Xxs => "iq3xxs_mv_t",
+        QFmt::Iq2S => "iq2s_mv_t",
+        QFmt::Iq3S => "iq3s_mv_t",
         _ => return None,
     })
 }
