@@ -83,10 +83,15 @@ impl<B: Qwen3Ops> Pass<'_, B> {
             let prep = Q3Prep { rows, qkv: a.qkv, q: a.q, q_norm: lw.q_norm.into(), k_norm: lw.k_norm.into(), rope: w.rope.into(), n_pos: w.n_pos, kv, n_head: hp.n_head, n_head_kv: hp.n_head_kv, hd: hp.head_dim, eps: hp.f_norm_rms_eps };
             self.be.q3_prep(&prep).map_err(dev)?;
             self.tick("prep")?;
-            let att = Q3Attn { rows, q: a.q, kv, out: a.o, n_head: hp.n_head, n_head_kv: hp.n_head_kv, hd: hp.head_dim, scale: 1.0 / (hp.head_dim as f32).sqrt(), shared_keys: self.t.shared_keys, decode_rows: self.decode_rows };
+            // the attention output is read by `attn_output` alone: it may travel rounded
+            let out_carry = match &lw.wo {
+                Q3Mat::Half(h) => Some(h.dtype),
+                _ => None,
+            };
+            let att = Q3Attn { rows, q: a.q, kv, out: a.o, n_head: hp.n_head, n_head_kv: hp.n_head_kv, hd: hp.head_dim, scale: 1.0 / (hp.head_dim as f32).sqrt(), shared_keys: self.t.shared_keys, decode_rows: self.decode_rows, carry: out_carry };
             self.be.q3_attention(&att).map_err(dev)?;
             self.tick("attention")?;
-            self.linear(&lw.wo, a.o, None, true, a.x, n)?;
+            self.linear_carry(&lw.wo, a.o, None, true, a.x, n, (false, out_carry.is_some()))?;
             self.tick("attn_output (+ residual)")?;
             // the activation is read by `down` alone: with two 16-bit matrices
             // of one type it may travel rounded (Q3Linear::y_carried)

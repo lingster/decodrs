@@ -25,11 +25,12 @@
     .param .u64 p_kbase, .param .u64 p_vbase, .param .u64 p_table, .param .u32 p_tstride,
     .param .u32 p_prows, .param .u64 p_bb, .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale,
     .param .u64 p_part, .param .u32 p_maxch, .param .u32 p_nd, .param .u32 p_nsc, .param .u32 p_ngroups,
-    .param .u32 p_span)
+    .param .u32 p_span, .param .u32 p_half)
 {
     .reg .pred %p, %vlo, %vhi, %ok, %inf, %grp;
     .reg .b32 %me, %lane, %warp, %g, %t, %kvh, %x, %nd, %nsc, %ngr, %c, %r0, %nr, %s, %u, %e, %d;
     .reg .b32 %span, %ce;
+    .reg .pred %hf, %hb;
     .reg .b32 %slo, %shi, %plo, %phi, %rlo, %rhi, %hh, %head, %nh, %nkv, %prows, %rr, %nb, %b, %maxp;
     .reg .b32 %sm, %vsm, %rowoff, %rowoffv, %kl, %vl, %key, %j, %jl, %dc, %r, %nch, %v, %maxch;
     .reg .b64 %a, %off, %tbl, %bb, %kb, %vb, %src, %qa, %qb;
@@ -520,10 +521,31 @@ L_block:
     shr.u32 %d, %d, 2;               // first dim
     add.u32 %u, %u, %d;
     ld.param.u64 %a, [p_out];
+    // p_half: 0 = f32 [R][n_head * 128]; 1 / 2 = the output rounded (rn) to
+    // f16 / bf16 into p_out as 16-bit, for the linear that reads it
+    ld.param.u32 %x, [p_half];        // (%x, %u, %e, %d, %v: free here)
+    setp.ne.u32 %hf, %x, 0;
+    @%hf bra L_out_half;
     mul.wide.u32 %off, %u, 4;
     add.u64 %a, %a, %off;
 #rep i 0 4
     st.global.v4.f32 [%a + $(16 * i)], {%O$(4 * i), %O$(4 * i + 1), %O$(4 * i + 2), %O$(4 * i + 3)};
+#endrep
+    bra L_next;
+L_out_half:
+    setp.eq.u32 %hb, %x, 2;
+    mul.wide.u32 %off, %u, 2;
+    add.u64 %a, %a, %off;
+#rep i 0 2
+    @%hb cvt.rn.bf16x2.f32 %u, %O$(8 * i + 1), %O$(8 * i);
+    @!%hb cvt.rn.f16x2.f32 %u, %O$(8 * i + 1), %O$(8 * i);
+    @%hb cvt.rn.bf16x2.f32 %e, %O$(8 * i + 3), %O$(8 * i + 2);
+    @!%hb cvt.rn.f16x2.f32 %e, %O$(8 * i + 3), %O$(8 * i + 2);
+    @%hb cvt.rn.bf16x2.f32 %d, %O$(8 * i + 5), %O$(8 * i + 4);
+    @!%hb cvt.rn.f16x2.f32 %d, %O$(8 * i + 5), %O$(8 * i + 4);
+    @%hb cvt.rn.bf16x2.f32 %v, %O$(8 * i + 7), %O$(8 * i + 6);
+    @!%hb cvt.rn.f16x2.f32 %v, %O$(8 * i + 7), %O$(8 * i + 6);
+    st.global.v4.b32 [%a + $(16 * i)], {%u, %e, %d, %v};
 #endrep
     bra L_next;
 L_record:

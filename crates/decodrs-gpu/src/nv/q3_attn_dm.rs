@@ -110,6 +110,9 @@ pub(crate) struct DmArgs {
     pub max_kv: usize,
     /// Leading positions every sequence holds in the same pages.
     pub shared_keys: usize,
+    /// The output rounded to 16 bits instead (`out` then is `[n_dec][n_head * 128]`
+    /// 16-bit): 0 = no, 1 = f16, 2 = bf16 (`Q3Attn::carry`).
+    pub half: u32,
 }
 
 impl NvBackend {
@@ -217,12 +220,13 @@ impl NvBackend {
                 Arg::U32(nsc as u32),
                 Arg::U32(ngroups as u32),
                 Arg::U32(span as u32),
+                Arg::U32(a.half),
             ],
         )?;
         if maxch > 1 {
             // the chunk in the merge kernel's terms: steps of 32 keys
             let ck = (chunk.keys() / 32) as u32;
-            self.launch("q3_attn_dec_merge", (nd as u32, a.n_head as u32), 64, 0, &[Arg::Ptr(a.out), Arg::Ptr(pp), Arg::Ptr(a.pos), Arg::U32(a.n_head as u32), Arg::U32(ck), Arg::U32(maxch as u32)])?;
+            self.launch("q3_attn_dec_merge", (nd as u32, a.n_head as u32), 64, 0, &[Arg::Ptr(a.out), Arg::Ptr(pp), Arg::Ptr(a.pos), Arg::U32(a.n_head as u32), Arg::U32(ck), Arg::U32(maxch as u32), Arg::U32(a.half)])?;
         }
         Ok(())
     }

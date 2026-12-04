@@ -265,6 +265,11 @@ prep 1.4). At 1-8 rows a pass is ~3 ms against a weight-read floor of 1.4 ms: la
 latency-bound (~170 launches). The host path (scheduler, sampling, HTTP) is 2-4% of a step,
 measured with a null model (`DECODRS_Q3_NULL`, `examples/host_bench`, `DECODRS_SCHED_PROFILE`).
 
+Attention output carried rounded, the same way: in a pass of decode rows only, the tensor-core
+decode kernels (and the chunk merge kernel) store the output already rounded for `attn_output`
+(`Q3Attn::carry`); passes with prompt rows and the f32 decode kernel write f32 as before
+(`tests/q3_attn_dm.rs`). Not timed yet.
+
 Feed-forward activation carried rounded: `gate_up`'s GLU epilogue stores `silu(gate) * up`
 already rounded to the matrix's 16-bit type for `down` (its only reader), which then needs no
 input-prep launch (`Q3Linear::y_carried` / `x_carried`; the same rounding of the same f32

@@ -31,7 +31,7 @@ fn attn(nv: &mut NvBackend, d: &Dev, n_rows: usize, shared_keys: usize, decode_r
     nv.set_q3_attn_dec(Some(true));
     nv.set_q3_attn_few(Some(few));
     let out = nv.alloc_f32(&vec![f32::NAN; n_rows * QW]).unwrap();
-    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows };
+    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows, carry: None };
     if poison {
         nv.poison_registers_for_tests().unwrap();
     }

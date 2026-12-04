@@ -19,7 +19,7 @@ fn run(nv: &mut decodrs_gpu::nv::NvBackend, h: &Host, poison: bool) -> Vec<f32> 
     let d = upload(nv, h);
     let nan: Vec<f32> = vec![f32::NAN; h.n_rows * QW];
     let out = nv.alloc_f32(&nan).unwrap();
-    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys: 0, decode_rows: 0 };
+    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys: 0, decode_rows: 0, carry: None };
     if poison {
         nv.poison_registers_for_tests().unwrap();
     }
@@ -65,7 +65,7 @@ fn decode_rows_against_poisoned_registers() {
         let run_dec = |nv: &mut decodrs_gpu::nv::NvBackend, poison: bool| {
             let d = upload(nv, &h);
             let out = nv.alloc_f32(&vec![f32::NAN; h.n_rows * QW]).unwrap();
-            let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys: shared, decode_rows: nd };
+            let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys: shared, decode_rows: nd, carry: None };
             if poison {
                 nv.poison_registers_for_tests().unwrap();
             }

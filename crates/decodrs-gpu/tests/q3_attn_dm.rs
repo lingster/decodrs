@@ -33,7 +33,7 @@ fn backends_dm() -> Option<(CpuBackend, NvBackend)> {
 fn attention<B: Qwen3Ops>(be: &mut B, h: &Host, shared_keys: usize, decode_rows: usize) -> Vec<f32> {
     let d = upload(be, h);
     let out = be.alloc(h.n_rows * QW * 4).unwrap();
-    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows };
+    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows, carry: None };
     be.q3_attention(&a).unwrap();
     be.download_f32(out.into(), h.n_rows * QW).unwrap()
 }
@@ -170,6 +170,53 @@ fn chunk_sizes_are_pass_independent() {
                 let rev = attention(&mut nv, &subset(h, &idx), sk, nd);
                 for (slot, &k) in idx.iter().enumerate() {
                     assert!(rev[slot * QW..(slot + 1) * QW] == alone[k][..], "{chunk:?}, shared {sk}, {what}: decode row {k} in slot {slot} differs");
+                }
+            }
+        }
+    }
+}
+
+/// Decode attention handing its output on rounded (`Q3Attn::carry`) and the
+/// linear reading it (`Q3Linear::x_carried`) give the bits of the two calls
+/// without the carry: rows of one and of several chunks (the merge kernel's
+/// store), the few-row variant, other chunk sizes, bf16 and f16; a call with
+/// prompt rows does not carry and is unchanged too.
+#[test]
+fn carried_attention_output_gives_the_bits_of_two_plain_calls() {
+    use decodrs_gpu::host::{f32_to_bf16, f32_to_f16, Rng};
+    use decodrs_gpu::nv::q3_attn_dm::DmChunk;
+    use decodrs_gpu::q3::{Q3Linear, Q3Mat};
+    use decodrs_gpu::DType;
+    let Some((_, mut nv)) = backends_dm() else { return };
+    let pos = [0usize, 63, 64, 300, 511, 512, 700, 1500, 2047];
+    let decode: Vec<(usize, usize)> = pos.iter().map(|&p| (p, 1)).collect();
+    let mut mixed = decode.clone();
+    mixed.push((900, 4));
+    for dt in [DType::BF16, DType::F16] {
+        let mut rng = Rng(81);
+        let w: Vec<u8> = rng.normals(1024 * QW, 0.05).iter().flat_map(|&v| if dt == DType::BF16 { f32_to_bf16(v) } else { f32_to_f16(v) }.to_le_bytes()).collect();
+        let wo = Q3Mat::Half(nv.q3_load_half(dt, &[&w], QW, false).unwrap());
+        for (seqs, nd) in [(&decode, pos.len()), (&mixed, pos.len())] {
+            let h = Host::new(seqs, 16, QW, 82);
+            let res = rng.normals(h.n_rows * 1024, 1.0);
+            let mut run = |nv: &mut NvBackend, carry: bool| {
+                let d = upload(nv, &h);
+                let out = nv.alloc_f32(&vec![f32::NAN; h.n_rows * QW]).unwrap();
+                let y = nv.alloc_f32(&res).unwrap();
+                let tmp = nv.alloc(wo.tmp_floats(h.n_rows, false, true).max(4) * 4).unwrap();
+                let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys: 0, decode_rows: nd, carry: carry.then_some(dt) };
+                nv.q3_attention(&a).unwrap();
+                let l = Q3Linear { w: &wo, x: out.into(), n_rows: h.n_rows, norm: None, eps: 1e-6, add: true, y: y.into(), tmp: tmp.into(), y_carried: false, x_carried: carry };
+                nv.q3_linear(&l).unwrap();
+                nv.download_f32(y.into(), h.n_rows * 1024).unwrap()
+            };
+            for chunk in [DmChunk::K512, DmChunk::K256] {
+                for few in [false, true] {
+                    nv.set_q3_dm_chunk(Some(chunk));
+                    nv.set_q3_attn_few(Some(few));
+                    let plain = run(&mut nv, false);
+                    assert!(plain.iter().all(|v| v.is_finite()), "{dt:?} {chunk:?}: non-finite output");
+                    assert!(run(&mut nv, true) == plain, "{dt:?} {chunk:?} few {few}, {} rows of which {nd} decode: the carried pair differs", h.n_rows);
                 }
             }
         }

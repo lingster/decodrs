@@ -109,8 +109,24 @@ impl NvBackend {
             return Err(Error::Shape(format!("q3_attention: shared_keys {} is not a multiple of {} rows within max_kv", a.shared_keys, kv.page_rows)));
         }
         if nd > 0 && self.dm_enabled() {
-            let dm = super::q3_attn_dm::DmArgs { q, out, pos, seq, kbase: kd.kbase, vbase: kd.vbase, table: kd.table, stride: kv.table_stride as u32, page_rows: kv.page_rows as u32, block_bytes: kv.block_bytes as u64, n_head: nh, n_head_kv: nkv, scale: a.scale, n_dec: nd, max_kv: a.rows.max_kv, shared_keys: a.shared_keys };
+            // a call of decode rows only may hand its output on rounded (Q3Attn::carry)
+            let carry = match a.carry {
+                Some(dt) if nd == nr && dt != crate::DType::F32 && super::q3_carry::enabled() => Some(dt == crate::DType::BF16),
+                _ => None,
+            };
+            let (out, half) = match carry {
+                Some(bf) => {
+                    let oh = self.scratch("q3_oh", nr * nh * a.hd * 2)?;
+                    (self.ptr(oh.into(), nr * nh * a.hd * 2)?, 1 + bf as u32)
+                }
+                None => (out, 0),
+            };
+            let dm = super::q3_attn_dm::DmArgs { q, out, pos, seq, kbase: kd.kbase, vbase: kd.vbase, table: kd.table, stride: kv.table_stride as u32, page_rows: kv.page_rows as u32, block_bytes: kv.block_bytes as u64, n_head: nh, n_head_kv: nkv, scale: a.scale, n_dec: nd, max_kv: a.rows.max_kv, shared_keys: a.shared_keys, half };
             self.q3_attn_dm(&dm)?;
+            if let Some(bf) = carry {
+                let y = self.ptr_f32(a.out, nr * nh * a.hd)?;
+                self.q3_carry = Some(super::q3_carry::Q3Carry { y, rows: nr, cols: nh * a.hd, bf, half: out, launches: self.launches });
+            }
         } else if nd > 0 {
             // keys in chunks of DEC_CHUNK_STEPS x 32 (absolute), one CTA each
             let maxch = a.rows.max_kv.div_ceil(32).div_ceil(dec_chunk_steps()).max(1);
@@ -120,7 +136,7 @@ impl NvBackend {
             let (ck, mc) = (Arg::U32(dec_chunk_steps() as u32), Arg::U32(maxch as u32));
             self.launch("q3_attn_dec", ((nd * maxch) as u32, nkv as u32), 128, 0, &[Arg::Ptr(q), Arg::Ptr(out), Arg::Ptr(pos), Arg::Ptr(seq), Arg::Ptr(kd.kbase), Arg::Ptr(kd.vbase), tbl, stride, prows, bb, Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale), Arg::Ptr(pp), ck, mc, Arg::U32(nd as u32)])?;
             if maxch > 1 {
-                self.launch("q3_attn_dec_merge", (nd as u32, nh as u32), 64, 0, &[Arg::Ptr(out), Arg::Ptr(pp), Arg::Ptr(pos), Arg::U32(nh as u32), ck, mc])?;
+                self.launch("q3_attn_dec_merge", (nd as u32, nh as u32), 64, 0, &[Arg::Ptr(out), Arg::Ptr(pp), Arg::Ptr(pos), Arg::U32(nh as u32), ck, mc, Arg::U32(0)])?;
             }
         }
         if nd == nr {

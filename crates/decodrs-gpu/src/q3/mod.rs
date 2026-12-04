@@ -186,4 +186,10 @@ pub struct Q3Attn<'a> {
     pub shared_keys: usize,
     /// Leading single-row decode sequences (see above).
     pub decode_rows: usize,
+    /// `out` is read only by the very next `q3_linear` call, as its `x`
+    /// (with [`Q3Linear::x_carried`]), without a norm, through a
+    /// [`Q3Mat::Half`] matrix of this type: a backend may then leave `out`
+    /// unwritten and hand the result on rounded to that type (the same
+    /// rounding of the same values, so the same bits). `None`: `out` is written.
+    pub carry: Option<crate::DType>,
 }
