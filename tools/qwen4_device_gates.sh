@@ -34,7 +34,7 @@ T=(cargo test --release -p decodrs-model --test)
 
 serve() {
     local bin=$CARGO_TARGET_DIR/release/decodrs-server
-    "$bin" -m "$GEN" -np 4 -c 65536 --port "$PORT" >"$LOGS/server.log" 2>&1 &
+    "$bin" -m "$GEN" -np 4 -c 65536 --reasoning-effort default --port "$PORT" >"$LOGS/server.log" 2>&1 &
     local pid=$!
     for _ in $(seq 600); do curl -sf "localhost:$PORT/health" >/dev/null && break; sleep 1; done
     local u="http://localhost:$PORT"
@@ -46,7 +46,7 @@ serve() {
     python3 bench/agentbench.py run "$u" --trace "$REF/agentbench/trace.json" --label decodrs-2nd --salt second --out "$LOGS/agentbench2.json" >"$LOGS/agentbench2.txt" 2>&1
     kill "$pid"; wait "$pid"; sleep 5
     # single stream, as the reference was measured (-np 1)
-    "$bin" -m "$GEN" -np 1 -c 32768 --port "$PORT" >"$LOGS/server-np1.log" 2>&1 &
+    "$bin" -m "$GEN" -np 1 -c 32768 --reasoning-effort default --port "$PORT" >"$LOGS/server-np1.log" 2>&1 &
     pid=$!
     for _ in $(seq 600); do curl -sf "localhost:$PORT/health" >/dev/null && break; sleep 1; done
     local sizes

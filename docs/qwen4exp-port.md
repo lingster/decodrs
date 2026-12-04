@@ -83,16 +83,29 @@ of ms under other processes' I/O. Both shards (35 + 27 GB) do not fit 62 GB of R
 still cached after the upload the table was evicted and a `-np 1` server decoded a 2,069-token
 prompt at 1.8 tok/s. So after the upload the pass unmaps shard 1 and drops it from the page cache,
 reads `token_embd` back, and reads the whole table in on a background thread (10-33 s);
-`DECODRS_Q4_WARM_TABLE=0` leaves the page cache alone.
+`DECODRS_Q4_WARM_TABLE=0` leaves the page cache alone. This is done by this model's loader only
+(`qwen4/batch/host.rs`, called from `Qwen4Batch::new`); the other models' loaders and the
+shared `GgufFile` behaviour are unchanged (`GgufFile` only gained the explicit `advise`,
+`prefetch` and `release_pages` calls).
+
+## Benchmarks against the reference
+
+llama-server renders the chat template's default system message for the reasoning effort
+("Reasoning effort is set to xhigh ...") when a request gives none; decodrs-server passes its own
+`--reasoning-effort` (default `medium`, which renders no system message: prompts 42 tokens
+shorter). Every benchmark against the reference runs decodrs-server with
+`--reasoning-effort default` (the template's default, xhigh): `bench_openai.py compare` then
+reports the reference's prompt token counts (128 / 2,111 / 8,255) and the 128-token run's output
+identical to llama.cpp's. `tools/qwen4_device_gates.sh` does this for both of its servers.
 
 ## Performance
 
 See `/data/cache/bonsai/q-dev-logs/timing.md` for the measurements per change. At the time of
-writing: decode 92-95 tok/s for one sequence (llama.cpp 74-78), 387 tok/s summed for 8;
-through the server with a warm table, a 2,070-token prompt prefills at 2,320-2,770 tok/s
-(llama.cpp 1,751) and decodes at 88-91 tok/s; agentbench on the reference trace 34.3-37.2 s
-against llama.cpp's 68.2 s, with no second-run penalty (the scheduler's staleness-before-class
-eviction). The 8K single-stream row is still to be measured on quiet cards.
+writing, single stream through the server (`-np 1`, reference prompts, quiet cards): prefill
+1,362 / 2,730 / 1,875 tok/s and decode 94.5 / 91.6 / 92.7 tok/s at 128 / 2,111 / 8,255 prompt
+tokens, against llama.cpp's 531 / 1,751 / 1,983 and 77.8 / 75.7 / 73.5; 8 sequences decode at
+389 tok/s summed (`q4_bench`); agentbench on the reference trace 34.3-37.2 s against llama.cpp's
+68.2 s, with no second-run penalty (the scheduler's staleness-before-class eviction).
 
 ## Not done here
 
