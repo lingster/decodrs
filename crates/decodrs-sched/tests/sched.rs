@@ -412,9 +412,11 @@ fn engine_metrics_follow_the_scheduler() {
     let p = seq(9, 100);
     let params = GenParams { max_tokens: 5, ..Default::default() };
     e.generate(&p, &params, &mut |_| true).unwrap();
-    // the scheduler thread stores its numbers after the step that finishes the request
+    // the scheduler thread stores its numbers after each step, the last time after the
+    // step that finishes the request: `generate` can return before that store, so wait
+    // for the finished state (no live sequence), not only for the admission's numbers
     let t = std::time::Instant::now();
-    while value("decodrs_sched_prompt_tokens_total") == 0.0 && t.elapsed().as_secs() < 5 {
+    while (value("decodrs_sched_prompt_tokens_total") == 0.0 || value("decodrs_sched_live_sequences") != 0.0) && t.elapsed().as_secs() < 5 {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(value("decodrs_sched_prompt_tokens_total"), 100.0);
