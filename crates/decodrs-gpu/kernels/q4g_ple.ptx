@@ -1,0 +1,286 @@
+// Qwen3.8-Flash-Next glue: the n-gram block of block 1 (q4_ple; host side
+// src/nv/q4_glue_ple.rs). hc = 4 streams of n channels, N = 4 n.
+//
+//   q4g_ple_gate  one CTA per row, thread j = channels 4j .. 4j+3 of all 4
+//                 streams: key = gnorm(key_raw), q = gnorm(res),
+//                 d_s = <key_s, q_s> / sqrt(n), gate_s, g = value gate_s,
+//                 c = gnorm(g) -> c [R][N], gate [R][4] (scratch)
+//   q4g_ple_conv  a thread per (channel, sequence), the sequence's rows in
+//                 order: conv over c at p, p - 3, p - 6, p - 9 (the 9 before
+//                 the call from the history), res += g + silu(conv), then
+//                 the history = c of the last 9 positions.
+//
+// Orders: squares and dots per thread fma over its 4 channels, then BSUM;
+// the conv sum ((((0 + t0 c_9) + t1 c_6) + t2 c_3) + t3 c_0) and
+// res + (g + silu(conv)) with mul / add as the cpu; g recomputed as
+// value * gate (the same bits as in q4g_ple_gate).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+
+.shared .align 16 .f32 pg_red[$(8 * 32)];
+.shared .align 16 .f32 pg_red2[$(4 * 32)];
+.shared .align 16 .f32 pg_red3[$(4 * 32)];
+
+// dst_s (4 x 4 regs X) *= scale_s * gamma (gamma at %a + s n floats)
+#macro GSCALE X, S
+    mov.u64 %wa, %a;
+#rep s 0 4
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%wa];
+#rep q 0 4
+    mul.rn.f32 $(X)$(4*s+q), $(X)$(4*s+q), $(S)$(s);
+    mul.rn.f32 $(X)$(4*s+q), $(X)$(4*s+q), %v$(q);
+#endrep
+    add.u64 %wa, %wa, %nb;
+#endrep
+#endmacro
+
+// ---------------------------------------------------------------------
+// q4g_ple_gate(n, key_raw, value, res, nk, nq, nc, eps, inv_sqrt_n, c, gate)
+// ---------------------------------------------------------------------
+.visible .entry q4g_ple_gate(
+    .param .u32 p_n, .param .u64 p_key, .param .u64 p_val, .param .u64 p_res,
+    .param .u64 p_nk, .param .u64 p_nq, .param .u64 p_nc, .param .f32 p_eps,
+    .param .f32 p_isn, .param .u64 p_c, .param .u64 p_gate)
+{
+    .reg .pred %p, %ok, %bp, %pos, %neg;
+    .reg .b32 %c, %n, %lane, %warp, %nwarp, %bc, %ba, %bw, %t, %i4;
+    .reg .b64 %a, %wa, %roff, %off, %nb;
+    .reg .f32 %kr<16>, %qr<16>, %sa<8>, %dd<4>, %sc<4>, %v<4>, %val<4>, %f, %e, %bft, %fn, %eps, %isn, %sg;
+    ld.param.u32 %n, [p_n];
+    #ROW_GEOM
+    mov.u32 %t, %ctaid.x;
+    mul.wide.u32 %nb, %n, 4;
+    mul.lo.u32 %c, %t, %n;
+    shl.b32 %c, %c, 2;
+    add.u32 %c, %c, %i4;
+    mul.wide.u32 %roff, %c, 4;
+#rep z 0 16
+    mov.f32 %kr$(z), 0f00000000;
+    mov.f32 %qr$(z), 0f00000000;
+#endrep
+#rep z 0 4
+    mov.f32 %val$(z), 0f00000000;
+#endrep
+    @!%ok bra L_loaded;
+    ld.param.u64 %a, [p_key];
+    add.u64 %a, %a, %roff;
+#rep s 0 4
+    ld.global.nc.v4.f32 {%kr$(4*s), %kr$(4*s+1), %kr$(4*s+2), %kr$(4*s+3)}, [%a];
+    add.u64 %a, %a, %nb;
+#endrep
+    ld.param.u64 %a, [p_res];
+    add.u64 %a, %a, %roff;
+#rep s 0 4
+    ld.global.nc.v4.f32 {%qr$(4*s), %qr$(4*s+1), %qr$(4*s+2), %qr$(4*s+3)}, [%a];
+    add.u64 %a, %a, %nb;
+#endrep
+    mul.lo.u32 %c, %t, %n;
+    add.u32 %c, %c, %i4;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %a, [p_val];
+    add.u64 %a, %a, %off;
+    ld.global.nc.v4.f32 {%val0, %val1, %val2, %val3}, [%a];
+L_loaded:
+    // ---- squares of key (sa0..3) and query (sa4..7)
+#rep s 0 8
+    mov.f32 %sa$(s), 0f00000000;
+#endrep
+#rep s 0 4
+#rep q 0 4
+    fma.rn.f32 %sa$(s), %kr$(4*s+q), %kr$(4*s+q), %sa$(s);
+    fma.rn.f32 %sa$(s+4), %qr$(4*s+q), %qr$(4*s+q), %sa$(s+4);
+#endrep
+#endrep
+    #BSUM 8, %sa, pg_red
+    cvt.rn.f32.u32 %fn, %n;
+    ld.param.f32 %eps, [p_eps];
+#rep s 0 8
+    #RMS_SCALE %sa$(s), %fn, %eps
+#endrep
+    mul.wide.u32 %off, %i4, 4;
+    // gammas only for real channels (others stay 0 x scale)
+    @!%ok bra L_dots;
+    ld.param.u64 %a, [p_nk];
+    add.u64 %a, %a, %off;
+    #GSCALE %kr, %sa
+    ld.param.u64 %a, [p_nq];
+    add.u64 %a, %a, %off;
+#rep s 0 4
+    mov.f32 %sc$(s), %sa$(s+4);
+#endrep
+    #GSCALE %qr, %sc
+L_dots:
+#rep s 0 4
+    mov.f32 %dd$(s), 0f00000000;
+#rep q 0 4
+    fma.rn.f32 %dd$(s), %kr$(4*s+q), %qr$(4*s+q), %dd$(s);
+#endrep
+#endrep
+    #BSUM 4, %dd, pg_red2
+    // ---- gate_s = sigmoid(sgn(d) sqrt(max(|d|, 1e-6))), g = value gate_s
+    ld.param.f32 %isn, [p_isn];
+#rep s 0 4
+    mul.rn.f32 %dd$(s), %dd$(s), %isn;
+    abs.f32 %f, %dd$(s);
+    max.f32 %f, %f, $(f32 0.000001);
+    sqrt.rn.f32 %f, %f;
+    setp.gt.f32 %pos, %dd$(s), 0f00000000;
+    setp.lt.f32 %neg, %dd$(s), 0f00000000;
+    mov.f32 %sg, 0f00000000;
+    @%pos mov.f32 %sg, 0f3F800000;
+    @%neg mov.f32 %sg, 0fBF800000;
+    mul.rn.f32 %f, %sg, %f;
+    #SIGMOID %dd$(s), %f, %e
+    mov.f32 %sc$(s), 0f00000000;
+#rep q 0 4
+    mul.rn.f32 %kr$(4*s+q), %val$(q), %dd$(s);
+    fma.rn.f32 %sc$(s), %kr$(4*s+q), %kr$(4*s+q), %sc$(s);
+#endrep
+#endrep
+    #BSUM 4, %sc, pg_red3
+#rep s 0 4
+    #RMS_SCALE %sc$(s), %fn, %eps
+#endrep
+    // gate out (thread 0)
+    mov.u32 %c, %tid.x;
+    setp.ne.u32 %p, %c, 0;
+    @%p bra L_c;
+    ld.param.u64 %a, [p_gate];
+    mul.wide.u32 %wa, %t, 16;
+    add.u64 %a, %a, %wa;
+    st.global.v4.f32 [%a], {%dd0, %dd1, %dd2, %dd3};
+L_c:
+    @!%ok bra L_done;
+    ld.param.u64 %a, [p_nc];
+    add.u64 %a, %a, %off;
+    #GSCALE %kr, %sc
+    ld.param.u64 %a, [p_c];
+    add.u64 %a, %a, %roff;
+#rep s 0 4
+    st.global.v4.f32 [%a], {%kr$(4*s), %kr$(4*s+1), %kr$(4*s+2), %kr$(4*s+3)};
+    add.u64 %a, %a, %nb;
+#endrep
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// q4g_ple_conv(span, c, value, gate, res, taps, pool, blocks, bb, soff, n)
+// grid (ceil(N / 128), n_seqs), 128 threads. taps f32 [N][4]; history
+// f32 [9][N] per sequence at pool + blocks[s] bb + soff, oldest first.
+// ---------------------------------------------------------------------
+.visible .entry q4g_ple_conv(
+    .param .u64 p_span, .param .u64 p_c, .param .u64 p_val, .param .u64 p_gate,
+    .param .u64 p_res, .param .u64 p_taps, .param .u64 p_pool, .param .u64 p_blocks,
+    .param .u64 p_bb, .param .u64 p_soff, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %c, %n, %w, %ch, %s, %f, %cnt, %i, %t, %si, %ni, %blk;
+    .reg .b64 %a, %st, %off, %wb, %cp, %vp, %gp, %rp;
+    .reg .f32 %h<9>, %tp<4>, %cv, %sm, %pr, %e, %g, %sl, %r;
+    ld.param.u32 %n, [p_n];
+    shl.b32 %w, %n, 2;
+    mov.u32 %c, %ctaid.x;
+    mov.u32 %ch, %tid.x;
+    mad.lo.u32 %ch, %c, 128, %ch;
+    setp.ge.u32 %p, %ch, %w;
+    @%p bra L_done;
+    mov.u32 %s, %ctaid.y;
+    ld.param.u64 %a, [p_span];
+    mul.wide.u32 %off, %s, 8;
+    add.u64 %a, %a, %off;
+    ld.global.nc.u32 %f, [%a];
+    ld.global.nc.u32 %cnt, [%a + 4];
+    div.u32 %si, %ch, %n;
+    rem.u32 %ni, %ch, %n;
+    ld.param.u64 %a, [p_taps];
+    mul.wide.u32 %off, %ch, 16;
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %tp0, [%a];
+    ld.global.nc.f32 %tp1, [%a + 4];
+    ld.global.nc.f32 %tp2, [%a + 8];
+    ld.global.nc.f32 %tp3, [%a + 12];
+    // history
+    ld.param.u64 %a, [p_blocks];
+    mul.wide.u32 %off, %s, 4;
+    add.u64 %a, %a, %off;
+    ld.global.nc.u32 %blk, [%a];
+    ld.param.u64 %st, [p_bb];
+    cvt.u64.u32 %off, %blk;
+    mul.lo.u64 %st, %st, %off;
+    ld.param.u64 %off, [p_pool];
+    add.u64 %st, %st, %off;
+    ld.param.u64 %off, [p_soff];
+    add.u64 %st, %st, %off;
+    mul.wide.u32 %off, %ch, 4;
+    add.u64 %st, %st, %off;
+    mul.wide.u32 %wb, %w, 4;
+    mov.u64 %a, %st;
+#rep j 0 9
+    ld.global.f32 %h$(j), [%a];
+    add.u64 %a, %a, %wb;
+#endrep
+    // row pointers at row f
+    mul.lo.u32 %c, %f, %w;
+    add.u32 %c, %c, %ch;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %cp, [p_c];
+    add.u64 %cp, %cp, %off;
+    ld.param.u64 %rp, [p_res];
+    add.u64 %rp, %rp, %off;
+    mad.lo.u32 %c, %f, %n, %ni;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %vp, [p_val];
+    add.u64 %vp, %vp, %off;
+    shl.b32 %c, %f, 2;
+    add.u32 %c, %c, %si;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %gp, [p_gate];
+    add.u64 %gp, %gp, %off;
+    mul.wide.u32 %off, %n, 4;
+    mov.u32 %i, 0;
+L_row:
+    setp.ge.u32 %p, %i, %cnt;
+    @%p bra L_rows_done;
+    ld.global.f32 %cv, [%cp];
+    mov.f32 %sm, 0f00000000;
+    mul.rn.f32 %pr, %tp0, %h0;
+    add.rn.f32 %sm, %sm, %pr;
+    mul.rn.f32 %pr, %tp1, %h3;
+    add.rn.f32 %sm, %sm, %pr;
+    mul.rn.f32 %pr, %tp2, %h6;
+    add.rn.f32 %sm, %sm, %pr;
+    mul.rn.f32 %pr, %tp3, %cv;
+    add.rn.f32 %sm, %sm, %pr;
+    #SILU %sl, %sm, %e
+    ld.global.f32 %g, [%vp];
+    ld.global.f32 %pr, [%gp];
+    mul.rn.f32 %g, %g, %pr;
+    add.rn.f32 %g, %g, %sl;
+    ld.global.f32 %r, [%rp];
+    add.rn.f32 %r, %r, %g;
+    st.global.f32 [%rp], %r;
+#rep j 0 8
+    mov.f32 %h$(j), %h$(j + 1);
+#endrep
+    mov.f32 %h8, %cv;
+    add.u64 %cp, %cp, %wb;
+    add.u64 %rp, %rp, %wb;
+    add.u64 %vp, %vp, %off;
+    add.u64 %gp, %gp, 16;
+    add.u32 %i, %i, 1;
+    bra L_row;
+L_rows_done:
+    mov.u64 %a, %st;
+#rep j 0 9
+    st.global.f32 [%a], %h$(j);
+    add.u64 %a, %a, %wb;
+#endrep
+L_done:
+    ret;
+}

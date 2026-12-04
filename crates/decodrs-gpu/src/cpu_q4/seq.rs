@@ -31,6 +31,9 @@ impl CpuBackend {
         let key_raw = self.rd(a.key_raw, nr * w)?;
         let value = self.rd(a.value, nr * n)?;
         let mut res = self.rd(a.res, nr * w)?;
+        if let Some(add) = &a.add {
+            self.q4_combine(&mut res, add, nr, n, hc)?;
+        }
         let (nk, nq, nc) = (self.rd(a.norm_key, w)?, self.rd(a.norm_query, w)?, self.rd(a.norm_conv, w)?);
         let taps = self.rd(a.taps, w * k)?;
         let inv = 1.0 / (n as f32).sqrt();

@@ -8,7 +8,7 @@ mod seq;
 
 use super::CpuBackend;
 use super::ink::math::{dot64, matvec, rms_inplace, sigmoid};
-use crate::q4::{InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Out, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use crate::q4::{InkDense, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Out, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
 use crate::{Error, Result};
 
 pub(crate) fn silu(x: f32) -> f32 {
@@ -37,19 +37,25 @@ impl CpuBackend {
         }
     }
 
+    /// `res[t][s] += out[t] * 2 sigmoid(inj[t][s])`.
+    pub(crate) fn q4_combine(&self, res: &mut [f32], add: &Q4Add, nr: usize, n: usize, hc: usize) -> Result<()> {
+        let out = self.q4_out(&add.out, nr, n)?;
+        let inj = self.rd(add.inj, nr * hc)?;
+        for t in 0..nr {
+            for s in 0..hc {
+                let g = 2.0 * sigmoid(inj[t * hc + s]);
+                res[(t * hc + s) * n..][..n].iter_mut().zip(&out[t * n..][..n]).for_each(|(r, &o)| *r += o * g);
+            }
+        }
+        Ok(())
+    }
+
     fn q4_mix_impl(&mut self, a: &Q4Mix) -> Result<()> {
         let (nr, n, hc, rank) = (a.n_rows, a.n, a.hc, a.rank);
         let w = hc * n;
         let mut res = self.rd(a.res, nr * w)?;
         if let Some(add) = &a.add {
-            let out = self.q4_out(&add.out, nr, n)?;
-            let inj = self.rd(add.inj, nr * hc)?;
-            for t in 0..nr {
-                for s in 0..hc {
-                    let g = 2.0 * sigmoid(inj[t * hc + s]);
-                    res[(t * hc + s) * n..][..n].iter_mut().zip(&out[t * n..][..n]).for_each(|(r, &o)| *r += o * g);
-                }
-            }
+            self.q4_combine(&mut res, add, nr, n, hc)?;
             self.wr(a.res, &res)?;
         }
         let gamma = self.rd(a.norm, w)?;

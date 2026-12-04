@@ -1,5 +1,5 @@
 //! [`Qwen4Ops`] on the NVIDIA backend. The small linears run the Inkling
-//! dense kernels; the other ops are not written yet and return
+//! dense kernels; mix, router and n-gram block are in `q4_glue*.rs`; the other ops are not written yet and return
 //! [`crate::Error::Unavailable`] (kernel agents replace these bodies).
 
 use super::NvBackend;
@@ -14,14 +14,14 @@ impl Qwen4Ops for NvBackend {
     fn q4_linear_q_many_small(&mut self, ops: &[QLinear], small: &[InkDense], n_rows: usize) -> Result<()> {
         self.linear_q_many_small_impl(ops, small, n_rows)
     }
-    fn q4_mix(&mut self, _a: &Q4Mix) -> Result<()> {
-        Err(missing("q4_mix"))
+    fn q4_mix(&mut self, a: &Q4Mix) -> Result<()> {
+        self.q4_mix_impl(a)
     }
-    fn q4_router(&mut self, _a: &Q4Router) -> Result<()> {
-        Err(missing("q4_router"))
+    fn q4_router(&mut self, a: &Q4Router) -> Result<()> {
+        self.q4_router_impl(a)
     }
-    fn q4_ple(&mut self, _a: &Q4Ple) -> Result<()> {
-        Err(missing("q4_ple"))
+    fn q4_ple(&mut self, a: &Q4Ple) -> Result<()> {
+        self.q4_ple_impl(a)
     }
     fn q4_gdn(&mut self, _a: &Q4Gdn) -> Result<()> {
         Err(missing("q4_gdn"))

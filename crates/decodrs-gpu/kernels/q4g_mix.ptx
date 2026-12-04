@@ -1,0 +1,186 @@
+// Qwen3.8-Flash-Next glue: the hyper-connection mixer with its combine
+// (q4_mix; host side src/nv/q4_glue.rs; q4g_mix_up in q4g_mix_up.ptx).
+// hc = 4 streams of n channels.
+//
+//   q4g_mix_pre   one CTA per row, thread j = channels 4j .. 4j+3 of all 4
+//                 streams: combine (res += out * 2 sigmoid(inj), written
+//                 back), grouped RMS norm -> xn [R][4][n] (scratch)
+//   (inkg_dense)  lo = down xn [R][rank], ij = inject xn [R][4]
+//   q4g_mix_up    a warp per channel i, tiles of RT rows: g_s = <up[s n + i],
+//                 silu(lo / 4)>, cur = (sum_s xn_s sigmoid(g_s)) / 4; the CTAs
+//                 of column 0 also write inj = ij / 4
+//
+// Summation orders (fixed per row, independent of the other rows):
+//   squares of stream s: per thread fma over its 4 channels, then BSUM
+//   (warp butterfly, warps in order); MoE sum: slots in order, then the
+//   shared expert (mul, add: the cpu order); up dot: lane l takes the
+//   column pairs l, l + 32, ... ascending (fma, pair element 0 then 1),
+//   then the butterfly; cur: streams in order (mul, add), then * (1/4).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+
+.shared .align 16 .f32 mp_red[128];
+// MoE slots whose loads are in flight together
+#def KG 10
+
+// ---------------------------------------------------------------------
+// q4g_mix_pre(n, res, out, wts, k, sh, sg, inj, norm, xn, eps)
+// out = 0: no combine (res is only read). xn = 0: the combine only (no
+// norm; norm, eps unused). wts = 0: out is a plain [R][n];
+// else out = src [R][k][n], wts [R][k], sh [R][n], sg [R].
+// ---------------------------------------------------------------------
+.visible .entry q4g_mix_pre(
+    .param .u32 p_n, .param .u64 p_res, .param .u64 p_out, .param .u64 p_wts,
+    .param .u32 p_k, .param .u64 p_sh, .param .u64 p_sg, .param .u64 p_inj,
+    .param .u64 p_norm, .param .u64 p_xn, .param .f32 p_eps)
+    .maxntid 640, 1, 1
+{
+    .reg .pred %p, %ok, %bp, %hadd, %hmoe, %hpl, %pk<$(KG)>;
+    .reg .f32 %kw<$(KG)>, %kv<$(4 * KG)>;
+    .reg .b32 %c, %n, %lane, %warp, %nwarp, %bc, %ba, %bw, %t, %i4, %k, %j;
+    .reg .b64 %a, %rp, %out, %wts, %off, %nb, %wa, %roff;
+    .reg .f32 %r<16>, %ss<4>, %o<4>, %v<4>, %g<4>, %f, %e, %bft, %fn, %eps, %wt;
+    ld.param.u32 %n, [p_n];
+    #ROW_GEOM
+    mov.u32 %t, %ctaid.x;
+    // %rp = res + (4 t n + i4) floats; stream stride %nb = 4 n bytes
+    mul.wide.u32 %nb, %n, 4;
+    mul.lo.u32 %c, %t, %n;
+    shl.b32 %c, %c, 2;
+    add.u32 %c, %c, %i4;
+    mul.wide.u32 %roff, %c, 4;
+    ld.param.u64 %rp, [p_res];
+    add.u64 %rp, %rp, %roff;
+    // ---- every independent load first (one round trip), then the slots
+    ld.param.u64 %out, [p_out];
+    ld.param.u64 %wts, [p_wts];
+    setp.ne.u64 %hadd, %out, 0;
+    and.pred %hadd, %hadd, %ok;
+    setp.ne.u64 %hmoe, %wts, 0;
+    and.pred %hmoe, %hmoe, %hadd;
+    and.pred %hpl, %hadd, !%hmoe;
+#rep q 0 16
+    mov.f32 %r$(q), 0f00000000;
+#endrep
+    mov.u64 %a, %rp;
+#rep s 0 4
+    @%ok ld.global.v4.f32 {%r$(4*s), %r$(4*s+1), %r$(4*s+2), %r$(4*s+3)}, [%a];
+    add.u64 %a, %a, %nb;
+#endrep
+    ld.param.u64 %a, [p_inj];
+    mul.wide.u32 %off, %t, 16;
+    add.u64 %a, %a, %off;
+    @%hadd ld.global.v4.f32 {%g0, %g1, %g2, %g3}, [%a];
+    // out / shared rows: t n + i4
+    mul.lo.u32 %c, %t, %n;
+    add.u32 %c, %c, %i4;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %a, %out, %off;
+    @%hpl ld.global.v4.f32 {%o0, %o1, %o2, %o3}, [%a];
+    ld.param.u64 %a, [p_sh];
+    add.u64 %a, %a, %off;
+    @%hmoe ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    ld.param.u64 %a, [p_sg];
+    mul.wide.u32 %wa, %t, 4;
+    add.u64 %a, %a, %wa;
+    @%hmoe ld.global.f32 %wt, [%a];
+    @!%hadd bra L_sq;
+#rep s 0 4
+    #SIGMOID %g$(s), %g$(s), %e
+    add.f32 %g$(s), %g$(s), %g$(s);
+#endrep
+    @%hpl bra L_add;
+    // o = ((0 + src_0 w_0) + src_1 w_1) + ... + sh sg
+    ld.param.u32 %k, [p_k];
+    mul.lo.u32 %c, %t, %k;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wts, %wts, %wa;
+    mul.lo.u32 %c, %c, %n;
+    add.u32 %c, %c, %i4;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %out, %a;
+#rep q 0 4
+    mov.f32 %o$(q), 0f00000000;
+#endrep
+    // slots in groups of KG, a group's loads in flight together
+    mov.u32 %j, 0;
+L_slot:
+    setp.ge.u32 %p, %j, %k;
+    @%p bra L_slots_done;
+#rep z 0 KG
+    add.u32 %c, %j, $(z);
+    setp.lt.u32 %pk$(z), %c, %k;
+    @%pk$(z) ld.global.f32 %kw$(z), [%wts + $(4 * z)];
+    @%pk$(z) ld.global.v4.f32 {%kv$(4*z), %kv$(4*z+1), %kv$(4*z+2), %kv$(4*z+3)}, [%a];
+    add.u64 %a, %a, %nb;
+#endrep
+#rep z 0 KG
+    @!%pk$(z) bra L_slots_done;
+#rep q 0 4
+    mul.rn.f32 %e, %kv$(4*z+q), %kw$(z);
+    add.rn.f32 %o$(q), %o$(q), %e;
+#endrep
+#endrep
+    add.u64 %wts, %wts, $(4 * KG);
+    add.u32 %j, %j, $(KG);
+    bra L_slot;
+L_slots_done:
+#rep q 0 4
+    mul.rn.f32 %v$(q), %v$(q), %wt;
+    add.rn.f32 %o$(q), %o$(q), %v$(q);
+#endrep
+L_add:
+    // res_s += o * g_s, written back
+    mov.u64 %a, %rp;
+#rep s 0 4
+#rep q 0 4
+    mul.rn.f32 %e, %o$(q), %g$(s);
+    add.rn.f32 %r$(4*s+q), %r$(4*s+q), %e;
+#endrep
+    st.global.v4.f32 [%a], {%r$(4*s), %r$(4*s+1), %r$(4*s+2), %r$(4*s+3)};
+    add.u64 %a, %a, %nb;
+#endrep
+L_sq:
+    // xn = 0: the combine only (q4_ple's pending combine); uniform exit
+    ld.param.u64 %wa, [p_xn];
+    setp.eq.u64 %p, %wa, 0;
+    @%p bra L_done;
+#rep s 0 4
+    mov.f32 %ss$(s), 0f00000000;
+#endrep
+#rep s 0 4
+#rep q 0 4
+    fma.rn.f32 %ss$(s), %r$(4*s+q), %r$(4*s+q), %ss$(s);
+#endrep
+#endrep
+    // gamma loads in flight across the barrier
+    ld.param.u64 %a, [p_norm];
+    mul.wide.u32 %off, %i4, 4;
+    add.u64 %a, %a, %off;
+#rep s 0 4
+    @%ok ld.global.nc.v4.f32 {%kv$(4*s), %kv$(4*s+1), %kv$(4*s+2), %kv$(4*s+3)}, [%a];
+    add.u64 %a, %a, %nb;
+#endrep
+    #BSUM 4, %ss, mp_red
+    @!%ok bra L_done;
+    cvt.rn.f32.u32 %fn, %n;
+    ld.param.f32 %eps, [p_eps];
+    ld.param.u64 %wa, [p_xn];
+    add.u64 %wa, %wa, %roff;
+#rep s 0 4
+    #RMS_SCALE %ss$(s), %fn, %eps
+#rep q 0 4
+    mul.rn.f32 %r$(4*s+q), %r$(4*s+q), %ss$(s);
+    mul.rn.f32 %r$(4*s+q), %r$(4*s+q), %kv$(4*s+q);
+#endrep
+    st.global.v4.f32 [%wa], {%r$(4*s), %r$(4*s+1), %r$(4*s+2), %r$(4*s+3)};
+    add.u64 %wa, %wa, %nb;
+#endrep
+L_done:
+    ret;
+}
