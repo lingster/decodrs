@@ -221,6 +221,16 @@ c32 4,599 / 4,720, c64 5,680 / 5,731, c128 6,196 / 6,190, c256 6,138 / 6,108; wi
 4,138 / 4,108 (-0.7%). So without a prefix the many-row cost of 256 is gone; with a shared prefix
 about 1% remains (attention of a 256-row pass 24.1 -> 24.6 ms), and the default stays 512.
 
+Window w13 (GPU 1, 2026-12-04 21:52-22:05, build 739f246: the spanning kernel unrolled, 168
+registers, three CTAs per SM; a foreign job loaded the host to 2-12 during the server runs).
+Gate output for 512 and 256 again identical line for line. In process, ms per decode pass, 512
+/ 256: 64 rows 6.57 / 6.48, 256 rows 19.4 / 19.7 (+1.6%; was +2.0% with the 234-register
+kernel); with the prefix 64 rows 9.01 / 9.11, 256 rows 31.3 / 31.9 (+1.7%). Served, 512 / 256:
+c32 4,584 / 4,729, c64 5,751 / 5,738, c128 6,229 / 6,212, c256 6,163 / 6,148; with the prefix
+(5 runs) c64 3,996 / 3,977, c128 4,225 / 4,199, c256 4,128 / 4,055. So 256-key chunks still cost
+about 1.5% of a 256-row pass: what is left is the second chunk end per CTA (the four warps'
+states merged once per chunk), which belongs to the definition. The default stays 512.
+
 ### Window w6 (GPU 1 exclusive, 2026-12-04 13:27-13:38, build 20ce785, bf16, 6 GiB pool)
 
 Decode attention old (`q3_attn_dec`, f32) against new (`q3_attn_dm`, tensor cores, the default
