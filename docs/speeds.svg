@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 642" width="940" height="642" role="img" aria-label="Decode and prefill tokens per second for each model, decodrs against its reference server">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 742" width="940" height="742" role="img" aria-label="Decode and prefill tokens per second for each model, decodrs against its reference server">
 <style>
   .bg{fill:#ffffff} .ink{fill:#191919} .sub{fill:#666666} .grid{stroke:#e6e6e6}
   .s-ref{fill:#f47230} .s-one{fill:#257de0} .s-ag1{fill:#00b894} .s-ag2{fill:#6a4ce2}
@@ -10,25 +10,25 @@
     .s-ref{fill:#e76624} .s-one{fill:#338ced} .s-ag1{fill:#00a888} .s-ag2{fill:#9887ef}
   }
 </style>
-<rect class="bg" width="940" height="642" rx="8"/>
+<rect class="bg" width="940" height="742" rx="8"/>
 <text class="ink head" x="16" y="24">Single-stream speed at a 2K-token prompt</text>
 <rect class="s-one" x="16" y="36" width="12" height="12" rx="2"/>
 <text class="sub" x="34" y="46">decodrs, single-request server</text>
 <rect class="s-ref" x="254.0" y="36" width="12" height="12" rx="2"/>
 <text class="sub" x="272.0" y="46">reference server</text>
 <text class="ink title" x="16" y="78">Decode, tok/s (higher is better)</text>
-<line class="grid" x1="330.0" x2="330.0" y1="92" y2="322"/>
-<text class="sub" x="330.0" y="338" text-anchor="middle">0</text>
-<line class="grid" x1="430.0" x2="430.0" y1="92" y2="322"/>
-<text class="sub" x="430.0" y="338" text-anchor="middle">25</text>
-<line class="grid" x1="530.0" x2="530.0" y1="92" y2="322"/>
-<text class="sub" x="530.0" y="338" text-anchor="middle">50</text>
-<line class="grid" x1="630.0" x2="630.0" y1="92" y2="322"/>
-<text class="sub" x="630.0" y="338" text-anchor="middle">75</text>
-<line class="grid" x1="730.0" x2="730.0" y1="92" y2="322"/>
-<text class="sub" x="730.0" y="338" text-anchor="middle">100</text>
-<line class="grid" x1="830.0" x2="830.0" y1="92" y2="322"/>
-<text class="sub" x="830.0" y="338" text-anchor="middle">125</text>
+<line class="grid" x1="330.0" x2="330.0" y1="92" y2="372"/>
+<text class="sub" x="330.0" y="388" text-anchor="middle">0</text>
+<line class="grid" x1="430.0" x2="430.0" y1="92" y2="372"/>
+<text class="sub" x="430.0" y="388" text-anchor="middle">25</text>
+<line class="grid" x1="530.0" x2="530.0" y1="92" y2="372"/>
+<text class="sub" x="530.0" y="388" text-anchor="middle">50</text>
+<line class="grid" x1="630.0" x2="630.0" y1="92" y2="372"/>
+<text class="sub" x="630.0" y="388" text-anchor="middle">75</text>
+<line class="grid" x1="730.0" x2="730.0" y1="92" y2="372"/>
+<text class="sub" x="730.0" y="388" text-anchor="middle">100</text>
+<line class="grid" x1="830.0" x2="830.0" y1="92" y2="372"/>
+<text class="sub" x="830.0" y="388" text-anchor="middle">125</text>
 <text class="ink" x="320" y="104.0" text-anchor="end">Ternary Bonsai 2 27B (PTQ1_0)</text>
 <text class="sub" x="320" y="119.0" text-anchor="end">RTX 3080 · vs llama.cpp fork, MTP draft</text>
 <path class="s-one" d="M330,92h366.4a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-366.4z"/>
@@ -49,53 +49,67 @@
 <text class="ink val" x="639.6" y="219">75.9</text>
 <text class="ink" x="320" y="254.0" text-anchor="end">Qwen3.8-Flash-Next (GSQ-RCO Q2_0)</text>
 <text class="sub" x="320" y="269.0" text-anchor="end">2x RTX 3090, split · vs llama.cpp</text>
-<text class="sub note" x="336" y="253">decodrs, single-request server: port in progress</text>
+<path class="s-one" d="M330,242h362.4a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-362.4z"/>
+<text class="ink val" x="702.4" y="253">91.6</text>
 <path class="s-ref" d="M330,258h298.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-298.8z"/>
 <text class="ink val" x="638.8" y="269">75.7</text>
 <text class="ink" x="320" y="304.0" text-anchor="end">Qwen3.8-Flash-Next Coder (256 experts)</text>
 <text class="sub" x="320" y="319.0" text-anchor="end">2x RTX 3090, split · vs llama.cpp</text>
-<text class="sub note" x="336" y="303">decodrs, single-request server: port in progress</text>
+<text class="sub note" x="336" y="303">decodrs, single-request server: not measured yet</text>
 <path class="s-ref" d="M330,308h272.4a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-272.4z"/>
 <text class="ink val" x="612.4" y="319">69.1</text>
-<text class="ink title" x="16" y="368">Prefill, tok/s (higher is better)</text>
-<line class="grid" x1="330.0" x2="330.0" y1="382" y2="612"/>
-<text class="sub" x="330.0" y="628" text-anchor="middle">0</text>
-<line class="grid" x1="430.0" x2="430.0" y1="382" y2="612"/>
-<text class="sub" x="430.0" y="628" text-anchor="middle">500</text>
-<line class="grid" x1="530.0" x2="530.0" y1="382" y2="612"/>
-<text class="sub" x="530.0" y="628" text-anchor="middle">1,000</text>
-<line class="grid" x1="630.0" x2="630.0" y1="382" y2="612"/>
-<text class="sub" x="630.0" y="628" text-anchor="middle">1,500</text>
-<line class="grid" x1="730.0" x2="730.0" y1="382" y2="612"/>
-<text class="sub" x="730.0" y="628" text-anchor="middle">2,000</text>
-<line class="grid" x1="830.0" x2="830.0" y1="382" y2="612"/>
-<text class="sub" x="830.0" y="628" text-anchor="middle">2,500</text>
-<text class="ink" x="320" y="394.0" text-anchor="end">Ternary Bonsai 2 27B (PTQ1_0)</text>
-<text class="sub" x="320" y="409.0" text-anchor="end">RTX 3080 · vs llama.cpp fork, MTP draft</text>
-<path class="s-one" d="M330,382h248.4a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-248.4z"/>
-<text class="ink val" x="588.4" y="393">1,262</text>
-<path class="s-ref" d="M330,398h222.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-222.8z"/>
-<text class="ink val" x="562.8" y="409">1,134</text>
+<text class="ink" x="320" y="354.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
+<text class="sub" x="320" y="369.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
+<text class="sub note" x="336" y="353">decodrs, single-request server: bring-up in progress</text>
+<path class="s-ref" d="M330,358h432.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-432.0z"/>
+<text class="ink val" x="772.0" y="369">109</text>
+<text class="ink title" x="16" y="418">Prefill, tok/s (higher is better)</text>
+<line class="grid" x1="330.0" x2="330.0" y1="432" y2="712"/>
+<text class="sub" x="330.0" y="728" text-anchor="middle">0</text>
+<line class="grid" x1="413.3" x2="413.3" y1="432" y2="712"/>
+<text class="sub" x="413.3" y="728" text-anchor="middle">500</text>
+<line class="grid" x1="496.7" x2="496.7" y1="432" y2="712"/>
+<text class="sub" x="496.7" y="728" text-anchor="middle">1,000</text>
+<line class="grid" x1="580.0" x2="580.0" y1="432" y2="712"/>
+<text class="sub" x="580.0" y="728" text-anchor="middle">1,500</text>
+<line class="grid" x1="663.3" x2="663.3" y1="432" y2="712"/>
+<text class="sub" x="663.3" y="728" text-anchor="middle">2,000</text>
+<line class="grid" x1="746.7" x2="746.7" y1="432" y2="712"/>
+<text class="sub" x="746.7" y="728" text-anchor="middle">2,500</text>
+<line class="grid" x1="830.0" x2="830.0" y1="432" y2="712"/>
+<text class="sub" x="830.0" y="728" text-anchor="middle">3,000</text>
 <text class="ink" x="320" y="444.0" text-anchor="end">Ternary Bonsai 2 27B (PTQ1_0)</text>
-<text class="sub" x="320" y="459.0" text-anchor="end">RTX 3090 · vs llama.cpp fork, MTP draft</text>
-<path class="s-one" d="M330,432h253.6a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-253.6z"/>
-<text class="ink val" x="593.6" y="443">1,288</text>
-<path class="s-ref" d="M330,448h234.6a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-234.6z"/>
-<text class="ink val" x="574.6" y="459">1,193</text>
-<text class="ink" x="320" y="494.0" text-anchor="end">Inkling-2-Mini (UD-Q4_K_XL)</text>
-<text class="sub" x="320" y="509.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
-<path class="s-one" d="M330,482h408.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-408.8z"/>
-<text class="ink val" x="748.8" y="493">2,064</text>
-<path class="s-ref" d="M330,498h273.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-273.2z"/>
-<text class="ink val" x="613.2" y="509">1,386</text>
-<text class="ink" x="320" y="544.0" text-anchor="end">Qwen3.8-Flash-Next (GSQ-RCO Q2_0)</text>
-<text class="sub" x="320" y="559.0" text-anchor="end">2x RTX 3090, split · vs llama.cpp</text>
-<text class="sub note" x="336" y="543">decodrs, single-request server: port in progress</text>
-<path class="s-ref" d="M330,548h346.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-346.2z"/>
-<text class="ink val" x="686.2" y="559">1,751</text>
-<text class="ink" x="320" y="594.0" text-anchor="end">Qwen3.8-Flash-Next Coder (256 experts)</text>
+<text class="sub" x="320" y="459.0" text-anchor="end">RTX 3080 · vs llama.cpp fork, MTP draft</text>
+<path class="s-one" d="M330,432h206.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-206.3z"/>
+<text class="ink val" x="546.3" y="443">1,262</text>
+<path class="s-ref" d="M330,448h185.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-185.0z"/>
+<text class="ink val" x="525.0" y="459">1,134</text>
+<text class="ink" x="320" y="494.0" text-anchor="end">Ternary Bonsai 2 27B (PTQ1_0)</text>
+<text class="sub" x="320" y="509.0" text-anchor="end">RTX 3090 · vs llama.cpp fork, MTP draft</text>
+<path class="s-one" d="M330,482h210.7a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-210.7z"/>
+<text class="ink val" x="550.7" y="493">1,288</text>
+<path class="s-ref" d="M330,498h194.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-194.8z"/>
+<text class="ink val" x="534.8" y="509">1,193</text>
+<text class="ink" x="320" y="544.0" text-anchor="end">Inkling-2-Mini (UD-Q4_K_XL)</text>
+<text class="sub" x="320" y="559.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
+<path class="s-one" d="M330,532h340.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-340.0z"/>
+<text class="ink val" x="680.0" y="543">2,064</text>
+<path class="s-ref" d="M330,548h227.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-227.0z"/>
+<text class="ink val" x="567.0" y="559">1,386</text>
+<text class="ink" x="320" y="594.0" text-anchor="end">Qwen3.8-Flash-Next (GSQ-RCO Q2_0)</text>
 <text class="sub" x="320" y="609.0" text-anchor="end">2x RTX 3090, split · vs llama.cpp</text>
-<text class="sub note" x="336" y="593">decodrs, single-request server: port in progress</text>
-<path class="s-ref" d="M330,598h319.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-319.0z"/>
-<text class="ink val" x="659.0" y="609">1,615</text>
+<path class="s-one" d="M330,582h451.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-451.0z"/>
+<text class="ink val" x="791.0" y="593">2,730</text>
+<path class="s-ref" d="M330,598h287.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-287.8z"/>
+<text class="ink val" x="627.8" y="609">1,751</text>
+<text class="ink" x="320" y="644.0" text-anchor="end">Qwen3.8-Flash-Next Coder (256 experts)</text>
+<text class="sub" x="320" y="659.0" text-anchor="end">2x RTX 3090, split · vs llama.cpp</text>
+<text class="sub note" x="336" y="643">decodrs, single-request server: not measured yet</text>
+<path class="s-ref" d="M330,648h265.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-265.2z"/>
+<text class="ink val" x="605.2" y="659">1,615</text>
+<text class="ink" x="320" y="694.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
+<text class="sub" x="320" y="709.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
+<text class="sub note" x="336" y="693">decodrs, single-request server: bring-up in progress</text>
+<path class="s-ref" d="M330,698h456.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-456.0z"/>
+<text class="ink val" x="796.0" y="709">2,760</text>
 </svg>

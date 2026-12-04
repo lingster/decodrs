@@ -7,6 +7,14 @@ server path on an RTX 3080 and was first called bonsai-rs after that model. Mode
 - Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights)
 - Inkling-2-Mini (GGUF arch `inkling2_loop`, NVFP4 and Q8_0 weights)
 
+Ported on branches, not yet on `main` (measured 2026-12-04; see the tables below):
+
+- Qwen3.8-Flash-Next, GSQ-RCO Q2_0 and Coder builds (arch `qwen4exp`; one copy split across two
+  cards) on `port/qwen4exp`
+- Qwen4-35B-A3B, UD-IQ4_XS (arch `qwen4exp`; one copy per card): CPU reference and loading done,
+  device bring-up in progress on `port/qwen4exp`
+- Qwen3-0.6B, 16-bit and Q8_0 (arch `qwen3`) on `port/qwen3`
+
 Crates (`crates/*`):
 - `decodrs-api`    shared `Engine` trait
 - `decodrs-gguf`   GGUF reader, dequantisers, tokenizer
@@ -33,15 +41,40 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | reference: llama.cpp | 78.4 / 75.9 / 74.2 | | 373 / 1386 / 1558 | |
 | | | decodrs | 115.8 / 112.8 / 111.0 | +48% / +49% / +50% | 1260 / 2064 / 1900 | +238% / +49% / +22% |
 | Qwen3.8-Flash-Next (GSQ-RCO Q2_0) | 2x RTX 3090, layers split | reference: llama.cpp | 77.8 / 75.7 / 73.5 | | 531 / 1751 / 1983 | |
-| | | decodrs | port in progress | | port in progress | |
+| | | decodrs (branch `port/qwen4exp`) | 94.5 / 91.6 / 92.7 | +21% / +21% / +26% | 1362 / 2730 / 1875 | +157% / +56% / -5% |
 | Qwen3.8-Flash-Next Coder (256 experts) | 2x RTX 3090, layers split | reference: llama.cpp | 70.4 / 69.1 / 68.4 | | 368 / 1615 / 2029 | |
-| | | decodrs | port in progress | | port in progress | |
+| | | decodrs | not measured yet | | not measured yet | |
+| Qwen4-35B-A3B (UD-IQ4_XS) | RTX 3090 | reference: llama.cpp | 110.3 / 109.0 / 107.1 | | 586 / 2760 / 3358 | |
+| | | decodrs | device bring-up in progress | | | |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
 
 The chart shows the 2,000-token column. Where the RTX 3080 reference prefill was measured as a
 range, the change and the bar use the middle of the range. Bonsai decodes with one drafted token
-per pass in both servers; Inkling and Qwen have no drafting in either.
+per pass in both servers; Inkling and Qwen have no drafting in either. The Qwen3.8-Flash-Next
+decodrs row was taken with identical prompts (`--reasoning-effort default`) before a mixer change
+that trades about 3% of single-stream decode for about 15% of prefill; it will be re-measured.
+
+### Many short requests (Qwen3-0.6B)
+
+`bench/throughput.py` (branch `port/qwen3`): 256 requests, prompts of 16-512 tokens, 64-256
+generated tokens, greedy, over HTTP, on one RTX 3090. Aggregate generated tokens per second by
+number of concurrent requests; vLLM 0.34 with the same 16-bit weights is the reference (mean of
+two runs, 8.2 GB of VRAM); decodrs used a 6 GiB cache pool. First measurement, 2026-12-04.
+
+| Server | 1 | 8 | 32 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|
+| reference: vLLM, 16-bit | 358 | 2,068 | 3,928 | 5,072 | 6,087 | 5,847 |
+| decodrs, 16-bit | 320 | 1,773 | 4,550 | 5,435 | 5,820 | 5,800 |
+| change | -11% | -14% | +16% | +7% | -4% | -1% |
+| decodrs, Q8_0 | 425 | 2,177 | 4,652 | 5,614 | 6,208 | 6,202 |
+| reference: vLLM, 1,000-token shared prefix | 335 | 1,465 | 2,442 | 2,784 | 2,985 | 2,812 |
+| decodrs, 16-bit, shared prefix | 213 | 1,244 | 2,745 | 3,311 | 3,531 | 3,533 |
+| change | -36% | -15% | +12% | +19% | +18% | +26% |
+
+Median time to first token at 256 concurrent requests: vLLM 0.71 s, decodrs 1.78 s. In process,
+decode only, decodrs reaches 12,900 tok/s at 256 rows per pass. llama.cpp cannot hold more than
+64 slots of this workload on a 24 GB card.
 
 ### Agentic serving
 
@@ -63,9 +96,11 @@ against the reference server.
 | | decodrs agentic, one card | 40.5 s | -60% | 1.21 / 2.78 s | 42.6 tok/s |
 | | decodrs agentic, a replica per card | 31.4 s | -69% | 0.49 / 2.49 s | 75.6 tok/s |
 | Qwen3.8-Flash-Next | reference: llama.cpp `-np 8`, split over two cards | 68.2 s | | 2.10 / 21.35 s | 33.8 tok/s |
-| | decodrs agentic | port in progress | | | |
+| | decodrs agentic, split over two cards (branch `port/qwen4exp`) | 34.3 s | -50% | 0.69 / 1.89 s | 44.3 tok/s |
 | Qwen3.8-Flash-Next Coder | reference: llama.cpp `-np 8`, split over two cards | 71.7 s | | 2.30 / 21.88 s | 30.3 tok/s |
-| | decodrs agentic | port in progress | | | |
+| | decodrs agentic | not measured yet | | | |
+| Qwen4-35B-A3B | reference: llama.cpp `-np 8`, one card | 50.1 s | | 1.38 / 12.8 s | 39.8 tok/s |
+| | decodrs agentic | device bring-up in progress | | | |
 
 ![Wall time of the agent benchmark per model and server](docs/agentic.svg)
 
