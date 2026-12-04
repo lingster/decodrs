@@ -8,6 +8,7 @@ use common_q4::*;
 use crate::common::q4_driver::{Driver, Seq};
 use crate::on_cpu;
 use crate::q4 as common_q4;
+use crate::q4_a3b;
 use decodrs_gpu::q4::Qwen4Ops;
 
 /// A fingerprint of a logit row (bit-reproducibility across runs and passes).
@@ -40,7 +41,15 @@ pub(crate) fn gate_b<B: Qwen4Ops>(d: &mut Driver<B>, kind: &str, name: &str) {
     d.close(s);
     let cpu_kind = kind.replace("next_token_top20", "ggml_cpu_next_token_top20");
     let cpu = (!kind.starts_with("coder_")).then(|| case_opt(&cpu_kind, name)).flatten().map(|c| top_of(&c["top20"]));
-    check_top(name, &logits, &top_of(&c["top20"]), cpu, tolerances(kind));
+    let top = top_of(&c["top20"]);
+    // Qwen4-35B-A3B: the fixed limits or the reference's own spread on this prompt (q4_a3b, rule 1)
+    let tol = if kind.starts_with("a3b_") {
+        let (head, mean) = distance(&log_softmax(&logits), &top);
+        q4_a3b::limits(name, head, mean)
+    } else {
+        tolerances(kind)
+    };
+    check_top(name, &logits, &top, cpu, tol);
 }
 
 /// Greedy steps that differ from the oracle outside a near-tie and are
@@ -116,6 +125,7 @@ pub(crate) fn gate_c<B: Qwen4Ops>(d: &mut Driver<B>, kind: &str, names: &[&str])
     let n_steps = want.iter().map(Vec::len).max().unwrap_or(0).min(cap);
     let mut ties = vec![Vec::new(); names.len()];
     let mut fps = vec![Vec::new(); names.len()];
+    let mut a3b: Vec<Vec<q4_a3b::Diff>> = names.iter().map(|_| Vec::new()).collect();
     for step in 0..n_steps {
         for (i, c) in cases.iter().enumerate() {
             let Some(&w) = want[i].get(step) else { continue };
@@ -130,7 +140,15 @@ pub(crate) fn gate_c<B: Qwen4Ops>(d: &mut Driver<B>, kind: &str, names: &[&str])
                     eprintln!("{}: step {step} is a measured knife edge (KNIFE_EDGES)", names[i]);
                     continue;
                 }
-                assert!(ref_gap < tie(kind) && our_gap < tolerances(kind).0, "{}: step {step} differs without a near-tie", names[i]);
+                let near_tie = ref_gap < tie(kind) && our_gap < tolerances(kind).0;
+                if kind.starts_with("a3b_") {
+                    // Qwen4-35B-A3B: every differing step is collected and judged by q4_a3b's rule 2
+                    a3b[i].push(q4_a3b::Diff { step, got, want: w, ref_gap, our_gap, near_tie });
+                    if !near_tie {
+                        continue;
+                    }
+                }
+                assert!(near_tie, "{}: step {step} differs without a near-tie", names[i]);
                 ties[i].push(step);
             }
         }
@@ -149,6 +167,9 @@ pub(crate) fn gate_c<B: Qwen4Ops>(d: &mut Driver<B>, kind: &str, names: &[&str])
         let gap = |s: &serde_json::Value| s[0][1].as_f64().unwrap() - s[1][1].as_f64().unwrap();
         let n_near = c["top2"].as_array().unwrap().iter().take(want[i].len()).filter(|s| gap(s) < tie(kind)).count();
         eprintln!("{}: {} greedy steps, {} differ (of {n_near} oracle near-ties)", names[i], want[i].len(), ties[i].len());
+        if kind.starts_with("a3b_") {
+            q4_a3b::report(names[i], want[i].len().min(n_steps), &a3b[i]);
+        }
         assert!(ties[i].len() as f64 <= (MAX_TIE_SHARE * n_near as f64).max(1.0), "{}: {} steps differ ({n_near} near-ties)", names[i], ties[i].len());
     }
     eprintln!("{names:?}: {:.0} s", t0.elapsed().as_secs_f64());
@@ -172,5 +193,7 @@ pub(crate) fn greedy_all<B: Qwen4Ops>(d: &mut Driver<B>, kind: &str, names: &[&s
         assert_eq!(alone, together, "a sequence's logits depend on the other sequences of its passes");
         eprintln!("{} sequences: alone and together bit-identical over every step", names.len());
     }
+    let bad = q4_a3b::UNACCEPTED.lock().unwrap();
+    assert!(bad.is_empty(), "{} greedy step(s) differ and no rule accepts them:\n{}", bad.len(), bad.join("\n"));
 }
 

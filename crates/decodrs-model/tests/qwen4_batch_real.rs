@@ -26,6 +26,8 @@
 mod common;
 #[path = "common/qwen4.rs"]
 mod q4;
+#[path = "common/q4_a3b.rs"]
+mod q4_a3b;
 #[path = "common/q4_gates.rs"]
 mod gates;
 

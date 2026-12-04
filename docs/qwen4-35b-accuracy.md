@@ -6,7 +6,7 @@ run as `-ngl 0 --device none`. Fixtures and commands: `/data/cache/bonsai/qwen4-
 (`ggml_cpu_next_token_top20.json`, `ggml_cpu_greedy_forced_top5.json`,
 `ggml_cpu_modes_p100_prose.json`) and `tools/fx_cpu_backend.sh`, `fx_cpu_modes.sh`,
 `fx_cpu_modes2.sh`. Logs: `/data/cache/bonsai/q-dev-logs/s6`. No limit was changed on the strength
-of this page; the two rules at the end are proposals.
+of this page by its author; the two rules at the end were adopted by the owner afterwards.
 
 **Summary.** This model, at this quantisation, turns differences below 1e-4 into 10-40 % by its
 last block. llama.cpp shows it against itself: the same tokens give logprobs 0.3-1.0 apart
@@ -169,7 +169,7 @@ p100_code, 9 of 300 on p700_chat, 0 of 300 on p700_repeat and 13 of 300 on p3000
 
 The device's differences up to where `greedy_a3b` stops (p100_prose step 3):
 
-| fixture, step | CUDA gap | ours | llama.cpp CPU, one token per step | under the proposal |
+| fixture, step | CUDA gap | ours | llama.cpp CPU, one token per step | under rule 2 |
 |---|---|---|---|---|
 | p10_english 1 | 0.243 | 9564 | 17163 -1.673, 9564 -1.811 | near-tie |
 | p10_english 20 | 0.287 | 357 | 357 | CPU backend's argmax |
@@ -194,14 +194,68 @@ the first failure.
   flip per block.
 * `Qwen4Batch` on the CPU backend beyond a few hundred tokens (about 10 minutes per 100 tokens).
 
-## 9. Proposals (not adopted)
+## 9. Adopted rules (owner's decision, 2026-12-04)
 
-1. **Top-20, per prompt:** pass if head and mean are within the existing 1.0 / 0.5, or within 1.5
-   times the reference's own CPU-vs-CUDA difference on the same prompt (section 1, llama.cpp CPU
-   column). On today's numbers all three device failures would pass: p100_code head 1.114
-   against 1.5 x 0.830 = 1.245, p700_chat mean 0.583 against 1.5 x 0.461 = 0.692, p1500_prose
-   0.864 / 0.534 against 1.5 x 2.855 / 1.424. The margin on the first two is small.
-2. **Greedy:** a step where our token differs from the CUDA oracle's is accepted if llama.cpp
-   picks our token under at least one batching of the same tokens (CPU or CUDA), or the existing
-   near-tie rule holds. This needs the teacher-forced fixtures in more than one batching; today
-   only the one-token-per-step CPU run exists for all six fixtures.
+Both rules apply to the Qwen4-35B-A3B device gates only (`a3b_` fixtures of
+`tests/qwen4_batch_real.rs`; code in `tests/common/q4_a3b.rs`). Every other model's limits are
+unchanged.
+
+**Rule 1, next-token.** A prompt passes if `head <= max(1.0, 1.5 x ref_head)` and
+`mean <= max(0.5, 1.5 x ref_mean)`, where `ref_*` is llama.cpp's own CPU backend against its CUDA
+fixture on the same prompt, computed by the test from
+`tests/fixtures/qwen4_35b/ggml_cpu_next_token_top20.json` (over the tokens both top-20 lists
+hold). The argmax condition is as before. The factor is `A3B_REF_FACTOR`. Head / mean:
+
+| prompt | device | reference's own | limit applied | passes by |
+|---|---|---|---|---|
+| p1_one_token | 0.072 / 0.027 | 0.181 / 0.079 | 1.000 / 0.500 | fixed limit |
+| p10_english | 0.001 / 0.298 | 0.005 / 0.348 | 1.000 / 0.523 | fixed limit |
+| p100_prose | 0.000 / 0.000 | 0.000 / 0.000 | 1.000 / 0.500 | fixed limit |
+| p100_code | 1.114 / 0.314 | 0.830 / 0.308 | 1.245 / 0.500 | reference spread (head) |
+| p700_prose | 0.573 / 0.191 | 0.736 / 0.280 | 1.104 / 0.500 | fixed limit |
+| p700_repeat | 0.000 / 0.000 | 0.000 / 0.000 | 1.000 / 0.500 | fixed limit |
+| p700_chat_think_off | 0.052 / 0.263 | 0.243 / 0.347 | 1.000 / 0.521 | fixed limit |
+| p700_chat | 0.002 / 0.583 | 0.002 / 0.461 | 1.000 / 0.692 | reference spread (mean) |
+| p1500_prose | 0.864 / 0.534 | 2.855 / 1.424 | 4.283 / 2.136 | reference spread (mean) |
+| p1500_code | 0.328 / 0.171 | 0.837 / 0.344 | 1.255 / 0.516 | fixed limit |
+| p3000_prose | 0.001 / 0.131 | 0.000 / 0.205 | 1.000 / 0.500 | fixed limit |
+| p3000_code | 0.001 / 0.254 | 0.001 / 0.664 | 1.000 / 0.996 | fixed limit |
+| p3000_repeat | 0.000 / 0.080 | 0.000 / 0.218 | 1.000 / 0.500 | fixed limit |
+| p3000_chat | 0.001 / 0.215 | 0.001 / 0.433 | 1.000 / 0.649 | fixed limit |
+| p5000_prose | 0.709 / 0.208 | 0.521 / 0.202 | 1.000 / 0.500 | fixed limit |
+| p10000_prose | 0.446 / 0.201 | 0.371 / 0.357 | 1.000 / 0.536 | fixed limit |
+| p10000_chat | 0.787 / 0.464 | 0.435 / 0.501 | 1.000 / 0.751 | fixed limit |
+
+The rule is loose where the reference is loose: on p1500_prose it would accept 4.28 / 2.14.
+
+**Rule 2, greedy.** A step where our token differs from the CUDA oracle's is accepted if the
+near-tie rule of every model holds (oracle top-2 gap below 0.5 and our gap below the head limit),
+or if our token is llama.cpp's argmax at that step under one of its evaluations of the same
+teacher-forced tokens: its CPU backend one token per step (`ggml_cpu_greedy_forced_top5.json`) or
+its CPU backend with the position re-prefilled as the last row of one batch
+(`ggml_cpu_greedy_one_batch.json`, generated only for the steps the first two do not accept).
+Anything else fails. The share limit on near-tie differences is unchanged.
+
+Result on the device (2026-12-04, one card, `greedy_a3b`; the six fixtures alone and together are
+bit-identical over every step):
+
+| fixture | steps | differ | near-tie | CPU one token per step | CPU one batch | unaccepted |
+|---|---|---|---|---|---|---|
+| p10_english | 217 | 6 | 6 | 0 | 0 | 0 |
+| p100_prose | 300 | 22 | 15 | 3 | 1 (step 3) | 3 |
+| p100_code | 300 | 11 | 11 | 0 | 0 | 0 |
+| p700_chat | 300 | 7 | 6 | 1 | 0 | 0 |
+| p700_repeat | 300 | 0 | 0 | 0 | 0 | 0 |
+| p3000_chat | 300 | 11 | 9 | 2 | 0 | 0 |
+
+**The greedy gate does not pass.** Three steps of p100_prose are accepted by no branch; at each of
+them the device itself is within 0.13 of a tie between its token and the oracle's, and the CUDA
+gap is just over the 0.5 near-tie limit:
+
+| step | ours (our gap over the oracle's token) | CUDA (top-2 gap) | llama.cpp CPU, one token per step | llama.cpp CPU, one batch |
+|---|---|---|---|---|
+| 10 | 496 (0.022) | 220 (0.565) | 343 -1.939, 220 -1.958, 90448 -2.075 | 220 -1.718, 52965 -2.315, 90448 -2.356 |
+| 83 | 50 (0.122) | 33 (0.681) | 33 -0.341, 85 -2.072, 50 -2.361 | 33 -0.652, 85 -1.179, 50 -3.130 |
+| 298 | 5224 (0.011) | 3421 (0.581) | 3421 -1.943, 78241 -2.542, 2124 -2.748 | 3421 -1.917, 2124 -2.643, 78241 -2.656 |
+
+Nothing was widened for them.
