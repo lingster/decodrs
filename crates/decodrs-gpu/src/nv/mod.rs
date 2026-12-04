@@ -134,6 +134,7 @@ mod q4_glue;
 mod q4_glue_dense;
 mod q4_glue_ple;
 mod q4_glue_router;
+mod q4_gdn;
 mod ink_glue;
 mod ink_glue_conv;
 mod ink_glue_mix;

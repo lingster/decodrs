@@ -75,12 +75,14 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // Qwen3.8 attention (128-thread CTAs, 12 query heads x 8 dims of
     // accumulators per thread): at <= 255 regs 2 CTAs per SM; 19.2 KiB shared
     ("q4_attn", 255, 20 * 1024),
+    ("q4_attn_g2", 255, 20 * 1024),
     ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),
     // indexer: a thread per pool (4 dots, a key half in registers) with the
     // row's 4 x 128 queries in shared memory; top-k: 512 threads, 2048 bins
     ("q4_score", 96, 2048),
+    ("q4_score_h2", 96, 2048),
     ("q4_topk", 64, 9 * 1024),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
@@ -375,6 +377,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("sigmoid_fold", 42, 4096),
     ("reduce_gated_fold", 42, 4096),
     ("gdn_in", 42, 128),
+    // qwen4exp gdn (src/nv/q4_gdn.rs): the conv one head of 128 channels per
+    // CTA, full occupancy; the recurrence 256 threads holding 32 state rows
+    // in registers (16 per thread), 4 CTAs per SM need <= 64 regs; shared:
+    // 16 rows of k | q, v (32), gates, outputs (32)
+    ("q4g_conv", 42, 32),
+    ("q4g_rec", 64, 16 * 1024 + 16 * 128 + 16 * 16 + 16 * 128),
+    ("q4g_norm", 42, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

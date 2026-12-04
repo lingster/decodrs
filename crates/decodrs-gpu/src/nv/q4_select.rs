@@ -9,28 +9,26 @@
 //! does. The CPU sums the dot products in f64; the difference is the f32
 //! rounding of a 128-term chain (`tests/q4_select.rs` measures it).
 
-use super::q4_attn::{shape, Q4_IHD};
+use super::q4_attn::{shape, Q4_IHD, Q4_IHEADS};
 use super::{Arg, NvBackend};
 use crate::q4::Q4Select;
 use crate::Result;
-
-/// Indexer heads the score kernel is written for (`IH`).
-const Q4_IH: usize = 4;
 
 impl NvBackend {
     pub(crate) fn q4_select_nv(&mut self, a: &Q4Select) -> Result<()> {
         const W: &str = "q4_select";
         let nr = a.rows.n_rows;
-        if a.idx_heads != Q4_IH || a.idx_hd != Q4_IHD || a.ratio == 0 || a.n_top == 0 {
-            return Err(shape(W, format!("the kernels serve {Q4_IH} heads of {Q4_IHD}, ratio > 0, n_top > 0 (got {} x {}, {}, {})", a.idx_heads, a.idx_hd, a.ratio, a.n_top)));
-        }
+        let entry = Q4_IHEADS.iter().find(|h| h.0 == a.idx_heads).map(|h| h.1);
+        let Some(entry) = entry.filter(|_| a.idx_hd == Q4_IHD && a.ratio > 0 && a.n_top > 0) else {
+            return Err(shape(W, format!("the kernels serve {:?} heads of {Q4_IHD}, ratio > 0, n_top > 0 (got {} x {}, {}, {})", Q4_IHEADS.map(|h| h.0), a.idx_heads, a.idx_hd, a.ratio, a.n_top)));
+        };
         // the most pools a row can see: no row needs a selection otherwise
         let max_vis = a.rows.max_kv / a.ratio;
         if nr == 0 || max_vis <= a.n_top {
             return Ok(());
         }
         let c = self.q4_dev(W, &a.cache, a.rows.n_seqs, a.ratio)?;
-        let q = self.ptr_f32(a.q, nr * Q4_IH * Q4_IHD)?;
+        let q = self.ptr_f32(a.q, nr * a.idx_heads * Q4_IHD)?;
         let sel = self.ptr(a.sel, nr * a.n_top * 4)?;
         let pos = self.ptr(a.rows.pos, nr * 4)?;
         let seq = self.ptr(a.rows.seq, nr * 4)?;
@@ -43,7 +41,7 @@ impl NvBackend {
         let [tbl, stride, prows, bb] = c.args();
         let inv = 1.0 / (a.idx_hd as f32).sqrt();
         self.launch(
-            "q4_score",
+            entry,
             (max_vis.div_ceil(128) as u32, nr as u32),
             128,
             0,
