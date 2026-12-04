@@ -4,7 +4,7 @@
 //! of kernel for a call. Every kernel computes the arithmetic of
 //! [`crate::qmat::arith`] bit for bit.
 
-use super::qmma::SORT_MAX;
+use super::qmma::sort_max;
 use super::qnames::{kernel, QVar};
 use super::{Arg, NvBackend};
 use crate::cpu::check_qmat_load;
@@ -160,9 +160,9 @@ impl NvBackend {
         match kind {
             QKernels::Mv => return self.q_mv(w, pw, mb, psc, xq, xd, pairs, py),
             QKernels::Mma => {
-                // an expert call sorts at most SORT_MAX pairs at a time: slices of rows
+                // an expert call sorts at most sort_max pairs at a time: slices of rows
                 let k = pairs.n / pairs.rows;
-                let per = if pairs.ids == 0 { pairs.rows } else { (SORT_MAX / k).max(1) };
+                let per = if pairs.ids == 0 { pairs.rows } else { (sort_max(w.fmt, w.n_mat) / k).max(1) };
                 let mut r0 = 0;
                 while r0 < pairs.rows {
                     let r = per.min(pairs.rows - r0);
