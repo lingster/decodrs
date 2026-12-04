@@ -31,9 +31,10 @@ impl NvBackend {
         const W: &str = "q4_attention";
         let (nr, nh, nkv) = (a.rows.n_rows, a.n_head, a.n_head_kv);
         let group = if nkv > 0 && nh % nkv == 0 { nh / nkv } else { 0 };
-        // the heads per CTA: a kernel's G dividing the group; 6 of the
-        // model's 12 (measured faster than 12 at 1-16 decode rows: half the
-        // serial work and registers per CTA); DECODRS_Q4_HEADS overrides
+        // the heads per CTA: a kernel's G dividing the group; half the group
+        // when a kernel has it (6 of 12 measured faster than 12 at 1-16 decode
+        // rows: half the serial work and registers per CTA; 4 of 8 by
+        // analogy, not measured), else the whole group; DECODRS_Q4_HEADS overrides
         let fits: Vec<(usize, &'static str)> = Q4_GROUPS.iter().copied().filter(|g| group > 0 && group % g.0 == 0).collect();
         if fits.is_empty() || a.hd != Q4_HD {
             return Err(shape(W, format!("the kernels serve head dim {Q4_HD} and query heads per KV head in multiples of {:?} (got {}, {nh} / {nkv})", Q4_GROUPS.map(|g| g.0), a.hd)));
@@ -73,7 +74,7 @@ impl NvBackend {
         let want = std::env::var("DECODRS_Q4_HEADS").ok().and_then(|v| v.parse::<usize>().ok());
         let (g, entry) = match want {
             Some(w) => *fits.iter().find(|f| f.0 == w).unwrap_or(&fits[0]),
-            None => *fits.iter().find(|f| f.0 == 6).unwrap_or(&fits[0]),
+            None => *fits.iter().find(|f| 2 * f.0 == group).or_else(|| fits.iter().find(|f| f.0 == group)).unwrap_or(&fits[0]),
         };
         let hs = group / g;
         self.launch(

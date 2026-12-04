@@ -16,7 +16,7 @@ use decodrs_gpu::cpu::CpuBackend;
 use decodrs_gpu::nv::NvBackend;
 use decodrs_gpu::Backend;
 use q4::ops::{get, pool_bytes, prep, set_pool, upload};
-use q4::{Cfg, Host, HD, IH, IHD, NH};
+use q4::{Cfg, Host, HD, IH, IHD};
 
 fn ulps(a: f32, b: f32) -> u32 {
     if a.is_nan() && b.is_nan() {
@@ -52,7 +52,7 @@ fn run(cpu: &mut CpuBackend, nv: &mut NvBackend, cfg: Cfg, seqs: &[(usize, usize
     let (dc, dn) = (upload(cpu, &h), upload(nv, &h));
     prep(cpu, &h, &dc).unwrap();
     prep(nv, &h, &dn).unwrap();
-    let (nq, ni) = (h.n_rows * NH * HD, h.n_rows * IH * IHD);
+    let (nq, ni) = (h.n_rows * h.cfg.nh * HD, h.n_rows * IH * IHD);
     let (qc, qn) = (get(cpu, dc.q_out, nq), get(nv, dn.q_out, nq));
     let (ic, inn) = (get(cpu, dc.iq_out, ni), get(nv, dn.iq_out, ni));
     let (pc, pn) = (pool_bytes(cpu, &h, &dc), pool_bytes(nv, &h, &dn));
@@ -108,10 +108,10 @@ fn row_bits_independent_of_the_call() {
         let d = upload(&mut nv, &hr);
         set_pool(&mut nv, &d, &pool);
         prep(&mut nv, &hr, &d).unwrap();
-        let q = get(&mut nv, d.q_out, NH * HD);
+        let q = get(&mut nv, d.q_out, h.cfg.nh * HD);
         let iq = get(&mut nv, d.iq_out, IH * IHD);
         let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
-        assert!(same(&q, &q_all[r * NH * HD..][..NH * HD]), "row {r}: queries differ alone");
+        assert!(same(&q, &q_all[r * h.cfg.nh * HD..][..h.cfg.nh * HD]), "row {r}: queries differ alone");
         assert!(same(&iq, &iq_all[r * IH * IHD..][..IH * IHD]), "row {r}: indexer queries differ alone");
         assert!(pool_bytes(&mut nv, &hr, &d) == pool, "row {r}: the cache differs alone");
     }
@@ -129,7 +129,7 @@ fn pool_beyond_4_gib() {
     let h = Host::new(Cfg { prefill_rows: false, ..Cfg::new(512) }, &[(2045, 7)]);
     let d = upload(&mut nv, &h);
     prep(&mut nv, &h, &d).unwrap();
-    let low = (get(&mut nv, d.q_out, 7 * NH * HD), pool_bytes(&mut nv, &h, &d));
+    let low = (get(&mut nv, d.q_out, 7 * h.cfg.nh * HD), pool_bytes(&mut nv, &h, &d));
     let shift = ((17usize << 28) / h.block_bytes) as u32 + 1;
     let big = nv.alloc(h.pool.len() + shift as usize * h.block_bytes).unwrap();
     let big_at = big.at(shift as usize * h.block_bytes);
@@ -141,6 +141,15 @@ fn pool_beyond_4_gib() {
     prep(&mut nv, &h, &d2).unwrap();
     let mut high = vec![0u8; h.pool.len()];
     nv.download(big_at, &mut high).unwrap();
-    assert!(get(&mut nv, d2.q_out, 7 * NH * HD) == low.0, "queries differ");
+    assert!(get(&mut nv, d2.q_out, 7 * h.cfg.nh * HD) == low.0, "queries differ");
     assert!(high == low.1, "blocks past 4 GiB differ");
+}
+
+/// Qwen4-35B-A3B: 16 query heads over 2 KV heads, the same indexer.
+#[test]
+fn sixteen_query_heads() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut cpu = CpuBackend::new();
+    let cfg = Cfg { nh: 16, page_rows: 48, ..Cfg::new(512) };
+    run(&mut cpu, &mut nv, cfg, &[(0, 4), (3, 9), (2047, 4), (301, 17)]);
 }

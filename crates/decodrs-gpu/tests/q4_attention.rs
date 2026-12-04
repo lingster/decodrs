@@ -19,7 +19,7 @@ use decodrs_gpu::cpu::CpuBackend;
 use decodrs_gpu::nv::NvBackend;
 use decodrs_gpu::Backend;
 use q4::ops::{attention, get, upload, u32s, Dev};
-use q4::{Cfg, Host, Rng, HD, NH, RATIO};
+use q4::{Cfg, Host, Rng, HD, RATIO};
 
 const RTOL: f32 = 2e-4;
 const ATOL: f32 = 2e-5;
@@ -60,7 +60,7 @@ fn run_h(cpu: &mut CpuBackend, nv: &mut NvBackend, h: &Host, sel: Option<&[u32]>
     let (dc, dn) = (with_sel(cpu, h, &s), with_sel(nv, h, &s));
     attention(cpu, h, &dc, None, sel.is_some()).unwrap();
     attention(nv, h, &dn, None, sel.is_some()).unwrap();
-    let n = h.n_rows * NH * HD;
+    let n = h.n_rows * h.cfg.nh * HD;
     let (want, got) = (get(cpu, dc.out, n), get(nv, dn.out, n));
     let (w, i) = worst(&got, &want, RTOL, ATOL);
     eprintln!("{:?} n_top {} sel {}: worst {w:.3} of tolerance at {i}", h.seqs, h.cfg.n_top, sel.is_some());
@@ -140,12 +140,12 @@ fn unselected_rows_are_never_read() {
 fn row_bits_independent_of_the_call() {
     let Some(mut nv) = NvBackend::try_new() else { return };
     let mut cpu = CpuBackend::new();
-    let w = NH * HD;
     for (cfg, sel) in [(Cfg { page_rows: 16, ..Cfg::new(8) }, true), (Cfg { page_rows: 48, ..Cfg::new(512) }, false)] {
         let seqs = [(60, 6), (40, 1), (2, 3), (700, 2)];
         let h = Host::new(cfg, &seqs);
         let s = choose(&h, false);
         let all = run_h(&mut cpu, &mut nv, &h, sel.then_some(&s[..]));
+        let w = cfg.nh * HD;
         for r in 0..h.n_rows {
             let hr = h.only_row(r);
             let d = with_sel(&mut nv, &hr, &s[r * cfg.n_top..][..cfg.n_top]);
@@ -169,7 +169,7 @@ fn pool_beyond_4_gib() {
     let s = choose(&h, true);
     let d = with_sel(&mut nv, &h, &s);
     attention(&mut nv, &h, &d, None, true).unwrap();
-    let low = get(&mut nv, d.out, 3 * NH * HD);
+    let low = get(&mut nv, d.out, 3 * h.cfg.nh * HD);
     let shift = ((17usize << 28) / h.block_bytes) as u32 + 1;
     let big = nv.alloc(h.pool.len() + shift as usize * h.block_bytes).unwrap();
     nv.upload(big.at(shift as usize * h.block_bytes), &h.pool).unwrap();
@@ -178,6 +178,41 @@ fn pool_beyond_4_gib() {
     nv.upload(d.table, &tb).unwrap();
     let d2 = Dev { pool: big.into(), ..d };
     attention(&mut nv, &h, &d2, None, true).unwrap();
-    let high = get(&mut nv, d2.out, 3 * NH * HD);
+    let high = get(&mut nv, d2.out, 3 * h.cfg.nh * HD);
     assert!(low.iter().zip(&high).all(|(a, b)| a.to_bits() == b.to_bits()), "blocks past 4 GiB differ");
+}
+
+/// Qwen4-35B-A3B: 16 query heads over 2 KV heads (8 per KV head).
+#[test]
+fn sixteen_query_heads() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut cpu = CpuBackend::new();
+    let c16 = |n_top| Cfg { nh: 16, ..Cfg::new(n_top) };
+    run(&mut cpu, &mut nv, c16(512), &[(0, 1), (700, 1), (2050, 1), (300, 17)], false);
+    run(&mut cpu, &mut nv, Cfg { page_rows: 16, ..c16(8) }, &[(100, 8), (40, 1), (3, 40)], true);
+    run(&mut cpu, &mut nv, c16(512), &[(2046, 11), (20000, 2)], true);
+    // unselected rows poisoned
+    let mut h = Host::new(c16(8), &[(103, 1)]);
+    let sel = choose(&h, true);
+    let mut keep = vec![false; 104];
+    sel.iter().for_each(|&j| (0..RATIO).for_each(|i| keep[j as usize * RATIO + i] = true));
+    for q in (0..=103).filter(|&q| !keep[q]) {
+        for v in [false, true] {
+            let at = h.kv_at(0, q, v);
+            h.pool[at..at + q4::KVW * 2].fill(q4::POISON);
+        }
+    }
+    run_h(&mut cpu, &mut nv, &h, Some(&sel));
+    // a row alone gives the same bits
+    let h = Host::new(Cfg { page_rows: 16, ..c16(8) }, &[(60, 6), (40, 1), (700, 2)]);
+    let s = choose(&h, false);
+    let all = run_h(&mut cpu, &mut nv, &h, Some(&s));
+    let w = 16 * HD;
+    for r in 0..h.n_rows {
+        let hr = h.only_row(r);
+        let d = with_sel(&mut nv, &hr, &s[r * 8..][..8]);
+        attention(&mut nv, &hr, &d, None, true).unwrap();
+        let got = get(&mut nv, d.out, w);
+        assert!(got.iter().zip(&all[r * w..][..w]).all(|(a, b)| a.to_bits() == b.to_bits()), "16 heads: row {r} differs alone");
+    }
 }
