@@ -372,6 +372,43 @@ What a one-row pass still spends above the 1.43 ms weight-read floor is kernel l
 launches: attention 0.75 ms for 28 launches reading almost nothing, and each of the four linears
 per layer about 0.3 ms above its weight read.
 
-Not done: a faster prefill (the GEMMs at 1024 rows run at 35-53
-TFLOPS); TTFT at 128-256 concurrent requests is 2-3x vLLM's (prefill throughput, not scheduling:
-larger row caps and smaller decode reservations changed nothing on a null model).
+### Next steps (decided 2026-12-04; none started)
+
+Where the time is, from the windows above and the saved per-request files:
+
+* One row past a 1000-token prefix (c1 357 against SGLang 388): 2.80 ms per token = the pass
+  2.64 ms + about 0.16 ms outside it (scheduler, sampling, uploads, readback, HTTP). Floor of the
+  pass 1.61 ms (weights 1.43, K/V of ~1,300 keys 0.18). Above it: attention 0.49 ms (per launch
+  fixed 0.16, loads 0.23, q K^T and softmax 0.11, P V 0.17; the two full chunks are serial
+  chains of 8 blocks), the four linears 0.38 (two normed prep launches 0.12, the GEMMs 0.26),
+  prep 0.07, logits read 0.04. 256-key chunks are the measured fix (2.64 -> 2.51 ms, c1 357 ->
+  380) and stay a switch.
+* Time to first token: at c256 the three engines' tails agree (p90 4.45 s here, 4.36 SGLang, 4.87
+  vLLM: a second wave waiting for memory); the medians differ through the first wave (p25 / p50
+  0.69 / 1.74 s here, 0.39 / 0.78 SGLang). At c128 (34k prompt tokens admitted at once) SGLang
+  has every first token by 0.73 s, decodrs by 1.70 s (p50 0.07 / 0.15, p90 0.60 / 1.24): 20k
+  tok/s effective against 37k tok/s of the prefill passes alone, because a mixed pass gives
+  prompts 128 rows once sequences decode. With 1,024 mixed rows (window w3): c128 p95 1.51 ->
+  1.01 s at -7% throughput; no change at c256, where the 56k-position pool admits.
+* A 1,024-row prefill pass, 27 ms: gate_up 7.2 (53 TFLOPS), down 5.7 (30), qkv 5.2 (49),
+  attn_output 4.1 (28), attention 2.5, prep 1.4, head and read 1.1; the kernels' own ceiling is
+  71 TFLOPS, where the linears would take 12.7 instead of 22.2 ms.
+
+In this order:
+
+1. Prefill-first while a prompt backlog exists (a mixed pass takes prompt rows up to the row
+   cap), a per-model setting like the admission reserve: the null-model check first, then TTFT
+   and throughput at c64-c256. Estimate at c128: last first token 1.7 -> 0.9-1.0 s, p90 1.24 ->
+   about 0.8 s, a few percent of throughput during the burst; little at c256.
+2. The 0.16 ms outside the pass at c1: measure with `DECODRS_SCHED_PROFILE`, then overlap what
+   does not need the device idle (the next pass's uploads). Estimate 0.05-0.08 ms, 2-3% at c1.
+3. Truncation profile of `down` and `attn_output` at many rows (few outputs, long K: 40% of the
+   ceiling). At 50 TFLOPS: -4.4 ms of the 27 ms prefill pass (37k -> 44k tok/s) and 2-3% of a
+   256-row decode pass.
+4. After those: a few-row attention variant for calls of 83-246 CTAs (c8 past a prefix: 136)
+   with only the page-table-once half of `q3_attn_dmf`. Estimate 2-3% at c8 with the prefix.
+
+All estimates, not measurements.
+
+Not done: Q8_0 timing of the current defaults; GEMMs beyond the 71 TFLOPS ceiling (another
+arithmetic for every linear).
