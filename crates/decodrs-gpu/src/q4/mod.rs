@@ -91,12 +91,14 @@ pub struct Q4Add {
 /// inj[t]   = (inject xn) * (1/hc)                                     [hc]   (if `inject`)
 /// ```
 ///
-/// The three projections (down, inject, up) take their operands rounded
-/// to f16 (`f16(w)`, `f16(xn)`, `f16(silu(..))`, round to nearest even,
-/// subnormals kept) and sum exact products: the tensor-core definition,
-/// the same for every row count (`cpu_q4::mix_tc_round`; the device sums in
-/// f32 mma in a fixed order). `DECODRS_Q4_MIX_F32=1` selects the earlier
-/// unrounded f32 definition on the CPU backend, for comparison.
+/// The three projections (down, inject, up) take their weights rounded to
+/// f16 (`f16(w)`) and their activations (`xn`, `silu(..)`) as two f16 parts
+/// `f16(x) + f16(x - f16(x))` (round to nearest even, subnormals kept) and
+/// sum exact products: the tensor-core definition, the same for every row
+/// count (`cpu_q4::mix_tc_round2`; the device sums in f32 mma in a fixed
+/// order, each chunk's high part then its low part). `DECODRS_Q4_MIX_P1=0`
+/// selects single f16 activations (device and CPU), `DECODRS_Q4_MIX_F32=1`
+/// the earlier unrounded f32 definition on the CPU backend, for comparison.
 #[derive(Clone, Copy, Debug)]
 pub struct Q4Mix {
     pub n_rows: usize,

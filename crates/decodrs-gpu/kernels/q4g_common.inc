@@ -73,3 +73,31 @@ Lbs_$(UID):
     and.b32 $(tmp), $(wd), 0xffff0000;
     mov.b32 $(hi), $(tmp);
 #endmacro
+
+// ---- the two-part activation operand (P1, DECODRS_Q4_MIX_P1) ----
+// FB (an f16x2 word holding f16(X0) low, f16(X1) high) becomes the low
+// parts f16(X0 - f16(X0)), f16(X1 - f16(X1)) (the differences are exact in
+// f32). Registers: %lh0, %lh1 (.b16), %lp0, %lp1 (.f32).
+#macro LO2 FB, X0, X1
+    mov.b32 {%lh0, %lh1}, $(FB);
+    cvt.f32.f16 %lp0, %lh0;
+    cvt.f32.f16 %lp1, %lh1;
+    sub.rn.f32 %lp0, $(X0), %lp0;
+    sub.rn.f32 %lp1, $(X1), %lp1;
+    cvt.rn.f16x2.f32 $(FB), %lp1, %lp0;
+#endmacro
+
+// One chunk's mma of 8 rows from f32 activations X0..X3 (k slots 2 tig,
+// 2 tig + 1, 2 tig + 8, 2 tig + 9) into accumulators A$(J) .. A$(J + 3):
+// the operand rounded to f16; with P1 then its low part's mma into the
+// same accumulators (high step first). Uses %fa0..3 (A), %fb0, %fb1.
+#macro TC_MMA_X A, J, X0, X1, X2, X3
+    cvt.rn.f16x2.f32 %fb0, $(X1), $(X0);
+    cvt.rn.f16x2.f32 %fb1, $(X3), $(X2);
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {$(A)$(J), $(A)$(J+1), $(A)$(J+2), $(A)$(J+3)}, {%fa0, %fa1, %fa2, %fa3}, {%fb0, %fb1}, {$(A)$(J), $(A)$(J+1), $(A)$(J+2), $(A)$(J+3)};
+#if P1
+    #LO2 %fb0, $(X0), $(X1)
+    #LO2 %fb1, $(X2), $(X3)
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {$(A)$(J), $(A)$(J+1), $(A)$(J+2), $(A)$(J+3)}, {%fa0, %fa1, %fa2, %fa3}, {%fb0, %fb1}, {$(A)$(J), $(A)$(J+1), $(A)$(J+2), $(A)$(J+3)};
+#endif
+#endmacro

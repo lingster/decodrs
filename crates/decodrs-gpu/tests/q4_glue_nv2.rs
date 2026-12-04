@@ -73,8 +73,8 @@ fn q4_glue_ops_run_on_the_card_of_their_parameters() {
     for (i, g) in got.iter().enumerate() {
         let what = format!("nv2 card {}", 1 - i);
         assert_rel(&format!("{what} mix res"), &g.0 .0, &want.0 .0, 1e-6);
-        assert_rel(&format!("{what} mix cur"), &g.0 .1, &want.0 .1, 3e-4);
-        assert_rel(&format!("{what} mix inj"), &g.0 .2, &want.0 .2, 3e-4);
+        assert_rel(&format!("{what} mix cur"), &g.0 .1, &want.0 .1, q4::mix_tol());
+        assert_rel(&format!("{what} mix inj"), &g.0 .2, &want.0 .2, q4::mix_tol());
         assert_eq!(g.1 .0, want.1 .0, "{what} router ids");
         assert_rel(&format!("{what} router wts"), &g.1 .1, &want.1 .1, 2e-6);
         assert_rel(&format!("{what} ple res"), &g.2 .0[0], &want.2 .0[0], 2e-6);

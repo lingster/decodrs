@@ -12,22 +12,45 @@ use super::ink::math::{dot64, matvec, rms_inplace, sigmoid};
 use crate::q4::{InkDense, Q4Add, Q4Attn, Q4HcLo, Q4HcPost, Q4HcPre, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Out, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
 use crate::{Error, Result};
 
-/// The mixer's projection definition. Default: the tensor-core one — the
-/// operands of the down, inject and up products (weights, `xn`, and
-/// `silu(lo / hc)`) rounded to f16 (round to nearest even, subnormals kept),
-/// then exact products summed (in f64 here; f32 mma sums on the device).
-/// `DECODRS_Q4_MIX_F32=1`: the earlier f32 definition (no rounding), for
-/// comparison.
+/// The mixer's projection definition: the tensor-core one — the weights of
+/// the down, inject and up products rounded to f16, their activation
+/// operands (`xn`, `silu(lo / hc)`) as two f16 parts ([`mix_tc_round2`];
+/// [`mix_p1`]), then exact products summed (in f64 here; f32 mma sums on the
+/// device, high part then low part per chunk). Rounding: nearest even,
+/// subnormals kept. `DECODRS_Q4_MIX_P1=0`: single f16 activations;
+/// `DECODRS_Q4_MIX_F32=1`: the earlier f32 definition (no rounding).
 pub fn mix_tc_round(x: f32) -> f32 {
     crate::host::f16_to_f32(crate::host::f32_to_f16(x))
 }
 
-fn mix_rounding() -> fn(f32) -> f32 {
+/// The two-part ("P1") activation operand: `hi = f16(x)`, `lo = f16(x - hi)`
+/// (both round to nearest even, subnormals kept), held as `hi + lo` (exact
+/// in f32). The device runs the high part's mma, then the low part's, into
+/// the same accumulator.
+pub fn mix_tc_round2(x: f32) -> f32 {
+    let hi = mix_tc_round(x);
+    hi + mix_tc_round(x - hi)
+}
+
+/// The mixer's definition (PM decision 2026-12-04): the activation operands
+/// (`xn` into down and inject, `silu(lo / hc)` into up) in two f16 parts,
+/// weights f16, on the CPU definition and the device kernels alike.
+/// `DECODRS_Q4_MIX_P1=0`: the earlier single-f16 operands ("P2"), kept for
+/// comparison (with `DECODRS_Q4_MIX_F32=1`, the f32 one, CPU only).
+pub fn mix_p1() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q4_MIX_P1").map(|v| v != "0").unwrap_or(true))
+}
+
+/// (weight rounding, activation rounding) of the mixer's definition.
+fn mix_rounding() -> (fn(f32) -> f32, fn(f32) -> f32) {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *V.get_or_init(|| std::env::var("DECODRS_Q4_MIX_F32").is_ok_and(|v| v == "1")) {
-        |x| x
+        (|x| x, |x| x)
+    } else if mix_p1() {
+        (mix_tc_round, mix_tc_round2)
     } else {
-        mix_tc_round
+        (mix_tc_round, mix_tc_round)
     }
 }
 
@@ -81,8 +104,8 @@ impl CpuBackend {
         let gamma = self.rd(a.norm, w)?;
         // the projections' operands as the tensor-core definition holds them
         // (mix_tc_round); identity under the f32 definition
-        let rnd = mix_rounding();
-        let wr = |v: Vec<f32>| v.into_iter().map(rnd).collect::<Vec<f32>>();
+        let (rnd_w, rnd) = mix_rounding();
+        let wr = |v: Vec<f32>| v.into_iter().map(rnd_w).collect::<Vec<f32>>();
         let down = wr(self.rd_dense(a.down, a.dtype, rank * w)?);
         let up = wr(self.rd_dense(a.up, a.dtype, w * rank)?);
         let inject = match a.inject {

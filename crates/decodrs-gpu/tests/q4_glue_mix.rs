@@ -22,7 +22,8 @@ enum Add {
     Moe(usize),
 }
 
-/// Relative tolerances (of `assert_rel`) for res, cur and inj. res differs
+/// Relative tolerances (of `assert_rel`) for res, cur and inj under the
+/// single-f16 definition (`DECODRS_Q4_MIX_P1=0`). res differs
 /// only by the sigmoid of the combine. cur and inj by f32 vs f64 sums and,
 /// since the definition rounds operands to f16, by the rare operand whose
 /// f32 value differs by an ulp between cpu and device (norm sums f64 vs
@@ -31,6 +32,13 @@ enum Add {
 /// g of its row (measured up to 3e-5 absolute on these shapes, cur ~ 0.2
 /// rms), one xn operand one inj / lo sum.
 const TOL: (f32, f32, f32) = (1e-6, 3e-4, 3e-4);
+
+/// The tolerances in force: res as TOL; cur and inj by the definition
+/// (`q4::mix_tol`: two-part default 5e-6, single f16 3e-4). Run this file
+/// with and without `DECODRS_Q4_MIX_P1=0`.
+fn tol() -> (f32, f32, f32) {
+    (TOL.0, q4::mix_tol(), q4::mix_tol())
+}
 
 fn case(n: usize, rank: usize, dtype: DType, add: Add, inject: bool, rmax: usize, seed: u64) {
     let Some((mut cpu, mut nv)) = backends() else { return };
@@ -78,10 +86,10 @@ fn case(n: usize, rank: usize, dtype: DType, add: Add, inject: bool, rmax: usize
     let what = format!("mix n={n} rank={rank} {dtype:?} inject={inject}");
     for &r in RS.iter().filter(|&&r| r <= rmax) {
         let got = run_mix(&mut nv, &c(r), false);
-        assert_rel(&format!("{what} r={r} res"), &got.0, &want.0[..r * w], TOL.0);
-        assert_rel(&format!("{what} r={r} cur"), &got.1, &want.1[..r * n], TOL.1);
+        assert_rel(&format!("{what} r={r} res"), &got.0, &want.0[..r * w], tol().0);
+        assert_rel(&format!("{what} r={r} cur"), &got.1, &want.1[..r * n], tol().1);
         if inject {
-            assert_rel(&format!("{what} r={r} inj"), &got.2, &want.2[..r * 4], TOL.2);
+            assert_rel(&format!("{what} r={r} inj"), &got.2, &want.2[..r * 4], tol().2);
         }
         // the same bits as the rows of the full call
         assert_eq!(bits(&got.0), bits(&full.0[..r * w]), "{what} r={r}: res depends on the other rows");

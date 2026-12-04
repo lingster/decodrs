@@ -34,6 +34,19 @@ impl Q4Be for NvBackend {
     }
 }
 
+/// Relative tolerances (of `assert_rel`) of the mixer's cur and inj against
+/// the CPU definition: the two-part definition (default) 5e-6 (measured
+/// worst 2e-6: f32 mma sums against f64, exp by ex2.approx); with
+/// `DECODRS_Q4_MIX_P1=0` (single f16 operands) 3e-4, where an operand one
+/// f32 ulp apart across an f16 boundary moves its product by 2^-11.
+pub fn mix_tol() -> f32 {
+    if std::env::var("DECODRS_Q4_MIX_P1").is_ok_and(|v| v == "0") {
+        3e-4
+    } else {
+        5e-6
+    }
+}
+
 /// A dense weight as `dtype` (BF16: the values must already be BF16-exact).
 pub fn weight<B: Q4Be>(be: &mut B, b: &mut Bufs, v: &[f32], dtype: DType) -> View {
     match dtype {
