@@ -88,7 +88,9 @@ pub struct DevMoe {
     pub dtype: DType,
     pub experts: Glu,
     pub down: QMat,
-    pub shared: Glu,
+    /// Shared expert gate, up (always two matrices: `linear_q_glu_down`) and down.
+    pub sh_gate: QMat,
+    pub sh_up: QMat,
     pub shared_down: QMat,
 }
 
@@ -191,7 +193,8 @@ impl DevWeights {
                 dtype,
                 experts: up.glu(&m.gate, &m.up, hp.n_ff_exp, hp.n_expert)?,
                 down: up.qmat(&m.down, hp.n_expert)?,
-                shared: up.glu(&m.gate_sh, &m.up_sh, hp.n_ff_shexp, 1)?,
+                sh_gate: up.qmat(&m.gate_sh, 1)?,
+                sh_up: up.qmat(&m.up_sh, 1)?,
                 shared_down: up.qmat(&m.down_sh, 1)?,
             };
             blocks.push(DevBlock { hc_attn: up.hc(&b.hc_attn)?, hc_ffn: up.hc(&b.hc_ffn)?, mixer, ple, moe });

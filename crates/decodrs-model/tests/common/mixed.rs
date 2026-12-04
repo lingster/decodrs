@@ -184,6 +184,7 @@ impl<D: Qwen4Ops> Backend for Mixed<D> {
     fn load_qmat_glu(&mut self, f: QFmt, g: &[u8], u: &[u8], nff: usize, cols: usize, n: usize) -> Result<QMat> { self.d.load_qmat_glu(f, g, u, nff, cols, n) }
     fn linear_q_experts_glu(&mut self, w: &QMat, x: View, ids: View, k: usize, act: View, n: usize) -> Result<()> { self.d.linear_q_experts_glu(w, x, ids, k, act, n) }
     fn linear_q_glu(&mut self, w: &QMat, x: View, act: View, n: usize) -> Result<()> { self.d.linear_q_glu(w, x, act, n) }
+    fn linear_q_glu_down(&mut self, g: &QMat, u: &QMat, dn: &QMat, x: View, gu: View, y: View, n: usize) -> Result<()> { self.d.linear_q_glu_down(g, u, dn, x, gu, y, n) }
     fn top_candidates(&mut self, x: View, n: usize, k: usize) -> Result<Vec<(u32, f32)>> { self.d.top_candidates(x, n, k) }
     fn argmax(&mut self, x: View, n: usize) -> Result<u32> { self.d.argmax(x, n) }
     fn top_candidates_rows(&mut self, x: View, n: usize, k: usize, r: usize) -> Result<Vec<Vec<(u32, f32)>>> { self.d.top_candidates_rows(x, n, k, r) }

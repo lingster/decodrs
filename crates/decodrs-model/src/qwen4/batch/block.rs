@@ -138,18 +138,16 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         self.tick("attn: output")
     }
 
-    /// `silu(gate x) * up x` of a pair, routed (`ids`) or not.
-    fn glu(&mut self, g: &Glu, x: View, ids: Option<(View, usize)>, act: View, tmp: View, nff: usize) -> Result<(), String> {
+    /// `silu(gate x) * up x` of the routed experts (`ids`, `k` per row).
+    fn experts_glu(&mut self, g: &Glu, x: View, ids: View, k: usize, act: View, tmp: View, nff: usize) -> Result<(), String> {
         let n = self.n;
-        match (g, ids) {
-            (Glu::Fused(m), Some((ids, k))) => self.be.linear_q_experts_glu(m, x, ids, k, act, n),
-            (Glu::Fused(m), None) => self.be.linear_q_glu(m, x, act, n),
-            (Glu::Split { gate, up }, Some((ids, k))) => self
+        match g {
+            Glu::Fused(m) => self.be.linear_q_experts_glu(m, x, ids, k, act, n),
+            Glu::Split { gate, up } => self
                 .be
                 .linear_q_experts(gate, x, false, ids, k, act, n)
                 .and_then(|_| self.be.linear_q_experts(up, x, false, ids, k, tmp, n))
                 .and_then(|_| self.be.silu_mul(act, tmp, act, n * k * nff)),
-            (Glu::Split { gate, up }, None) => self.be.linear_q(gate, x, act, n).and_then(|_| self.be.linear_q(up, x, tmp, n)).and_then(|_| self.be.silu_mul(act, tmp, act, n * nff)),
         }
         .map_err(dev)
     }
@@ -161,12 +159,11 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         let r = Q4Router { n_rows: n, x: a.cur, w: m.router.into(), shared: m.shared_gate.into(), dtype: m.dtype, cols: hp.n_embd, n_exp: hp.n_expert, k, ids: a.ids, wts: a.wts, sgate: a.sgate };
         self.be.q4_router(&r).map_err(dev)?;
         self.tick("moe: router")?;
-        self.glu(&m.experts, a.cur, Some((a.ids, k)), a.act, a.act_up, hp.n_ff_exp)?;
+        self.experts_glu(&m.experts, a.cur, a.ids, k, a.act, a.act_up, hp.n_ff_exp)?;
         self.tick("moe: experts gate/up")?;
         self.be.linear_q_experts(&m.down, a.act, true, a.ids, k, a.src, n).map_err(dev)?;
         self.tick("moe: experts down")?;
-        self.glu(&m.shared, a.cur, None, a.sh_act, a.sh_up, hp.n_ff_shexp)?;
-        self.be.linear_q(&m.shared_down, a.sh_act, a.shared, n).map_err(dev)?;
+        self.be.linear_q_glu_down(&m.sh_gate, &m.sh_up, &m.shared_down, a.cur, a.sh_gu, a.shared, n).map_err(dev)?;
         self.tick("moe: shared expert")?;
         Ok(Q4Add { out: Q4Out::Moe { src: a.src, wts: a.wts, k, shared: a.shared, sgate: a.sgate }, inj })
     }
