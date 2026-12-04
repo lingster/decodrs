@@ -4,6 +4,11 @@
 //! group of 8, in a group beside other rows and prompt rows, in another slot
 //! of its group, and with `shared_keys` 0 or > 0.
 //!
+//! The same for key chunks of 256 and 128 positions (`set_q3_dm_chunk`:
+//! another arithmetic, the same for every row): a row's bits do not depend
+//! on which CTA computes its chunks (one per chunk, one per 512 keys of
+//! chunks, the few-row variant) or on its company.
+//!
 //! Tolerance: the f32 kernels' bound, |d| <= 2e-5 + 2e-4 |cpu| (q and the
 //! probabilities are carried as two f16 parts each, ~2^-22 relative; the
 //! rest is f32 summation order and ex2.approx).
@@ -122,6 +127,51 @@ fn decode_rows_do_not_depend_on_their_group() {
         let got = attention(&mut nv, &subset(&h, &sel), 1024, sel.len());
         for (slot, &k) in sel.iter().enumerate() {
             assert!(row(&got, slot) == row(&full, k), "decode row {k} in a call of {} differs", sel.len());
+        }
+    }
+}
+
+/// Every load choice of one chunk size gives the same bits, and those are
+/// within the f32 bound of the CPU definition.
+#[test]
+fn chunk_sizes_are_pass_independent() {
+    use decodrs_gpu::nv::q3_attn_dm::DmChunk;
+    let Some((mut cpu, mut nv)) = backends_dm() else { return };
+    // decode rows around every block and chunk edge of 128, 256 and 512, past a
+    // shared prefix or not, then prompt rows
+    let pos = [1100usize, 1151, 1152, 1215, 1216, 1279, 1280, 1407, 1408, 1535, 1536, 2047];
+    let mut seqs: Vec<(usize, usize)> = pos.iter().map(|&p| (p, 1)).collect();
+    seqs.extend([(1500, 5), (1030, 3)]);
+    let nd = pos.len();
+    let mut shared = Host::new(&seqs, 16, QW, 71);
+    share_prefix(&mut shared, 1024);
+    let short: Vec<(usize, usize)> = [0usize, 63, 64, 127, 128, 255, 256, 300, 383, 384, 511, 512].iter().map(|&p| (p, 1)).collect();
+    let plain = Host::new(&short, 16, QW, 72);
+    for chunk in [DmChunk::K512, DmChunk::K256, DmChunk::K128] {
+        nv.set_q3_dm_chunk(Some(chunk));
+        for (h, sk) in [(&shared, 1024usize), (&shared, 0), (&plain, 0)] {
+            // the definition: each row alone, one CTA per chunk, the normal kernel
+            nv.set_q3_dm_span1(Some(usize::MAX));
+            nv.set_q3_attn_few(Some(false));
+            let alone: Vec<Vec<f32>> = (0..nd).map(|k| attention(&mut nv, &subset(h, &[k]), sk, 1)).collect();
+            let want = attention(&mut cpu, h, sk, nd);
+            for (k, a) in alone.iter().enumerate() {
+                assert_close(&format!("{chunk:?} row {k}"), a, &want[k * QW..(k + 1) * QW], 2e-4, 2e-5);
+            }
+            for (what, span1, few) in [("a CTA per chunk", usize::MAX, false), ("CTAs of 512 keys", 0, false), ("the few-row variant", usize::MAX, true)] {
+                nv.set_q3_dm_span1(Some(span1));
+                nv.set_q3_attn_few(Some(few));
+                let got = attention(&mut nv, h, sk, nd);
+                for (k, a) in alone.iter().enumerate() {
+                    assert!(got[k * QW..(k + 1) * QW] == a[..], "{chunk:?}, shared {sk}, {what}: decode row {k} differs from the row alone");
+                }
+                // in other slots and groups
+                let idx: Vec<usize> = (0..nd).rev().collect();
+                let rev = attention(&mut nv, &subset(h, &idx), sk, nd);
+                for (slot, &k) in idx.iter().enumerate() {
+                    assert!(rev[slot * QW..(slot + 1) * QW] == alone[k][..], "{chunk:?}, shared {sk}, {what}: decode row {k} in slot {slot} differs");
+                }
+            }
         }
     }
 }

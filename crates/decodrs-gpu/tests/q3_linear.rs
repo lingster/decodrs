@@ -71,7 +71,7 @@ fn run<B: Qwen3Ops>(be: &mut B, c: &Case, n: usize, seed: u64) -> Vec<f32> {
     let (bx, bn) = (be.alloc_f32(&x).unwrap(), be.alloc_f32(&nw).unwrap());
     let by = be.alloc_f32(&res).unwrap();
     let tmp = be.alloc(m.tmp_floats(n, c.norm, c.add).max(4) * 4).unwrap();
-    let a = Q3Linear { w: &m, x: bx.into(), n_rows: n, norm: c.norm.then_some(bn.into()), eps: 1e-6, add: c.add, y: by.into(), tmp: tmp.into() };
+    let a = Q3Linear { w: &m, x: bx.into(), n_rows: n, norm: c.norm.then_some(bn.into()), eps: 1e-6, add: c.add, y: by.into(), tmp: tmp.into(), y_carried: false, x_carried: false };
     be.q3_linear(&a).unwrap();
     be.download_f32(by.into(), n * c.rows).unwrap()
 }
@@ -121,7 +121,7 @@ fn run_row0<B: Qwen3Ops>(be: &mut B, c: &Case, x300: &[f32], res300: &[f32]) -> 
     };
     let (bx, bn, by) = (be.alloc_f32(&x300[..c.cols]).unwrap(), be.alloc_f32(&nw).unwrap(), be.alloc_f32(&res300[..c.rows]).unwrap());
     let tmp = be.alloc(m.tmp_floats(1, c.norm, c.add).max(4) * 4).unwrap();
-    let a = Q3Linear { w: &m, x: bx.into(), n_rows: 1, norm: c.norm.then_some(bn.into()), eps: 1e-6, add: c.add, y: by.into(), tmp: tmp.into() };
+    let a = Q3Linear { w: &m, x: bx.into(), n_rows: 1, norm: c.norm.then_some(bn.into()), eps: 1e-6, add: c.add, y: by.into(), tmp: tmp.into(), y_carried: false, x_carried: false };
     be.q3_linear(&a).unwrap();
     be.download_f32(by.into(), c.rows).unwrap()
 }

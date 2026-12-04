@@ -135,7 +135,7 @@ pub mod ink_attn;
 mod ink_prep;
 mod q3;
 mod q3_attn_pf;
-mod q3_attn_dm;
+pub mod q3_attn_dm;
 mod q3_linear;
 
 use std::collections::HashMap;
@@ -337,7 +337,12 @@ pub struct NvBackend {
     pub(crate) q3_attn_dm: Option<bool>,
     /// Few decode rows on `q3_attn_dmf` (`None` = launches of at most one CTA per SM unless `DECODRS_Q3_ATTN_FEW=0`).
     pub(crate) q3_attn_few: Option<bool>,
-    pub(crate) q3_dmf_smem_set: bool,
+    /// Key chunk of the tensor-core decode kernel (`None` = `DECODRS_Q3_DM_CHUNK`, else 512).
+    pub(crate) q3_dm_chunk: Option<q3_attn_dm::DmChunk>,
+    pub(crate) q3_dm_span1: Option<usize>,
+    /// A product handed to the next `q3_linear` already rounded (nv/q3_linear.rs).
+    pub(crate) q3_carry: Option<q3_linear::Q3Carry>,
+    pub(crate) q3_dmf_smem_set: u8,
     pub(crate) q3_dmf_calls: u64,
     pub(crate) attn_mma_ck_smem_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
@@ -497,7 +502,10 @@ impl NvBackend {
                 q3_attn_pf: None,
                 q3_attn_dm: None,
                 q3_attn_few: None,
-                q3_dmf_smem_set: false,
+                q3_dm_chunk: None,
+                q3_dm_span1: None,
+                q3_carry: None,
+                q3_dmf_smem_set: 0,
                 q3_dmf_calls: 0,
                 attn_mma_ck_smem_set: false,
                 stage: Default::default(),

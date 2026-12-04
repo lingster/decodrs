@@ -1,0 +1,17 @@
+// q3_attn_dm_k256: q3_attn_dm (kernels/q3_attn_dm.ptx) with key chunks of 256
+// absolute positions instead of 512: a different arithmetic (more records
+// per row, merged in order by q3_attn_dec_merge), selected for every decode
+// row of a backend alike (NvBackend::set_q3_dm_chunk / DECODRS_Q3_DM_CHUNK).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def FEW 0
+#def CL 8
+#def CBLK 4
+#def KREP 2
+#def LOOP 0
+#def ENTRY q3_attn_dm_k256
+#include "q3_attn_dm_body.inc"

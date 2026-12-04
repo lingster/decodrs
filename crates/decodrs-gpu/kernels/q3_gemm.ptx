@@ -134,8 +134,8 @@ L_exit:
     .param .u64 p_x, .param .u64 p_nw, .param .f32 p_eps, .param .u32 p_fuse,
     .param .u32 p_split, .param .u64 p_part, .param .u64 p_cnt)
 {
-    .reg .pred %p, %q, %fz, %hn;
-    .reg .b32 %S, %sg, %tile;
+    .reg .pred %p, %q, %fz, %hn, %hs;
+    .reg .b32 %S, %sg, %tile, %hw;
     .reg .b32 %me, %lane, %warp, %wk, %wl, %m0, %n0, %M, %N, %K, %nk, %it, %u, %v, %sm, %sb, %slot, %ld;
     .reg .b32 %baseA, %baseB, %xa<4>, %xb<4>, %dst, %g, %t4;
     .reg .b32 %fa<$(4 * (MT / (WM * 16)))>, %fb<$(2 * (NT / (WN * 8)))>, %fu<$(2 * (NT / (WN * 8)))>;
@@ -490,7 +490,14 @@ L_red_wait:
     // ---- epilogue: element (row g (+8), cols 2t, 2t+1) of each fragment
     ld.param.u64 %y, [p_y];
     ld.param.u32 %ld, [p_add];
+#if GLU
+    // p_add = 2: the product rounded to the matrix's 16-bit type (rn, as
+    // q3_xprep rounds an input) into p_y [M][N] 16-bit, for the next linear
+    setp.eq.u32 %q, %ld, 1;
+    setp.eq.u32 %hs, %ld, 2;
+#else
     setp.ne.u32 %q, %ld, 0;
+#endif
     shr.u32 %g, %lane, 2;
     and.b32 %t4, %lane, 3;
     div.u32 %u, %wl, $(WN);
@@ -526,6 +533,18 @@ L_red_wait:
     add.f32 %e, %e, 0f3F800000;
     div.rn.f32 %o1, %o1, %e;
     mul.f32 %o1, %o1, %tot$(MT / (WM * 16) * (NT / (WN * 8)) * 4 + (i * (NT / (WN * 8)) + j) * 4 + 2 * h + 1);
+    @!%hs bra L_f32_$(i)_$(h)_$(j);
+    sub.u64 %a, %a, %y;
+    shr.u64 %a, %a, 1;
+    add.u64 %a, %a, %y;
+#if BF
+    cvt.rn.bf16x2.f32 %hw, %o1, %o0;
+#else
+    cvt.rn.f16x2.f32 %hw, %o1, %o0;
+#endif
+    st.global.b32 [%a], %hw;
+    bra L_st_$(i)_$(h)_$(j);
+L_f32_$(i)_$(h)_$(j):
 #endif
     @!%q bra L_put_$(i)_$(h)_$(j);
     ld.global.v2.f32 {%f, %e}, [%a];

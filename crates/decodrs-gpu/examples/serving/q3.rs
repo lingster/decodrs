@@ -37,7 +37,7 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
             let x = nv.alloc_f32(&rng.normals(r * k, 1.0)).unwrap();
             let y = nv.alloc(r * n * 4).unwrap();
             let tmp = nv.alloc(w.tmp_floats(r, norm, add).max(4) * 4).unwrap();
-            let a = Q3Linear { w: &w, x: x.into(), n_rows: r, norm: norm.then_some(nw.into()), eps: 1e-6, add, y: y.into(), tmp: tmp.into() };
+            let a = Q3Linear { w: &w, x: x.into(), n_rows: r, norm: norm.then_some(nw.into()), eps: 1e-6, add, y: y.into(), tmp: tmp.into(), y_carried: false, x_carried: false };
             let secs = rep.time(nv, if n > 100_000 { 20 } else { 200 }, |nv| nv.q3_linear(&a).unwrap());
             rep.add(name, r, secs);
             let wb = (rows * k * 2) as f64;

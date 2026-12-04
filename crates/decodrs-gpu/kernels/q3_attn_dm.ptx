@@ -40,5 +40,9 @@
 #include "common.inc"
 
 #def FEW 0
+#def CL 9
+#def CBLK 8
+#def KREP 4
+#def LOOP 0
 #def ENTRY q3_attn_dm
 #include "q3_attn_dm_body.inc"

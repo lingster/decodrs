@@ -24,17 +24,19 @@
     .param .u64 p_q, .param .u64 p_out, .param .u64 p_pos, .param .u64 p_seq,
     .param .u64 p_kbase, .param .u64 p_vbase, .param .u64 p_table, .param .u32 p_tstride,
     .param .u32 p_prows, .param .u64 p_bb, .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale,
-    .param .u64 p_part, .param .u32 p_maxch, .param .u32 p_nd, .param .u32 p_nsc, .param .u32 p_ngroups)
+    .param .u64 p_part, .param .u32 p_maxch, .param .u32 p_nd, .param .u32 p_nsc, .param .u32 p_ngroups,
+    .param .u32 p_span)
 {
     .reg .pred %p, %vlo, %vhi, %ok, %inf, %grp;
     .reg .b32 %me, %lane, %warp, %g, %t, %kvh, %x, %nd, %nsc, %ngr, %c, %r0, %nr, %s, %u, %e, %d;
+    .reg .b32 %span, %ce;
     .reg .b32 %slo, %shi, %plo, %phi, %rlo, %rhi, %hh, %head, %nh, %nkv, %prows, %rr, %nb, %b, %maxp;
     .reg .b32 %sm, %vsm, %rowoff, %rowoffv, %kl, %vl, %key, %j, %jl, %dc, %r, %nch, %v, %maxch;
     .reg .b64 %a, %off, %tbl, %bb, %kb, %vb, %src, %qa, %qb;
-    .reg .f32 %scale, %fx, %fy, %mlo, %mhi, %llo, %lhi, %nlo, %nhi, %alo, %ahi, %rs0, %rs1, %hx, %hy, %f, %M, %L, %ew;
+    .reg .f32 %scale, %fx, %fy, %mlo, %mhi, %llo, %lhi, %nlo, %nhi, %alo, %ahi, %rs0, %rs1, %hx, %hy, %f;
     .reg .b32 %qf<32>, %ql<32>, %kf<4>, %pa<4>, %pl<4>;
     .reg .b16 %h0, %h1;
-    .reg .f32 %S<8>, %O<64>, %A<16>;
+    .reg .f32 %S<8>, %O<64>;
 #if FEW
     .reg .b32 %bo, %bq, %bn, %pg<4>;
 #endif
@@ -54,12 +56,20 @@
     ld.param.u32 %ngr, [p_ngroups];
     ld.param.u32 %maxch, [p_maxch];
 
-    // the item: (chunk, first row, rows)
+    // the item: (first chunk, chunks, first row, rows). A CTA walks up to
+    // p_span consecutive chunks (each its own record: loads only)
+    ld.param.u32 %span, [p_span];
     mov.u32 %x, %ctaid.x;
-    mul.lo.u32 %u, %nsc, %ngr;
+    add.u32 %u, %nsc, %span;
+    sub.u32 %u, %u, 1;
+    div.u32 %u, %u, %span;           // CTA slots over the shared chunks
+    mul.lo.u32 %u, %u, %ngr;
     setp.lt.u32 %grp, %x, %u;
     @!%grp bra L_single;
     div.u32 %c, %x, %ngr;
+    mul.lo.u32 %c, %c, %span;
+    add.u32 %ce, %c, %span;
+    min.u32 %ce, %ce, %nsc;
     rem.u32 %r0, %x, %ngr;
     shl.b32 %r0, %r0, 3;
     sub.u32 %nr, %nd, %r0;
@@ -68,7 +78,9 @@
 L_single:
     sub.u32 %x, %x, %u;
     div.u32 %c, %x, %nd;
+    mul.lo.u32 %c, %c, %span;
     add.u32 %c, %c, %nsc;
+    add.u32 %ce, %c, %span;
     rem.u32 %r0, %x, %nd;
     mov.u32 %nr, 1;
 L_item:
@@ -80,16 +92,11 @@ L_item:
     ld.param.u64 %a, [p_seq];
     add.u64 %a, %a, %off;
     ld.global.u32 %s, [%a];          // the table row (the group's pages are the same)
-    shr.u32 %nch, %maxp, 9;
+    shr.u32 %nch, %maxp, $(CL);
     add.u32 %nch, %nch, 1;           // chunks of the first row
     setp.ge.u32 %p, %c, %nch;
     @%p bra L_exit;
-    // blocks of this chunk: 8, or up to the block of the (single) row
-    shl.b32 %u, %c, 9;
-    sub.u32 %u, %maxp, %u;
-    shr.u32 %nb, %u, 6;
-    add.u32 %nb, %nb, 1;
-    min.u32 %nb, %nb, 8;
+    min.u32 %ce, %ce, %nch;          // this CTA's chunks: c .. ce - 1
     // this lane's two query vectors: v = g (lo) and g + 8 (hi); slot v / 2, head v % 2
     and.b32 %hh, %g, 1;
     shr.u32 %slo, %g, 1;
@@ -140,13 +147,6 @@ L_item:
     cvt.rn.f16x2.f32 %ql$(4 * ks + part), %hy, %hx;
 #endrep
 #endrep
-#rep i 0 64
-    mov.f32 %O$(i), 0f00000000;
-#endrep
-    mov.f32 %mlo, 0fFF800000;
-    mov.f32 %mhi, 0fFF800000;
-    mov.f32 %llo, 0f00000000;
-    mov.f32 %lhi, 0f00000000;
     // ldmatrix lane addresses
     mov.u32 %sm, q3dm_sm;
     add.u32 %vsm, %sm, 16384;
@@ -175,11 +175,26 @@ L_item:
     ld.param.u64 %vb, [p_vbase];
     add.u64 %vb, %vb, %off;
 
+
+L_chunk:
+    // blocks of this chunk: CBLK, or up to the block of the (single) row
+    shl.b32 %u, %c, $(CL);
+    sub.u32 %u, %maxp, %u;
+    shr.u32 %nb, %u, 6;
+    add.u32 %nb, %nb, 1;
+    min.u32 %nb, %nb, $(CBLK);
+#rep i 0 64
+    mov.f32 %O$(i), 0f00000000;
+#endrep
+    mov.f32 %mlo, 0fFF800000;
+    mov.f32 %mhi, 0fFF800000;
+    mov.f32 %llo, 0f00000000;
+    mov.f32 %lhi, 0f00000000;
 #if FEW
     // the chunk's key offsets, once: this thread the keys me + 128 i of the
     // chunk (clamped to the row as below), all table entries in one batch
-#rep i 0 4
-    shl.b32 %j, %c, 9;
+#rep i 0 KREP
+    shl.b32 %j, %c, $(CL);
     add.u32 %j, %j, %me;
     add.u32 %j, %j, $(128 * i);
     min.u32 %jl, %j, %maxp;
@@ -190,8 +205,8 @@ L_item:
 #endrep
     // ptxas may not sink the loads past a fence: they stay one batch
     fence.cta;
-#rep i 0 4
-    shl.b32 %j, %c, 9;
+#rep i 0 KREP
+    shl.b32 %j, %c, $(CL);
     add.u32 %j, %j, %me;
     add.u32 %j, %j, $(128 * i);
     min.u32 %jl, %j, %maxp;
@@ -250,7 +265,7 @@ L_last:
     cp.async.wait_group 0;
 L_go:
     bar.sync 0;
-    shl.b32 %u, %c, 3;
+    shl.b32 %u, %c, $(CL - 6);
     add.u32 %d, %u, %b;              // the absolute block
     and.b32 %bo, %b, 1;
     mul.lo.u32 %bo, %bo, 33280;      // its buffer
@@ -258,7 +273,7 @@ L_go:
     mov.u32 %b, 0;
 L_block:
     bar.sync 0;
-    shl.b32 %u, %c, 3;
+    shl.b32 %u, %c, $(CL - 6);
     add.u32 %d, %u, %b;              // the absolute block
 #rep i 0 8
     add.u32 %e, %me, $(128 * i);
@@ -449,25 +464,27 @@ L_block:
     @!%p st.shared.v2.f32 [%u + 32768], {%mlo, %llo};
     @!%p st.shared.v2.f32 [%u + 32768 + 64], {%mhi, %lhi};
     bar.sync 0;
+    // (the accumulators below live in O's registers, dead since the stores
+    // above: A = O0..15, M = O16, L = O17, e_w = O18)
     // thread me: vector v = me / 8, dims 16 (me % 8) .. + 15
     shr.u32 %v, %me, 3;
     shr.u32 %u, %v, 1;               // slot
     setp.ge.u32 %p, %u, %nr;
-    @%p bra L_exit;
+    @%p bra L_next;
     add.u32 %rlo, %r0, %u;           // its row
     and.b32 %hh, %v, 1;
     shl.b32 %head, %kvh, 1;
     add.u32 %head, %head, %hh;
     shl.b32 %e, %v, 3;
     add.u32 %e, %e, %sm;
-    mov.f32 %M, 0fFF800000;
+    mov.f32 %O16, 0fFF800000;
 #rep w 0 4
     ld.shared.f32 %f, [%e + $(32768 + 128 * w)];
-    max.f32 %M, %M, %f;
+    max.f32 %O16, %O16, %f;
 #endrep
-    mov.f32 %L, 0f00000000;
+    mov.f32 %O17, 0f00000000;
 #rep i 0 16
-    mov.f32 %A$(i), 0f00000000;
+    mov.f32 %O$(i), 0f00000000;
 #endrep
     shl.b32 %u, %v, 9;
     and.b32 %d, %me, 7;
@@ -476,15 +493,15 @@ L_block:
     add.u32 %u, %u, %sm;
 #rep w 0 4
     ld.shared.v2.f32 {%f, %hx}, [%e + $(32768 + 128 * w)];
-    sub.f32 %ew, %f, %M;
-    #EXP %ew, %ew
-    fma.rn.f32 %L, %hx, %ew, %L;
+    sub.f32 %O18, %f, %O16;
+    #EXP %O18, %O18
+    fma.rn.f32 %O17, %hx, %O18, %O17;
 #rep i 0 4
     ld.shared.v4.f32 {%rs0, %rs1, %hy, %f}, [%u + $(8192 * w + 16 * i)];
-    fma.rn.f32 %A$(4 * i), %rs0, %ew, %A$(4 * i);
-    fma.rn.f32 %A$(4 * i + 1), %rs1, %ew, %A$(4 * i + 1);
-    fma.rn.f32 %A$(4 * i + 2), %hy, %ew, %A$(4 * i + 2);
-    fma.rn.f32 %A$(4 * i + 3), %f, %ew, %A$(4 * i + 3);
+    fma.rn.f32 %O$(4 * i), %rs0, %O18, %O$(4 * i);
+    fma.rn.f32 %O$(4 * i + 1), %rs1, %O18, %O$(4 * i + 1);
+    fma.rn.f32 %O$(4 * i + 2), %hy, %O18, %O$(4 * i + 2);
+    fma.rn.f32 %O$(4 * i + 3), %f, %O18, %O$(4 * i + 3);
 #endrep
 #endrep
     // the row's chunk count: one chunk -> A / L, else the record
@@ -492,11 +509,11 @@ L_block:
     mul.wide.u32 %off, %rlo, 4;
     add.u64 %a, %a, %off;
     ld.global.u32 %u, [%a];
-    shr.u32 %u, %u, 9;
+    shr.u32 %u, %u, $(CL);
     setp.ne.u32 %p, %u, 0;
     @%p bra L_record;
 #rep i 0 16
-    div.rn.f32 %A$(i), %A$(i), %L;
+    div.rn.f32 %O$(i), %O$(i), %O17;
 #endrep
     mad.lo.u32 %u, %rlo, %nh, %head;
     shl.b32 %u, %u, 7;
@@ -506,9 +523,9 @@ L_block:
     mul.wide.u32 %off, %u, 4;
     add.u64 %a, %a, %off;
 #rep i 0 4
-    st.global.v4.f32 [%a + $(16 * i)], {%A$(4 * i), %A$(4 * i + 1), %A$(4 * i + 2), %A$(4 * i + 3)};
+    st.global.v4.f32 [%a + $(16 * i)], {%O$(4 * i), %O$(4 * i + 1), %O$(4 * i + 2), %O$(4 * i + 3)};
 #endrep
-    bra L_exit;
+    bra L_next;
 L_record:
     mad.lo.u32 %u, %rlo, %nh, %head;
     mad.lo.u32 %u, %u, %maxch, %c;
@@ -518,12 +535,20 @@ L_record:
     add.u64 %a, %a, %off;
     and.b32 %e, %me, 7;
     setp.ne.u32 %p, %e, 0;
-    @!%p st.global.v2.f32 [%a], {%M, %L};
+    @!%p st.global.v2.f32 [%a], {%O16, %O17};
     cvt.u64.u32 %off, %d;
     add.u64 %a, %a, %off;
 #rep i 0 4
-    st.global.v4.f32 [%a + $(16 + 16 * i)], {%A$(4 * i), %A$(4 * i + 1), %A$(4 * i + 2), %A$(4 * i + 3)};
+    st.global.v4.f32 [%a + $(16 + 16 * i)], {%O$(4 * i), %O$(4 * i + 1), %O$(4 * i + 2), %O$(4 * i + 3)};
 #endrep
+L_next:
+    // the CTA's next chunk (every thread comes through here: the barriers
+    // of the next chunk's loads need them all)
+#if LOOP
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %ce;
+    @%p bra L_chunk;
+#endif
 L_exit:
     ret;
 }

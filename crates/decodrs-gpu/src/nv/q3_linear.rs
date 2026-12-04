@@ -8,7 +8,10 @@
 //! and round it while staging, in exactly `q3_xprep`'s order (one launch,
 //! the same bits). Every output element is one
 //! accumulator chain over K in increasing order, so the variant (tile size,
-//! chosen by the row count) never changes a bit. Q8_0 matrices stay on the
+//! chosen by the row count) never changes a bit. A GLU product whose only
+//! reader is the next linear (`Q3Linear::y_carried`) is stored by its own
+//! epilogue rounded to that type, so the reader needs no `q3_xprep`: the
+//! same rounding of the same f32 values. Q8_0 matrices stay on the
 //! composition of the existing ops ([`q3_linear_composed`]).
 
 use super::{Arg, NvBackend};
@@ -158,6 +161,19 @@ pub(crate) fn split(t: &GemmTile, m: usize, n: usize, k: usize, glu: bool) -> us
     }
 }
 
+/// A product handed to the next linear already rounded (`Q3Linear::y_carried`):
+/// where the f32 result would have been, its shape and type, the rounded
+/// copy, and the launch count right after it (nothing may run in between).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Q3Carry {
+    y: u64,
+    rows: usize,
+    cols: usize,
+    bf: bool,
+    half: u64,
+    launches: u64,
+}
+
 /// Split counters kept zeroed between calls (one per output tile).
 const SPLIT_COUNTERS: usize = 1 << 16;
 
@@ -165,6 +181,7 @@ impl NvBackend {
     pub(crate) fn q3_linear_nv(&mut self, a: &Q3Linear) -> Result<()> {
         match a.w {
             Q3Mat::Half(h) => self.q3_linear_half(a, h),
+            _ if self.q3_carry.take().is_some() => Err(Error::Shape("q3_linear: a carried product meets a matrix that is not 16-bit".into())),
             _ => q3_linear_composed(self, a),
         }
     }
@@ -195,8 +212,24 @@ impl NvBackend {
         }
         let eps = a.eps;
         let t = TILES[choose(m, n, k, h.glu, self.info.sm_count as usize)];
-        let fuse = fused(&t, m, k);
-        let pxh = if fuse {
+        // the input the previous product handed on rounded: no prep launch
+        let carried = match self.q3_carry.take() {
+            Some(c) if a.x_carried && a.norm.is_none() && (c.y, c.rows, c.cols, c.bf, c.launches) == (px, m, k, bf, self.launches) => Some(c.half),
+            Some(c) => return Err(Error::Shape(format!("q3_linear: the product carried from the previous call ({} x {}) is not this call's input", c.rows, c.cols))),
+            None => None,
+        };
+        let fuse = carried.is_none() && fused(&t, m, k);
+        // this product handed on rounded (GLU products: their epilogue has the store)
+        let carry_out = a.y_carried && h.glu && !a.add;
+        let py = if carry_out {
+            let yh = self.scratch("q3_yh", m * n * 2)?;
+            self.ptr(yh.into(), m * n * 2)?
+        } else {
+            py
+        };
+        let pxh = if let Some(half) = carried {
+            half
+        } else if fuse {
             px
         } else {
             let xh = self.scratch("q3_xh", m * k * 2)?;
@@ -238,7 +271,7 @@ impl NvBackend {
                 Arg::U32(m as u32),
                 Arg::U32(n as u32),
                 Arg::U32(k as u32),
-                Arg::U32(a.add as u32),
+                Arg::U32(if carry_out { 2 } else { a.add as u32 }),
                 Arg::Ptr(px),
                 Arg::Ptr(pn),
                 Arg::F32(eps),
@@ -247,7 +280,12 @@ impl NvBackend {
                 Arg::Ptr(pp),
                 Arg::Ptr(pc),
             ],
-        )
+        )?;
+        if carry_out {
+            let y = self.ptr_f32(a.y, m * n)?;
+            self.q3_carry = Some(Q3Carry { y, rows: m, cols: n, bf, half: py, launches: self.launches });
+        }
+        Ok(())
     }
 
     /// Opt `name` in to `bytes` of dynamic shared memory once per function handle.

@@ -54,7 +54,13 @@ impl<B: Qwen3Ops> Pass<'_, B> {
     }
 
     fn linear(&mut self, w: &Q3Mat, x: View, norm: Option<Buf>, add: bool, y: View, n: usize) -> Result<(), String> {
-        let l = Q3Linear { w, x, n_rows: n, norm: norm.map(View::from), eps: self.hp.f_norm_rms_eps, add, y, tmp: self.a.tmp };
+        self.linear_carry(w, x, norm, add, y, n, (false, false))
+    }
+
+    /// `carry`: (`Q3Linear::y_carried`, `Q3Linear::x_carried`).
+    #[allow(clippy::too_many_arguments)]
+    fn linear_carry(&mut self, w: &Q3Mat, x: View, norm: Option<Buf>, add: bool, y: View, n: usize, carry: (bool, bool)) -> Result<(), String> {
+        let l = Q3Linear { w, x, n_rows: n, norm: norm.map(View::from), eps: self.hp.f_norm_rms_eps, add, y, tmp: self.a.tmp, y_carried: carry.0, x_carried: carry.1 };
         self.be.q3_linear(&l).map_err(dev)
     }
 
@@ -82,9 +88,12 @@ impl<B: Qwen3Ops> Pass<'_, B> {
             self.tick("attention")?;
             self.linear(&lw.wo, a.o, None, true, a.x, n)?;
             self.tick("attn_output (+ residual)")?;
-            self.linear(&lw.gate_up, a.x, Some(lw.ffn_norm), false, a.act, n)?;
+            // the activation is read by `down` alone: with two 16-bit matrices
+            // of one type it may travel rounded (Q3Linear::y_carried)
+            let carry = matches!((&lw.gate_up, &lw.down), (Q3Mat::Half(g), Q3Mat::Half(d)) if g.dtype == d.dtype);
+            self.linear_carry(&lw.gate_up, a.x, Some(lw.ffn_norm), false, a.act, n, (carry, false))?;
             self.tick("gate_up (+ norm, swiglu)")?;
-            self.linear(&lw.down, a.act, None, true, a.x, n)?;
+            self.linear_carry(&lw.down, a.act, None, true, a.x, n, (false, carry))?;
             self.tick("down (+ residual)")?;
         }
         Ok(())

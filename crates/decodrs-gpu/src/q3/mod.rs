@@ -106,6 +106,15 @@ pub struct Q3Linear<'a> {
     pub y: View,
     /// Scratch of [`Q3Mat::tmp_floats`] f32 (a backend may not use it).
     pub tmp: View,
+    /// `y` is read only by the very next `q3_linear` call, as its `x`,
+    /// without a norm, through a [`Q3Mat::Half`] matrix of this matrix's
+    /// type, and that call sets [`Self::x_carried`]: a backend may then
+    /// leave `y` unwritten and hand the product on already rounded to that
+    /// type (the same rounding of the same values, so the same bits).
+    pub y_carried: bool,
+    /// `x` is the `y` of the previous `q3_linear` call, which set
+    /// [`Self::y_carried`].
+    pub x_carried: bool,
 }
 
 /// [`Qwen3Ops::q3_prep`]: everything between the q/k/v product and
