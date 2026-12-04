@@ -198,3 +198,33 @@ fn mixed_formats_in_one_call() {
         }
     }
 }
+
+/// The shared expert in one call (`linear_q_glu_down`): gate and up in any
+/// formats, the down product reading the pair through silu_mul, against
+/// the unfused calls on the same device, bit for bit.
+#[test]
+fn shared_expert_glu_down() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(49);
+    let (cols, nff) = (2560usize, 640usize);
+    for (fg, fu, fd) in [(QFmt::Q3K, QFmt::Q2_0, QFmt::Q4_0), (QFmt::Q2_0, QFmt::Q2_0, QFmt::Q2_0), (QFmt::Iq4Xs, QFmt::Q4K, QFmt::Iq4Nl), (QFmt::Q5K, QFmt::Q6K, QFmt::Q8_0), (QFmt::Q6K, QFmt::Q3K, QFmt::Q5_0)] {
+        let (wg, wu, wd) = (random_matrix(fg, &mut rng, nff, cols, 1), random_matrix(fu, &mut rng, nff, cols, 1), random_matrix(fd, &mut rng, cols, nff, 1));
+        let (mg, mu, md) = (nv.load_qmat(fg, &wg, nff, cols, 1, None).unwrap(), nv.load_qmat(fu, &wu, nff, cols, 1, None).unwrap(), nv.load_qmat(fd, &wd, cols, nff, 1, None).unwrap());
+        for n in [1usize, 2, 3, 16, 40] {
+            let x = x_for(&mut rng, n, cols);
+            let bx = nv.alloc_f32(&x).unwrap();
+            let (gu, y0, y1) = (nv.alloc(2 * n * nff * 4).unwrap(), nv.alloc(n * cols * 4).unwrap(), nv.alloc(n * cols * 4).unwrap());
+            nv.linear_q_glu_down(&mg, &mu, &md, bx.into(), gu.into(), y0.into(), n).unwrap();
+            let u = gu.into();
+            let uu = decodrs_gpu::View::from(gu).add_f32(n * nff);
+            nv.linear_q(&mg, bx.into(), u, n).unwrap();
+            nv.linear_q(&mu, bx.into(), uu, n).unwrap();
+            nv.silu_mul(u, uu, u, n * nff).unwrap();
+            nv.linear_q(&md, u, y1.into(), n).unwrap();
+            same_bits(&format!("shared {fg:?}+{fu:?}->{fd:?} n={n}"), &nv.download_f32(y0.into(), n * cols).unwrap(), &nv.download_f32(y1.into(), n * cols).unwrap());
+            for b in [bx, gu, y0, y1] {
+                nv.free(b).unwrap();
+            }
+        }
+    }
+}

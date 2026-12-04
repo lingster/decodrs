@@ -53,6 +53,9 @@ pub(crate) struct Pairs {
     pub rows: usize,
     /// epilogue of a gate/up product (few-row kernel only)
     pub epi: Epi,
+    /// the input is a `[gate rows ; up rows]` pair, `x = silu_mul(g, u)`
+    /// (`linear_q_glu_down`; u at `+ n_x * cols`)
+    pub gin: bool,
 }
 
 /// The epilogue of a stacked `[gate ; up]` product: the output is
@@ -140,6 +143,18 @@ impl NvBackend {
         Ok((pq, pd))
     }
 
+    /// [`Self::q_act`] of `x = silu_mul(g, u)`, `g` the `n` rows at `x`, `u`
+    /// the `n` rows after them (`q8_act_glu`).
+    pub(crate) fn q_act_glu(&mut self, x: View, n: usize, cols: usize) -> Result<(u64, u64)> {
+        let px = self.ptr_f32(x, 2 * n * cols)?;
+        let bq = self.scratch("q_act_q", n * cols)?;
+        let bd = self.scratch("q_act_d", n * cols / 8)?;
+        let (pq, pd) = (self.ptr(bq.into(), n * cols)?, self.ptr(bd.into(), n * cols / 8)?);
+        let nblk = n * cols / 32;
+        self.launch_1d("q8_act_glu", nblk * 32, 256, &[Arg::Ptr(px), Arg::Ptr(pq), Arg::Ptr(pd), Arg::U32(nblk as u32), Arg::U32((n * cols) as u32)])?;
+        Ok((pq, pd))
+    }
+
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
     /// `n_x` rows.
     pub(crate) fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
@@ -150,7 +165,11 @@ impl NvBackend {
         };
         // few rows: the kernel rounds the activations itself (no launch)
         let fused = kind == QKernels::Mv && pairs.rows <= MV_FUSED_MAX;
-        let (xq, xd) = if fused { (0, self.ptr_f32(x, n_x * w.cols)?) } else { self.q_act(x, n_x, w.cols)? };
+        let (xq, xd) = match (fused, pairs.gin) {
+            (true, gin) => (0, self.ptr_f32(x, if gin { 2 } else { 1 } * n_x * w.cols)?),
+            (false, false) => self.q_act(x, n_x, w.cols)?,
+            (false, true) => self.q_act_glu(x, n_x, w.cols)?,
+        };
         let mb = w.fmt.device_mat_bytes(w.rows, w.cols);
         let pw = self.ptr(w.buf.into(), w.n_mat * mb)?;
         let psc = match w.scale {
@@ -167,7 +186,7 @@ impl NvBackend {
                 while r0 < pairs.rows {
                     let r = per.min(pairs.rows - r0);
                     let x_row0 = r0 * k / pairs.xdiv;
-                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r, epi: Epi::None };
+                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r, epi: Epi::None, gin: false };
                     let (q0, d0) = ((x_row0 * w.cols) as u64, (x_row0 * w.cols / 8) as u64);
                     self.q_mma(w, pw, mb, psc, xq + q0, xd + d0, &sl, py + (r0 * k * w.rows * 4) as u64)?;
                     r0 += r;
@@ -206,7 +225,7 @@ impl NvBackend {
             return Ok(());
         }
         let py = self.ptr_f32(y, n_rows * w.rows)?;
-        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None }, py)
+        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None, gin: false }, py)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -218,7 +237,7 @@ impl NvBackend {
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(y, n * w.rows)?;
         let n_x = if x_per_slot { n } else { n_rows };
-        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows, epi: Epi::None };
+        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows, epi: Epi::None, gin: false };
         self.q_run(w, x, n_x, &pairs, py)
     }
 

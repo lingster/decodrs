@@ -25,15 +25,20 @@
 
 #MV_PARAMS q2_mv
 {
-    #Q2_MV_BODY 0, 0
+    #Q2_MV_BODY 0, 0, 0
 }
 
 #MV_MANY_PARAMS q2_mv_many
 {
-    #Q2_MV_BODY 1, 0
+    #Q2_MV_BODY 1, 0, 0
 }
 
 #MV_PARAMS q2_mv_glu
 {
-    #Q2_MV_BODY 3, 0
+    #Q2_MV_BODY 3, 0, 0
+}
+
+#MV_PARAMS q2_mv_gin
+{
+    #Q2_MV_BODY 0, 0, 1
 }

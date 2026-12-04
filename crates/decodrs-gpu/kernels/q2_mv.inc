@@ -13,7 +13,7 @@
     prmt.b32 $(d3), %T, %T, $(hi);
 #endmacro
 
-#macro Q2_MV_BODY MANY, DENSE
+#macro Q2_MV_BODY MANY, DENSE, GLUIN
     .reg .b32 %w<32>, %c<8>, %sc, %x<4>, %I, %lo, %hi, %T;
     .reg .f32 %dw<2>, %dx<4>;
     .reg .b16 %h<2>;
@@ -27,7 +27,10 @@
     sub.u64 %a, %wp, %off;
     ld.global.nc.u32 %sc, [%a + 1024];
     // the activations' round trip overlaps the weights'
-    #TOK_STAGE
+#if GLUIN
+    .reg .f32 %gu<4>, %gue;
+#endif
+    #TOK_STAGE $(GLUIN)
     mov.b32 {%h0, %h1}, %sc;
     cvt.f32.f16 %dw0, %h0;
     cvt.f32.f16 %dw1, %h1;

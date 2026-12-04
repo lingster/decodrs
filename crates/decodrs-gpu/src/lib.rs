@@ -864,6 +864,25 @@ pub trait Backend {
         r
     }
 
+    /// A block's shared expert: `y = down · silu_mul(gate x, up x)`, `x:
+    /// [n_rows][cols]`, `y: [n_rows][down.rows]`, `gate` / `up` single
+    /// matrices of `nff` rows in any formats (`down.cols == nff`), `gu`
+    /// scratch of `2 n_rows nff` f32 (contents unspecified afterwards).
+    /// Bit-identical to `linear_q_many([gate -> gu, up -> gu + n_rows nff])`,
+    /// `silu_mul(gu, gu + n_rows nff -> gu)`, `linear_q(down, gu, y)` (the
+    /// default body); a backend may apply the GLU while it reads `gu`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_q_glu_down(&mut self, gate: &QMat, up: &QMat, down: &QMat, x: View, gu: View, y: View, n_rows: usize) -> Result<()> {
+        let nff = gate.rows;
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let u = gu.add_f32(n_rows * nff);
+        self.linear_q_many(&[QLinear { w: *gate, x, y: gu }, QLinear { w: *up, x, y: u }], n_rows)?;
+        self.silu_mul(gu, u, gu, n_rows * nff)?;
+        self.linear_q(down, gu, y, n_rows)
+    }
+
     /// [`Backend::linear_q_experts_glu`] for a single stacked `[gate ; up]`
     /// matrix (`n_mat == 1`, a shared expert): `act: [n_rows][nff]`,
     /// bit-identical to `linear_q` then the same `silu_mul` per row.

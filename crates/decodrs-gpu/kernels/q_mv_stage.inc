@@ -5,13 +5,15 @@
 // group g's pair loop: %xs = the pair's staged activations of group g,
 // the group sum goes to part[(g * nt + tk) * 32 + lane]
 #macro TOK_HEAD
-    #TOK_STAGE
+    #TOK_STAGE 0
     #TOK_LOOP
 #endmacro
 
 // stage group g's activations of the chunk (a kernel may issue its weight
 // loads before and decode them after, so that the two round trips overlap)
-#macro TOK_STAGE
+// GLUIN: the f32 rows are a gate/up pair, x = silu_mul(g, u) with u at
+// + np * cols floats (linear_q_glu_down), rounded as q8_act rounds x.
+#macro TOK_STAGE GLUIN
     // every lane is done reading the previous group's staged activations
     // before any lane overwrites them (lanes need not run in step: WAR
     // hazard reported by compute-sanitizer racecheck without this)
@@ -33,6 +35,19 @@ L_fq:
     mul.wide.u32 %off, %t, 4;
     add.u64 %a, %xd, %off;
     ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%a];
+#if GLUIN
+    mul.wide.u32 %off, %np, %cols;
+    shl.b64 %off, %off, 2;
+    add.u64 %a, %a, %off;
+    ld.global.nc.v4.f32 {%gu0, %gu1, %gu2, %gu3}, [%a];
+#rep k 0 4
+    // silu_mul's instructions (elem.ptx)
+    #EXPNEG %gue, %f$(k)
+    add.f32 %gue, %gue, $(f32 1.0);
+    div.rn.f32 %f$(k), %f$(k), %gue;
+    mul.f32 %f$(k), %f$(k), %gu$(k);
+#endrep
+#endif
     abs.f32 %am, %f0;
     abs.f32 %fs, %f1;
     max.f32 %am, %am, %fs;

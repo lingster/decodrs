@@ -26,17 +26,22 @@
 #macro KQ_ENTRIES name, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
 #MV_PARAMS $(name)_mv
 {
-    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0
+    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
 }
 
 #MV_MANY_PARAMS $(name)_mv_many
 {
-    #KQ_MV_BODY 1, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0
+    #KQ_MV_BODY 1, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
+}
+
+#MV_PARAMS $(name)_mv_gin
+{
+    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 1
 }
 
 #MV_PARAMS $(name)_mv_glu
 {
-    #KQ_MV_BODY 3, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0
+    #KQ_MV_BODY 3, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
 }
 #endmacro
 

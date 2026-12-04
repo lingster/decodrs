@@ -1,6 +1,6 @@
 // The code-plane few-row body (kq_mv.ptx, qmix_mv.ptx); see kq_mv.ptx.
 
-#macro KQ_MV_BODY MANY, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC, DENSE
+#macro KQ_MV_BODY MANY, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC, DENSE, GLUIN
     .reg .b32 %w<32>, %c<16>, %hw<8>, %m<2>, %dd, %x<4>, %I, %SQ, %one;
     .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb, %tc;
     .reg .f32 %ws<8>, %wo<4>, %dx<4>, %kd, %kdm;
@@ -27,7 +27,10 @@
     ld.global.nc.u32 %dd, [%a + $(512 * (LO + HI) + 256)];
 #endif
     // the activations' round trip overlaps the weights'
-    #TOK_STAGE
+#if GLUIN
+    .reg .f32 %gu<4>, %gue;
+#endif
+    #TOK_STAGE $(GLUIN)
     #KQ_SCALES $(UNIT), $(MIN), $(DSEC)
 #if TABLE
 #rep k 0 16

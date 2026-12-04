@@ -122,6 +122,9 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
     if only.is_none_or(|o| "proj/gdn".contains(o) || o == "proj") {
         bench_gdn_proj(nv, rep, rs);
     }
+    if only.is_none_or(|o| "shexp/split".contains(o) || o == "shexp") {
+        bench_shared(nv, rep, rs);
+    }
     if only.is_none_or(|o| "floor".contains(o)) {
         // the launch floor: a 32-element elementwise kernel back to back
         let (g, y) = (nv.alloc_f32(&[0.5; 64]).unwrap(), nv.alloc(32 * 4).unwrap());
@@ -178,6 +181,45 @@ fn bench_gdn_proj(nv: &mut NvBackend, rep: &mut Report, rs: &[usize]) {
             }
         }
         for b in [mq.buf, mg.buf].into_iter().chain(dw) {
+            nv.free(b).unwrap();
+        }
+    }
+}
+
+/// The shared expert of a block whose gate and up differ in format: the
+/// four calls the model makes today against `linear_q_glu_down`.
+fn bench_shared(nv: &mut NvBackend, rep: &mut Report, rs: &[usize]) {
+    let (cols, nff) = (2560usize, 640usize);
+    let mut rng = Rng(94);
+    for (fg, fu, fd) in [(QFmt::Q3K, QFmt::Q2_0, QFmt::Q4_0), (QFmt::Iq4Xs, QFmt::Q4K, QFmt::Q2_0)] {
+        let mg = nv.load_qmat(fg, &random_matrix(fg, &mut rng, nff, cols, 1), nff, cols, 1, None).unwrap();
+        let mu = nv.load_qmat(fu, &random_matrix(fu, &mut rng, nff, cols, 1), nff, cols, 1, None).unwrap();
+        let md = nv.load_qmat(fd, &random_matrix(fd, &mut rng, cols, nff, 1), cols, nff, 1, None).unwrap();
+        let mb = (fg.device_mat_bytes(nff, cols) + fu.device_mat_bytes(nff, cols) + fd.device_mat_bytes(cols, nff)) as f64 / 1e6;
+        for &r in rs {
+            let x = nv.alloc_f32(&rng.normals(r * cols, 1.0)).unwrap();
+            let (gu, y) = (nv.alloc(2 * r * nff * 4).unwrap(), nv.alloc(r * cols * 4).unwrap());
+            let u = decodrs_gpu::View::from(gu).add_f32(r * nff);
+            for (kind, one) in [("4 calls", false), ("glu_down", true)] {
+                let name = format!("shexp/split {fg:?}+{fu:?}->{fd:?} {kind}");
+                let secs = rep.time(nv, 200, |nv| {
+                    if one {
+                        nv.linear_q_glu_down(&mg, &mu, &md, x.into(), gu.into(), y.into(), r).unwrap();
+                    } else {
+                        nv.linear_q(&mg, x.into(), gu.into(), r).unwrap();
+                        nv.linear_q(&mu, x.into(), u, r).unwrap();
+                        nv.silu_mul(gu.into(), u, gu.into(), r * nff).unwrap();
+                        nv.linear_q(&md, gu.into(), y.into(), r).unwrap();
+                    }
+                });
+                println!("{:<44} {:>5} {:>10.1} {:>9.2}", name, r, secs * 1e6, mb);
+                rep.recs.push(Rec { name: format!("{name}/r{r}"), n_tok: r, us: secs * 1e6 });
+            }
+            for b in [x, gu, y] {
+                nv.free(b).unwrap();
+            }
+        }
+        for b in [mg.buf, mu.buf, md.buf] {
             nv.free(b).unwrap();
         }
     }

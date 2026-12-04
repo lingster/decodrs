@@ -29,7 +29,7 @@ impl NvBackend {
         }
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(act, n * nff)?;
-        let pairs = Pairs { ids: pid, n, xdiv: k, rows: n_rows, epi: Epi::Glu };
+        let pairs = Pairs { ids: pid, n, xdiv: k, rows: n_rows, epi: Epi::Glu, gin: false };
         self.q_run(w, x, n_rows, &pairs, py)
     }
 
@@ -44,7 +44,7 @@ impl NvBackend {
             return self.glu_split(gu.into(), act, n_rows, nff);
         }
         let py = self.ptr_f32(act, n_rows * nff)?;
-        let pairs = Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::Glu };
+        let pairs = Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::Glu, gin: false };
         self.q_run(w, x, n_rows, &pairs, py)
     }
 
@@ -53,5 +53,29 @@ impl NvBackend {
         let pg = self.ptr_f32(gu, n * 2 * nff)?;
         let pa = self.ptr_f32(act, n * nff)?;
         self.launch_1d("glu_split", n * nff, 256, &[Arg::Ptr(pg), Arg::Ptr(pa), Arg::U32(nff as u32), Arg::U32((n * nff) as u32)])
+    }
+}
+
+impl NvBackend {
+    /// `Backend::linear_q_glu_down`: gate and up in one launch (one
+    /// matrix's or the mixed kernel), then the down product reading the
+    /// pair through `silu_mul`'s instructions (`*_mv_gin` for a few rows,
+    /// `q8_act_glu` before the usual kernels otherwise); formats without a
+    /// `*_mv_gin` take the unfused body. Bits of the default body.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_q_glu_down_impl(&mut self, gate: &QMat, up: &QMat, down: &QMat, x: View, gu: View, y: View, n_rows: usize) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let nff = gate.rows;
+        let u = gu.add_f32(n_rows * nff);
+        self.linear_q_many_impl(&[crate::QLinear { w: *gate, x, y: gu }, crate::QLinear { w: *up, x, y: u }], n_rows)?;
+        if down.n_mat != 1 || kernel(down.fmt, QVar::MvGin).is_none() {
+            crate::Backend::silu_mul(self, gu, u, gu, n_rows * nff)?;
+            return self.linear_q_impl(down, gu, y, n_rows);
+        }
+        let py = self.ptr_f32(y, n_rows * down.rows)?;
+        let pairs = Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None, gin: true };
+        self.q_run(down, gu, n_rows, &pairs, py)
     }
 }

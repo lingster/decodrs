@@ -60,39 +60,39 @@
     ret;
 L_mix_f0:
     {
-    #Q2_MV_BODY 1, 2
+    #Q2_MV_BODY 1, 2, 0
     }
 L_mix_f1:
     {
-    #KQ_MV_BODY 1, 2, 1, 16, 0, 4, 0, 1, 2
+    #KQ_MV_BODY 1, 2, 1, 16, 0, 4, 0, 1, 2, 0
     }
 L_mix_f2:
     {
-    #KQ_MV_BODY 1, 4, 0, 32, 1, 0, 0, 1, 2
+    #KQ_MV_BODY 1, 4, 0, 32, 1, 0, 0, 1, 2, 0
     }
 L_mix_f3:
     {
-    #KQ_MV_BODY 1, 4, 1, 32, 1, 0, 0, 1, 2
+    #KQ_MV_BODY 1, 4, 1, 32, 1, 0, 0, 1, 2, 0
     }
 L_mix_f4:
     {
-    #KQ_MV_BODY 1, 4, 2, 16, 0, 32, 0, 1, 2
+    #KQ_MV_BODY 1, 4, 2, 16, 0, 32, 0, 1, 2, 0
     }
 L_mix_f5:
     {
-    #KQ_MV_BODY 1, 4, 0, 32, 0, 0, 1, 1, 2
+    #KQ_MV_BODY 1, 4, 0, 32, 0, 0, 1, 1, 2, 0
     }
 L_mix_f6:
     {
-    #KQ_MV_BODY 1, 4, 0, 32, 0, 8, 0, 0, 2
+    #KQ_MV_BODY 1, 4, 0, 32, 0, 8, 0, 0, 2, 0
     }
 L_mix_f7:
     {
-    #KQ_MV_BODY 1, 4, 1, 32, 0, 16, 0, 0, 2
+    #KQ_MV_BODY 1, 4, 1, 32, 0, 16, 0, 0, 2, 0
     }
 L_mix_f8:
     {
-    #KQ_MV_BODY 1, 4, 0, 32, 0, 0, 1, 0, 2
+    #KQ_MV_BODY 1, 4, 0, 32, 0, 0, 1, 0, 2, 0
     }
 L_mix_dense:
     #MV_DENSE
