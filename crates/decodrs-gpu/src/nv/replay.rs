@@ -62,6 +62,12 @@ pub struct Replay {
     flushes: u64,
     /// debug builds: an allocation or free with launches pending panics
     strict: bool,
+    /// `DECODRS_PASS_REPLAY_LOG=n`: the counts on stderr every `n` flushes
+    log_every: u64,
+    /// launches go out directly for now (`NvBackend::set_pass_replay_paused`)
+    paused: bool,
+    /// flushes of a sequence before it gets a graph (`DECODRS_PASS_REPLAY_SEEN`, else [`SEEN_BEFORE_GRAPH`])
+    seen_before: u32,
     pub stats: ReplayStats,
 }
 
@@ -90,6 +96,15 @@ pub(crate) fn orders_stream(call: &str) -> bool {
     !(call.contains("launch_kernel") || call.contains("graph_") || call.contains("func_set_attribute") || call.contains("module_get_function") || call.contains("ctx_set_current") || call.contains("mem_get_info"))
 }
 
+impl Replay {
+    /// A recorder with nothing pending (`DECODRS_PASS_REPLAY_LOG=n`: its
+    /// counts on stderr every `n` flushes, for servers).
+    pub fn new() -> Replay {
+        let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        Replay { log_every: env("DECODRS_PASS_REPLAY_LOG").unwrap_or(0), seen_before: env("DECODRS_PASS_REPLAY_SEEN").map_or(SEEN_BEFORE_GRAPH, |v| v.max(1) as u32), ..Replay::default() }
+    }
+}
+
 fn signature(ls: &[Launch]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for l in ls {
@@ -103,7 +118,7 @@ impl NvBackend {
     /// Turn the recorded pass on or off (off flushes what is pending).
     pub fn set_pass_replay(&mut self, on: bool) -> Result<()> {
         self.flush_deferred()?;
-        self.replay = if on { Some(Replay::default()) } else { None };
+        self.replay = on.then(Replay::new);
         Ok(())
     }
 
@@ -114,6 +129,17 @@ impl NvBackend {
         if let Some(r) = self.replay.as_mut() {
             r.strict = on;
         }
+    }
+
+    /// Suspend or resume recording without dropping the graphs: while
+    /// paused, launches go out directly (what is pending goes out first). A
+    /// model pauses for the passes that gain nothing from a graph.
+    pub fn set_pass_replay_paused(&mut self, paused: bool) -> Result<()> {
+        if self.replay.as_ref().is_some_and(|r| r.paused != paused) {
+            self.flush_deferred()?;
+            self.replay.as_mut().unwrap().paused = paused;
+        }
+        Ok(())
     }
 
     /// The `cu!` macro's flush before a stream-ordered driver call `call`.
@@ -134,7 +160,7 @@ impl NvBackend {
 
     /// Record a launch instead of issuing it (`true`), when on.
     pub(crate) fn defer_launch(&mut self, name: &'static str, grid: (u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<bool> {
-        if self.replay.is_none() {
+        if self.replay.as_ref().is_none_or(|r| r.paused) {
             return Ok(false);
         }
         self.func(name)?;
@@ -162,6 +188,9 @@ impl NvBackend {
 
     fn issue(&mut self, rep: &mut Replay, pending: Vec<Launch>) -> Result<()> {
         rep.flushes += 1;
+        if rep.log_every > 0 && rep.flushes % rep.log_every == 0 {
+            eprintln!("pass replay: {} flushes, {} graphs cached, {:?}", rep.flushes, rep.cache.len(), rep.stats);
+        }
         let key = signature(&pending);
         if pending.len() >= MIN_GRAPH {
             if let Some((mut g, _)) = rep.cache.remove(&key) {
@@ -178,7 +207,7 @@ impl NvBackend {
             }
             let n = rep.seen.entry(key).or_insert(0);
             *n += 1;
-            if *n >= SEEN_BEFORE_GRAPH {
+            if *n >= rep.seen_before {
                 rep.seen.remove(&key);
                 let g = self.graph_chain(pending)?;
                 self.graph_replay(&g)?;

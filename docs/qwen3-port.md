@@ -228,22 +228,32 @@ latency-bound (~170 launches). The host path (scheduler, sampling, HTTP) is 2-4%
 measured with a null model (`DECODRS_Q3_NULL`, `examples/host_bench`, `DECODRS_SCHED_PROFILE`).
 
 Knobs: `DECODRS_Q3_POOL_MIB` (default 4096), `DECODRS_Q3_ROWS` (rows per pass, 512),
-`DECODRS_Q3_RESERVE`, `DECODRS_Q3_ATTN_PF`, `DECODRS_Q3_ATTN_DEC` (`old`: the f32 decode kernel), `DECODRS_Q3_REPLAY=1` (server; `DECODRS_PASS_REPLAY=1` for any NVIDIA backend: the recorded pass below, off by default), `DECODRS_Q3_SPLIT` (K split, off: measured slower),
+`DECODRS_Q3_RESERVE`, `DECODRS_Q3_ATTN_PF`, `DECODRS_Q3_ATTN_DEC` (`old`: the f32 decode kernel), `DECODRS_Q3_REPLAY=0` (server: the recorded pass below off; `DECODRS_PASS_REPLAY=1` turns it on for any NVIDIA backend, where it is off by default), `DECODRS_Q3_REPLAY_ROWS` (16), `DECODRS_Q3_SPLIT` (K split, off: measured slower),
 `DECODRS_Q3_FUSE` (fused input prep, off: measured slower).
 
-The recorded pass (`decodrs-gpu/src/nv/replay.rs`, off by default): `NvBackend::launch` appends
+The recorded pass (`decodrs-gpu/src/nv/replay.rs`; on in the Qwen3 server for passes of few rows): `NvBackend::launch` appends
 to a list instead of calling the driver; the list goes out before any other stream-ordered driver
 call (a copy, a sync, an allocation) as one driver-API graph, built the second time a sequence of
 kernels and shapes is seen (so one graph per pass shape: rows, key chunks, prompt/decode mix),
 arguments that changed rewritten in place, 64 graphs kept (least recently replayed dropped). Same
 kernels, arguments and order as direct launches, so the same bits (`tests/qwen3_replay.rs`: tiny
 model, changing row counts, the real file; `decodrs-gpu/tests/pass_replay.rs`). A launch is
-counted once either way. Measured (GPU 1, 2026-12-04 15:24-15:28, bf16, off -> on, same
-tokens): a one-row decode pass 2.81 -> 2.63 ms, an 8-row pass 3.09 -> 2.89 ms (287 launches, one
-graph, 2-3 nodes' arguments rewritten per pass); server c1 337 -> 361 tok/s (1000-token prefix 304
--> 321), c8 1,979 -> 2,015 (1,765 -> 1,805). What a one-row pass still spends above the 1.43 ms
-weight-read floor is kernel latency, not launches: attention 0.75 ms for 28 launches reading
-almost nothing, and each of the four linears per layer 0.3 ms above its weight read.
+counted once either way.
+
+Measured (GPU 1, 2026-12-04 15:24-16:10, bf16, off -> on, same tokens): a decode pass of 1 / 8 /
+32 / 64 / 256 rows 2.81 / 3.10 / 4.58 / 6.83 / 20.4 -> 2.60 / 2.88 / 4.41 / 6.67 / 20.4 ms in
+process (287 launches, one graph, 1-3 nodes' arguments rewritten per pass): about 0.2 ms per pass
+whatever its size. Served with every pass recorded: c1 337 -> 361 tok/s but 1-3% slower at 64-256
+concurrent requests, where passes rarely repeat a shape (28,000 flushes: 8,430 replays, 1,426
+graphs built, 1,362 evicted); building graphs later (after 16 sightings) did not help. So the
+Qwen3 ops record only passes of at most 16 rows (`Qwen3Ops::q3_begin_pass`,
+`DECODRS_Q3_REPLAY_ROWS`), and with that the server has it on by default (`DECODRS_Q3_REPLAY=0`
+turns it off; the backend-wide default stays off): off -> on, interleaved, c1 336 -> 353 (1000-token
+prefix 298 -> 317), c8 1,970 -> 2,020 (1,705 -> 1,779), c32 4,318 -> 4,350, c64 5,414 -> 5,440,
+c128 5,969 -> 6,014, c256 5,780 -> 5,842 (run-to-run spread at c32 and above 1-3%: no change).
+What a one-row pass still spends above the 1.43 ms weight-read floor is kernel latency, not
+launches: attention 0.75 ms for 28 launches reading almost nothing, and each of the four linears
+per layer about 0.3 ms above its weight read.
 
 Not done: a faster prefill (the GEMMs at 1024 rows run at 35-53
 TFLOPS); TTFT at 128-256 concurrent requests is 2-3x vLLM's (prefill throughput, not scheduling:

@@ -11,6 +11,12 @@ pub trait Qwen3Ops: Backend {
         0
     }
 
+    /// Called before the ops of a pass of `rows` rows: a backend may choose
+    /// how it issues the pass's work (never what the work computes).
+    fn q3_begin_pass(&mut self, _rows: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Take a dense 16-bit matrix as stored: `parts` are the row-major bytes
     /// of matrices of `cols` columns (`dtype` F16 or BF16), concatenated by
     /// rows. `glu`: two parts, gate then up, of the same shape.

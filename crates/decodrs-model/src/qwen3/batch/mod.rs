@@ -254,6 +254,7 @@ impl<B: Qwen3Ops> Qwen3Batch<B> {
         self.words = words;
         let table = table?;
         let tokens: Vec<u32> = order.iter().flat_map(|&i| entries[i].tokens.iter().copied()).collect();
+        self.be.q3_begin_pass(n).map_err(dev)?;
         let mut pass = Pass { be: &mut self.be, hp: &self.hp, lay: &self.lay, w: &self.w, a: &self.arena, t: &table, pool: self.pool.buf, n, decode_rows, prof: self.prof.as_mut() };
         pass.run(&tokens)?;
         let logits = pass.head(&want_k)?;

@@ -462,7 +462,7 @@ impl NvBackend {
                 info,
                 owner: std::thread::current().id(),
                 launches: 0,
-                replay: std::env::var("DECODRS_PASS_REPLAY").is_ok_and(|v| v == "1").then(replay::Replay::default),
+                replay: std::env::var("DECODRS_PASS_REPLAY").is_ok_and(|v| v == "1").then(replay::Replay::new),
                 mv_tune: Default::default(),
                 gdn_smem_set: false,
                 attn_ungrouped: false,

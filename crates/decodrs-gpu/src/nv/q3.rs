@@ -189,9 +189,23 @@ impl NvBackend {
     }
 }
 
+/// Rows per pass up to which the recorded pass applies (`DECODRS_Q3_REPLAY_ROWS`).
+fn replay_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| std::env::var("DECODRS_Q3_REPLAY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+}
+
 impl Qwen3Ops for NvBackend {
     fn q3_launch_count(&self) -> u64 {
         self.launch_count()
+    }
+
+    /// The recorded pass (when on) only for passes of at most
+    /// [`replay_rows`] rows: a graph saves about 0.2 ms per pass whatever its
+    /// size, and served passes of many rows rarely repeat a shape (measured:
+    /// 1-3% slower at 64-256 concurrent requests when recorded).
+    fn q3_begin_pass(&mut self, rows: usize) -> Result<()> {
+        self.set_pass_replay_paused(rows > replay_rows())
     }
 
     fn q3_linear(&mut self, a: &Q3Linear) -> Result<()> {
