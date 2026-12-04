@@ -55,8 +55,12 @@ impl GemmTile {
 /// Rows up to which a variant with the fused input path uses it (one launch
 /// instead of `q3_xprep` + GEMM: each CTA reads its rows of the input, twice
 /// with a norm, so the saving holds for few rows). `DECODRS_Q3_FUSE=0|1`:
-/// never / whenever the variant can (tests). Not yet tuned by measurement.
-pub const FUSE_MAX_ROWS: usize = 16;
+/// never / whenever the variant can (tests). Measured off (2026-12-04,
+/// GPU 1 idle, `bench -- q3 --rs 1,4,8,16,32`): the fused path was slower
+/// than prep + GEMM at every shape and row count, by 3-26% at 1 row and up
+/// to 128% at 32 (each CTA re-reads and re-norms its rows), so it is off by
+/// default; the bits are the same either way.
+pub const FUSE_MAX_ROWS: usize = 0;
 
 /// Use the fused input path for `m` rows of `k` columns on tile `t`?
 fn fused(t: &GemmTile, m: usize, k: usize) -> bool {

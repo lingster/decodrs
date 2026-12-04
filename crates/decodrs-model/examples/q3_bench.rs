@@ -112,7 +112,18 @@ fn main() {
             if work.is_empty() {
                 break;
             }
+            // with --profile: the per-op split of the last full prefill pass of R = max
+            let last = profile && r == max_r && done.iter().zip(&prompts).all(|(d, p)| *d >= p.len());
+            if last {
+                bench.b.set_profiling(true);
+            }
             pre += bench.pass(&mut work, false);
+            if last {
+                for (name, s, c) in bench.b.profile() {
+                    eprintln!("  prefill pass {name:<28} {:>8.3} ms {c:>4} calls", s * 1e3);
+                }
+                bench.b.set_profiling(false);
+            }
         }
         // decode
         let mut dec = 0.0;
