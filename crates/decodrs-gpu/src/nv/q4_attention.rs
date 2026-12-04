@@ -1,8 +1,8 @@
-//! [`Qwen4Ops::q4_attention`](crate::q4::Qwen4Ops) on the NVIDIA backend,
-//! one launch (`kernels/q4_attn.ptx`): a CTA per (records of a row's key
-//! list, row, KV head, part of its query heads) writes partial-softmax
-//! records; the row's last CTA (a counter) merges them in record order and
-//! applies the gate.
+//! [`Qwen4Ops::q4_attention`](crate::q4::Qwen4Ops) on the NVIDIA backend:
+//! `kernels/q4_attn.ptx` (one CTA per (chunk of a row's key list, row, KV
+//! head) writes partial-softmax records for the 12 query heads of the KV
+//! head) and `kernels/q4_attn_merge.ptx` (per row and head, the records in
+//! chunk order, then the gate).
 //!
 //! A row's list is dense (`0..=p`) or gathered (the selected pools' positions
 //! and the tail); a record covers a fixed block of [`Q4_CHUNK`] entries of
@@ -23,8 +23,6 @@ pub const Q4_CHUNK: usize = 128;
 fn span() -> usize {
     std::env::var("DECODRS_Q4_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
 }
-/// Counters of the CTAs done per (row, KV head, head part).
-const Q4_COUNTERS: usize = 1 << 16;
 /// f32 per record: m, l, padding, acc[256].
 const Q4_REC: usize = Q4_HD + 4;
 
@@ -78,16 +76,6 @@ impl NvBackend {
             None => *fits.iter().find(|f| f.0 == 6).unwrap_or(&fits[0]),
         };
         let hs = group / g;
-        if nr * nkv * hs > Q4_COUNTERS {
-            return Err(shape(W, format!("{nr} rows is too many")));
-        }
-        // counters kept zeroed between calls (the last CTA of each resets its own)
-        let fresh = self.scratch.get("q4_attn_cnt").is_none();
-        let cb = self.scratch("q4_attn_cnt", Q4_COUNTERS * 4)?;
-        if fresh {
-            crate::Backend::zero(self, cb.into(), Q4_COUNTERS * 4)?;
-        }
-        let cnt = self.ptr(cb.into(), Q4_COUNTERS * 4)?;
         self.launch(
             entry,
             (maxch.div_ceil(sp) as u32, (nr * nkv * hs) as u32),
@@ -113,7 +101,22 @@ impl NvBackend {
                 Arg::U32(maxch as u32),
                 Arg::U32(sp as u32),
                 Arg::U32(hs as u32),
-                Arg::Ptr(cnt),
+            ],
+        )?;
+        self.launch(
+            "q4_attn_merge",
+            (nh as u32, nr as u32),
+            64,
+            0,
+            &[
+                Arg::Ptr(pos),
+                Arg::Ptr(sel),
+                Arg::U32(ratio as u32),
+                Arg::U32(ntop as u32),
+                Arg::Ptr(pp),
+                Arg::U32(nh as u32),
+                Arg::U32(maxch as u32),
+                Arg::U32(Q4_CHUNK as u32),
                 Arg::Ptr(gate),
                 Arg::U32(a.gate_stride as u32),
                 Arg::Ptr(out),
