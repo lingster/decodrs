@@ -132,6 +132,7 @@ mod ink_glue_mix;
 pub mod ink_attn;
 mod ink_prep;
 mod q3;
+mod q3_attn_pf;
 mod q3_linear;
 
 use std::collections::HashMap;

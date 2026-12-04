@@ -148,6 +148,13 @@ pub struct Q3Prep<'a> {
 /// arithmetic of their own (summation order), the same for every decode
 /// row whatever else is in the call; the other rows (prompt rows) keep
 /// theirs, the same at any cut of the prompt.
+///
+/// On the NVIDIA backend decode rows take `q3_attn_dec` (f32 throughout);
+/// prompt rows take `q3_attn_pf` on the tensor cores: q and the
+/// probabilities rounded to f16, keys in blocks of 64 absolute positions,
+/// f32 accumulation (the arithmetic is in `kernels/q3_attn_pf.ptx`), so they
+/// differ from the exact softmax by f16 rounding (about 1e-3 of the values'
+/// scale).
 #[derive(Clone, Copy, Debug)]
 pub struct Q3Attn<'a> {
     pub rows: &'a InkRows,

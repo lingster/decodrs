@@ -5,8 +5,11 @@
 //! Tolerances. Prep: the head norm's sum of squares (f64 on the CPU, a
 //! warp butterfly in f32 on the device) and RoPE agree to ~1e-6 relative;
 //! keys go to f16, where that can move one ulp (1e-3): K/V bytes may
-//! differ by one f16 ulp. Attention: as `ink_attn.rs` (same kernel, plain
-//! mode): |d| <= 2e-5 + 2e-4 |cpu|.
+//! differ by one f16 ulp. Attention, decode rows (`q3_attn_dec`, f32
+//! throughout): |d| <= 2e-5 + 2e-4 |cpu|. Prompt rows (`q3_attn_pf`, tensor
+//! cores): the query and the probabilities are rounded to f16 (relative
+//! 2^-11 = 4.9e-4 each), outputs are convex combinations of unit-scale V
+//! rows: |d| <= PF_ATOL + PF_RTOL |cpu| (measured worst: see the test output).
 
 mod common;
 #[path = "q3_common/mod.rs"]
@@ -21,6 +24,19 @@ fn note<B: Backend>(be: &B, what: &str) {
     eprintln!("{what}: on backend {}", be.name());
 }
 use q3_common::*;
+
+/// Prompt-row tolerance (tensor-core kernel, f16 q and P).
+const PF_RTOL: f32 = 1e-3;
+const PF_ATOL: f32 = 1e-3;
+
+/// Rows of the first `nd` sequences (decode rows) at the f32 tolerance, the rest at the prompt one.
+fn check_split(what: &str, got: &[f32], want: &[f32], h: &Host, nd: usize) {
+    let n: usize = h.seqs[..nd].iter().map(|s| s.1).sum::<usize>() * QW;
+    assert_close(&format!("{what} (decode rows)"), &got[..n], &want[..n], 2e-4, 2e-5);
+    let (w, i) = common::worst(&got[n..], &want[n..], PF_RTOL, PF_ATOL);
+    eprintln!("{what}: prompt rows worst {w:.3} of tolerance at {i}");
+    assert_close(&format!("{what} (prompt rows)"), &got[n..], &want[n..], PF_RTOL, PF_ATOL);
+}
 
 fn prep<B: Qwen3Ops>(be: &mut B, h: &Host, rope: &[f32]) -> (Vec<f32>, Vec<u8>) {
     let d = upload(be, h);
@@ -67,7 +83,7 @@ fn attention_matches_cpu_and_rows_are_independent() {
     let seqs = [(0, 1), (5, 1), (700, 1), (1100, 3), (300, 17), (40, 64)];
     let h = Host::new(&seqs, 16, QW, 2);
     let (want, got) = (attention(&mut cpu, &h, 0), attention(&mut nv, &h, 0));
-    assert_close("q3_attention", &got, &want, 2e-4, 2e-5);
+    check_split("q3_attention", &got, &want, &h, 0);
     // each sequence alone (its own call, same pool contents and table) gives the same bits
     for (i, &s) in seqs.iter().enumerate() {
         let mut one = Host::new(&seqs, 16, QW, 2);
@@ -85,7 +101,7 @@ fn attention_matches_cpu_and_rows_are_independent() {
     let hd = Host::new(&dec, 16, QW, 3);
     let g1 = attention(&mut nv, &hd, 0);
     let w1 = attention(&mut cpu, &hd, 0);
-    assert_close("q3_attention decode", &g1, &w1, 2e-4, 2e-5);
+    check_split("q3_attention one-row prompts", &g1, &w1, &hd, 0);
 }
 
 #[test]
@@ -159,7 +175,7 @@ fn decode_rows_match_cpu_and_do_not_depend_on_the_call() {
     let h = Host::new(&seqs, 16, QW, 6);
     let want = attention_dec(&mut cpu, &h, 0, 3);
     let got = attention_dec(&mut nv, &h, 0, 3);
-    assert_close("q3_attention decode rows", &got, &want, 2e-4, 2e-5);
+    check_split("q3_attention decode rows", &got, &want, &h, 3);
     // the decode rows alone (a call of decode rows only) give the same bits
     let dec = [(0, 1), (31, 1), (1500, 1)];
     let mut d = Host::new(&seqs, 16, QW, 6);
@@ -181,4 +197,41 @@ fn decode_rows_at_chunk_edges_match_cpu() {
     let want = attention_dec(&mut cpu, &h, 0, seqs.len());
     let got = attention_dec(&mut nv, &h, 0, seqs.len());
     assert_close("q3_attention decode rows at chunk edges", &got, &want, 2e-4, 2e-5);
+}
+
+/// A row's bits under any cut of its prompt: one sequence's rows evaluated
+/// all at once, alone or beside another sequence, and in calls of 1, 7 or
+/// 31 consecutive rows (the keys of every position already in the pages,
+/// as after `q3_prep`).
+#[test]
+fn prompt_rows_do_not_depend_on_the_cut() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    let (p0, n) = (37usize, 150usize);
+    let other = (500usize, 40usize);
+    // the reference layout: [this sequence, other], all rows
+    let h = Host::new(&[(p0, n), other], 16, QW, 11);
+    let full = attention(&mut nv, &h, 0);
+    check_split("q3_attention prompt rows", &full, &attention(&mut cpu, &h, 0), &h, 0);
+    let stride = h.stride;
+    let table = |i: usize| h.words[2 * h.n_rows + 4..][i * stride..(i + 1) * stride].to_vec();
+    let t0 = table(0);
+    // a call holding rows [a, b) of the sequence only (its own table, same pool)
+    let part = |nv: &mut decodrs_gpu::nv::NvBackend, a: usize, b: usize| {
+        let mut c = Host::new(&[(p0, n), other], 16, QW, 11);
+        let m = b - a;
+        c.seqs = vec![(p0 + a, m)];
+        c.n_rows = m;
+        c.x = h.x[a * QW..b * QW].to_vec();
+        c.words = (p0 + a..p0 + b).map(|p| p as u32).chain(std::iter::repeat_n(0, m)).chain([0, m as u32]).chain(t0.iter().copied()).collect();
+        attention(nv, &c, 0)
+    };
+    for cut in [1usize, 7, 31, n] {
+        let mut a = 0;
+        while a < n {
+            let b = (a + cut).min(n);
+            let got = part(&mut nv, a, b);
+            assert!(got[..] == full[a * QW..b * QW], "rows {a}..{b} (cut {cut}) differ from the same rows in the full call");
+            a = b;
+        }
+    }
 }
