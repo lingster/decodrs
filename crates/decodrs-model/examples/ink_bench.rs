@@ -8,6 +8,7 @@
 
 use std::time::Instant;
 
+use decodrs_api::Logits;
 use decodrs_gpu::nv::NvBackend;
 use decodrs_model::inkling::batch::{InkBatchOptions, InkEntry, InklingBatch};
 
@@ -20,6 +21,9 @@ struct Seq {
 struct Bench {
     b: InklingBatch<NvBackend>,
     next_page: u32,
+    /// FNV-1a over every returned logit (id-sorted): DECODRS_PASS_REPLAY on
+    /// and off must print the same value
+    hash: u64,
 }
 
 impl Bench {
@@ -37,8 +41,18 @@ impl Bench {
         }
         let entries: Vec<InkEntry> = work.iter().map(|(s, t)| InkEntry { seq: s.id, pos: s.pos, tokens: t, pages: &s.pages, logits: Some(40) }).collect();
         let t0 = Instant::now();
-        self.b.eval(&entries).unwrap();
+        let out = self.b.eval(&entries).unwrap();
         let dt = t0.elapsed().as_secs_f64();
+        for l in out.into_iter().flatten() {
+            let mut v = match l {
+                Logits::Dense(v) => v.into_iter().enumerate().map(|(i, x)| (i as u32, x)).collect(),
+                Logits::Sparse(v) => v,
+            };
+            v.sort_by_key(|p| p.0);
+            for (i, x) in v {
+                self.hash = (self.hash ^ ((i as u64) << 32 | x.to_bits() as u64)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
         for (s, t) in work.iter_mut() {
             s.pos += t.len();
         }
@@ -60,7 +74,7 @@ fn main() {
     let t0 = Instant::now();
     let b = InklingBatch::load(path, NvBackend::new().unwrap(), &o).unwrap();
     eprintln!("loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), b.memory_plan());
-    let mut bench = Bench { b, next_page: 0 };
+    let mut bench = Bench { b, next_page: 0, hash: 0xcbf2_9ce4_8422_2325 };
     let mut seqs: Vec<Seq> = (0..max_seqs as u32).map(|i| bench.open(i)).collect();
 
     // prompt chunks of 256 rows, one sequence per pass
@@ -86,6 +100,8 @@ fn main() {
         }
         let ms = total / reps as f64 * 1e3;
         println!("decode: {r} rows per pass at depth ~{depth}: {ms:.2} ms per pass, {:.1} tok/s summed", r as f64 * 1e3 / ms);
+        let nv = bench.b.backend();
+        println!("  logits hash so far {:016x}, launches {}, replay {:?}", bench.hash, nv.launch_count(), nv.replay_stats());
     }
 
     for &r in &rows {

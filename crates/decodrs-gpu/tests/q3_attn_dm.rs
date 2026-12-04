@@ -4,6 +4,11 @@
 //! group of 8, in a group beside other rows and prompt rows, in another slot
 //! of its group, and with `shared_keys` 0 or > 0.
 //!
+//! The same for key chunks of 256 and 128 positions (`set_q3_dm_chunk`:
+//! another arithmetic, the same for every row): a row's bits do not depend
+//! on which CTA computes its chunks (one per chunk, one per 512 keys of
+//! chunks, the few-row variant) or on its company.
+//!
 //! Tolerance: the f32 kernels' bound, |d| <= 2e-5 + 2e-4 |cpu| (q and the
 //! probabilities are carried as two f16 parts each, ~2^-22 relative; the
 //! rest is f32 summation order and ex2.approx).
@@ -28,9 +33,12 @@ fn backends_dm() -> Option<(CpuBackend, NvBackend)> {
 fn attention<B: Qwen3Ops>(be: &mut B, h: &Host, shared_keys: usize, decode_rows: usize) -> Vec<f32> {
     let d = upload(be, h);
     let out = be.alloc(h.n_rows * QW * 4).unwrap();
-    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows };
+    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows, carry: None };
     be.q3_attention(&a).unwrap();
-    be.download_f32(out.into(), h.n_rows * QW).unwrap()
+    let v = be.download_f32(out.into(), h.n_rows * QW).unwrap();
+    be.free(out).unwrap();
+    release(be, d);
+    v
 }
 
 /// The table row of sequence `i` of `h`.
@@ -122,6 +130,105 @@ fn decode_rows_do_not_depend_on_their_group() {
         let got = attention(&mut nv, &subset(&h, &sel), 1024, sel.len());
         for (slot, &k) in sel.iter().enumerate() {
             assert!(row(&got, slot) == row(&full, k), "decode row {k} in a call of {} differs", sel.len());
+        }
+    }
+}
+
+/// Every load choice of one chunk size gives the same bits, and those are
+/// within the f32 bound of the CPU definition.
+#[test]
+fn chunk_sizes_are_pass_independent() {
+    use decodrs_gpu::nv::q3_attn_dm::DmChunk;
+    let Some((mut cpu, mut nv)) = backends_dm() else { return };
+    // decode rows around every block and chunk edge of 128, 256 and 512, past a
+    // shared prefix or not, then prompt rows
+    let pos = [1100usize, 1151, 1152, 1215, 1216, 1279, 1280, 1407, 1408, 1535, 1536, 2047];
+    let mut seqs: Vec<(usize, usize)> = pos.iter().map(|&p| (p, 1)).collect();
+    seqs.extend([(1500, 5), (1030, 3)]);
+    let nd = pos.len();
+    let mut shared = Host::new(&seqs, 16, QW, 71);
+    share_prefix(&mut shared, 1024);
+    let short: Vec<(usize, usize)> = [0usize, 63, 64, 127, 128, 255, 256, 300, 383, 384, 511, 512].iter().map(|&p| (p, 1)).collect();
+    let plain = Host::new(&short, 16, QW, 72);
+    for chunk in [DmChunk::K512, DmChunk::K256, DmChunk::K128] {
+        nv.set_q3_dm_chunk(Some(chunk));
+        for (h, sk) in [(&shared, 1024usize), (&shared, 0), (&plain, 0)] {
+            // the definition: each row alone, one CTA per chunk, the normal kernel
+            nv.set_q3_dm_span1(Some(usize::MAX));
+            nv.set_q3_attn_few(Some(false));
+            let alone: Vec<Vec<f32>> = (0..nd).map(|k| attention(&mut nv, &subset(h, &[k]), sk, 1)).collect();
+            let want = attention(&mut cpu, h, sk, nd);
+            for (k, a) in alone.iter().enumerate() {
+                assert_close(&format!("{chunk:?} row {k}"), a, &want[k * QW..(k + 1) * QW], 2e-4, 2e-5);
+            }
+            for (what, span1, few) in [("a CTA per chunk", usize::MAX, false), ("CTAs of 512 keys", 0, false), ("the few-row variant", usize::MAX, true)] {
+                nv.set_q3_dm_span1(Some(span1));
+                nv.set_q3_attn_few(Some(few));
+                let got = attention(&mut nv, h, sk, nd);
+                for (k, a) in alone.iter().enumerate() {
+                    assert!(got[k * QW..(k + 1) * QW] == a[..], "{chunk:?}, shared {sk}, {what}: decode row {k} differs from the row alone");
+                }
+                // in other slots and groups
+                let idx: Vec<usize> = (0..nd).rev().collect();
+                let rev = attention(&mut nv, &subset(h, &idx), sk, nd);
+                for (slot, &k) in idx.iter().enumerate() {
+                    assert!(rev[slot * QW..(slot + 1) * QW] == alone[k][..], "{chunk:?}, shared {sk}, {what}: decode row {k} in slot {slot} differs");
+                }
+            }
+        }
+    }
+}
+
+/// Decode attention handing its output on rounded (`Q3Attn::carry`) and the
+/// linear reading it (`Q3Linear::x_carried`) give the bits of the two calls
+/// without the carry: rows of one and of several chunks (the merge kernel's
+/// store), the few-row variant, other chunk sizes, bf16 and f16; a call with
+/// prompt rows does not carry and is unchanged too.
+#[test]
+fn carried_attention_output_gives_the_bits_of_two_plain_calls() {
+    use decodrs_gpu::host::{f32_to_bf16, f32_to_f16, Rng};
+    use decodrs_gpu::nv::q3_attn_dm::DmChunk;
+    use decodrs_gpu::q3::{Q3Linear, Q3Mat};
+    use decodrs_gpu::DType;
+    let Some((_, mut nv)) = backends_dm() else { return };
+    let pos = [0usize, 63, 64, 300, 511, 512, 700, 1500, 2047];
+    let decode: Vec<(usize, usize)> = pos.iter().map(|&p| (p, 1)).collect();
+    let mut mixed = decode.clone();
+    mixed.push((900, 4));
+    for dt in [DType::BF16, DType::F16] {
+        let mut rng = Rng(81);
+        let w: Vec<u8> = rng.normals(1024 * QW, 0.05).iter().flat_map(|&v| if dt == DType::BF16 { f32_to_bf16(v) } else { f32_to_f16(v) }.to_le_bytes()).collect();
+        let wo = Q3Mat::Half(nv.q3_load_half(dt, &[&w], QW, false).unwrap());
+        for (seqs, nd) in [(&decode, pos.len()), (&mixed, pos.len())] {
+            let h = Host::new(seqs, 16, QW, 82);
+            let res = rng.normals(h.n_rows * 1024, 1.0);
+            let mut run = |nv: &mut NvBackend, carry: bool| {
+                let d = upload(nv, &h);
+                let out = nv.alloc_f32(&vec![f32::NAN; h.n_rows * QW]).unwrap();
+                let y = nv.alloc_f32(&res).unwrap();
+                let tmp = nv.alloc(wo.tmp_floats(h.n_rows, false, true).max(4) * 4).unwrap();
+                let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys: 0, decode_rows: nd, carry: carry.then_some(dt) };
+                nv.q3_attention(&a).unwrap();
+                let l = Q3Linear { w: &wo, x: out.into(), n_rows: h.n_rows, norm: None, eps: 1e-6, add: true, y: y.into(), tmp: tmp.into(), y_carried: false, x_carried: carry };
+                nv.q3_linear(&l).unwrap();
+                let v = nv.download_f32(y.into(), h.n_rows * 1024).unwrap();
+                for b in [out, y, tmp] {
+                    nv.free(b).unwrap();
+                }
+                release(nv, d);
+                v
+            };
+            for chunk in [DmChunk::K512, DmChunk::K256] {
+                // (a CTA per chunk; the few-row variant; CTAs of 512 keys, which merge two-chunk rows themselves)
+                for (few, span1) in [(false, usize::MAX), (true, usize::MAX), (false, 0)] {
+                    nv.set_q3_dm_chunk(Some(chunk));
+                    nv.set_q3_attn_few(Some(few));
+                    nv.set_q3_dm_span1(Some(span1));
+                    let plain = run(&mut nv, false);
+                    assert!(plain.iter().all(|v| v.is_finite()), "{dt:?} {chunk:?}: non-finite output");
+                    assert!(run(&mut nv, true) == plain, "{dt:?} {chunk:?} few {few} span1 {span1}, {} rows of which {nd} decode: the carried pair differs", h.n_rows);
+                }
+            }
         }
     }
 }

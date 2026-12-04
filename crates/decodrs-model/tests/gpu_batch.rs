@@ -200,3 +200,28 @@ fn batch_prompt_chunking_does_not_matter_cpu() {
         assert_eq!(c[c.len() - 7..], a[a.len() - 7..], "chunks of {chunk}");
     }
 }
+
+/// The recorded pass (`DECODRS_PASS_REPLAY`): a prompt in chunks and 30
+/// one-token passes give the logits of direct launches, bit for bit, with
+/// graphs built and replayed (NVIDIA only; tiny model).
+#[test]
+fn replayed_passes_equal_direct_launches_nv() {
+    if NvBackend::try_new().is_none() {
+        return;
+    }
+    let file = TempModel(ternary_model(305));
+    let (p, g) = (tokens(23, 51), tokens(30, 52));
+    let run = |replay: bool| {
+        let mut nv = NvBackend::new().unwrap();
+        nv.set_pass_replay(replay).unwrap();
+        let mut m = GpuModel::load_with(&file.0, nv, GpuOptions { chunk: 8, mtp: false, rope_ctx: 96, ..GpuOptions::new(8) }).unwrap();
+        let out = alone(&mut m, &p, 5, &g, false);
+        (out, m.backend_mut().replay_stats())
+    };
+    let (direct, _) = run(false);
+    let (replayed, st) = run(true);
+    let st = st.unwrap();
+    eprintln!("{st:?}");
+    assert_eq!(replayed, direct, "replayed logits differ");
+    assert!(st.replays > 0, "no graph replayed: {st:?}");
+}

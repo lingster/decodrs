@@ -34,7 +34,7 @@ fn run<B: Qwen3Ops>(be: &mut B, poison: &dyn Fn(&mut B), w: &[u8], rows: usize, 
         None => guarded(be, &vec![f32::NAN; m * n]),
     };
     let tmp = be.alloc(mat.tmp_floats(m, nw.is_some(), res.is_some()).max(4) * 4).unwrap();
-    let a = Q3Linear { w: &mat, x: xv, n_rows: m, norm: nv, eps: 1e-6, add: res.is_some(), y, tmp: tmp.into() };
+    let a = Q3Linear { w: &mat, x: xv, n_rows: m, norm: nv, eps: 1e-6, add: res.is_some(), y, tmp: tmp.into(), y_carried: false, x_carried: false };
     poison(be);
     be.q3_linear(&a).unwrap();
     be.download_f32(y, m * n).unwrap()

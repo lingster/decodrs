@@ -164,9 +164,9 @@ impl<B: Qwen3Ops> Qwen3Batch<B> {
         self.prof = on.then(Prof::default);
     }
 
-    /// `(op, seconds, calls)` accumulated since profiling was switched on.
-    pub fn profile(&self) -> Vec<(&'static str, f64, usize)> {
-        self.prof.as_ref().map(|p| p.ops.iter().map(|(k, v)| (*k, v.0, v.1)).collect()).unwrap_or_default()
+    /// `(op, seconds, calls, kernel launches)` accumulated since profiling was switched on.
+    pub fn profile(&self) -> Vec<(&'static str, f64, usize, u64)> {
+        self.prof.as_ref().map(|p| p.ops.iter().map(|(k, v)| (*k, v.0, v.1, v.2)).collect()).unwrap_or_default()
     }
 
     /// Open `seq` at `pos`: its pages hold positions `0..pos` (written by
@@ -254,6 +254,7 @@ impl<B: Qwen3Ops> Qwen3Batch<B> {
         self.words = words;
         let table = table?;
         let tokens: Vec<u32> = order.iter().flat_map(|&i| entries[i].tokens.iter().copied()).collect();
+        self.be.q3_begin_pass(n).map_err(dev)?;
         let mut pass = Pass { be: &mut self.be, hp: &self.hp, lay: &self.lay, w: &self.w, a: &self.arena, t: &table, pool: self.pool.buf, n, decode_rows, prof: self.prof.as_mut() };
         pass.run(&tokens)?;
         let logits = pass.head(&want_k)?;

@@ -228,3 +228,41 @@ fn trace_layers_against_reference_on<B: InklingOps>(mk: &dyn Fn() -> B) {
         assert!(worst < 5e-3, "worst relative difference {worst}");
     }
 }
+
+/// The recorded pass (`DECODRS_PASS_REPLAY`): a prompt in chunks and 30
+/// one-token passes give the logits of direct launches, bit for bit, with
+/// graphs built and replayed and no pass split by an allocation (NVIDIA
+/// only; tiny model).
+#[test]
+fn replayed_passes_equal_direct_launches_nv() {
+    use decodrs_gpu::nv::NvBackend;
+    if NvBackend::try_new().is_none() {
+        return;
+    }
+    let path = tiny_inkling(3);
+    let t = tokens(54, 40);
+    let run = |replay: bool| {
+        let mut nv = NvBackend::new().unwrap();
+        nv.set_pass_replay(replay).unwrap();
+        let mut d = driver(&path, nv);
+        let mut s = d.open(0);
+        let mut at = 0;
+        for c in [12usize, 12].into_iter().chain(std::iter::repeat(1).take(30)) {
+            d.pass(&mut [(&mut s, &t[at..at + c])]);
+            at += c;
+            if at == 26 {
+                // warmed up: from here a pass must not allocate (debug builds)
+                d.b.backend().set_pass_replay_strict(true);
+            }
+        }
+        let st = d.b.backend().replay_stats();
+        (d.out, st)
+    };
+    let (direct, _) = run(false);
+    let (replayed, st) = run(true);
+    let st = st.unwrap();
+    eprintln!("{st:?}");
+    assert_eq!(direct.len(), 32);
+    assert_eq!(replayed, direct, "replayed logits differ");
+    assert!(st.replays > 0, "no graph replayed: {st:?}");
+}
