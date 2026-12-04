@@ -46,7 +46,7 @@ impl<B: Qwen4Ops> Pass<'_, B> {
     /// previous tick to `name`.
     pub fn tick(&mut self, name: &'static str) -> Result<(), String> {
         if let Some(p) = self.prof.as_mut() {
-            self.be.sync().map_err(dev)?;
+            self.be.sync().map_err(|e| format!("profiling: the device failed in or before {name}: {e}"))?;
             let now = std::time::Instant::now();
             let e = p.ops.entry(name).or_default();
             e.0 += p.last.map_or(0.0, |t| (now - t).as_secs_f64());

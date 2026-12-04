@@ -47,8 +47,11 @@ impl Bench {
     }
 }
 
+/// Token ids drawn below this (the model's vocabulary, less a margin).
+static VOCAB: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
 fn toks(n: usize, seed: u32) -> Vec<u32> {
-    (0..n as u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(seed * 7919)) % 150000 + 1000).collect()
+    (0..n as u32).map(|i| (i.wrapping_mul(2654435761).wrapping_add(seed * 7919)) % VOCAB.get().unwrap() + 1).collect()
 }
 
 fn main() {
@@ -57,9 +60,10 @@ fn main() {
     let depth: usize = args.get(2).map_or(512, |d| d.parse().unwrap());
     let rows: Vec<usize> = args.get(3).map_or("1,8".into(), |r| r.clone()).split(',').map(|x| x.parse().unwrap()).collect();
     let max_seqs = *rows.iter().max().unwrap();
-    let o = Q4BatchOptions { n_ctx: (depth + 512).next_multiple_of(256), page_rows: 256, max_rows: 256, max_seq_rows: 256, max_seqs, split: None, budget_bytes: 0, keep_free: 768 << 20 };
+    let o = Q4BatchOptions { n_ctx: (depth + 512).next_multiple_of(256), page_rows: 256, max_rows: 256, max_seq_rows: 256, max_seqs, split: None, budget_bytes: std::env::var("DECODRS_Q4_BUDGET_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |m| m << 20), keep_free: 768 << 20 };
     let t0 = Instant::now();
     let b = Qwen4Batch::load(path, Nv2Backend::new().unwrap(), &o).unwrap();
+    VOCAB.set((b.hparams().n_vocab as u32).saturating_sub(2).max(1)).unwrap();
     eprintln!("loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), b.memory_plan());
     let mut bench = Bench { b, next_page: 0 };
     let mut seqs: Vec<Seq> = (0..max_seqs as u32).map(|i| bench.open(i)).collect();
@@ -79,7 +83,7 @@ fn main() {
         let reps = 20;
         let (mut total, mut launches) = (0.0, 0);
         for k in 0..reps + 2 {
-            let mut work: Vec<(&mut Seq, Vec<u32>)> = seqs.iter_mut().take(r).enumerate().map(|(i, s)| (s, vec![1000 + (k * 31 + i) as u32])).collect();
+            let mut work: Vec<(&mut Seq, Vec<u32>)> = seqs.iter_mut().take(r).enumerate().map(|(i, s)| (s, vec![(1000 + (k * 31 + i) as u32) % VOCAB.get().unwrap()])).collect();
             let l0 = bench.b.backend().launch_count();
             let dt = bench.pass(&mut work);
             if k >= 2 {
@@ -93,15 +97,27 @@ fn main() {
 
     for &r in &rows {
         bench.b.set_profiling(true);
-        let mut work: Vec<(&mut Seq, Vec<u32>)> = seqs.iter_mut().take(r).map(|s| (s, vec![1234])).collect();
+        let mut work: Vec<(&mut Seq, Vec<u32>)> = seqs.iter_mut().take(r).map(|s| (s, vec![1234 % VOCAB.get().unwrap()])).collect();
         let wall = bench.pass(&mut work);
         let mut prof = bench.b.profile();
         bench.b.set_profiling(false);
         prof.sort_by(|a, b| b.1.total_cmp(&a.1));
         let sum: f64 = prof.iter().map(|p| p.1).sum();
-        println!("profile of one {r}-row decode pass (sync after every op): {:.2} ms in ops, {:.2} ms wall, {} launches", sum * 1e3, wall * 1e3, prof.iter().map(|p| p.2).sum::<usize>());
+        println!("profile of one {r}-row decode pass (sync after every op): {:.2} ms in ops, {:.2} ms wall, {} op calls", sum * 1e3, wall * 1e3, prof.iter().map(|p| p.2).sum::<usize>());
         for (name, s, n) in prof {
             println!("  {name:28} {:8.3} ms  {n:4} calls  {:6.1} us/call", s * 1e3, s * 1e6 / n as f64);
         }
+    }
+    // one 256-row prompt chunk of a new sequence, profiled
+    let mut fresh = bench.open(max_seqs as u32 + 1);
+    bench.b.set_profiling(true);
+    let wall = bench.pass(&mut [(&mut fresh, toks(256, 99))]);
+    let mut prof = bench.b.profile();
+    bench.b.set_profiling(false);
+    prof.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let sum: f64 = prof.iter().map(|p| p.1).sum();
+    println!("profile of one 256-row prompt chunk (sync after every op): {:.2} ms in ops, {:.2} ms wall, {} op calls", sum * 1e3, wall * 1e3, prof.iter().map(|p| p.2).sum::<usize>());
+    for (name, s, n) in prof {
+        println!("  {name:28} {:8.3} ms  {n:4} calls  {:6.1} us/call", s * 1e3, s * 1e6 / n as f64);
     }
 }
