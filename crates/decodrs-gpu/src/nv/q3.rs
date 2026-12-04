@@ -11,6 +11,9 @@ use crate::{DType, Error, Result, View};
 /// Head dim and query heads per KV head the kernels are written for.
 pub(crate) const Q3_HD: usize = 128;
 pub(crate) const Q3_GROUP: usize = 2;
+/// Key steps (of 32 keys) per CTA of the decode attention: rows deeper than
+/// 256 positions are split over several CTAs and merged (`q3_attn_dec.ptx`).
+const DEC_CHUNK_STEPS: usize = 8;
 /// Counters kept zeroed between calls (one per row and KV head).
 const Q3_COUNTERS: usize = 1 << 16;
 
@@ -92,7 +95,16 @@ impl NvBackend {
         let seq = self.ptr(a.rows.seq, nr * 4)?;
         let [tbl, stride, _wrap, prows, bb] = kd.args();
         if nd > 0 {
-            self.launch("q3_attn_dec", (nd as u32, nkv as u32), 128, 0, &[Arg::Ptr(q), Arg::Ptr(out), Arg::Ptr(pos), Arg::Ptr(seq), Arg::Ptr(kd.kbase), Arg::Ptr(kd.vbase), tbl, stride, prows, bb, Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale)])?;
+            // keys in chunks of DEC_CHUNK_STEPS x 32 (absolute), one CTA each
+            let maxch = a.rows.max_kv.div_ceil(32).div_ceil(DEC_CHUNK_STEPS).max(1);
+            let rec = (Q3_HD + 4) * 4;
+            let part = self.scratch("q3_attn_dec_part", nd * nh * maxch * rec)?;
+            let pp = self.ptr(part.into(), nd * nh * maxch * rec)?;
+            let (ck, mc) = (Arg::U32(DEC_CHUNK_STEPS as u32), Arg::U32(maxch as u32));
+            self.launch("q3_attn_dec", ((nd * maxch) as u32, nkv as u32), 128, 0, &[Arg::Ptr(q), Arg::Ptr(out), Arg::Ptr(pos), Arg::Ptr(seq), Arg::Ptr(kd.kbase), Arg::Ptr(kd.vbase), tbl, stride, prows, bb, Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale), Arg::Ptr(pp), ck, mc])?;
+            if maxch > 1 {
+                self.launch("q3_attn_dec_merge", (nd as u32, nh as u32), 64, 0, &[Arg::Ptr(out), Arg::Ptr(pp), Arg::Ptr(pos), Arg::U32(nh as u32), ck, mc])?;
+            }
         }
         if nd == nr {
             return Ok(());
