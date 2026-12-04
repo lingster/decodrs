@@ -11,6 +11,9 @@ use decodrs_gpu::nv::NvBackend;
 use decodrs_gpu::qmat::{random_matrix, QFmt};
 use decodrs_gpu::{Backend, QMat};
 
+#[path = "qwen_moe.rs"]
+mod moe;
+
 /// What a shape runs.
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
@@ -143,6 +146,9 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
     }
     if only.is_none_or(|o| "shexp/split".contains(o) || o == "shexp") {
         bench_shared(nv, rep, rs);
+    }
+    if only.is_none_or(|o| o.starts_with("moe")) {
+        moe::bench(nv, rep, rs);
     }
     if only.is_none_or(|o| "floor".contains(o)) {
         // the launch floor: a 32-element elementwise kernel back to back

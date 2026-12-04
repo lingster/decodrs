@@ -327,6 +327,16 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_0_mv_gin", 80, 0),
     ("q5_0_mv_gin", 80, 0),
     ("iq4nl_mv_gin", 80, 0),
+    ("q8_mv_gin", 80, 0),
+    // the shared expert riding in the routed experts' launches
+    // (kernels/ride_mv.ptx): the routed body and the shared products'
+    // bodies in one entry, qmix_mv_many_d's budget
+    ("ride_q2_glu", 96, 0),
+    ("ride_q2_down", 96, 0),
+    ("ride_iq4xs_glu", 96, 0),
+    ("ride_iq4xs_down", 96, 0),
+    ("ride_q4k_glu", 96, 0),
+    ("ride_q4k_down", 96, 0),
     ("q8_act_glu", 42, 0),
     // 64-pair tensor-core tiles (wide dense calls): 32 accumulators and
     // 32 partial sums per thread plus the decode: one or two 128-thread

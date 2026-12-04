@@ -340,6 +340,38 @@ pub struct QLinear {
     pub y: View,
 }
 
+/// A MoE layer's expert products ([`Backend::linear_q_moe`]): the routed
+/// experts' gate/up GLU (`glu`, a `load_qmat_glu` stack) and down product,
+/// and the shared expert (`sh_gate`, `sh_up`, `sh_down`, single matrices).
+#[derive(Clone, Copy, Debug)]
+pub struct QMoe {
+    pub glu: QMat,
+    pub down: QMat,
+    pub sh_gate: QMat,
+    pub sh_up: QMat,
+    pub sh_down: QMat,
+    /// `[n_rows][cols]`
+    pub x: View,
+    /// device `u32 [n_rows][k]`
+    pub ids: View,
+    pub k: usize,
+    /// routed GLU `[n_rows][k][nff]`, routed down `[n_rows][k][down.rows]`
+    pub act: View,
+    pub y: View,
+    /// shared expert scratch `[2 n_rows][nsh]` (contents unspecified
+    /// afterwards), output `[n_rows][sh_down.rows]`
+    pub sh_gu: View,
+    pub sh_y: View,
+    pub n_rows: usize,
+}
+
+/// [`Backend::linear_q_moe`]'s definition: the three calls.
+pub fn linear_q_moe_unfused<B: Backend + ?Sized>(be: &mut B, m: &QMoe) -> Result<()> {
+    be.linear_q_experts_glu(&m.glu, m.x, m.ids, m.k, m.act, m.n_rows)?;
+    be.linear_q_experts(&m.down, m.act, true, m.ids, m.k, m.y, m.n_rows)?;
+    be.linear_q_glu_down(&m.sh_gate, &m.sh_up, &m.sh_down, m.x, m.sh_gu, m.sh_y, m.n_rows)
+}
+
 /// The op-level GPU adapter. A different vendor implements this trait with
 /// its own kernels; model code is written against it only.
 pub trait Backend {
@@ -882,6 +914,14 @@ pub trait Backend {
         self.linear_q_many(&[QLinear { w: *gate, x, y: gu }, QLinear { w: *up, x, y: u }], n_rows)?;
         self.silu_mul(gu, u, gu, n_rows * nff)?;
         self.linear_q(down, gu, y, n_rows)
+    }
+
+    /// A MoE layer's routed and shared expert products: bit-identical to
+    /// [`linear_q_moe_unfused`] (`linear_q_experts_glu`, `linear_q_experts`
+    /// of the down stack on `act`, `linear_q_glu_down`), possibly with the
+    /// shared expert's products in the routed calls' launches.
+    fn linear_q_moe(&mut self, m: &QMoe) -> Result<()> {
+        linear_q_moe_unfused(self, m)
     }
 
     /// [`Backend::linear_q_experts_glu`] for a single stacked `[gate ; up]`

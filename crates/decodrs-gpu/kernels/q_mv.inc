@@ -2,6 +2,11 @@
 // owner check and chunk lists, staging of activations, the ordered sums.
 // Expects common.inc and qmat.inc, and qmv_sm declared.
 
+// RIDE (ride_mv.ptx): the several-products CTAs come after the routed
+// pairs' rows of the grid; MVP: the name prefix of their cols / np / nt.
+#def RIDE 0
+#def MVP p_
+
 #macro MV_MANY_PARAMS name
 .visible .entry $(name)(
     .param .u32 p_cols, .param .u32 p_np, .param .u32 p_nt,
@@ -130,9 +135,9 @@ L_u$(UID)_done:
     cvt.u32.u64 %t, %a;
     sub.u32 %tile, %tile, %t;
 #endif
-    ld.param.u32 %np, [p_np];
-    ld.param.u32 %nt, [p_nt];
-    ld.param.u32 %cols, [p_cols];
+    ld.param.u32 %np, [$(MVP)np];
+    ld.param.u32 %nt, [$(MVP)nt];
+    ld.param.u32 %cols, [$(MVP)cols];
     shr.u32 %ng, %cols, 7;
     mov.u32 %ngl, %ng;
 #if MANY != 1
@@ -150,6 +155,14 @@ L_u$(UID)_done:
 #else
     // several single-matrix products: ctaid.x runs over the tiles of all;
     // product j has tiles [end_{j-1}, end_j) (p_o: end | rows << 32)
+#if RIDE
+    // ride_mv.ptx: tile (ctaid.y - routed pairs) * nctaid.x + ctaid.x
+    ld.param.u32 %t, [p_np];
+    mov.u32 %u, %ctaid.y;
+    sub.u32 %u, %u, %t;
+    mov.u32 %v, %nctaid.x;
+    mad.lo.u32 %tile, %u, %v, %tile;
+#endif
     mov.u32 %xdiv, 1;
     mov.u32 %nm1, 0;
     mov.u64 %ids, 0;

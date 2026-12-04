@@ -12,7 +12,7 @@ use crate::{QMat, Result, View};
 
 impl NvBackend {
     /// The fused few-row kernel serves this call.
-    fn glu_fused(&self, w: &QMat, experts: bool, n_rows: usize) -> bool {
+    pub(crate) fn glu_fused(&self, w: &QMat, experts: bool, n_rows: usize) -> bool {
         self.q_kind(w.fmt, w.rows, experts, n_rows) == QKernels::Mv && w.rows % 64 == 0 && kernel(w.fmt, QVar::MvGlu).is_some()
     }
 

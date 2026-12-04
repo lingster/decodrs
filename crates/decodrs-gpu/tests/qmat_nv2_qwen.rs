@@ -2,7 +2,9 @@
 //! card 0, a Q2_0 gate/up expert stack and its down stack on card 1, the
 //! activations and ids written on the host (current on card 0 first). The
 //! products give the host definition's bits; the GLU op is bit-identical to
-//! the unfused product + `glu_rows` on the same backend. Skipped without
+//! the unfused product + `glu_rows` on the same backend, the MoE layer with
+//! its shared expert riding along (`linear_q_moe`, card 1) to its three
+//! calls. Skipped without
 //! two NVIDIA devices.
 mod common;
 use common::qfmt::{route, x_for};
@@ -10,7 +12,7 @@ use common::qmat::same_bits;
 use decodrs_gpu::host::Rng;
 use decodrs_gpu::nv2::Nv2Backend;
 use decodrs_gpu::qmat::{arith, random_matrix, QFmt};
-use decodrs_gpu::{glu_rows, Backend, QLinear};
+use decodrs_gpu::{glu_rows, linear_q_moe_unfused, Backend, QLinear, QMoe};
 
 #[test]
 fn qwen_ops_follow_their_matrices_across_devices() {
@@ -28,7 +30,7 @@ fn qwen_ops_follow_their_matrices_across_devices() {
     let mk = nv.load_qmat(QFmt::Q4K, &wk, rows, cols, 1, None).unwrap();
     nv.place_hint(1, 2).unwrap();
     let mgu = nv.load_qmat_glu(QFmt::Q2_0, &g, &u, nff, cols, n_mat).unwrap();
-    let md = nv.load_qmat(QFmt::Q2_0, &wd, cols, nff, n_mat, None).unwrap();
+    let mdown = nv.load_qmat(QFmt::Q2_0, &wd, cols, nff, n_mat, None).unwrap();
     let x = x_for(&mut rng, n, cols);
     let ids = route(&mut rng, n, k, n_mat);
     let bx = nv.alloc_f32(&x).unwrap();
@@ -50,7 +52,7 @@ fn qwen_ops_follow_their_matrices_across_devices() {
     glu_rows(&mut nv, gu.into(), a1.into(), np, nff).unwrap();
     let act = nv.download_f32(a0.into(), np * nff).unwrap();
     same_bits("GLU fused vs unfused on device 1", &act, &nv.download_f32(a1.into(), np * nff).unwrap());
-    nv.linear_q_experts(&md, a0.into(), true, bi.into(), k, yd.into(), n).unwrap();
+    nv.linear_q_experts(&mdown, a0.into(), true, bi.into(), k, yd.into(), n).unwrap();
     let pairs: Vec<(usize, usize)> = ids.iter().enumerate().map(|(p, &e)| (p, e as usize)).collect();
     let want_d = arith::reference(QFmt::Q2_0, &wd, cols, nff, None, &act, &pairs);
     same_bits("Q2_0 down on device 1", &nv.download_f32(yd.into(), np * cols).unwrap(), &want_d);
@@ -68,4 +70,22 @@ fn qwen_ops_follow_their_matrices_across_devices() {
     nv.silu_mul(g, u, g, n * nff).unwrap();
     nv.linear_q(&md, g, s1.into(), n).unwrap();
     same_bits("shared expert on device 0", &nv.download_f32(s0.into(), n * cols).unwrap(), &nv.download_f32(s1.into(), n * cols).unwrap());
+
+    // card 1: the routed experts above with a shared expert, in one call
+    nv.place_hint(1, 2).unwrap();
+    let (mg, mu, md2) = (nv.load_qmat(QFmt::Q3K, &sg, nff, cols, 1, None).unwrap(), nv.load_qmat(QFmt::Q2_0, &su, nff, cols, 1, None).unwrap(), nv.load_qmat(QFmt::Q4_0, &sd, cols, nff, 1, None).unwrap());
+    let mut got = Vec::new();
+    for fused in [false, true] {
+        let b = [np * nff, np * cols, 2 * n * nff, n * cols].map(|len| nv.alloc_f32(&vec![f32::NAN; len]).unwrap());
+        let m = QMoe { glu: mgu, down: mdown, sh_gate: mg, sh_up: mu, sh_down: md2, x: bx.into(), ids: bi.into(), k, act: b[0].into(), y: b[1].into(), sh_gu: b[2].into(), sh_y: b[3].into(), n_rows: n };
+        if fused {
+            nv.linear_q_moe(&m).unwrap();
+        } else {
+            linear_q_moe_unfused(&mut nv, &m).unwrap();
+        }
+        got.push([(m.act, np * nff), (m.y, np * cols), (m.sh_y, n * cols)].map(|(v, len)| nv.download_f32(v, len).unwrap()));
+    }
+    for (i, what) in ["act", "routed down", "shared"].iter().enumerate() {
+        same_bits(&format!("MoE {what} on device 1"), &got[1][i], &got[0][i]);
+    }
 }
