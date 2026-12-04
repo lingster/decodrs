@@ -1,13 +1,175 @@
 //! [`Qwen3Ops::q3_linear`](crate::q3::Qwen3Ops) on the NVIDIA backend.
-//! First version: composed of the existing ops (`q3_linear_composed`).
+//!
+//! 16-bit matrices ([`Q3Mat::Half`]) run on the tensor cores
+//! (`kernels/q3_gemm.ptx`): `q3_xprep` writes the (normed) input rounded to
+//! the matrix's type into a scratch, then one `q3_gemm_*` launch computes the
+//! product with its epilogue (GLU, residual add). Every output element is one
+//! accumulator chain over K in increasing order, so the variant (tile size,
+//! chosen by the row count) never changes a bit. Q8_0 matrices stay on the
+//! composition of the existing ops ([`q3_linear_composed`]).
 
-use super::NvBackend;
+use super::{Arg, NvBackend};
 use crate::q3::ops::q3_linear_composed;
-use crate::q3::Q3Linear;
-use crate::Result;
+use crate::q3::{HMat, Q3Linear, Q3Mat};
+use crate::{DType, Error, Result};
+
+/// One tile geometry of `q3_gemm` (`kernels/q3_gemm.ptx`): rows and
+/// columns per CTA (columns of a GLU product), warp groups over K segments
+/// (`wk > 1`: K must be `1024 wk`, plain products only), threads, pipeline
+/// stages, and the kernels by `[glu][bf16]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GemmTile {
+    pub v: &'static str,
+    pub mt: usize,
+    pub nt: usize,
+    pub nt_glu: usize,
+    pub wk: usize,
+    pub threads: u32,
+    pub stages: usize,
+    pub names: [[&'static str; 2]; 2],
+}
+
+impl GemmTile {
+    fn nt(&self, glu: bool) -> usize {
+        if glu {
+            self.nt_glu
+        } else {
+            self.nt
+        }
+    }
+    /// Can serve a product of `k` columns (GLU or not).
+    fn serves(&self, k: usize, glu: bool) -> bool {
+        self.wk == 1 || (!glu && k == 1024 * self.wk)
+    }
+    /// Dynamic shared memory: the stages, each `wk` segments' A and W tiles.
+    fn smem(&self, glu: bool) -> usize {
+        self.stages * self.wk * (self.mt + self.nt(glu) * (1 + glu as usize)) * 128
+    }
+}
+
+/// The variants, as `kernels/q3_gemm.ptx` instantiates them.
+pub(crate) const TILES: [GemmTile; 10] = [
+    GemmTile { v: "t", mt: 16, nt: 8, nt_glu: 8, wk: 1, threads: 32, stages: 8, names: [["q3_gemm_t_h", "q3_gemm_t_bf"], ["q3_gemm_t_h_glu", "q3_gemm_t_bf_glu"]] },
+    GemmTile { v: "s", mt: 16, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 6, names: [["q3_gemm_s_h", "q3_gemm_s_bf"], ["q3_gemm_s_h_glu", "q3_gemm_s_bf_glu"]] },
+    GemmTile { v: "n", mt: 32, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 4, names: [["q3_gemm_n_h", "q3_gemm_n_bf"], ["q3_gemm_n_h_glu", "q3_gemm_n_bf_glu"]] },
+    GemmTile { v: "w", mt: 64, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 4, names: [["q3_gemm_w_h", "q3_gemm_w_bf"], ["q3_gemm_w_h_glu", "q3_gemm_w_bf_glu"]] },
+    GemmTile { v: "m", mt: 64, nt: 64, nt_glu: 64, wk: 1, threads: 128, stages: 3, names: [["q3_gemm_m_h", "q3_gemm_m_bf"], ["q3_gemm_m_h_glu", "q3_gemm_m_bf_glu"]] },
+    GemmTile { v: "l", mt: 128, nt: 128, nt_glu: 64, wk: 1, threads: 256, stages: 3, names: [["q3_gemm_l_h", "q3_gemm_l_bf"], ["q3_gemm_l_h_glu", "q3_gemm_l_bf_glu"]] },
+    GemmTile { v: "t2", mt: 16, nt: 8, nt_glu: 8, wk: 2, threads: 64, stages: 6, names: [["q3_gemm_t2_h", "q3_gemm_t2_bf"], ["", ""]] },
+    GemmTile { v: "t3", mt: 16, nt: 8, nt_glu: 8, wk: 3, threads: 96, stages: 5, names: [["q3_gemm_t3_h", "q3_gemm_t3_bf"], ["", ""]] },
+    GemmTile { v: "n2", mt: 32, nt: 32, nt_glu: 32, wk: 2, threads: 256, stages: 3, names: [["q3_gemm_n2_h", "q3_gemm_n2_bf"], ["", ""]] },
+    GemmTile { v: "n3", mt: 32, nt: 32, nt_glu: 32, wk: 3, threads: 384, stages: 3, names: [["q3_gemm_n3_h", "q3_gemm_n3_bf"], ["", ""]] },
+];
+
+fn tile(v: &str) -> usize {
+    TILES.iter().position(|t| t.v == v).expect("variant")
+}
+
+/// The variant for `m` rows of `k` columns and `n` output columns.
+/// `DECODRS_Q3_GEMM=<name>` forces one where it can serve (tests, tuning).
+/// Otherwise a table from the sweep of every variant on the model's shapes
+/// (RTX 3090, `bench -- q3`, ledger `/data/cache/bonsai/kloop-q06/`):
+///
+/// * the output head (`n` >= 16384): `s` to 16 rows, `m` to 64, `l` beyond;
+/// * plain products of 2048 / 3072 columns into few outputs (`attn_out`,
+///   `down`): one warp group per K segment, `t2`/`t3` to 16 rows, `n2`/`n3`
+///   to 128, `w` beyond;
+/// * the rest (`qkv`, `gate_up`): `n` to 32 rows, then `m` (`n` for GLU to
+///   64 rows, `w` for GLU to 128 rows).
+pub(crate) fn choose(m: usize, n: usize, k: usize, glu: bool, _sms: usize) -> usize {
+    if let Ok(v) = std::env::var("DECODRS_Q3_GEMM") {
+        if let Some(i) = TILES.iter().position(|t| t.v == v && t.serves(k, glu)) {
+            return i;
+        }
+    }
+    let wk = if !glu && (k == 2048 || k == 3072) { k / 1024 } else { 1 };
+    let v = if n >= 16384 {
+        match m {
+            0..=16 => "s",
+            17..=64 => "m",
+            _ => "l",
+        }
+    } else if wk > 1 {
+        match (m, wk) {
+            (0..=16, 2) => "t2",
+            (0..=16, _) => "t3",
+            (17..=128, 2) => "n2",
+            (17..=128, _) => "n3",
+            _ => "w",
+        }
+    } else {
+        match (m, glu) {
+            (0..=32, _) => "n",
+            (33..=64, true) => "n",
+            (65..=128, true) => "w",
+            _ => "m",
+        }
+    };
+    tile(v)
+}
 
 impl NvBackend {
     pub(crate) fn q3_linear_nv(&mut self, a: &Q3Linear) -> Result<()> {
-        q3_linear_composed(self, a)
+        match a.w {
+            Q3Mat::Half(h) => self.q3_linear_half(a, h),
+            _ => q3_linear_composed(self, a),
+        }
+    }
+
+    fn q3_linear_half(&mut self, a: &Q3Linear, h: &HMat) -> Result<()> {
+        let (m, k) = (a.n_rows, h.cols);
+        let n = if h.glu { h.rows / 2 } else { h.rows };
+        if m == 0 {
+            return Ok(());
+        }
+        if k % 64 != 0 || k % 4 != 0 {
+            return Err(Error::Shape(format!("q3_linear: K = {k} is not a multiple of 64")));
+        }
+        let bf = match h.dtype {
+            DType::BF16 => true,
+            DType::F16 => false,
+            DType::F32 => return Err(Error::Shape("q3_linear: a 16-bit matrix".into())),
+        };
+        let px = self.ptr_f32(a.x, m * k)?;
+        let pn = match a.norm {
+            Some(v) => self.ptr_f32(v, k)?,
+            None => 0,
+        };
+        let py = self.ptr_f32(a.y, m * n)?;
+        let pw = self.ptr(h.buf.into(), h.rows * k * 2)?;
+        if (px | pn | py) % 16 != 0 || pw % 16 != 0 {
+            return Err(Error::Shape("q3_linear: x, norm, y and the matrix are 16-byte aligned".into()));
+        }
+        let xh = self.scratch("q3_xh", m * k * 2)?;
+        let pxh = self.ptr(xh.into(), m * k * 2)?;
+        let eps = a.eps;
+        self.launch("q3_xprep", (m as u32, 1), 256, 32, &[Arg::Ptr(px), Arg::Ptr(pn), Arg::Ptr(pxh), Arg::U32(k as u32), Arg::F32(eps), Arg::U32(bf as u32)])?;
+        let t = TILES[choose(m, n, k, h.glu, self.info.sm_count as usize)];
+        let name = t.names[h.glu as usize][bf as usize];
+        let nt = t.nt(h.glu);
+        let smem = t.smem(h.glu);
+        self.q3_gemm_smem(name, smem as u32)?;
+        self.launch(
+            name,
+            (n.div_ceil(nt) as u32, m.div_ceil(t.mt) as u32),
+            t.threads,
+            smem as u32,
+            &[Arg::Ptr(pxh), Arg::Ptr(pw), Arg::Ptr(py), Arg::U32(m as u32), Arg::U32(n as u32), Arg::U32(k as u32), Arg::U32(a.add as u32)],
+        )
+    }
+
+    /// Opt `name` in to `bytes` of dynamic shared memory once per function handle.
+    fn q3_gemm_smem(&mut self, name: &'static str, bytes: u32) -> Result<()> {
+        static DONE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        if bytes <= 48 * 1024 {
+            return Ok(());
+        }
+        let f = self.func(name)? as usize;
+        let mut done = DONE.lock().unwrap();
+        if !done.contains(&f) {
+            self.set_max_smem(name, bytes)?;
+            done.push(f);
+        }
+        Ok(())
     }
 }

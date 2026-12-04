@@ -3,13 +3,18 @@
 //! fused norm and the residual add, at row counts from 1 to 300; and a row's
 //! bits alone against the same row in a call of many rows.
 //!
-//! Tolerance: |d| <= 2e-3 * rms(want) + 1e-3 |want|. Both round the input
-//! to the matrix's type (16-bit) or to int8 per 32 (Q8_0) the same way up
-//! to the norm's last bit; they differ in summation order (f64 on the CPU,
-//! f32 on the device), ~1e-6 relative over 3072 terms. The bound is loose
-//! enough for an input that rounds differently after a one-ulp norm
-//! difference (one bf16 ulp of one input: 2^-8 of one term) and catches any
-//! wrong row, column, half or epilogue (errors of the order of rms).
+//! Tolerance: |d| <= tol * rms(want) + 1e-5 |want|, tol = 5e-4 for 16-bit
+//! matrices without the fused norm, 3e-3 with it and for Q8_0. Both sides round the input to the matrix's type
+//! (16-bit) or to int8 per 32 (Q8_0) the same way, up to the norm's last bit;
+//! they differ in summation order (f64 on the CPU, f32 on the device), ~1e-6
+//! relative over 3072 terms. A one-ulp norm difference can round one input
+//! element to the neighbouring bf16 (2^-8 of one term, ~1e-4 of rms at K =
+//! 1024; a GLU product multiplies two such errors' carriers, measured up to
+//! 2e-3 of rms with 300 rows): the bounds allow that and catch any wrong row,
+//! column, half or epilogue (errors of the order of rms). Without the norm
+//! the measured worst is 0.07 of the 5e-4 bound. Row counts cover
+//! every tile variant (s: <= 16 rows, m, l) and ragged edges (rows not a
+//! multiple of 16, columns not a multiple of the tile).
 
 mod common;
 
@@ -74,12 +79,13 @@ fn run<B: Qwen3Ops>(be: &mut B, c: &Case, n: usize, seed: u64) -> Vec<f32> {
 fn check(c: Case) {
     let Some((mut cpu, mut nv)) = backends() else { return };
     let mut full = Vec::new();
-    for n in [1, 5, 64, 300] {
+    let tol = if c.kind == Kind::Q8 || c.norm { 3e-3 } else { 5e-4 };
+    for n in [1, 5, 17, 40, 64, 100, 300] {
         let (want, got) = (run(&mut cpu, &c, n, 7), run(&mut nv, &c, n, 7));
         let scale = rms(&want);
         let (mut worst, mut at) = (0f32, 0);
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-            let e = (g - w).abs() / (2e-3 * scale + 1e-3 * w.abs());
+            let e = (g - w).abs() / (tol * scale + 1e-5 * w.abs());
             if e > worst || e.is_nan() {
                 (worst, at) = (e, i);
             }
@@ -141,6 +147,21 @@ fn f16_down_add() {
 }
 
 #[test]
+fn bf16_ragged_columns() {
+    check(Case { kind: Kind::Half(DType::BF16), rows: 520, cols: 1024, glu: false, norm: false, add: false });
+}
+
+#[test]
+fn bf16_ragged_glu_add() {
+    check(Case { kind: Kind::Half(DType::BF16), rows: 200, cols: 2048, glu: true, norm: true, add: true });
+}
+
+#[test]
+fn f16_qkv_with_norm() {
+    check(Case { kind: Kind::Half(DType::F16), rows: 4096, cols: 1024, glu: false, norm: true, add: false });
+}
+
+#[test]
 fn q8_qkv_with_norm() {
     check(Case { kind: Kind::Q8, rows: 4096, cols: 1024, glu: false, norm: true, add: false });
 }
@@ -153,4 +174,38 @@ fn q8_glu_with_norm() {
 #[test]
 fn q8_down_add() {
     check(Case { kind: Kind::Q8, rows: 1024, cols: 3072, glu: false, norm: false, add: true });
+}
+
+
+/// Every tile variant (forced with `DECODRS_Q3_GEMM`) gives the same bits
+/// for every row, plain and GLU, rows and columns not multiples of a tile.
+/// (Setting the variable affects other tests of this process only in which
+/// variant serves them, which by this test changes nothing.)
+#[test]
+fn every_variant_same_bits() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    for c in [
+        Case { kind: Kind::Half(DType::BF16), rows: 200, cols: 1024, glu: false, norm: true, add: true },
+        Case { kind: Kind::Half(DType::BF16), rows: 200, cols: 1024, glu: true, norm: false, add: false },
+        Case { kind: Kind::Half(DType::F16), rows: 136, cols: 2048, glu: true, norm: true, add: true },
+        // the split variants t2, t3, n2, n3 serve plain products of 2048 and 3072 columns
+        Case { kind: Kind::Half(DType::BF16), rows: 100, cols: 3072, glu: false, norm: false, add: true },
+        Case { kind: Kind::Half(DType::BF16), rows: 72, cols: 2048, glu: false, norm: true, add: false },
+    ] {
+        let n = 150;
+        let want = run(&mut cpu, &c, n, 11);
+        let mut first: Option<Vec<f32>> = None;
+        for v in ["t", "s", "n", "w", "m", "l", "t2", "t3", "n2", "n3"] {
+            std::env::set_var("DECODRS_Q3_GEMM", v);
+            let got = run(&mut nv, &c, n, 11);
+            std::env::remove_var("DECODRS_Q3_GEMM");
+            let scale = rms(&want);
+            let worst = got.iter().zip(&want).map(|(g, w)| (g - w).abs() / (3e-3 * scale + 1e-5 * w.abs())).fold(0f32, f32::max);
+            assert!(worst <= 1.0, "variant {v}: {worst} of tolerance");
+            match &first {
+                None => first = Some(got),
+                Some(f) => assert!(*f == got, "variant {v} differs from variant t ({:?} {}x{} glu {})", c.kind, c.rows, c.cols, c.glu),
+            }
+        }
+    }
 }

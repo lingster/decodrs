@@ -1,0 +1,477 @@
+// Qwen3 dense 16-bit linears on the tensor cores (Qwen3Ops::q3_linear for
+// HMat weights, crate::q3::Q3Linear), two launches:
+//
+// q3_xprep: CTA per row: x' = norm ? rms(x) * w : x, rounded to the
+//   matrix's 16-bit type (rn), into a scratch xh [M][K]. The norm's sum of
+//   squares: thread t takes columns 4t + 1024 j (j in order, the 4 lanes of
+//   a float4 in order), warps reduce by butterfly, the 8 warp sums add in
+//   warp order: a fixed order per row, whatever M is.
+//
+// q3_gemm_*: y[m][n] (+)= sum_k xh[m][k] W[n][k] with mma.sync m16n8k16
+//   (f32 accumulators). The arithmetic of every output element, in every
+//   variant: K is cut into segments of 1024 columns; each segment is ONE
+//   accumulator chain over its k16 steps in increasing k from +0; the
+//   total is ((+0 + seg0) + seg1) + ... Its bits depend only on its row of
+//   xh and its column of W, never on the tile, the variant or M. GLU
+//   matrices (gate rows, then up rows): y = silu(gate) * up per element.
+//   CTA tile MT x NT, WM x WN x WK warps (WK > 1: warp group k takes
+//   segment k, K = 1024 WK, the groups' totals meet in shared memory in
+//   segment order), warp tile FM m16 x FN n8; K in chunks of 64 (one
+//   128-byte row per tile row, 16-byte chunks XOR-swizzled by row & 7 so
+//   ldmatrix is conflict-free), STAGES-deep cp.async pipeline in dynamic
+//   shared memory; rows past M / columns past N are zero-filled and not
+//   stored.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.extern .shared .align 128 .b8 q3g_sm[];
+
+// ---------------------------------------------------------------------
+// q3_xprep(x, w, xh, K, eps, bf16): w == 0: no norm. 256 threads.
+// ---------------------------------------------------------------------
+.visible .entry q3_xprep(
+    .param .u64 p_x, .param .u64 p_w, .param .u64 p_xh, .param .u32 p_k,
+    .param .f32 p_eps, .param .u32 p_bf16)
+{
+    .reg .pred %p, %bf, %hasw;
+    .reg .b32 %me, %r, %K, %k, %b, %h0, %h1, %u;
+    .reg .b64 %x, %w, %xh, %a, %off;
+    .reg .f32 %ss, %f, %ft, %scale, %v<4>, %c<4>;
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %r, %ctaid.x;
+    ld.param.u32 %K, [p_k];
+    ld.param.u32 %u, [p_bf16];
+    setp.ne.u32 %bf, %u, 0;
+    ld.param.u64 %x, [p_x];
+    mul.wide.u32 %off, %r, %K;
+    shl.b64 %a, %off, 2;
+    add.u64 %x, %x, %a;
+    ld.param.u64 %xh, [p_xh];
+    shl.b64 %a, %off, 1;
+    add.u64 %xh, %xh, %a;
+    ld.param.u64 %w, [p_w];
+    setp.ne.u64 %hasw, %w, 0;
+    mov.f32 %scale, 0f3F800000;
+    @!%hasw bra L_conv;
+    mov.f32 %ss, 0f00000000;
+    shl.b32 %k, %me, 2;
+L_ss:
+    setp.ge.u32 %p, %k, %K;
+    @%p bra L_ss_done;
+    mul.wide.u32 %off, %k, 4;
+    add.u64 %a, %x, %off;
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    fma.rn.f32 %ss, %v0, %v0, %ss;
+    fma.rn.f32 %ss, %v1, %v1, %ss;
+    fma.rn.f32 %ss, %v2, %v2, %ss;
+    fma.rn.f32 %ss, %v3, %v3, %ss;
+    add.u32 %k, %k, 1024;
+    bra L_ss;
+L_ss_done:
+    #WARPSUM %ss, %b, %ft
+    mov.u32 %b, q3g_sm;
+    shr.u32 %u, %me, 5;
+    shl.b32 %u, %u, 2;
+    add.u32 %u, %u, %b;
+    and.b32 %k, %me, 31;
+    setp.eq.u32 %p, %k, 0;
+    @%p st.shared.f32 [%u], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+#rep i 0 8
+    ld.shared.f32 %f, [%b + $(4 * i)];
+    add.f32 %ss, %ss, %f;
+#endrep
+    cvt.rn.f32.u32 %f, %K;
+    div.rn.f32 %ss, %ss, %f;
+    ld.param.f32 %f, [p_eps];
+    add.f32 %ss, %ss, %f;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %scale, %ss;
+L_conv:
+    shl.b32 %k, %me, 2;
+L_cv:
+    setp.ge.u32 %p, %k, %K;
+    @%p bra L_exit;
+    mul.wide.u32 %off, %k, 4;
+    add.u64 %a, %x, %off;
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    @!%hasw bra L_round;
+    add.u64 %a, %w, %off;
+    ld.global.v4.f32 {%c0, %c1, %c2, %c3}, [%a];
+#rep i 0 4
+    mul.f32 %v$(i), %v$(i), %scale;
+    mul.f32 %v$(i), %v$(i), %c$(i);
+#endrep
+L_round:
+    // cvt.rn.<t>x2.f32 d, hi, lo
+    @%bf cvt.rn.bf16x2.f32 %h0, %v1, %v0;
+    @%bf cvt.rn.bf16x2.f32 %h1, %v3, %v2;
+    @!%bf cvt.rn.f16x2.f32 %h0, %v1, %v0;
+    @!%bf cvt.rn.f16x2.f32 %h1, %v3, %v2;
+    mul.wide.u32 %off, %k, 2;
+    add.u64 %a, %xh, %off;
+    st.global.v2.b32 [%a], {%h0, %h1};
+    add.u32 %k, %k, 1024;
+    bra L_cv;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// q3_gemm(a = xh [M][K] 16-bit, w [rows][K] 16-bit, y [M][N] f32, M, N, K, add)
+// NA / NB: A / B chunk loads per thread and stage; SUB: bytes of one
+// segment's tiles; NACC: accumulators per thread (GLU: gate then up).
+// ---------------------------------------------------------------------
+#macro Q3GEMM NAME, MT, NT, WM, WN, WK, GLU, BF, STAGES
+.visible .entry $(NAME)(
+    .param .u64 p_a, .param .u64 p_w, .param .u64 p_y,
+    .param .u32 p_m, .param .u32 p_n, .param .u32 p_k, .param .u32 p_add)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %me, %lane, %warp, %wk, %wl, %m0, %n0, %M, %N, %K, %nk, %it, %u, %v, %sm, %sb, %slot, %ld;
+    .reg .b32 %baseA, %baseB, %xa<4>, %xb<4>, %dst, %g, %t4;
+    .reg .b32 %fa<$(4 * (MT / (WM * 16)))>, %fb<$(2 * (NT / (WN * 8)))>, %fu<$(2 * (NT / (WN * 8)))>;
+    .reg .b32 %za<$(WK * MT * 8 / (32 * WM * WN * WK))>, %zb<$(WK * NT * (1 + GLU) * 8 / (32 * WM * WN * WK))>;
+    .reg .b32 %da<$(WK * MT * 8 / (32 * WM * WN * WK))>, %db<$(WK * NT * (1 + GLU) * 8 / (32 * WM * WN * WK))>;
+    .reg .b64 %pa<$(WK * MT * 8 / (32 * WM * WN * WK))>, %pb<$(WK * NT * (1 + GLU) * 8 / (32 * WM * WN * WK))>, %a, %off, %y, %kof;
+    .reg .f32 %acc<$(MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU))>, %tot<$(MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU))>;
+    .reg .f32 %f, %e, %o0, %o1;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    div.u32 %wk, %warp, $(WM * WN);
+    rem.u32 %wl, %warp, $(WM * WN);
+    mov.u32 %u, %ctaid.y;
+    mul.lo.u32 %m0, %u, $(MT);
+    mov.u32 %u, %ctaid.x;
+    mul.lo.u32 %n0, %u, $(NT);
+    ld.param.u32 %M, [p_m];
+    ld.param.u32 %N, [p_n];
+    ld.param.u32 %K, [p_k];
+    shr.u32 %nk, %K, 6;
+#if WK > 1
+    mov.u32 %nk, 16;
+#endif
+    mov.u32 %sm, q3g_sm;
+
+    // ---- loads: load i of this thread is chunk id = me + i T of the stage:
+    // segment s = id / (rows * 8), tile row r, chunk ch = me & 7 (T is a
+    // multiple of 8); chunk ch of row r sits at s SUB + r 128 + (ch ^ (r & 7)) 16
+    and.b32 %u, %me, 7;
+    ld.param.u64 %a, [p_a];
+#rep i 0 MT * 8 / (32 * WM * WN)
+    add.u32 %ld, %me, $(i * 32 * WM * WN * WK);
+    div.u32 %v, %ld, $(MT * 8);      // segment
+    rem.u32 %ld, %ld, $(MT * 8);
+    shr.u32 %ld, %ld, 3;             // tile row
+    and.b32 %g, %ld, 7;
+    xor.b32 %g, %g, %u;
+    shl.b32 %g, %g, 4;
+    mad.lo.u32 %g, %ld, 128, %g;
+    mad.lo.u32 %da$(i), %v, $((MT + NT * (1 + GLU)) * 128), %g;
+    add.u32 %ld, %ld, %m0;
+    setp.lt.u32 %p, %ld, %M;
+    selp.b32 %za$(i), 16, 0, %p;
+    selp.b32 %ld, %ld, 0, %p;
+    mul.wide.u32 %off, %ld, %K;
+    shl.b64 %off, %off, 1;
+    add.u64 %pa$(i), %a, %off;
+    shl.b32 %v, %v, 11;              // segment * 1024 columns * 2 bytes
+    shl.b32 %g, %u, 4;
+    add.u32 %v, %v, %g;
+    cvt.u64.u32 %off, %v;
+    add.u64 %pa$(i), %pa$(i), %off;
+#endrep
+    ld.param.u64 %a, [p_w];
+#rep i 0 NT * (1 + GLU) * 8 / (32 * WM * WN)
+    add.u32 %ld, %me, $(i * 32 * WM * WN * WK);
+    div.u32 %v, %ld, $(NT * (1 + GLU) * 8);
+    rem.u32 %ld, %ld, $(NT * (1 + GLU) * 8);
+    shr.u32 %ld, %ld, 3;             // tile row: gate (or plain) rows n0 + r, up rows N + n0 + r - NT
+    and.b32 %g, %ld, 7;
+    xor.b32 %g, %g, %u;
+    shl.b32 %g, %g, 4;
+    mad.lo.u32 %g, %ld, 128, %g;
+    add.u32 %g, %g, $(MT * 128);
+    mad.lo.u32 %db$(i), %v, $((MT + NT * (1 + GLU)) * 128), %g;
+#if GLU
+    setp.ge.u32 %q, %ld, $(NT);
+    @%q sub.u32 %ld, %ld, $(NT);
+#endif
+    add.u32 %ld, %ld, %n0;
+    setp.lt.u32 %p, %ld, %N;
+    selp.b32 %zb$(i), 16, 0, %p;
+    selp.b32 %ld, %ld, 0, %p;
+#if GLU
+    @%q add.u32 %ld, %ld, %N;
+#endif
+    mul.wide.u32 %off, %ld, %K;
+    shl.b64 %off, %off, 1;
+    add.u64 %pb$(i), %a, %off;
+    shl.b32 %v, %v, 11;
+    shl.b32 %g, %u, 4;
+    add.u32 %v, %v, %g;
+    cvt.u64.u32 %off, %v;
+    add.u64 %pb$(i), %pb$(i), %off;
+#endrep
+
+    // ---- fragment addresses: warp (wk, wm, wn), wl = wm WN + wn
+    div.u32 %u, %wl, $(WN);
+    mul.lo.u32 %u, %u, $(MT / WM);
+    and.b32 %v, %lane, 7;
+    add.u32 %u, %u, %v;
+    shr.b32 %v, %lane, 3;
+    and.b32 %v, %v, 1;
+    shl.b32 %v, %v, 3;
+    add.u32 %u, %u, %v;
+    shl.b32 %baseA, %u, 7;           // A row (wm MT/WM + (lane & 7) + 8 ((lane >> 3) & 1)) * 128
+    mad.lo.u32 %baseA, %wk, $((MT + NT * (1 + GLU)) * 128), %baseA;
+    rem.u32 %u, %wl, $(WN);
+    mul.lo.u32 %u, %u, $(NT / WN);
+    and.b32 %v, %lane, 7;
+    add.u32 %u, %u, %v;
+    shl.b32 %u, %u, 7;
+    add.u32 %baseB, %u, $(MT * 128);
+    mad.lo.u32 %baseB, %wk, $((MT + NT * (1 + GLU)) * 128), %baseB;
+    and.b32 %g, %lane, 7;
+    shr.b32 %u, %lane, 4;
+    shr.b32 %v, %lane, 3;
+    and.b32 %v, %v, 1;
+#rep s 0 4
+    add.u32 %xa$(s), %u, $(2 * s);
+    xor.b32 %xa$(s), %xa$(s), %g;
+    shl.b32 %xa$(s), %xa$(s), 4;
+    add.u32 %xb$(s), %v, $(2 * s);
+    xor.b32 %xb$(s), %xb$(s), %g;
+    shl.b32 %xb$(s), %xb$(s), 4;
+#endrep
+#rep z 0 MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)
+    mov.f32 %acc$(z), 0f00000000;
+    mov.f32 %tot$(z), 0f00000000;
+#endrep
+
+    // ---- prologue: stages 0 .. STAGES-2
+#rep s 0 STAGES - 1
+    setp.gt.u32 %p, %nk, $(s);
+    @!%p bra L_pro$(s);
+    mov.u64 %kof, $(s * 128);
+    add.u32 %sb, %sm, $(s * WK * (MT + NT * (1 + GLU)) * 128);
+    #Q3G_LOAD $(MT * 8 / (32 * WM * WN)), $(NT * (1 + GLU) * 8 / (32 * WM * WN))
+L_pro$(s):
+    cp.async.commit_group;
+#endrep
+
+    mov.u32 %it, 0;
+    mov.u32 %slot, 0;
+L_main:
+    cp.async.wait_group $(STAGES - 2);
+    bar.sync 0;
+    // the chunk STAGES - 1 ahead, into the slot freed by the previous iteration
+    add.u32 %u, %it, $(STAGES - 1);
+    setp.lt.u32 %p, %u, %nk;
+    @!%p bra L_noload;
+    mul.wide.u32 %kof, %u, 128;
+    add.u32 %v, %slot, $(STAGES - 1);
+    rem.u32 %v, %v, $(STAGES);
+    mad.lo.u32 %sb, %v, $(WK * (MT + NT * (1 + GLU)) * 128), %sm;
+    #Q3G_LOAD $(MT * 8 / (32 * WM * WN)), $(NT * (1 + GLU) * 8 / (32 * WM * WN))
+L_noload:
+    cp.async.commit_group;
+    mad.lo.u32 %sb, %slot, $(WK * (MT + NT * (1 + GLU)) * 128), %sm;
+#rep s 0 4
+#rep i 0 MT / (WM * 16)
+    add.u32 %u, %sb, %baseA;
+    add.u32 %u, %u, %xa$(s);
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%fa$(4 * i), %fa$(4 * i + 1), %fa$(4 * i + 2), %fa$(4 * i + 3)}, [%u + $(i * 16 * 128)];
+#endrep
+#rep j 0 NT / (WN * 8)
+    add.u32 %u, %sb, %baseB;
+    add.u32 %u, %u, %xb$(s);
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%fb$(2 * j), %fb$(2 * j + 1)}, [%u + $(j * 8 * 128)];
+#if GLU
+    ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%fu$(2 * j), %fu$(2 * j + 1)}, [%u + $(j * 8 * 128 + NT * 128)];
+#endif
+#endrep
+#rep i 0 MT / (WM * 16)
+#rep j 0 NT / (WN * 8)
+    #Q3G_MMA $(BF), %acc$((i * (NT / (WN * 8)) + j) * 4), %acc$((i * (NT / (WN * 8)) + j) * 4 + 1), %acc$((i * (NT / (WN * 8)) + j) * 4 + 2), %acc$((i * (NT / (WN * 8)) + j) * 4 + 3), %fa$(4 * i), %fa$(4 * i + 1), %fa$(4 * i + 2), %fa$(4 * i + 3), %fb$(2 * j), %fb$(2 * j + 1)
+#if GLU
+    #Q3G_MMA $(BF), %acc$(MT / (WM * 16) * (NT / (WN * 8)) * 4 + (i * (NT / (WN * 8)) + j) * 4), %acc$(MT / (WM * 16) * (NT / (WN * 8)) * 4 + (i * (NT / (WN * 8)) + j) * 4 + 1), %acc$(MT / (WM * 16) * (NT / (WN * 8)) * 4 + (i * (NT / (WN * 8)) + j) * 4 + 2), %acc$(MT / (WM * 16) * (NT / (WN * 8)) * 4 + (i * (NT / (WN * 8)) + j) * 4 + 3), %fa$(4 * i), %fa$(4 * i + 1), %fa$(4 * i + 2), %fa$(4 * i + 3), %fu$(2 * j), %fu$(2 * j + 1)
+#endif
+#endrep
+#endrep
+#endrep
+    add.u32 %slot, %slot, 1;
+    setp.eq.u32 %p, %slot, $(STAGES);
+    @%p mov.u32 %slot, 0;
+    add.u32 %it, %it, 1;
+#if WK == 1
+    // a segment ends: tot += acc, acc = 0
+    and.b32 %u, %it, 15;
+    setp.eq.u32 %p, %u, 0;
+    setp.eq.u32 %q, %it, %nk;
+    or.pred %p, %p, %q;
+    @!%p bra L_noseg;
+#rep z 0 MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)
+    add.f32 %tot$(z), %tot$(z), %acc$(z);
+    mov.f32 %acc$(z), 0f00000000;
+#endrep
+L_noseg:
+#endif
+    setp.lt.u32 %p, %it, %nk;
+    @%p bra L_main;
+    cp.async.wait_all;
+#if WK > 1
+    // ---- the groups' segment totals meet in shared memory, in segment order
+    bar.sync 0;
+    setp.eq.u32 %p, %wk, 0;
+    @%p bra L_red_wait;
+    sub.u32 %u, %wk, 1;
+    mad.lo.u32 %u, %u, $(WM * WN), %wl;
+    mul.lo.u32 %u, %u, $(MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU) * 128);
+    shl.b32 %v, %lane, 2;
+    add.u32 %u, %u, %v;
+    add.u32 %u, %u, %sm;
+#rep z 0 MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)
+    st.shared.f32 [%u + $(z * 128)], %acc$(z);
+#endrep
+L_red_wait:
+    bar.sync 0;
+    @!%p bra L_done;
+#rep z 0 MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)
+    add.f32 %tot$(z), %tot$(z), %acc$(z);
+#endrep
+    shl.b32 %v, %lane, 2;
+#rep k 1 WK
+    mad.lo.u32 %u, %wl, $(MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU) * 128), $((k - 1) * WM * WN * MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU) * 128);
+    add.u32 %u, %u, %v;
+    add.u32 %u, %u, %sm;
+#rep z 0 MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)
+    ld.shared.f32 %f, [%u + $(z * 128)];
+    add.f32 %tot$(z), %tot$(z), %f;
+#endrep
+#endrep
+#endif
+
+    // ---- epilogue: element (row g (+8), cols 2t, 2t+1) of each fragment
+    ld.param.u64 %y, [p_y];
+    ld.param.u32 %ld, [p_add];
+    setp.ne.u32 %q, %ld, 0;
+    shr.u32 %g, %lane, 2;
+    and.b32 %t4, %lane, 3;
+    div.u32 %u, %wl, $(WN);
+    mad.lo.u32 %u, %u, $(MT / WM), %m0;
+    add.u32 %g, %g, %u;              // row of fragment 0, element 0
+    rem.u32 %u, %wl, $(WN);
+    mad.lo.u32 %u, %u, $(NT / WN), %n0;
+    shl.b32 %t4, %t4, 1;
+    add.u32 %t4, %t4, %u;            // column of fragment 0, element 0
+#rep i 0 MT / (WM * 16)
+#rep h 0 2
+    add.u32 %u, %g, $(i * 16 + h * 8);
+    setp.lt.u32 %p, %u, %M;
+    @!%p bra L_st_$(i)_$(h);
+    mul.wide.u32 %off, %u, %N;
+#rep j 0 NT / (WN * 8)
+    add.u32 %v, %t4, $(j * 8);
+    setp.lt.u32 %p, %v, %N;
+    @!%p bra L_st_$(i)_$(h)_$(j);
+    cvt.u64.u32 %a, %v;
+    add.u64 %a, %a, %off;
+    shl.b64 %a, %a, 2;
+    add.u64 %a, %a, %y;
+    mov.f32 %o0, %tot$((i * (NT / (WN * 8)) + j) * 4 + 2 * h);
+    mov.f32 %o1, %tot$((i * (NT / (WN * 8)) + j) * 4 + 2 * h + 1);
+#if GLU
+    // silu(g) * u = g / (1 + exp(-g)) * u
+    #EXPNEG %e, %o0
+    add.f32 %e, %e, 0f3F800000;
+    div.rn.f32 %o0, %o0, %e;
+    mul.f32 %o0, %o0, %tot$(MT / (WM * 16) * (NT / (WN * 8)) * 4 + (i * (NT / (WN * 8)) + j) * 4 + 2 * h);
+    #EXPNEG %e, %o1
+    add.f32 %e, %e, 0f3F800000;
+    div.rn.f32 %o1, %o1, %e;
+    mul.f32 %o1, %o1, %tot$(MT / (WM * 16) * (NT / (WN * 8)) * 4 + (i * (NT / (WN * 8)) + j) * 4 + 2 * h + 1);
+#endif
+    @!%q bra L_put_$(i)_$(h)_$(j);
+    ld.global.v2.f32 {%f, %e}, [%a];
+    add.f32 %o0, %f, %o0;
+    add.f32 %o1, %e, %o1;
+L_put_$(i)_$(h)_$(j):
+    st.global.v2.f32 [%a], {%o0, %o1};
+L_st_$(i)_$(h)_$(j):
+#endrep
+L_st_$(i)_$(h):
+#endrep
+#endrep
+L_done:
+    ret;
+}
+#endmacro
+
+// one stage: this thread's NA chunks of A, NB of W, at k chunk %kof (bytes), into %sb
+#macro Q3G_LOAD NA, NB
+#rep i 0 NA
+    add.u64 %a, %pa$(i), %kof;
+    add.u32 %u, %sb, %da$(i);
+    cp.async.cg.shared.global [%u], [%a], 16, %za$(i);
+#endrep
+#rep i 0 NB
+    add.u64 %a, %pb$(i), %kof;
+    add.u32 %u, %sb, %db$(i);
+    cp.async.cg.shared.global [%u], [%a], 16, %zb$(i);
+#endrep
+#endmacro
+
+#macro Q3G_MMA BF, d0, d1, d2, d3, a0, a1, a2, a3, b0, b1
+#if BF
+    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {$(d0), $(d1), $(d2), $(d3)}, {$(a0), $(a1), $(a2), $(a3)}, {$(b0), $(b1)}, {$(d0), $(d1), $(d2), $(d3)};
+#else
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {$(d0), $(d1), $(d2), $(d3)}, {$(a0), $(a1), $(a2), $(a3)}, {$(b0), $(b1)}, {$(d0), $(d1), $(d2), $(d3)};
+#endif
+#endmacro
+
+// variants (rows x columns per CTA, warps): t 16 x 8 (1), s 16 x 32 (4 of
+// one n8), n 32 x 32 (2 x 2 of 16 x 16), w 64 x 32 (2 x 2 of 32 x 16), m 64 x
+// 64 (2 x 2 of 32 x 32), l 128 x 128 (2 x 4 of 64 x 32; GLU 128 x 64);
+// t2, t3, n2, n3: t and n with 2 or 3 warp groups, one per segment of 1024
+// columns (K = 2048, 3072; plain products only). Every variant computes
+// every element the same way.
+#Q3GEMM q3_gemm_t_bf, 16, 8, 1, 1, 1, 0, 1, 8
+#Q3GEMM q3_gemm_t_bf_glu, 16, 8, 1, 1, 1, 1, 1, 8
+#Q3GEMM q3_gemm_s_bf, 16, 32, 1, 4, 1, 0, 1, 6
+#Q3GEMM q3_gemm_s_bf_glu, 16, 32, 1, 4, 1, 1, 1, 6
+#Q3GEMM q3_gemm_n_bf, 32, 32, 2, 2, 1, 0, 1, 4
+#Q3GEMM q3_gemm_n_bf_glu, 32, 32, 2, 2, 1, 1, 1, 4
+#Q3GEMM q3_gemm_w_bf, 64, 32, 2, 2, 1, 0, 1, 4
+#Q3GEMM q3_gemm_w_bf_glu, 64, 32, 2, 2, 1, 1, 1, 4
+#Q3GEMM q3_gemm_m_bf, 64, 64, 2, 2, 1, 0, 1, 3
+#Q3GEMM q3_gemm_m_bf_glu, 64, 64, 2, 2, 1, 1, 1, 3
+#Q3GEMM q3_gemm_l_bf, 128, 128, 2, 4, 1, 0, 1, 3
+#Q3GEMM q3_gemm_l_bf_glu, 128, 64, 2, 4, 1, 1, 1, 3
+#Q3GEMM q3_gemm_t2_bf, 16, 8, 1, 1, 2, 0, 1, 6
+#Q3GEMM q3_gemm_t3_bf, 16, 8, 1, 1, 3, 0, 1, 5
+#Q3GEMM q3_gemm_n2_bf, 32, 32, 2, 2, 2, 0, 1, 3
+#Q3GEMM q3_gemm_n3_bf, 32, 32, 2, 2, 3, 0, 1, 3
+#Q3GEMM q3_gemm_t_h, 16, 8, 1, 1, 1, 0, 0, 8
+#Q3GEMM q3_gemm_t_h_glu, 16, 8, 1, 1, 1, 1, 0, 8
+#Q3GEMM q3_gemm_s_h, 16, 32, 1, 4, 1, 0, 0, 6
+#Q3GEMM q3_gemm_s_h_glu, 16, 32, 1, 4, 1, 1, 0, 6
+#Q3GEMM q3_gemm_n_h, 32, 32, 2, 2, 1, 0, 0, 4
+#Q3GEMM q3_gemm_n_h_glu, 32, 32, 2, 2, 1, 1, 0, 4
+#Q3GEMM q3_gemm_w_h, 64, 32, 2, 2, 1, 0, 0, 4
+#Q3GEMM q3_gemm_w_h_glu, 64, 32, 2, 2, 1, 1, 0, 4
+#Q3GEMM q3_gemm_m_h, 64, 64, 2, 2, 1, 0, 0, 3
+#Q3GEMM q3_gemm_m_h_glu, 64, 64, 2, 2, 1, 1, 0, 3
+#Q3GEMM q3_gemm_l_h, 128, 128, 2, 4, 1, 0, 0, 3
+#Q3GEMM q3_gemm_l_h_glu, 128, 64, 2, 4, 1, 1, 0, 3
+#Q3GEMM q3_gemm_t2_h, 16, 8, 1, 1, 2, 0, 0, 6
+#Q3GEMM q3_gemm_t3_h, 16, 8, 1, 1, 3, 0, 0, 5
+#Q3GEMM q3_gemm_n2_h, 32, 32, 2, 2, 2, 0, 0, 3
+#Q3GEMM q3_gemm_n3_h, 32, 32, 2, 2, 3, 0, 0, 3
