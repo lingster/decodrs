@@ -11,6 +11,9 @@
 
 pub mod auth;
 pub mod config;
+pub mod limits;
+pub mod log;
+pub mod metrics;
 pub mod mock;
 #[cfg(test)]
 mod config_tests;
@@ -48,6 +51,8 @@ pub struct ServerConfig {
     pub log_timings: bool,
     /// API keys; when non-empty every route but `/health` needs `Authorization: Bearer <key>`.
     pub api_keys: Vec<String>,
+    /// Token cap and request timeout (`--max-tokens-cap`, `--request-timeout`).
+    pub limits: limits::Limits,
 }
 
 impl Default for ServerConfig {
@@ -59,6 +64,7 @@ impl Default for ServerConfig {
             default_params: GenParams::default(),
             log_timings: false,
             api_keys: Vec::new(),
+            limits: limits::Limits::default(),
         }
     }
 }
@@ -67,6 +73,7 @@ pub struct AppState<E: Engine + ?Sized> {
     pub engine: Arc<E>,
     pub formatter: ChatFormatter,
     pub cfg: ServerConfig,
+    pub metrics: Arc<metrics::Metrics>,
 }
 
 pub fn build_info() -> String {
@@ -88,10 +95,12 @@ pub fn router<E: Engine + ?Sized + 'static>(
         cfg.chat.clone(),
     )?;
     let keys = cfg.api_keys.clone();
+    let metrics = Arc::new(metrics::Metrics::default());
     let state = Arc::new(AppState {
         engine,
         formatter,
         cfg,
+        metrics: metrics.clone(),
     });
     let app = Router::new()
         .route("/health", get(health))
@@ -104,8 +113,9 @@ pub fn router<E: Engine + ?Sized + 'static>(
         .route("/apply-template", post(apply_template::<E>))
         .route("/chat/completions", post(chat_completions::<E>))
         .route("/v1/chat/completions", post(chat_completions::<E>))
+        .route("/metrics", get(metrics_page::<E>))
         .with_state(state);
-    Ok(auth::protect(app, &keys))
+    Ok(metrics::count_layer(auth::protect(app, &keys), metrics))
 }
 
 // ---------------------------------------------------------------------------
@@ -182,6 +192,15 @@ async fn models<E: Engine + ?Sized + 'static>(State(st): State<Arc<AppState<E>>>
             }],
         }),
     )
+}
+
+async fn metrics_page<E: Engine + ?Sized + 'static>(State(st): State<Arc<AppState<E>>>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        st.metrics.render(&st.engine.metrics()),
+    )
+        .into_response()
 }
 
 async fn props<E: Engine + ?Sized + 'static>(State(st): State<Arc<AppState<E>>>) -> Response {
@@ -428,6 +447,13 @@ pub fn timing_lines(task: u64, s: &GenStats) -> String {
     out
 }
 
+/// What the worker needs besides the engine call: the deadline and the metrics.
+struct GenControl {
+    deadline: Option<std::time::Instant>,
+    guard: metrics::InFlight,
+    metrics: Arc<metrics::Metrics>,
+}
+
 /// Blocking generation: tokens -> UTF-8 -> stop strings -> parser -> events.
 fn run_generation<E: Engine + ?Sized>(
     engine: &E,
@@ -437,13 +463,21 @@ fn run_generation<E: Engine + ?Sized>(
     mut parser: Box<dyn MessageParser>,
     tx: &mpsc::UnboundedSender<GenEvent>,
     log_timings: bool,
+    mut ctl: GenControl,
 ) {
     let task = NEXT_TASK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut dec = Utf8Decoder::new();
     let mut stopper = StopMatcher::new(stop);
     let mut hit_stop = false;
     let mut client_gone = false;
+    let mut timed_out = false;
     let res = engine.generate(prompt_tokens, params, &mut |tok| {
+        ctl.guard.first_token();
+        // the engine's own cancellation path: returning false stops the sequence and frees its slot
+        if ctl.deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            timed_out = true;
+            return false;
+        }
         let text = dec.push(&engine.token_bytes(tok));
         if text.is_empty() {
             return !tx.is_closed();
@@ -464,10 +498,16 @@ fn run_generation<E: Engine + ?Sized>(
         }
         true
     });
-    if log_timings {
-        if let Ok((stats, _)) = &res {
-            eprintln!("{}", timing_lines(task, stats));
+    if let Ok((stats, reason)) = &res {
+        ctl.metrics.add_stats(stats);
+        if log_timings {
+            log_info!("{}", timing_lines(task, stats));
         }
+        log_debug!("srv  task {task}: {} prompt tokens ({} evaluated), {} generated, {reason:?}{}", stats.prompt_tokens, stats.prompt_eval_tokens, stats.completion_tokens, if timed_out { ", request timeout" } else { "" });
+    }
+    if timed_out {
+        ctl.metrics.add_timeout();
+        log_info!("srv  task {task}: request timeout, generation stopped");
     }
     if client_gone {
         return;
@@ -475,6 +515,7 @@ fn run_generation<E: Engine + ?Sized>(
     let (stats, reason) = match res {
         Ok(r) => r,
         Err(e) => {
+            log_always!("srv  task {task}: generation failed: {e}");
             let _ = tx.send(GenEvent::Error(e));
             return;
         }
@@ -497,6 +538,8 @@ fn run_generation<E: Engine + ?Sized>(
     }
     let message = parser.into_message();
     let finish_reason = match reason {
+        // a timeout ends the answer like a length limit: the text so far is valid
+        _ if timed_out => "length",
         StopReason::Length if !hit_stop => "length",
         _ => {
             if message.tool_calls.is_empty() {
@@ -636,8 +679,9 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
     State(st): State<Arc<AppState<E>>>,
     body: Bytes,
 ) -> Response {
+    let arrived = std::time::Instant::now();
     if st.cfg.log_requests {
-        eprintln!(
+        log_always!(
             "[decodrs-server] POST /v1/chat/completions {}",
             String::from_utf8_lossy(&body)
         );
@@ -655,7 +699,7 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
         Err(e) => return error_response(StatusCode::BAD_REQUEST, &e.0),
     };
     if st.cfg.log_requests {
-        eprintln!("[decodrs-server] prompt:\n{}", prepared.prompt);
+        log_always!("[decodrs-server] prompt:\n{}", prepared.prompt);
     }
 
     let engine = st.engine.clone();
@@ -679,15 +723,20 @@ async fn chat_completions<E: Engine + ?Sized + 'static>(
     }
     let mut params = opts.params.clone();
     let room = n_ctx - tokens.len();
-    params.max_tokens = opts.max_tokens.unwrap_or(room).min(room);
+    params.max_tokens = st.cfg.limits.max_tokens(opts.max_tokens, room);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<GenEvent>();
     let engine = st.engine.clone();
     let parser = prepared.new_parser();
     let stop = opts.stop.clone();
     let log_timings = st.cfg.log_timings;
+    let ctl = GenControl {
+        deadline: st.cfg.limits.deadline(arrived),
+        guard: st.metrics.begin(),
+        metrics: st.metrics.clone(),
+    };
     tokio::task::spawn_blocking(move || {
-        run_generation(&*engine, &tokens, &params, stop, parser, &tx, log_timings);
+        run_generation(&*engine, &tokens, &params, stop, parser, &tx, log_timings, ctl);
     });
 
     let meta = ChunkMeta {

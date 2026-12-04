@@ -25,6 +25,8 @@ Every option is a command-line flag and a config-file key of the same name (sect
 |---|---|---|
 | `--host` | `127.0.0.1` | Address to listen on. `0.0.0.0` serves the network; without `--api-key` a warning is printed. |
 | `--port` | `8080` | Port. |
+| `--max-tokens-cap N` | none | Most tokens any request may generate. A larger `max_tokens` is clamped, and a request without one gets the context left, up to N. |
+| `--request-timeout SECONDS` | none | Stop a generation after this long (section 6a). Fractions allowed. |
 | `--api-key KEY` | none | Require `Authorization: Bearer KEY` (section 4). Repeat or comma-separate for several. Env `DECODRS_API_KEY`. |
 
 **Model**
@@ -80,6 +82,7 @@ Every option is a command-line flag and a config-file key of the same name (sect
 |---|---|---|
 | `--config FILE` | search path | YAML defaults (section 3). Env `DECODRS_CONFIG`. |
 | `--print-config` | off | Print the effective settings as YAML and exit. |
+| `--log-level` | `normal` | `quiet`: start-up lines and errors only. `normal`: also the per-request timing lines (as before). `debug`: also an access line per request and a note per generation. |
 | `--log-requests` | off | Log request bodies and rendered prompts to stderr (they contain your code). |
 | `--mock`, `--mock-delay-ms` | off, `0` | Fake model, with a per-token delay. |
 
@@ -145,8 +148,59 @@ The unit restarts the server on failure and reads optional environment (for the 
 
 **Endpoints** (`crates/decodrs-server/src/lib.rs`): `GET /health` (also `/v1/health`), `GET /v1/models`
 (also `/models`), `POST /v1/chat/completions` (also `/chat/completions`; streaming and not),
-`GET /props`, `POST /tokenize`, `POST /detokenize`, `POST /apply-template`. There is no
+`GET /metrics` (section 6b), `GET /props`, `POST /tokenize`, `POST /detokenize`, `POST /apply-template`. There is no
 `/v1/completions` and no embeddings endpoint.
+
+### 6a. Request limits
+
+`--max-tokens-cap` bounds the work one request can ask for. `--request-timeout` bounds how long it can
+hold a slot: when the time is up the generation is cancelled through the same path as a client that
+disconnects, so the slot is free for the next request at once. The answer is not an error: it ends like a
+length limit, with `finish_reason: "length"` and the text produced so far (streamed: a normal final chunk and
+`[DONE]`; not streamed: a 200 with the partial message). Clients that handle "length" handle a timeout, and the
+partial text is not thrown away. `decodrs_request_timeouts_total` counts them. The deadline is checked
+each time a token is generated, so the time the server spends reading a very long prompt before the first token
+is not interrupted; the timeout runs from the request's arrival.
+
+### 6b. Metrics
+
+`GET /metrics` serves the Prometheus text format. It needs no key when `--api-key` is not set; with a key
+it needs `Authorization: Bearer <key>` like every route except `/health`. Requests are counted when the
+response starts, so a stream counts as 200 when it begins.
+
+```
+# TYPE decodrs_requests_total counter
+decodrs_requests_total{endpoint="/v1/chat/completions",status="200"} 12
+decodrs_requests_total{endpoint="/v1/models",status="200"} 1
+# TYPE decodrs_requests_in_flight gauge
+decodrs_requests_in_flight 2
+decodrs_requests_awaiting_first_token 1
+decodrs_prompt_tokens_evaluated_total 48211
+decodrs_prompt_tokens_cached_total 190340
+decodrs_generated_tokens_total 5120
+decodrs_request_timeouts_total 0
+```
+
+Server numbers: `decodrs_requests_total{endpoint,status}`, `decodrs_requests_in_flight`,
+`decodrs_requests_awaiting_first_token` (waiting or reading the prompt; the queue depth of the single-request
+engine), `decodrs_prompt_tokens_evaluated_total`, `decodrs_prompt_tokens_cached_total`,
+`decodrs_generated_tokens_total`, `decodrs_request_timeouts_total`. With `--parallel` above 1 the scheduler adds
+`decodrs_sched_live_sequences`, `decodrs_sched_queued_requests`, `decodrs_sched_checkpoints`,
+`decodrs_sched_pool_used_bytes`, `decodrs_sched_pool_free_bytes` and the totals `decodrs_sched_passes_total`,
+`_prompt_tokens_total`, `_cached_tokens_total`, `_checkpoints_made_total`, `_evictions_total`,
+`_preemptions_total`, `_prefix_waits_total` (one series per card, label `card`, on two cards). They are read
+from numbers the scheduler publishes after each pass, so a scrape never waits for the scheduler.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: decodrs
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["127.0.0.1:8080"]
+    # with --api-key:
+    # authorization: { type: Bearer, credentials: sk-change-me }
+```
 
 **opencode**: merge `contrib/opencode.example.json` into `~/.config/opencode/opencode.json`. The
 `provider.decodrs.models` key must equal the server's `alias`, and `limit.context` the server's `ctx`.
@@ -203,6 +257,8 @@ set `--parallel` to the number of subagents you run at once, and leave a gigabyt
 - **401 from a client**: the server has an `--api-key` (look for "API key required" in the log) and the
   client sends none or another; set the client's `apiKey` / `api_key` to a key the server knows. `/health`
   never needs one, which makes it the way to tell a down server from a rejected key.
+- **A request ends early with `finish_reason: "length"`**: `--max-tokens-cap` or `--request-timeout` (see
+  `decodrs_request_timeouts_total` in `/metrics`), or the context is full.
 - **Config not applied**: the start-up line `config file: ...` names the file used (or `none`);
   `--print-config` shows the result. A flag on the command line, or `DECODRS_*` in the environment, beats the file.
 - **Service starts then stops after logout**: `loginctl enable-linger $USER`.

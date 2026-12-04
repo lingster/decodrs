@@ -92,6 +92,7 @@ pub mod clock;
 pub mod engine;
 pub mod fake;
 pub mod forward;
+pub mod gauges;
 pub mod gpu;
 pub mod ink;
 pub mod pass;
@@ -100,6 +101,7 @@ pub mod tree;
 
 pub use alloc::{Allocator, PageCopy, PageTable};
 pub use clock::{Clock, VirtualClock, WallClock};
+pub use gauges::SchedGauges;
 pub use engine::{ChannelSink, Event, SchedEngine, SchedThread, Vocab};
 pub use gpu::GpuBatch;
 pub use ink::InkBatch;
