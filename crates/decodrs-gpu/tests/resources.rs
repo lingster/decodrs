@@ -72,6 +72,16 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // its one-row tiles (decode): 6 KiB of shared memory, 5 CTAs per SM at <= 96 regs
     ("ink_attn_r1", 96, 6 * 1024),
     ("ink_prep", 96, 256),
+    // Qwen3.8 attention (128-thread CTAs, 12 query heads x 8 dims of
+    // accumulators per thread): at <= 255 regs 2 CTAs per SM; 19.2 KiB shared
+    ("q4_attn", 255, 20 * 1024),
+    ("q4_attn_merge", 64, 0),
+    // prep: a CTA per (row, head job), 4 f64 warp sums
+    ("q4_prep", 64, 64),
+    // indexer: a thread per pool (4 dots, a key half in registers) with the
+    // row's 4 x 128 queries in shared memory; top-k: 512 threads, 2048 bins
+    ("q4_score", 96, 2048),
+    ("q4_topk", 64, 9 * 1024),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),

@@ -135,6 +135,10 @@ mod ink_glue_conv;
 mod ink_glue_mix;
 pub mod ink_attn;
 mod ink_prep;
+mod q4_attn;
+mod q4_attn_prep;
+mod q4_select;
+pub mod q4_attention;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};

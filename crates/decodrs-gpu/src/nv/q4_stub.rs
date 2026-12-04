@@ -26,13 +26,13 @@ impl Qwen4Ops for NvBackend {
     fn q4_gdn(&mut self, _a: &Q4Gdn) -> Result<()> {
         Err(missing("q4_gdn"))
     }
-    fn q4_attn_prep(&mut self, _a: &Q4AttnPrep) -> Result<()> {
-        Err(missing("q4_attn_prep"))
+    fn q4_attn_prep(&mut self, a: &Q4AttnPrep) -> Result<()> {
+        self.q4_attn_prep_nv(a)
     }
-    fn q4_select(&mut self, _a: &Q4Select) -> Result<()> {
-        Err(missing("q4_select"))
+    fn q4_select(&mut self, a: &Q4Select) -> Result<()> {
+        self.q4_select_nv(a)
     }
-    fn q4_attention(&mut self, _a: &Q4Attn) -> Result<()> {
-        Err(missing("q4_attention"))
+    fn q4_attention(&mut self, a: &Q4Attn) -> Result<()> {
+        self.q4_attention_nv(a)
     }
 }

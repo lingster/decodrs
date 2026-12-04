@@ -45,6 +45,9 @@ mod serving_ink;
 // Inkling-2-Mini's attention ops (`bench -- ink-attn`)
 #[path = "serving/ink_attn.rs"]
 mod serving_ink_attn;
+// Qwen3.8-Flash-Next's attention ops (`bench -- q4-attn`)
+#[path = "serving/q4_attn.rs"]
+mod serving_q4_attn;
 
 const N_EMBD: usize = 5120;
 const N_FF: usize = 17408;
@@ -1039,6 +1042,14 @@ fn main() {
     // times only the rows-per-pass entries whose name contains SUBSTR
     if has("fxprof") {
         serving_fx::profile(&mut nv, &rep, val("--only").as_deref());
+        return;
+    }
+    if has("q4-attn") {
+        // bench -- q4-attn [--only SUBSTR] [--json F]
+        serving_q4_attn::bench(&mut nv, &mut rep, val("--only").as_deref());
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
         return;
     }
     if has("ink-attn") {
