@@ -95,6 +95,7 @@ pub mod forward;
 pub mod gpu;
 pub mod ink;
 pub mod pass;
+pub mod q3;
 pub mod sched;
 pub mod tree;
 
@@ -103,6 +104,7 @@ pub use clock::{Clock, VirtualClock, WallClock};
 pub use engine::{ChannelSink, Event, SchedEngine, SchedThread, Vocab};
 pub use gpu::GpuBatch;
 pub use ink::InkBatch;
+pub use q3::Q3Batch;
 pub use forward::{BatchCaps, BatchForward, PageId, RowKind, SeqId, SeqOut, SeqRows, SlotId};
 pub use pass::{build_pass, PassLimits, RowPlan, SeqPhase, SeqState};
 pub use sched::{Finished, ReqCounters, SchedConfig, SchedStats, Scheduler, StepReport, TokenSink};

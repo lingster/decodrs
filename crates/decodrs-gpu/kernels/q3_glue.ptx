@@ -1,0 +1,299 @@
+// Qwen3 glue (crate::q3, Qwen3Ops): the attention prep, row RMS norms with a
+// row index, and the 16-bit embedding gather. Every row is computed by its
+// own CTA (or warp) with a fixed instruction sequence: a row's bits never
+// depend on the other rows of the call.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.shared .align 16 .b8 q3_rms_sm[64];
+
+// ---------------------------------------------------------------------
+// q3_rms_rows(x, idx, y, w, width, eps): CTA r (256 threads) normalises row
+// i = idx ? idx[r] : r of x into row r of y:
+//   y = x / sqrt(sum(x^2) / width + eps) * w
+// Thread me sums elements me, me + 256, ... (fma in order), warps reduce by
+// butterfly, the 8 warp sums add in warp order.
+// ---------------------------------------------------------------------
+.visible .entry q3_rms_rows(
+    .param .u64 p_x, .param .u64 p_idx, .param .u64 p_y, .param .u64 p_w,
+    .param .u32 p_width, .param .f32 p_eps)
+{
+    .reg .pred %p;
+    .reg .b32 %me, %r, %i, %n, %t, %b;
+    .reg .b64 %x, %y, %w, %a, %off;
+    .reg .f32 %ss, %f, %ft, %scale, %fw;
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %r, %ctaid.x;
+    ld.param.u32 %n, [p_width];
+    ld.param.u64 %a, [p_idx];
+    mov.u32 %i, %r;
+    setp.eq.u64 %p, %a, 0;
+    @%p bra L_have_i;
+    mul.wide.u32 %off, %r, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %i, [%a];
+L_have_i:
+    ld.param.u64 %x, [p_x];
+    mul.lo.u32 %t, %i, %n;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    ld.param.u64 %y, [p_y];
+    mul.lo.u32 %t, %r, %n;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %y, %y, %off;
+    ld.param.u64 %w, [p_w];
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %t, %me;
+L_ss:
+    setp.ge.u32 %p, %t, %n;
+    @%p bra L_ss_done;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %x, %off;
+    ld.global.f32 %f, [%a];
+    fma.rn.f32 %ss, %f, %f, %ss;
+    add.u32 %t, %t, 256;
+    bra L_ss;
+L_ss_done:
+    #WARPSUM %ss, %b, %ft
+    mov.u32 %b, q3_rms_sm;
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %b;
+    and.b32 %i, %me, 31;
+    setp.ne.u32 %p, %i, 0;
+    @!%p st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+#rep k 0 8
+    ld.shared.f32 %f, [%b + $(4 * k)];
+    add.f32 %ss, %ss, %f;
+#endrep
+    cvt.rn.f32.u32 %f, %n;
+    div.rn.f32 %ss, %ss, %f;
+    ld.param.f32 %f, [p_eps];
+    add.f32 %ss, %ss, %f;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %scale, %ss;
+    mov.u32 %t, %me;
+L_out:
+    setp.ge.u32 %p, %t, %n;
+    @%p bra L_exit;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %x, %off;
+    ld.global.f32 %f, [%a];
+    mul.f32 %f, %f, %scale;
+    add.u64 %a, %w, %off;
+    ld.global.f32 %fw, [%a];
+    mul.f32 %f, %f, %fw;
+    add.u64 %a, %y, %off;
+    st.global.f32 [%a], %f;
+    add.u32 %t, %t, 256;
+    bra L_out;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// q3_embed_h(w, ids, y, cols, bf16): CTA t (256 threads) writes row ids[t] of
+// the 16-bit matrix w (F16, or BF16 when bf16 != 0) as f32 to row t of y.
+// ---------------------------------------------------------------------
+.visible .entry q3_embed_h(
+    .param .u64 p_w, .param .u64 p_ids, .param .u64 p_y, .param .u32 p_cols, .param .u32 p_bf16)
+{
+    .reg .pred %p, %bf;
+    .reg .b32 %me, %t, %id, %n, %u;
+    .reg .b64 %w, %y, %a, %off;
+    .reg .b16 %h;
+    .reg .f32 %f;
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %t, %ctaid.x;
+    ld.param.u32 %n, [p_cols];
+    ld.param.u32 %u, [p_bf16];
+    setp.ne.u32 %bf, %u, 0;
+    ld.param.u64 %a, [p_ids];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %id, [%a];
+    ld.param.u64 %w, [p_w];
+    mul.wide.u32 %off, %id, %n;
+    shl.b64 %off, %off, 1;
+    add.u64 %w, %w, %off;
+    ld.param.u64 %y, [p_y];
+    mul.wide.u32 %off, %t, %n;
+    shl.b64 %off, %off, 2;
+    add.u64 %y, %y, %off;
+L_e:
+    setp.ge.u32 %p, %me, %n;
+    @%p bra L_e_done;
+    mul.wide.u32 %off, %me, 2;
+    add.u64 %a, %w, %off;
+    ld.global.b16 %h, [%a];
+    cvt.u32.u16 %u, %h;
+    shl.b32 %u, %u, 16;
+    mov.b32 %f, %u;
+    @!%bf cvt.f32.f16 %f, %h;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %y, %off;
+    st.global.f32 [%a], %f;
+    add.u32 %me, %me, 256;
+    bra L_e;
+L_e_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// q3_prep: grid (row t, group of 4 heads), 128 threads; warp w takes head
+// x = 4 * ctaid.y + w of the row's nh query, nkv key and nkv value heads,
+// lane L its elements 4L..4L+3 (head dim 128). Query and key heads:
+//   ss = sum x^2 (butterfly), s = 1 / sqrt(ss / 128 + eps), x = x * s * w,
+//   rotated pairs (i, i + 64) with (cos, sin) = rope[pos][i] (lane L^16 holds
+//   the partner). Queries are stored f32 to q; keys and values f16 to the
+//   row's page: block table[seq * stride + pos / prows], row pos % prows.
+// ---------------------------------------------------------------------
+.visible .entry q3_prep(
+    .param .u64 p_qkv, .param .u64 p_q, .param .u64 p_qn, .param .u64 p_kn, .param .u64 p_rope,
+    .param .u64 p_pos, .param .u64 p_seq, .param .u64 p_table, .param .u32 p_tstride,
+    .param .u32 p_prows, .param .u64 p_bb, .param .u64 p_kbase, .param .u64 p_vbase,
+    .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_eps)
+{
+    .reg .pred %p, %isq, %isv, %lo;
+    .reg .b32 %me, %lane, %w, %t, %x, %nh, %nkv, %pos, %s, %u, %e, %b, %width, %kvh;
+    .reg .b64 %a, %off, %src, %wt;
+    .reg .f32 %v<4>, %o<4>, %c<4>, %sn<4>, %ss, %f, %ft;
+    .reg .b16 %h<4>;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %w, %me, 5;
+    mov.u32 %t, %ctaid.x;
+    mov.u32 %x, %ctaid.y;
+    mad.lo.u32 %x, %x, 4, %w;
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %nkv, [p_nkv];
+    shl.b32 %u, %nkv, 1;
+    add.u32 %u, %u, %nh;
+    setp.ge.u32 %p, %x, %u;
+    @%p bra L_exit;
+    mul.lo.u32 %width, %u, 128;      // row width of qkv
+    setp.lt.u32 %isq, %x, %nh;
+    add.u32 %u, %nh, %nkv;
+    setp.ge.u32 %isv, %x, %u;
+    // this lane's 4 elements of the head
+    mad.lo.u32 %e, %t, %width, 0;
+    mad.lo.u32 %e, %x, 128, %e;
+    shl.b32 %u, %lane, 2;
+    add.u32 %e, %e, %u;
+    ld.param.u64 %src, [p_qkv];
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %src, %off;
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    ld.param.u64 %a, [p_pos];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %pos, [%a];
+    @%isv bra L_store_kv;
+    // RMS over the head
+    mul.f32 %ss, %v0, %v0;
+    fma.rn.f32 %ss, %v1, %v1, %ss;
+    fma.rn.f32 %ss, %v2, %v2, %ss;
+    fma.rn.f32 %ss, %v3, %v3, %ss;
+    #WARPSUM %ss, %b, %ft
+    mul.f32 %ss, %ss, 0f3C000000;    // / 128
+    ld.param.f32 %f, [p_eps];
+    add.f32 %ss, %ss, %f;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %ss, %ss;
+    ld.param.u64 %wt, [p_kn];
+    @%isq ld.param.u64 %wt, [p_qn];
+    shl.b32 %u, %lane, 2;
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %wt, %off;
+    ld.global.v4.f32 {%c0, %c1, %c2, %c3}, [%a];
+#rep i 0 4
+    mul.f32 %v$(i), %v$(i), %ss;
+    mul.f32 %v$(i), %v$(i), %c$(i);
+#endrep
+    // RoPE: pair index i = 4 (L & 15) + j; lanes L < 16 hold x0, L >= 16 x1
+    and.b32 %u, %lane, 15;
+    shl.b32 %u, %u, 2;
+    mad.lo.u32 %u, %pos, 64, %u;
+    mul.wide.u32 %off, %u, 8;
+    ld.param.u64 %a, [p_rope];
+    add.u64 %a, %a, %off;
+    ld.global.v4.f32 {%c0, %sn0, %c1, %sn1}, [%a];
+    ld.global.v4.f32 {%c2, %sn2, %c3, %sn3}, [%a + 16];
+    setp.lt.u32 %lo, %lane, 16;
+#rep i 0 4
+    mov.b32 %b, %v$(i);
+    shfl.sync.bfly.b32 %b, %b, 16, 31, 0xffffffff;
+    mov.b32 %f, %b;
+    // lo: x0 = v, x1 = f: x0 c - x1 s;  hi: x0 = f, x1 = v: x0 s + x1 c
+    mul.f32 %o$(i), %v$(i), %c$(i);
+    @%lo mul.f32 %ft, %f, %sn$(i);
+    @%lo sub.f32 %o$(i), %o$(i), %ft;
+    @!%lo fma.rn.f32 %o$(i), %f, %sn$(i), %o$(i);
+#endrep
+    @!%isq bra L_store_k;
+    // query: f32 out
+    mad.lo.u32 %e, %t, %nh, %x;
+    shl.b32 %e, %e, 7;
+    shl.b32 %u, %lane, 2;
+    add.u32 %e, %e, %u;
+    ld.param.u64 %a, [p_q];
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %a, %off;
+    st.global.v4.f32 [%a], {%o0, %o1, %o2, %o3};
+    bra L_exit;
+L_store_k:
+    sub.u32 %kvh, %x, %nh;
+    mov.f32 %v0, %o0;
+    mov.f32 %v1, %o1;
+    mov.f32 %v2, %o2;
+    mov.f32 %v3, %o3;
+    ld.param.u64 %wt, [p_kbase];
+    bra L_store;
+L_store_kv:
+    add.u32 %u, %nh, %nkv;
+    sub.u32 %kvh, %x, %u;
+    ld.param.u64 %wt, [p_vbase];
+L_store:
+    // the row's page and the head's 8 bytes of this lane
+    ld.param.u64 %a, [p_seq];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %s, [%a];
+    ld.param.u32 %u, [p_prows];
+    div.u32 %e, %pos, %u;
+    rem.u32 %b, %pos, %u;
+    ld.param.u32 %u, [p_tstride];
+    mad.lo.u32 %e, %s, %u, %e;
+    ld.param.u64 %a, [p_table];
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %e, [%a];
+    ld.param.u64 %a, [p_bb];
+    cvt.u64.u32 %off, %e;
+    mul.lo.u64 %off, %off, %a;
+    add.u64 %wt, %wt, %off;
+    mul.lo.u32 %u, %nkv, 256;        // bytes of a K (or V) row
+    mul.wide.u32 %off, %b, %u;
+    add.u64 %wt, %wt, %off;
+    shl.b32 %u, %kvh, 8;
+    shl.b32 %e, %lane, 3;
+    add.u32 %u, %u, %e;
+    cvt.u64.u32 %off, %u;
+    add.u64 %wt, %wt, %off;
+#rep i 0 4
+    cvt.rn.f16.f32 %h$(i), %v$(i);
+#endrep
+    mov.b32 %u, {%h0, %h1};
+    mov.b32 %e, {%h2, %h3};
+    st.global.v2.b32 [%wt], {%u, %e};
+L_exit:
+    ret;
+}

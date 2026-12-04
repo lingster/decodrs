@@ -1,0 +1,16 @@
+// Qwen3 attention (Qwen3Ops::q3_attention, crate::q3::Q3Attn): the ink_attn
+// kernel (kernels/ink_attn.ptx, its description holds) without relative
+// bias, sink or gate: a plain causal softmax, GQA with G = 2 query heads per
+// KV head, head dim 128, keys and values read through per-sequence page
+// tables (KvPages). Tiles of 4 rows of one sequence (prompts).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def RT 4
+#def ENTRY q3_attn
+#def G 2
+#def PLAIN 1
+#include "ink_attn_body.inc"

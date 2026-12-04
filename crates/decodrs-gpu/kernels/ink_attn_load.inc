@@ -19,6 +19,7 @@
     st.shared.f32 [%w + $(QS_OFF + (i * G + hh) * HD * 4)], %f;
 #endrep
 #endrep
+#if PLAIN == 0
     // relative queries: element x = v * NREL + k, two passes of 128
     ld.param.u64 %b, [p_r];
 #rep it 0 2
@@ -42,6 +43,7 @@
     st.shared.f32 [%e + $(RS_OFF)], %f;
 L_ld_r$(it):
 #endrep
+#endif
     // sinks and the running softmax state of vector me
     setp.ge.u32 %p, %me, $(NV);
     @%p bra L_ld_sk;
@@ -50,11 +52,15 @@ L_ld_r$(it):
     setp.lt.u32 %q, %d, %nrow;
     mad.lo.u32 %e, %d, %nh, %e;
     add.u32 %e, %e, %rh0;
+#if PLAIN == 0
     mul.wide.u32 %off, %e, 4;
     ld.param.u64 %a, [p_sink];
     add.u64 %a, %a, %off;
+#endif
     mov.f32 %f, 0f00000000;
+#if PLAIN == 0
     @%q ld.global.f32 %f, [%a];
+#endif
     shl.b32 %e, %me, 2;
     add.u32 %e, %e, %base;
     st.shared.f32 [%e + $(SK_OFF)], %f;

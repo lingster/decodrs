@@ -72,6 +72,14 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // its one-row tiles (decode): 6 KiB of shared memory, 5 CTAs per SM at <= 96 regs
     ("ink_attn_r1", 96, 6 * 1024),
     ("ink_prep", 96, 256),
+    // Qwen3: the Inkling attention in its plain mode (G = 2: 8 query vectors
+    // per 4-row tile, fewer accumulators than ink_attn), the same residency
+    ("q3_attn", 136, 14 * 1024 + 64),
+    ("q3_attn_r1", 80, 4352),
+    // Qwen3 glue: one warp per head / one CTA per row, latency-bound
+    ("q3_prep", 40, 0),
+    ("q3_rms_rows", 32, 64),
+    ("q3_embed_h", 24, 0),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),

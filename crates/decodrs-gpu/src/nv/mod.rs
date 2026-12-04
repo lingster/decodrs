@@ -131,6 +131,8 @@ mod ink_glue_conv;
 mod ink_glue_mix;
 pub mod ink_attn;
 mod ink_prep;
+mod q3;
+mod q3_linear;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};

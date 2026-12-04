@@ -1,0 +1,14 @@
+// q3_attn_r1: q3_attn (kernels/q3_attn.ptx) with tiles of one row, for calls
+// whose sequences all have one row (decode). The same instructions per query
+// vector: a row's bits are the same as from q3_attn.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def RT 1
+#def ENTRY q3_attn_r1
+#def G 2
+#def PLAIN 1
+#include "ink_attn_body.inc"
