@@ -173,3 +173,8 @@ Every model's measurements side by side, and how to add one: `docs/model-benchma
 See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
 For a learner's reference to every PTX kernel and the decode and prefill flows, open
 `docs/ptx-kernels/decodrs-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).
+
+## License
+
+Apache License 2.0; see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). Model files are not part of
+this repository and carry their own licenses.

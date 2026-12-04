@@ -1,0 +1,10 @@
+decodrs
+Copyright 2026 Ling LI
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes data derived from llama.cpp / ggml
+(https://github.com/ggml-org/llama.cpp, MIT License, Copyright (c) 2023-2026
+The ggml authors): Unicode category tables used by the tokenizer and, where
+present, the quantisation grid tables of the IQ weight formats. The block
+layouts of the GGUF weight formats follow that project's definitions.
