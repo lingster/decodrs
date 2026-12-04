@@ -134,6 +134,26 @@ opencode game, two-card serving, how each number was taken, what was not measure
 [`docs/model-benchmarks.md`](docs/model-benchmarks.md). Regenerate the charts with
 `python3 tools/plot_speeds.py` after adding a row.
 
+### Measured on branches, not yet in the tables above (2026-12-04)
+
+- **Repeat runs on one server.** With the scheduler's eviction order rewritten (branch
+  `merge/qwen4`), Inkling's agent benchmark run three times in a row on one server and one card
+  took 38.9, 38.4 and 39.2 s, evaluating 32,714, 30,678 and 31,564 prompt tokens. Before, the
+  second run took 60.6 s against 46.3 s for the first, because a new session's fresh checkpoints
+  were evicted before a finished session's leftovers. The host was busy during the new runs.
+- **Qwen3-0.6B at one and eight requests** (branch `perf/pass-replay-q3`): replaying recorded
+  small passes and an attention kernel variant for few rows give 383 and 2,115 tok/s without a
+  prefix (SGLang 399 and 2,177, vLLM 358 and 2,068) and 350 and 1,853 with the 1,000-token prefix
+  (SGLang 388 and 1,995), with identical output. A smaller key-chunk size, which served these two
+  columns 5-8% faster in an earlier build, is being measured.
+- **Qwen3.8-Flash-Next Coder:** its real-model checks pass on both cards (4 next-token prompts,
+  greedy differences at near-ties only). Its speed on decodrs has not been measured.
+- **SGLang for the other models:** only Qwen3-0.6B could be measured so far. A 4-bit AWQ build of
+  Bonsai's base model ran out of memory on one 24 GB card (the weights take 19.1 GB); a two-card
+  run and an unmerged-patch build for Qwen4-35B-A3B were prepared but not run. SGLang 1.0.0
+  cannot run Inkling-2-Mini on these cards (its attention path has no kernels for this GPU
+  generation), and Qwen3.8-Flash-Next does not fit in 48 GB there.
+
 ### Writing a small game with opencode (a sanity check, not a benchmark)
 
 One opencode session per row, same prompt each time (`bench/opencode_game/PROMPT.md`): a lead
