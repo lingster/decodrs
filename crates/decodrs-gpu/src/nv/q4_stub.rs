@@ -1,9 +1,9 @@
-//! [`Qwen4Ops`] on the NVIDIA backend. The small linears run the Inkling
-//! dense kernels; mix, router and n-gram block are in `q4_glue*.rs`; the other ops are not written yet and return
-//! [`crate::Error::Unavailable`] (kernel agents replace these bodies).
+//! [`Qwen4Ops`] on the NVIDIA backend: the small linears run the Inkling
+//! dense kernels; mix, router and n-gram block are in `q4_glue*.rs`, the
+//! GDN in `q4_gdn*.rs`, attention prep, pool selection and attention in
+//! the attention agent's files.
 
 use super::NvBackend;
-use crate::ink::unimplemented_on_device as missing;
 use crate::q4::{InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
 use crate::{QLinear, Result};
 
