@@ -82,9 +82,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q3_attn_dec", 176, 4224),
     ("q3_attn_dec_merge", 40, 0),
     // prompt attention on the tensor cores: 64 f32 output and 32 score
-    // accumulators, 32 query fragments per thread (2 CTAs per SM by registers),
-    // K and V blocks of 64 keys in 32 KiB of static shared memory
-    ("q3_attn_pf", 184, 32768),
+    // accumulators, 2 x 32 query fragments (high and low f16 parts) per
+    // thread: 2 CTAs per SM by registers (at 255 as at 176), K and V blocks
+    // of 64 keys in 32 KiB of static shared memory
+    ("q3_attn_pf", 255, 32768),
     ("q3_rms_rows", 32, 64),
     ("q3_embed_h", 24, 0),
     // Qwen3 16-bit tensor-core linears (q3_gemm.ptx; shared memory is

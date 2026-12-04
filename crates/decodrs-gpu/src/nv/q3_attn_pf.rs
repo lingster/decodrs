@@ -1,10 +1,11 @@
 //! The prompt rows of [`Qwen3Ops::q3_attention`](crate::q3::Qwen3Ops) on
 //! the tensor cores (`kernels/q3_attn_pf.ptx`): one CTA per 32 absolute
 //! positions of a sequence and KV head, keys in blocks of 64 absolute
-//! positions. Off by default until its f16 rounding of q and P is replaced
-//! (it moved the Q8_0 file's p700_chat mean |d| to 0.174, over the gate's
-//! 0.16): `DECODRS_Q3_ATTN_PF=1` turns it on, otherwise prompt rows take the
-//! CUDA-core tile kernel (`q3_attn`).
+//! positions, q and the probabilities each carried as two f16 parts (high +
+//! low, ~2^-22 relative). On by default; `DECODRS_Q3_ATTN_PF=0` (process) or
+//! [`NvBackend::set_q3_attn_pf`] (one backend) selects the CUDA-core tile
+//! kernel (`q3_attn`) instead. A first version with single f16 q and P moved
+//! the Q8_0 fixture p700_chat to mean |d| 0.174 (gate 0.16) and was split.
 
 use super::{Arg, NvBackend};
 use crate::Result;
@@ -12,9 +13,9 @@ use crate::Result;
 /// Positions per CTA of `q3_attn_pf`.
 pub(crate) const PF_ROWS: usize = 32;
 
-/// Whether prompt rows take the tensor-core kernel (default no, see above).
-pub(crate) fn pf_enabled() -> bool {
-    std::env::var("DECODRS_Q3_ATTN_PF").is_ok_and(|v| v == "1")
+/// The process-wide default: on unless `DECODRS_Q3_ATTN_PF=0`.
+fn pf_default() -> bool {
+    std::env::var("DECODRS_Q3_ATTN_PF").map_or(true, |v| v != "0")
 }
 
 /// Pointers and sizes of one launch.
@@ -40,6 +41,18 @@ pub(crate) struct PfArgs {
 }
 
 impl NvBackend {
+    /// Prompt rows of `q3_attention` on the tensor cores (`Some(true)`), on
+    /// the CUDA-core tile kernel (`Some(false)`), or the default (`None`:
+    /// `DECODRS_Q3_ATTN_PF`, on unless `0`). Per backend, for tests and
+    /// comparisons (an environment variable would leak between tests).
+    pub fn set_q3_attn_pf(&mut self, on: Option<bool>) {
+        self.q3_attn_pf = on;
+    }
+
+    pub(crate) fn pf_enabled(&self) -> bool {
+        self.q3_attn_pf.unwrap_or_else(pf_default)
+    }
+
     pub(crate) fn q3_attn_pf(&mut self, a: &PfArgs) -> Result<()> {
         // a span of n rows covers at most n / 32 + 2 groups of 32 positions
         let tiles = a.n_rows / PF_ROWS + 2 * a.n_seqs;

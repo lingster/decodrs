@@ -151,10 +151,10 @@ pub struct Q3Prep<'a> {
 ///
 /// On the NVIDIA backend decode rows take `q3_attn_dec` (f32 throughout);
 /// prompt rows take `q3_attn_pf` on the tensor cores: q and the
-/// probabilities rounded to f16, keys in blocks of 64 absolute positions,
-/// f32 accumulation (the arithmetic is in `kernels/q3_attn_pf.ptx`), so they
-/// differ from the exact softmax by f16 rounding (about 1e-3 of the values'
-/// scale).
+/// probabilities each carried as two f16 parts (~2^-22 relative), keys in
+/// blocks of 64 absolute positions, f32 accumulation (the arithmetic is in
+/// `kernels/q3_attn_pf.ptx`), within summation order and ex2.approx of the
+/// f32 kernels.
 #[derive(Clone, Copy, Debug)]
 pub struct Q3Attn<'a> {
     pub rows: &'a InkRows,

@@ -324,6 +324,9 @@ pub struct NvBackend {
     pub(crate) rows_rel_host: [Vec<u64>; 2],
     pub(crate) gdn_rows_rec_smem_set: bool,
     pub(crate) attn_mma_pg_smem_set: bool,
+    /// Prompt rows of `q3_attention` on the tensor cores (`q3_attn_pf`):
+    /// `None` = the default (`DECODRS_Q3_ATTN_PF`, on unless `0`).
+    pub(crate) q3_attn_pf: Option<bool>,
     pub(crate) attn_mma_ck_smem_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
     pub(crate) stage: stage::Stage,
@@ -473,6 +476,7 @@ impl NvBackend {
                 rows_rel_host: [Vec::new(), Vec::new()],
                 gdn_rows_rec_smem_set: false,
                 attn_mma_pg_smem_set: false,
+                q3_attn_pf: None,
                 attn_mma_ck_smem_set: false,
                 stage: Default::default(),
             })

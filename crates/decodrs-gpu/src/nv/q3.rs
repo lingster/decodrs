@@ -116,7 +116,7 @@ impl NvBackend {
         if a.shared_keys % kv.page_rows != 0 || a.shared_keys > a.rows.max_kv {
             return Err(Error::Shape(format!("q3_attention: shared_keys {} is not a multiple of {} rows within max_kv", a.shared_keys, kv.page_rows)));
         }
-        if super::q3_attn_pf::pf_enabled() {
+        if self.pf_enabled() {
             let pf = super::q3_attn_pf::PfArgs { q, out, pos, span, n_seqs, n_rows: nr - nd, kbase: kd.kbase, vbase: kd.vbase, table, stride: kv.table_stride as u32, page_rows: kv.page_rows as u32, block_bytes: kv.block_bytes as u64, n_head: nh, n_head_kv: nkv, scale: a.scale };
             return self.q3_attn_pf(&pf);
         }

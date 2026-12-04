@@ -12,15 +12,22 @@
 // however the prompt was cut.
 //
 // The arithmetic of a query vector at position p (head h, KV head g):
-// * q rounded to f16 (rn); keys in blocks of 64 absolute positions,
-//   b = 0 .. floor(p / 64), in order (all rows of a CTA share the last block);
-// * S = q K_b^T on mma.m16n8k16 (f16 in, f32 accumulate, dims in 8 steps of
-//   16 in order), s = S * scale, -inf for keys past p;
+// * q split into two f16 parts, qh = f16(q), ql = f16(q - qh) (rn), so
+//   qh + ql = q to about 2^-22 relative; keys in blocks of 64 absolute
+//   positions, b = 0 .. floor(p / 64), in order (all rows of a CTA share the
+//   last block);
+// * S = q K_b^T on mma.m16n8k16 (f16 in, exact products, f32 accumulate):
+//   per 16 dims in order, the qh step then the ql step; s = S * scale,
+//   -inf for keys past p;
 // * m' = max(m, max_j s_j) (the row's 16 values per lane in order, then the
 //   lane quad by butterfly xor 1, 2), a = exp(m - m'), P_j = exp(s_j - m')
 //   (ex2.approx of (x) * log2 e), l = l a + sum_j P_j (same order), O = O a;
-// * O += P K V_b with P rounded to f16 (rn), keys in 4 steps of 16 in order;
+// * O += P V_b with P split the same way, Ph = f16(P), Pl = f16(P - Ph):
+//   per 16 keys in order, the Ph step then the Pl step;
 // * out = O / l (div.rn).
+// So the tensor-core products carry q and P to ~2^-22 (K and V are f16 in
+// the cache, exact): the result differs from an f32 softmax by f32
+// summation order and ex2.approx only.
 // Keys of a block past the CTA's last row are read from the last row's slot
 // (finite values) and get P = 0.
 .version 8.0
@@ -42,10 +49,12 @@
     .reg .pred %p, %vlo, %vhi, %ok;
     .reg .b32 %me, %lane, %warp, %g, %t, %kvh, %tile, %s, %ns, %f, %n, %p0, %plast, %c0, %c1, %u, %e, %d;
     .reg .b32 %P32, %maxp, %lastb, %b, %P, %plo, %phi, %hh, %rlo, %rhi, %head, %nh, %nkv, %prows, %rr;
-    .reg .b32 %sm, %vsm, %rowoff, %rowoffv, %ko<4>, %vo<8>, %key, %j, %jl, %dc;
+    .reg .b32 %sm, %vsm, %rowoff, %rowoffv, %kl, %vl, %key, %j, %jl, %dc;
     .reg .b64 %a, %off, %tbl, %bb, %kb, %vb, %src;
     .reg .f32 %scale, %x, %y, %mlo, %mhi, %llo, %lhi, %nlo, %nhi, %alo, %ahi, %rs0, %rs1, %ft;
-    .reg .b32 %qf<32>, %kf<4>, %pa<4>, %r;
+    .reg .b32 %qf<32>, %ql<32>, %kf<4>, %pa<4>, %pl<4>, %r;
+    .reg .f32 %hx, %hy;
+    .reg .b16 %h0, %h1;
     .reg .f32 %S<32>, %O<64>;
 
     mov.u32 %me, %tid.x;
@@ -127,18 +136,42 @@ L_found:
     mov.f32 %y, 0f00000000;
     @%vlo ld.global.v2.f32 {%x, %y}, [%src + $(ks * 64)];
     cvt.rn.f16x2.f32 %qf$(4 * ks), %y, %x;
+    mov.b32 {%h0, %h1}, %qf$(4 * ks);
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %x, %hx;
+    sub.f32 %hy, %y, %hy;
+    cvt.rn.f16x2.f32 %ql$(4 * ks), %hy, %hx;
     mov.f32 %x, 0f00000000;
     mov.f32 %y, 0f00000000;
     @%vhi ld.global.v2.f32 {%x, %y}, [%kb + $(ks * 64)];
     cvt.rn.f16x2.f32 %qf$(4 * ks + 1), %y, %x;
+    mov.b32 {%h0, %h1}, %qf$(4 * ks + 1);
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %x, %hx;
+    sub.f32 %hy, %y, %hy;
+    cvt.rn.f16x2.f32 %ql$(4 * ks + 1), %hy, %hx;
     mov.f32 %x, 0f00000000;
     mov.f32 %y, 0f00000000;
     @%vlo ld.global.v2.f32 {%x, %y}, [%src + $(ks * 64 + 32)];
     cvt.rn.f16x2.f32 %qf$(4 * ks + 2), %y, %x;
+    mov.b32 {%h0, %h1}, %qf$(4 * ks + 2);
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %x, %hx;
+    sub.f32 %hy, %y, %hy;
+    cvt.rn.f16x2.f32 %ql$(4 * ks + 2), %hy, %hx;
     mov.f32 %x, 0f00000000;
     mov.f32 %y, 0f00000000;
     @%vhi ld.global.v2.f32 {%x, %y}, [%kb + $(ks * 64 + 32)];
     cvt.rn.f16x2.f32 %qf$(4 * ks + 3), %y, %x;
+    mov.b32 {%h0, %h1}, %qf$(4 * ks + 3);
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %x, %hx;
+    sub.f32 %hy, %y, %hy;
+    cvt.rn.f16x2.f32 %ql$(4 * ks + 3), %hy, %hx;
 #endrep
 #rep i 0 64
     mov.f32 %O$(i), 0f00000000;
@@ -155,22 +188,14 @@ L_found:
     add.u32 %vsm, %sm, 16384;
     and.b32 %r, %lane, 7;
     shl.b32 %rowoff, %r, 8;
-    shr.u32 %u, %lane, 3;
-#rep k 0 4
-    add.u32 %e, %u, $(2 * 2 * k);
-    xor.b32 %e, %e, %r;
-    shl.b32 %ko$(k), %e, 4;
-#endrep
-    and.b32 %e, %u, 1;
+    shr.u32 %kl, %lane, 3;           // K chunk lane offset
+    and.b32 %e, %kl, 1;
     shl.b32 %e, %e, 3;
     add.u32 %e, %e, %r;
     shl.b32 %rowoffv, %e, 8;
-    shr.u32 %u, %lane, 4;
-#rep k 0 8
-    add.u32 %e, %u, $(2 * k);
-    xor.b32 %e, %e, %r;
-    shl.b32 %vo$(k), %e, 4;
-#endrep
+    shr.u32 %vl, %lane, 4;           // V chunk lane offset
+    add.u32 %rowoff, %rowoff, %sm;
+    add.u32 %rowoffv, %rowoffv, %vsm;
     // the sequence's page table, K / V of this KV head
     ld.param.u64 %tbl, [p_table];
     ld.param.u32 %u, [p_tstride];
@@ -229,11 +254,15 @@ L_block:
 #endrep
 #rep nt 0 8
 #rep k 0 4
-    add.u32 %u, %sm, %rowoff;
-    add.u32 %u, %u, %ko$(k);
+    add.u32 %u, %kl, $(4 * k);
+    xor.b32 %u, %u, %r;
+    shl.b32 %u, %u, 4;
+    add.u32 %u, %u, %rowoff;
     ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%kf0, %kf1, %kf2, %kf3}, [%u + $(nt * 2048)];
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)}, {%qf$(8 * k), %qf$(8 * k + 1), %qf$(8 * k + 2), %qf$(8 * k + 3)}, {%kf0, %kf1}, {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)}, {%ql$(8 * k), %ql$(8 * k + 1), %ql$(8 * k + 2), %ql$(8 * k + 3)}, {%kf0, %kf1}, {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)};
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)}, {%qf$(8 * k + 4), %qf$(8 * k + 5), %qf$(8 * k + 6), %qf$(8 * k + 7)}, {%kf2, %kf3}, {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)}, {%ql$(8 * k + 4), %ql$(8 * k + 5), %ql$(8 * k + 6), %ql$(8 * k + 7)}, {%kf2, %kf3}, {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)};
 #endrep
 #endrep
     // scale, mask keys past each row's position, row maxima
@@ -306,16 +335,44 @@ L_block:
 #endrep
     // O += P V, keys in 4 steps of 16
 #rep jj 0 4
-    cvt.rn.f16x2.f32 %pa0, %S$(8 * jj + 1), %S$(8 * jj);
+    cvt.rn.f16x2.f32 %pa0, %S$(8 * jj + 1), %S$(8 * jj + 0);
+    mov.b32 {%h0, %h1}, %pa0;
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %S$(8 * jj + 0), %hx;
+    sub.f32 %hy, %S$(8 * jj + 1), %hy;
+    cvt.rn.f16x2.f32 %pl0, %hy, %hx;
     cvt.rn.f16x2.f32 %pa1, %S$(8 * jj + 3), %S$(8 * jj + 2);
+    mov.b32 {%h0, %h1}, %pa1;
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %S$(8 * jj + 2), %hx;
+    sub.f32 %hy, %S$(8 * jj + 3), %hy;
+    cvt.rn.f16x2.f32 %pl1, %hy, %hx;
     cvt.rn.f16x2.f32 %pa2, %S$(8 * jj + 5), %S$(8 * jj + 4);
+    mov.b32 {%h0, %h1}, %pa2;
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %S$(8 * jj + 4), %hx;
+    sub.f32 %hy, %S$(8 * jj + 5), %hy;
+    cvt.rn.f16x2.f32 %pl2, %hy, %hx;
     cvt.rn.f16x2.f32 %pa3, %S$(8 * jj + 7), %S$(8 * jj + 6);
+    mov.b32 {%h0, %h1}, %pa3;
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %S$(8 * jj + 6), %hx;
+    sub.f32 %hy, %S$(8 * jj + 7), %hy;
+    cvt.rn.f16x2.f32 %pl3, %hy, %hx;
 #rep k 0 8
-    add.u32 %u, %vsm, %rowoffv;
-    add.u32 %u, %u, %vo$(k);
+    add.u32 %u, %vl, $(2 * k);
+    xor.b32 %u, %u, %r;
+    shl.b32 %u, %u, 4;
+    add.u32 %u, %u, %rowoffv;
     ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%kf0, %kf1, %kf2, %kf3}, [%u + $(jj * 4096)];
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%O$(8 * k), %O$(8 * k + 1), %O$(8 * k + 2), %O$(8 * k + 3)}, {%pa0, %pa1, %pa2, %pa3}, {%kf0, %kf1}, {%O$(8 * k), %O$(8 * k + 1), %O$(8 * k + 2), %O$(8 * k + 3)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%O$(8 * k), %O$(8 * k + 1), %O$(8 * k + 2), %O$(8 * k + 3)}, {%pl0, %pl1, %pl2, %pl3}, {%kf0, %kf1}, {%O$(8 * k), %O$(8 * k + 1), %O$(8 * k + 2), %O$(8 * k + 3)};
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%O$(8 * k + 4), %O$(8 * k + 5), %O$(8 * k + 6), %O$(8 * k + 7)}, {%pa0, %pa1, %pa2, %pa3}, {%kf2, %kf3}, {%O$(8 * k + 4), %O$(8 * k + 5), %O$(8 * k + 6), %O$(8 * k + 7)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%O$(8 * k + 4), %O$(8 * k + 5), %O$(8 * k + 6), %O$(8 * k + 7)}, {%pl0, %pl1, %pl2, %pl3}, {%kf2, %kf3}, {%O$(8 * k + 4), %O$(8 * k + 5), %O$(8 * k + 6), %O$(8 * k + 7)};
 #endrep
 #endrep
     add.u32 %b, %b, 1;

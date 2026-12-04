@@ -30,6 +30,7 @@ fn run(nv: &mut decodrs_gpu::nv::NvBackend, h: &Host, poison: bool) -> Vec<f32> 
 #[test]
 fn prompt_rows_against_poisoned_registers() {
     let Some((_, mut nv)) = backends() else { return };
+    nv.set_q3_attn_pf(Some(true));
     for (k, seqs) in [vec![(0, 1)], vec![(3, 5), (63, 2), (64, 1), (100, 61)], vec![(31, 33), (0, 129), (1999, 3)]].into_iter().enumerate() {
         let h = Host::new(&seqs, 16, QW, 20 + k as u64);
         let clean = run(&mut nv, &h, false);

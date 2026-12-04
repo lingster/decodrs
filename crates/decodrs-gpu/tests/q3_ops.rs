@@ -5,11 +5,14 @@
 //! Tolerances. Prep: the head norm's sum of squares (f64 on the CPU, a
 //! warp butterfly in f32 on the device) and RoPE agree to ~1e-6 relative;
 //! keys go to f16, where that can move one ulp (1e-3): K/V bytes may
-//! differ by one f16 ulp. Attention, decode rows (`q3_attn_dec`, f32
-//! throughout): |d| <= 2e-5 + 2e-4 |cpu|. Prompt rows (`q3_attn_pf`, tensor
-//! cores): the query and the probabilities are rounded to f16 (relative
-//! 2^-11 = 4.9e-4 each), outputs are convex combinations of unit-scale V
-//! rows: |d| <= PF_ATOL + PF_RTOL |cpu| (measured worst: see the test output).
+//! differ by one f16 ulp. Attention, every kernel (decode rows: `q3_attn_dec`;
+//! prompt rows: `q3_attn_pf` on the tensor cores with q and the
+//! probabilities as two f16 parts each, ~2^-22 relative, or the CUDA-core
+//! tile kernel): |d| <= 2e-5 + 2e-4 |cpu|, the f32 kernels' bound (summation
+//! order, ex2.approx). Measured worst on these inputs: 0.054 of the bound for
+//! the tensor-core kernel, 0.021 for the tile kernel. (A first version with
+//! single f16 q and P measured 0.47 of a 1e-3 + 1e-3 |cpu| bound, i.e. 25x
+//! this one, and failed a real-model gate.)
 
 mod common;
 #[path = "q3_common/mod.rs"]
@@ -25,9 +28,18 @@ fn note<B: Backend>(be: &B, what: &str) {
 }
 use q3_common::*;
 
-/// Prompt-row tolerance (tensor-core kernel, f16 q and P).
-const PF_RTOL: f32 = 1e-3;
-const PF_ATOL: f32 = 1e-3;
+/// Prompt-row tolerance of the tensor-core kernel (q and P as two f16
+/// parts each: the same as the f32 kernels up to summation order).
+const PF_RTOL: f32 = 2e-4;
+const PF_ATOL: f32 = 2e-5;
+
+/// Both backends, the NVIDIA one with its prompt rows on the tensor-core
+/// kernel (`pf`) or on the CUDA-core tile kernel.
+fn backends_pf(pf: bool) -> Option<(decodrs_gpu::cpu::CpuBackend, decodrs_gpu::nv::NvBackend)> {
+    let (cpu, mut nv) = backends()?;
+    nv.set_q3_attn_pf(Some(pf));
+    Some((cpu, nv))
+}
 
 /// Rows of the first `nd` sequences (decode rows) at the f32 tolerance, the rest at the prompt one.
 fn check_split(what: &str, got: &[f32], want: &[f32], h: &Host, nd: usize) {
@@ -79,7 +91,14 @@ fn attention_dec<B: Qwen3Ops>(be: &mut B, h: &Host, shared_keys: usize, decode_r
 
 #[test]
 fn attention_matches_cpu_and_rows_are_independent() {
-    let Some((mut cpu, mut nv)) = backends() else { return };
+    for pf in [true, false] {
+        eprintln!("prompt rows on the tensor cores: {pf}");
+        attention_rows(pf);
+    }
+}
+
+fn attention_rows(pf: bool) {
+    let Some((mut cpu, mut nv)) = backends_pf(pf) else { return };
     let seqs = [(0, 1), (5, 1), (700, 1), (1100, 3), (300, 17), (40, 64)];
     let h = Host::new(&seqs, 16, QW, 2);
     let (want, got) = (attention(&mut cpu, &h, 0), attention(&mut nv, &h, 0));
@@ -106,7 +125,7 @@ fn attention_matches_cpu_and_rows_are_independent() {
 
 #[test]
 fn attention_shared_prefix_hint_changes_nothing() {
-    let Some((_, mut nv)) = backends() else { return };
+    let Some((_, mut nv)) = backends_pf(false) else { return };
     // two sequences with the same first 1024 positions' blocks
     let seqs = [(1100, 1), (1500, 4)];
     let mut h = Host::new(&seqs, 16, QW, 4);
@@ -169,7 +188,7 @@ impl<B: Qwen3Ops> Qwen3OpsDyn for B {
 
 #[test]
 fn decode_rows_match_cpu_and_do_not_depend_on_the_call() {
-    let Some((mut cpu, mut nv)) = backends() else { return };
+    let Some((mut cpu, mut nv)) = backends_pf(true) else { return };
     // three decode rows (one at a page and step boundary, one deep), then prompt rows
     let seqs = [(0, 1), (31, 1), (1500, 1), (300, 17), (40, 5)];
     let h = Host::new(&seqs, 16, QW, 6);
@@ -190,7 +209,7 @@ fn decode_rows_match_cpu_and_do_not_depend_on_the_call() {
 
 #[test]
 fn decode_rows_at_chunk_edges_match_cpu() {
-    let Some((mut cpu, mut nv)) = backends() else { return };
+    let Some((mut cpu, mut nv)) = backends_pf(true) else { return };
     // positions around the 256-key chunks of the decode kernel
     let seqs = [(254, 1), (255, 1), (256, 1), (511, 1), (512, 1), (2000, 1)];
     let h = Host::new(&seqs, 16, QW, 8);
@@ -205,7 +224,7 @@ fn decode_rows_at_chunk_edges_match_cpu() {
 /// as after `q3_prep`).
 #[test]
 fn prompt_rows_do_not_depend_on_the_cut() {
-    let Some((mut cpu, mut nv)) = backends() else { return };
+    let Some((mut cpu, mut nv)) = backends_pf(true) else { return };
     let (p0, n) = (37usize, 150usize);
     let other = (500usize, 40usize);
     // the reference layout: [this sequence, other], all rows
