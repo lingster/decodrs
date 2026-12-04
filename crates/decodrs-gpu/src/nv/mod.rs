@@ -136,6 +136,7 @@ mod ink_prep;
 mod q3;
 mod q3_attn_pf;
 pub mod q3_attn_dm;
+mod q3_carry;
 mod q3_linear;
 
 use std::collections::HashMap;
@@ -341,7 +342,7 @@ pub struct NvBackend {
     pub(crate) q3_dm_chunk: Option<q3_attn_dm::DmChunk>,
     pub(crate) q3_dm_span1: Option<usize>,
     /// A product handed to the next `q3_linear` already rounded (nv/q3_linear.rs).
-    pub(crate) q3_carry: Option<q3_linear::Q3Carry>,
+    pub(crate) q3_carry: Option<q3_carry::Q3Carry>,
     pub(crate) q3_dmf_smem_set: u8,
     pub(crate) q3_dmf_calls: u64,
     pub(crate) attn_mma_ck_smem_set: bool,

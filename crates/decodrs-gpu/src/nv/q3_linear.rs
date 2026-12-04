@@ -161,25 +161,6 @@ pub(crate) fn split(t: &GemmTile, m: usize, n: usize, k: usize, glu: bool) -> us
     }
 }
 
-/// A product handed to the next linear already rounded (`Q3Linear::y_carried`):
-/// where the f32 result would have been, its shape and type, the rounded
-/// copy, and the launch count right after it (nothing may run in between).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Q3Carry {
-    y: u64,
-    rows: usize,
-    cols: usize,
-    bf: bool,
-    half: u64,
-    launches: u64,
-}
-
-/// `DECODRS_Q3_CARRY=0`: never hand a product on rounded (timing, tests).
-fn carry_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("DECODRS_Q3_CARRY").is_ok_and(|v| v == "0"))
-}
-
 /// Split counters kept zeroed between calls (one per output tile).
 const SPLIT_COUNTERS: usize = 1 << 16;
 
@@ -219,14 +200,10 @@ impl NvBackend {
         let eps = a.eps;
         let t = TILES[choose(m, n, k, h.glu, self.info.sm_count as usize)];
         // the input the previous product handed on rounded: no prep launch
-        let carried = match self.q3_carry.take() {
-            Some(c) if a.x_carried && a.norm.is_none() && (c.y, c.rows, c.cols, c.bf, c.launches) == (px, m, k, bf, self.launches) => Some(c.half),
-            Some(c) => return Err(Error::Shape(format!("q3_linear: the product carried from the previous call ({} x {}) is not this call's input", c.rows, c.cols))),
-            None => None,
-        };
+        let carried = self.q3_take_carry(a, px, m, k, bf)?;
         let fuse = carried.is_none() && fused(&t, m, k);
         // this product handed on rounded (GLU products: their epilogue has the store)
-        let carry_out = a.y_carried && h.glu && !a.add && carry_enabled();
+        let carry_out = a.y_carried && h.glu && !a.add && super::q3_carry::enabled();
         let py = if carry_out {
             let yh = self.scratch("q3_yh", m * n * 2)?;
             self.ptr(yh.into(), m * n * 2)?
@@ -289,7 +266,7 @@ impl NvBackend {
         )?;
         if carry_out {
             let y = self.ptr_f32(a.y, m * n)?;
-            self.q3_carry = Some(Q3Carry { y, rows: m, cols: n, bf, half: py, launches: self.launches });
+            self.q3_carry = Some(super::q3_carry::Q3Carry { y, rows: m, cols: n, bf, half: py, launches: self.launches });
         }
         Ok(())
     }
