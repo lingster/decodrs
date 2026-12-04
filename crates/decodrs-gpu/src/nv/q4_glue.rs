@@ -29,7 +29,7 @@
 //!   relative to sum |w x|.
 //! * silu / sigmoid as above. Measured: see `tests/q4_glue_mix.rs`.
 
-use super::q4_glue_tc::TcDown;
+use super::q4_glue_tc::{tiled_min, TcDown};
 use super::{Arg, NvBackend};
 use crate::q4::{Q4Add, Q4Mix, Q4Out};
 use crate::{DType, Error, Result, View};
@@ -45,6 +45,13 @@ pub(super) const N_MAX: usize = 2560;
 fn fuse_pre() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("DECODRS_Q4G_FUSE").map(|v| v != "0").unwrap_or(true))
+}
+
+/// `DECODRS_Q4G_XH=0`: the tiled down stages f32 xn (rounding it itself)
+/// instead of the pre's f16 copy.
+fn xn_f16() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q4G_XH").map(|v| v != "0").unwrap_or(true))
 }
 
 fn shape(msg: String) -> Error {
@@ -128,7 +135,7 @@ impl NvBackend {
         let nout = rank + if a.inject.is_some() { hc } else { 0 };
         let plo = self.ptr_f32(lo, r * rank)?;
         let inv = 1.0 / hc as f32;
-        let d = TcDown { r, k: w, rank, nout, pd, pi, px: pxn, plo, pinj, inv };
+        let mut d = TcDown { r, k: w, rank, nout, pd, pi, px: pxn, plo, pinj, inv, xh: false };
         let mut ij = (0, 0);
         if r <= 2 && n == 2560 && a.add.is_none() && fuse_pre() {
             // the pre kernel inside the down launch (q4g_tcv_downp): only
@@ -143,7 +150,16 @@ impl NvBackend {
             let mut args = vec![Arg::U32(n as u32), Arg::Ptr(pres)];
             args.extend(add);
             args.extend([Arg::Ptr(pnorm), Arg::Ptr(pxn), Arg::F32(a.eps)]);
-            self.launch("q4g_mix_pre", (r as u32, 1), row_threads(n), 0, &args)?;
+            if r >= tiled_min() && xn_f16() {
+                // the pre also writes xn as f16 for the tiled down's staging
+                let xh: View = self.scratch("q4g_xh", r * w * 2)?.into();
+                let pxh = self.ptr(xh, r * w * 2)?;
+                args.push(Arg::Ptr(pxh));
+                self.launch("q4g_mix_pre_h", (r as u32, 1), row_threads(n), 0, &args)?;
+                (d.px, d.xh) = (pxh, true);
+            } else {
+                self.launch("q4g_mix_pre", (r as u32, 1), row_threads(n), 0, &args)?;
+            }
             self.tc_down(&d)?;
         }
         if let Some(i) = self.q4_dump_slot(r) {

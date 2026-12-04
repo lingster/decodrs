@@ -19,9 +19,17 @@ use crate::Result;
 
 /// Fewest rows that take the tiled kernels (below: the few-row ones, in
 /// tiles of 32 rows); `DECODRS_Q4G_TILED` overrides, for measurements.
-fn tiled_min() -> usize {
+pub(super) fn tiled_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("DECODRS_Q4G_TILED").ok().and_then(|v| v.parse().ok()).unwrap_or(129))
+}
+
+/// The few-row up kernels load the epilogue's xn before the products
+/// (`q4g_tcv_up{1,2,4}x`, same bits; measured 1.3 us faster at 1 row, 4 us
+/// at 32). `DECODRS_Q4G_UPX=0` selects the earlier `q4g_tcv_up{1,2,4}`.
+fn up_xpf() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q4G_UPX").map(|v| v != "0").unwrap_or(true))
 }
 
 /// The pointers and sizes of the down + inject launch.
@@ -36,6 +44,9 @@ pub(super) struct TcDown {
     pub plo: u64,
     pub pinj: u64,
     pub inv: f32,
+    /// `px` holds f16 halves (`q4g_mix_pre_h`): the tiled kernel stages
+    /// them as they are (`q4g_tc_down_h`); only for `r >= tiled_min()`.
+    pub xh: bool,
 }
 
 /// 8-row column tiles of a few-row variant (1, 2 or 4).
@@ -54,7 +65,7 @@ impl NvBackend {
             let t = nt(d.r);
             (["q4g_tcv_down1", "q4g_tcv_down2", "", "q4g_tcv_down4"][t - 1], d.nout.div_ceil(16), d.r.div_ceil(8 * t), 320)
         } else {
-            ("q4g_tc_down", d.nout.div_ceil(64), d.r.div_ceil(64), 256)
+            (if d.xh { "q4g_tc_down_h" } else { "q4g_tc_down" }, d.nout.div_ceil(64), d.r.div_ceil(64), 256)
         };
         let part = self.scratch("q4g_tc_part", (ng * d.r * d.nout * 4).max(4))?;
         let pp = self.ptr(part.into(), 4)?;
@@ -83,7 +94,7 @@ impl NvBackend {
         let args = [Arg::U32(n as u32), Arg::U32(rank as u32), Arg::U32(r as u32), Arg::Ptr(plo), Arg::Ptr(pup), Arg::Ptr(pxn), Arg::Ptr(pcur), Arg::F32(inv), Arg::Ptr(ij.0), Arg::Ptr(ij.1)];
         if r < tiled_min() {
             let t = nt(r);
-            let name = ["q4g_tcv_up1", "q4g_tcv_up2", "", "q4g_tcv_up4"][t - 1];
+            let name = if up_xpf() { ["q4g_tcv_up1x", "q4g_tcv_up2x", "", "q4g_tcv_up4x"] } else { ["q4g_tcv_up1", "q4g_tcv_up2", "", "q4g_tcv_up4"] }[t - 1];
             return self.launch(name, (n.div_ceil(16) as u32, r.div_ceil(8 * t) as u32), 128, 0, &args);
         }
         self.launch("q4g_tc_up", (n.div_ceil(16) as u32, r.div_ceil(64) as u32), 128, 0, &args)

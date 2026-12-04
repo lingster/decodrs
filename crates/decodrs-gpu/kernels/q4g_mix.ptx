@@ -34,10 +34,18 @@
 // norm; norm, eps unused). wts = 0: out is a plain [R][n];
 // else out = src [R][k][n], wts [R][k], sh [R][n], sg [R].
 // ---------------------------------------------------------------------
-.visible .entry q4g_mix_pre(
+// NAME, XH: XH = 1 also writes xn rounded to f16 (cvt.rn, the TC dot's
+// operand rounding) to xh [R][4][n] halves (q4g_mix_pre_h, for the tiled
+// down's f16 staging).
+#macro MIX_PRE NAME, XH
+.visible .entry $(NAME)(
     .param .u32 p_n, .param .u64 p_res, .param .u64 p_out, .param .u64 p_wts,
     .param .u32 p_k, .param .u64 p_sh, .param .u64 p_sg, .param .u64 p_inj,
-    .param .u64 p_norm, .param .u64 p_xn, .param .f32 p_eps)
+    .param .u64 p_norm, .param .u64 p_xn, .param .f32 p_eps
+#if XH
+    , .param .u64 p_xh
+#endif
+    )
     .maxntid 640, 1, 1
 {
     .reg .pred %p, %ok, %bp, %hadd, %hmoe, %hpl, %pk<$(KG)>;
@@ -45,6 +53,10 @@
     .reg .b32 %c, %n, %lane, %warp, %nwarp, %bc, %ba, %bw, %t, %i4, %k, %j;
     .reg .b64 %a, %rp, %out, %wts, %off, %nb, %wa, %roff;
     .reg .f32 %r<16>, %ss<4>, %o<4>, %v<4>, %g<4>, %f, %e, %bft, %fn, %eps, %wt;
+#if XH
+    .reg .b32 %h<2>;
+    .reg .b64 %wh, %nbh;
+#endif
     ld.param.u32 %n, [p_n];
     #ROW_GEOM
     mov.u32 %t, %ctaid.x;
@@ -172,6 +184,13 @@ L_sq:
     ld.param.f32 %eps, [p_eps];
     ld.param.u64 %wa, [p_xn];
     add.u64 %wa, %wa, %roff;
+#if XH
+    // f16 copy: half offset = roff / 2, stream stride 2 n bytes
+    ld.param.u64 %wh, [p_xh];
+    shr.u64 %nbh, %roff, 1;
+    add.u64 %wh, %wh, %nbh;
+    shr.u64 %nbh, %nb, 1;
+#endif
 #rep s 0 4
     #RMS_SCALE %ss$(s), %fn, %eps
 #rep q 0 4
@@ -180,7 +199,17 @@ L_sq:
 #endrep
     st.global.v4.f32 [%wa], {%r$(4*s), %r$(4*s+1), %r$(4*s+2), %r$(4*s+3)};
     add.u64 %wa, %wa, %nb;
+#if XH
+    cvt.rn.f16x2.f32 %h0, %r$(4*s+1), %r$(4*s);
+    cvt.rn.f16x2.f32 %h1, %r$(4*s+3), %r$(4*s+2);
+    st.global.v2.b32 [%wh], {%h0, %h1};
+    add.u64 %wh, %wh, %nbh;
+#endif
 #endrep
 L_done:
     ret;
 }
+#endmacro
+
+#MIX_PRE q4g_mix_pre, 0
+#MIX_PRE q4g_mix_pre_h, 1

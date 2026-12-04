@@ -41,7 +41,10 @@
 .shared .align 16 .b16 tc_b[$(2 * TR * SS)];
 .shared .u32 tc_last;
 
-.visible .entry q4g_tc_down(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
+// BH = 1 (q4g_tc_down_h): xn arrives as f16 halves [R][K] (q4g_mix_pre_h
+// rounds it exactly as the staging would), staged without a cvt.
+#macro TC_DOWN NAME
+.visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
     .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject, .param .u64 p_xn,
     .param .u64 p_part, .param .u64 p_cnt, .param .u64 p_lo, .param .u64 p_inj,
     .param .f32 p_inv, .param .u32 p_raw)
@@ -94,7 +97,7 @@
     add.u32 %row, %t0, %sr;
     setp.lt.u32 %pb, %row, %nr;
     mul.wide.u32 %xrow, %row, %kk;
-    shl.b64 %xrow, %xrow, 2;
+    shl.b64 %xrow, %xrow, $(2 - BH);
     ld.param.u64 %a, [p_xn];
     add.u64 %xrow, %xrow, %a;
     // shared addresses of this thread's staging slots
@@ -119,3 +122,9 @@
 #include "q4g_tc_down_end.inc"
     ret;
 }
+#endmacro
+
+#def BH 0
+#TC_DOWN q4g_tc_down
+#def BH 1
+#TC_DOWN q4g_tc_down_h

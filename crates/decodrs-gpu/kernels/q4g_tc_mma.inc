@@ -9,7 +9,8 @@
 // registers) while block kb is computed; one barrier per block.
 // k slots: in a 16-column chunk, thread tig's mma slots 2 tig, 2 tig + 1,
 // 2 tig + 8, 2 tig + 9 hold columns 4 tig .. 4 tig + 3 (both operands).
-// The including file sets SPT (halves of A and of B a thread stages per
+// The including file sets BH (1: the B rows are f16 already, %xrow
+// points at halves; 0: f32, rounded here), SPT (halves of A and of B a thread stages per
 // block: 32 for 128 threads, 16 for 256) and NTW (8-row column tiles per
 // warp), and sets %wo (byte offset of the warp's 16 A rows: 16 * row * SS
 // * 2) and %wr (of its first B row) before TC_BLOCKS.
@@ -31,11 +32,20 @@
     @%p ld.global.nc.v4.f32 {%xv$(4*h), %xv$(4*h+1), %xv$(4*h+2), %xv$(4*h+3)}, [%a + $(16 * h)];
 #endrep
     and.pred %p, %q, %pb;
+#if BH
+    // B already f16 (BH): SPT / 2 words after A's
+    mul.wide.u32 %a, %col, 2;
+    add.u64 %a, %xrow, %a;
+#rep h 0 SPT / 8
+    @%p ld.global.nc.v4.f32 {%xv$(SPT/2+4*h), %xv$(SPT/2+4*h+1), %xv$(SPT/2+4*h+2), %xv$(SPT/2+4*h+3)}, [%a + $(16 * h)];
+#endrep
+#else
     mul.wide.u32 %a, %col, 4;
     add.u64 %a, %xrow, %a;
 #rep h 0 SPT / 4
     @%p ld.global.nc.v4.f32 {%xv$(SPT/2+4*h), %xv$(SPT/2+4*h+1), %xv$(SPT/2+4*h+2), %xv$(SPT/2+4*h+3)}, [%a + $(16 * h)];
 #endrep
+#endif
 #endmacro
 
 // convert the raw block to f16 and store it in buffer BUF (0 / 1, a reg)
@@ -47,7 +57,11 @@
     and.b32 %c, %u, 0xffff0000;
     mov.b32 %e, %c;
     cvt.rn.f16x2.f32 %aw$(z), %e, %f;
+#if BH
+    mov.b32 %bw$(z), %xv$(SPT/2+z);
+#else
     cvt.rn.f16x2.f32 %bw$(z), %xv$(SPT/2+2*z+1), %xv$(SPT/2+2*z);
+#endif
 #endrep
     mad.lo.u32 %u, $(BUF), $(64 * SS * 2), %as;
     mad.lo.u32 %c, $(BUF), $(64 * SS * 2), %bs;

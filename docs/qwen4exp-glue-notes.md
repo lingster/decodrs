@@ -172,3 +172,17 @@ Not yet tried:
   Tolerance of the composed mixer against the CPU: 5e-2 (`assert_rel`), set by `linear_q`'s 8-bit
   activations (one product: 0.55% of output rms, 3.5% worst on random Q8_0 / Q6_K matrices).
 - Scripts for this agent: `/data/cache/bonsai/kloop-q-glue2/{env.sh,san.sh}`.
+
+## 11. q-glue2 kernel turns (window GPU 0, 2026-12-04 09:47; ledger rows of that time)
+
+- (a) KEPT: at `r >= tiled_min()` the pre is `q4g_mix_pre_h` (writes xn also as f16, rounded as the
+  staging would) and the down is `q4g_tc_down_h` (`BH = 1` in `q4g_tc_mma.inc`: B staged without
+  cvt). MoE 256 rows 308 -> 290 us. `DECODRS_Q4G_XH=0` restores the f32 path.
+- (d) KEPT: `q4g_tcv_up{1,2,4}x` (`XPF = 1`): the epilogue's xn loaded before the products.
+  1 row 35.7 -> 34.4, 32 rows 71.9 -> 67.9. `DECODRS_Q4G_UPX=0` restores the old kernels.
+- Both bit-identical: a hash of every output (rows 1..257) equal for all four switch settings.
+- Cut short (temporary variants): the 1-row up costs the same with its mma chain replaced by adds,
+  1.1 us less without its epilogue: it is bound by its 3 serial weight-load batches (20 chunks,
+  UC = 8). Next idea there: software-pipeline the batches (issue batch i+1 before consuming i).
+- 35B quantized mixer at 1 row: pre 7.2, down+inject 10.8, lo 2.2, up 5.2, post 2.3 (27.4 whole).
+- Mixer now (MoE, us): 1/2/8/32/64/128/256 rows = 34.4/35.6/38.2/67.8/87.2/155.0/288.0.

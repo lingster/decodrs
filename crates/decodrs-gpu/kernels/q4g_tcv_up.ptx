@@ -32,6 +32,9 @@
     .reg .b32 %wq<$(4 * UC)>, %fa<4>, %fb<2>;
     .reg .b64 %a, %w0, %w1, %xp<$(NT)>, %wst, %b;
     .reg .f32 %acc<$(4 * NT)>, %grp<$(4 * NT)>, %xv<$(4 * NT * UC)>, %f, %e, %inv, %cur, %x, %lw, %hw;
+#if XPF
+    .reg .f32 %xq<$(4 * NT)>;
+#endif
     mov.u32 %tx, %tid.x;
     and.b32 %lane, %tx, 31;
     shr.u32 %warp, %tx, 5;
@@ -62,6 +65,30 @@ L_noij:
     shl.b32 %i0, %c, 4;
     mov.u32 %c, %ctaid.y;
     mul.lo.u32 %t0, %c, $(8 * NT);
+#if XPF
+    // XPF: the epilogue's xn values (independent of g) loaded before the
+    // products, so their round trip overlaps the weight stream
+    and.b32 %c, %tx, 15;
+    add.u32 %col, %i0, %c;
+    setp.lt.u32 %q, %col, %n;
+    shr.u32 %s, %tx, 4;
+    ld.param.u64 %b, [p_xn];
+    mul.wide.u32 %wst, %n, 4;
+#rep m 0 NT
+    add.u32 %ch, %t0, %s;
+    add.u32 %ch, %ch, $(8 * m);
+    setp.lt.u32 %p, %ch, %nr;
+    and.pred %p, %p, %q;
+    shl.b32 %c, %ch, 2;
+    mad.lo.u32 %c, %c, %n, %col;
+    mul.wide.u32 %a, %c, 4;
+    add.u64 %a, %a, %b;
+#rep q4 0 4
+    @%p ld.global.f32 %xq$(4 * m + q4), [%a];
+    add.u64 %a, %a, %wst;
+#endrep
+#endrep
+#endif
     shr.u32 %nch, %kk, 4;
     // up rows s n + min(i0 + g8 (+8), n - 1), column 2 tig
     ld.param.u64 %a, [p_up];
@@ -189,7 +216,11 @@ L_ch_end:
 #rep q4 0 4
     ld.shared.f32 %f, [%c + $(64 * q4)];
     #SIGMOID %f, %f, %e
+#if XPF
+    mov.f32 %x, %xq$(4 * m + q4);
+#else
     ld.global.f32 %x, [%a];
+#endif
     mul.rn.f32 %x, %x, %f;
     add.rn.f32 %cur, %cur, %x;
     add.u64 %a, %a, %b;
@@ -206,6 +237,7 @@ L_c$(m):
 }
 #endmacro
 
+#def XPF 0
 #def NT 1
 #def UC 8
 #TCV_UP q4g_tcv_up1
@@ -215,3 +247,15 @@ L_c$(m):
 #def NT 4
 #def UC 2
 #TCV_UP q4g_tcv_up4
+// XPF = 1: xn prefetched before the products (same bits; the host's
+// default, DECODRS_Q4G_UPX=0 picks the kernels above)
+#def XPF 1
+#def NT 1
+#def UC 8
+#TCV_UP q4g_tcv_up1x
+#def NT 2
+#def UC 4
+#TCV_UP q4g_tcv_up2x
+#def NT 4
+#def UC 2
+#TCV_UP q4g_tcv_up4x
