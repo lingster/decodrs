@@ -14,8 +14,8 @@
 // then the butterfly over lanes, done here by recursive halving (lane z
 // ends with pair z = 4 o + r). Tiles are zero past R, nout and K, which
 // adds exact zeros (a sum from +0 never is -0). Per step the CTA stages
-// xn [TM][128] and W [TN][128] (as f32) in shared memory; the next step's
-// loads are in registers while the current one is computed.
+// xn [TM][128] and W [TN][128] (as f32) in one of two shared buffers; the
+// next step's loads are in registers while the current one is computed.
 .version 8.0
 .target sm_86
 .address_size 64
@@ -43,8 +43,8 @@
 #endmacro
 
 #macro DOWN_T NAME, F32
-.shared .align 16 .f32 $(NAME)_x[$(TM * 128)];
-.shared .align 16 .f32 $(NAME)_w[$(TN * 128)];
+.shared .align 16 .f32 $(NAME)_x[$(2 * TM * 128)];
+.shared .align 16 .f32 $(NAME)_w[$(2 * TN * 128)];
 .visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
     .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject,
     .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv,
@@ -52,7 +52,7 @@
     .maxntid 512, 1, 1
 {
     .reg .pred %p, %q, %hb, %px, %pw;
-    .reg .b32 %c, %tx, %lane, %warp, %kk, %rank, %nout, %nr, %ns, %sl, %i, %col, %t0, %o0, %xr, %wo, %wc, %xs, %ws, %u, %ob, %rb, %pr, %po, %oo, %ostr;
+    .reg .b32 %bt, %c, %tx, %lane, %warp, %kk, %rank, %nout, %nr, %ns, %sl, %i, %col, %t0, %o0, %xr, %wo, %wc, %xs, %ws, %u, %ob, %rb, %pr, %po, %oo, %ostr;
     .reg .b32 %wq<4>;
     .reg .b64 %a, %xa, %wa, %wrow, %pdn, %pin, %y;
     .reg .f32 %aa<32>, %cc<32>, %xv<16>, %wv<4>, %nx<4>, %nw<8>, %f, %ft, %e, %res, %inv;
@@ -118,20 +118,23 @@
     mov.f32 %aa$(z), 0f00000000;
     mov.f32 %cc$(z), 0f00000000;
 #endrep
+    // double buffer: step j computes from buffer j % 2 while step j + 1's
+    // loads (in registers) go to the other one; one barrier per step
     mov.u32 %i, 0;
     #STAGE_LOAD
-L_step:
-    setp.ge.u32 %p, %i, %ns;
-    @%p bra L_end;
-    bar.sync 0;
     st.shared.v4.f32 [%xs], {%nx0, %nx1, %nx2, %nx3};
     st.shared.v4.f32 [%ws], {%nw0, %nw1, %nw2, %nw3};
     st.shared.v4.f32 [%ws + 16], {%nw4, %nw5, %nw6, %nw7};
     bar.sync 0;
-    add.u32 %i, %i, 1;
+    mov.u32 %bt, 0;
+    mov.u32 %i, 1;
     #STAGE_LOAD
-    // this step: x of the warp's 4 rows, then per output 4 x 4 fma
+L_step:
+    setp.gt.u32 %p, %i, %ns;
+    @%p bra L_end;
+    // step i - 1 from buffer bt: x of the warp's 4 rows, per output 4 x 4 fma
     mov.u32 %u, $(NAME)_x;
+    mad.lo.u32 %u, %bt, $(TM * 512), %u;
     mad.lo.u32 %u, %rb, 512, %u;
     shl.b32 %c, %lane, 4;
     add.u32 %u, %u, %c;
@@ -139,6 +142,7 @@ L_step:
     ld.shared.v4.f32 {%xv$(4*r), %xv$(4*r+1), %xv$(4*r+2), %xv$(4*r+3)}, [%u + $(512 * r)];
 #endrep
     mov.u32 %u, $(NAME)_w;
+    mad.lo.u32 %u, %bt, $(TN * 512), %u;
     mad.lo.u32 %u, %ob, 512, %u;
     add.u32 %u, %u, %c;
 #rep o 0 8
@@ -149,10 +153,22 @@ L_step:
 #endrep
 #endrep
 #endrep
-    // slice end (step i - 1 done): c += a, a = 0
-    rem.u32 %c, %i, %sl;
+    // step i into the other buffer
+    xor.b32 %bt, %bt, 1;
+    mad.lo.u32 %u, %bt, $(TM * 512), %xs;
+    st.shared.v4.f32 [%u], {%nx0, %nx1, %nx2, %nx3};
+    mad.lo.u32 %u, %bt, $(TN * 512), %ws;
+    st.shared.v4.f32 [%u], {%nw0, %nw1, %nw2, %nw3};
+    st.shared.v4.f32 [%u + 16], {%nw4, %nw5, %nw6, %nw7};
+    bar.sync 0;
+    add.u32 %i, %i, 1;
+    #STAGE_LOAD
+    // slice end (step i - 2 done): c += a, a = 0
+    sub.u32 %c, %i, 1;
+    rem.u32 %c, %c, %sl;
     setp.eq.u32 %p, %c, 0;
-    setp.eq.or.u32 %p, %i, %ns, %p;
+    sub.u32 %c, %i, 1;
+    setp.eq.or.u32 %p, %c, %ns, %p;
     @!%p bra L_step;
 #rep z 0 32
     add.rn.f32 %cc$(z), %cc$(z), %aa$(z);
