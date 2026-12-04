@@ -11,11 +11,12 @@ use super::arena::Arena;
 use super::memory::{Q3Layout, RowTable};
 use super::weights::{dev, DevWeights};
 
-/// Seconds and calls per op name, accumulated over profiled passes.
+/// Seconds, calls and kernel launches per op name, accumulated over profiled passes.
 #[derive(Default)]
 pub struct Prof {
-    pub ops: std::collections::BTreeMap<&'static str, (f64, usize)>,
+    pub ops: std::collections::BTreeMap<&'static str, (f64, usize, u64)>,
     last: Option<std::time::Instant>,
+    last_launches: u64,
 }
 
 /// What one pass works with.
@@ -44,13 +45,22 @@ impl<B: Qwen3Ops> Pass<'_, B> {
             let e = p.ops.entry(name).or_default();
             e.0 += p.last.map_or(0.0, |t| (now - t).as_secs_f64());
             e.1 += 1;
+            let l = self.be.q3_launch_count();
+            e.2 += l - p.last_launches;
+            p.last_launches = l;
             p.last = Some(now);
         }
         Ok(())
     }
 
     fn linear(&mut self, w: &Q3Mat, x: View, norm: Option<Buf>, add: bool, y: View, n: usize) -> Result<(), String> {
-        let l = Q3Linear { w, x, n_rows: n, norm: norm.map(View::from), eps: self.hp.f_norm_rms_eps, add, y, tmp: self.a.tmp };
+        self.linear_carry(w, x, norm, add, y, n, (false, false))
+    }
+
+    /// `carry`: (`Q3Linear::y_carried`, `Q3Linear::x_carried`).
+    #[allow(clippy::too_many_arguments)]
+    fn linear_carry(&mut self, w: &Q3Mat, x: View, norm: Option<Buf>, add: bool, y: View, n: usize, carry: (bool, bool)) -> Result<(), String> {
+        let l = Q3Linear { w, x, n_rows: n, norm: norm.map(View::from), eps: self.hp.f_norm_rms_eps, add, y, tmp: self.a.tmp, y_carried: carry.0, x_carried: carry.1 };
         self.be.q3_linear(&l).map_err(dev)
     }
 
@@ -61,6 +71,7 @@ impl<B: Qwen3Ops> Pass<'_, B> {
         if let Some(p) = self.prof.as_mut() {
             self.be.sync().map_err(dev)?;
             p.last = Some(std::time::Instant::now());
+            p.last_launches = self.be.q3_launch_count();
         }
         self.be.q3_embed(&w.tok_embd, tokens, self.t.tokens, a.x).map_err(dev)?;
         self.tick("embed")?;
@@ -72,14 +83,22 @@ impl<B: Qwen3Ops> Pass<'_, B> {
             let prep = Q3Prep { rows, qkv: a.qkv, q: a.q, q_norm: lw.q_norm.into(), k_norm: lw.k_norm.into(), rope: w.rope.into(), n_pos: w.n_pos, kv, n_head: hp.n_head, n_head_kv: hp.n_head_kv, hd: hp.head_dim, eps: hp.f_norm_rms_eps };
             self.be.q3_prep(&prep).map_err(dev)?;
             self.tick("prep")?;
-            let att = Q3Attn { rows, q: a.q, kv, out: a.o, n_head: hp.n_head, n_head_kv: hp.n_head_kv, hd: hp.head_dim, scale: 1.0 / (hp.head_dim as f32).sqrt(), shared_keys: self.t.shared_keys, decode_rows: self.decode_rows };
+            // the attention output is read by `attn_output` alone: it may travel rounded
+            let out_carry = match &lw.wo {
+                Q3Mat::Half(h) => Some(h.dtype),
+                _ => None,
+            };
+            let att = Q3Attn { rows, q: a.q, kv, out: a.o, n_head: hp.n_head, n_head_kv: hp.n_head_kv, hd: hp.head_dim, scale: 1.0 / (hp.head_dim as f32).sqrt(), shared_keys: self.t.shared_keys, decode_rows: self.decode_rows, carry: out_carry };
             self.be.q3_attention(&att).map_err(dev)?;
             self.tick("attention")?;
-            self.linear(&lw.wo, a.o, None, true, a.x, n)?;
+            self.linear_carry(&lw.wo, a.o, None, true, a.x, n, (false, out_carry.is_some()))?;
             self.tick("attn_output (+ residual)")?;
-            self.linear(&lw.gate_up, a.x, Some(lw.ffn_norm), false, a.act, n)?;
+            // the activation is read by `down` alone: with two 16-bit matrices
+            // of one type it may travel rounded (Q3Linear::y_carried)
+            let carry = matches!((&lw.gate_up, &lw.down), (Q3Mat::Half(g), Q3Mat::Half(d)) if g.dtype == d.dtype);
+            self.linear_carry(&lw.gate_up, a.x, Some(lw.ffn_norm), false, a.act, n, (carry, false))?;
             self.tick("gate_up (+ norm, swiglu)")?;
-            self.linear(&lw.down, a.act, None, true, a.x, n)?;
+            self.linear_carry(&lw.down, a.act, None, true, a.x, n, (false, carry))?;
             self.tick("down (+ residual)")?;
         }
         Ok(())

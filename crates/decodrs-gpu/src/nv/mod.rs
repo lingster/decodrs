@@ -123,6 +123,8 @@ pub mod qmat;
 mod qmma;
 mod qmany;
 mod qsitu;
+pub mod graph;
+pub mod replay;
 mod stage;
 mod tuned;
 mod ink_stub;
@@ -133,7 +135,8 @@ pub mod ink_attn;
 mod ink_prep;
 mod q3;
 mod q3_attn_pf;
-mod q3_attn_dm;
+pub mod q3_attn_dm;
+mod q3_carry;
 mod q3_linear;
 
 use std::collections::HashMap;
@@ -294,6 +297,8 @@ pub struct NvBackend {
     owner: std::thread::ThreadId,
     /// pinned staging area for small host->device uploads (ids, tables)
     pub(crate) launches: u64,
+    /// the recorded pass, when on (nv/replay.rs)
+    pub(crate) replay: Option<replay::Replay>,
     pub(crate) mv_tune: linear::MatvecTune,
     pub(crate) gdn_smem_set: bool,
     pub(crate) attn_ungrouped: bool,
@@ -331,6 +336,15 @@ pub struct NvBackend {
     /// Decode rows of `q3_attention` on the tensor cores (`q3_attn_dm`):
     /// `None` = the default (on unless `DECODRS_Q3_ATTN_DEC=old`: the f32 kernel).
     pub(crate) q3_attn_dm: Option<bool>,
+    /// Few decode rows on `q3_attn_dmf` (`None` = launches of at most one CTA per SM unless `DECODRS_Q3_ATTN_FEW=0`).
+    pub(crate) q3_attn_few: Option<bool>,
+    /// Key chunk of the tensor-core decode kernel (`None` = `DECODRS_Q3_DM_CHUNK`, else 512).
+    pub(crate) q3_dm_chunk: Option<q3_attn_dm::DmChunk>,
+    pub(crate) q3_dm_span1: Option<usize>,
+    /// A product handed to the next `q3_linear` already rounded (nv/q3_linear.rs).
+    pub(crate) q3_carry: Option<q3_carry::Q3Carry>,
+    pub(crate) q3_dmf_smem_set: u8,
+    pub(crate) q3_dmf_calls: u64,
     pub(crate) attn_mma_ck_smem_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
     pub(crate) stage: stage::Stage,
@@ -341,6 +355,11 @@ unsafe impl Send for NvBackend {}
 
 macro_rules! cu {
     ($self:expr, $call:expr) => {{
+        // the recorded pass: deferred launches go out before any other
+        // stream-ordered call (nv/replay.rs)
+        if $crate::nv::replay::orders_stream(stringify!($call)) {
+            $self.flush_before(stringify!($call))?;
+        }
         let r = unsafe { $call };
         if r != $crate::nv::ffi::CUDA_SUCCESS {
             return Err($crate::Error::Device(format!("{}: {}", stringify!($call).split('(').next().unwrap_or(""), $self.cu.describe(r))));
@@ -453,6 +472,7 @@ impl NvBackend {
                 info,
                 owner: std::thread::current().id(),
                 launches: 0,
+                replay: std::env::var("DECODRS_PASS_REPLAY").is_ok_and(|v| v == "1").then(replay::Replay::new),
                 mv_tune: Default::default(),
                 gdn_smem_set: false,
                 attn_ungrouped: false,
@@ -482,6 +502,12 @@ impl NvBackend {
                 attn_mma_pg_smem_set: false,
                 q3_attn_pf: None,
                 q3_attn_dm: None,
+                q3_attn_few: None,
+                q3_dm_chunk: None,
+                q3_dm_span1: None,
+                q3_carry: None,
+                q3_dmf_smem_set: 0,
+                q3_dmf_calls: 0,
                 attn_mma_ck_smem_set: false,
                 stage: Default::default(),
             })
@@ -668,6 +694,10 @@ impl NvBackend {
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }
+        if self.defer_launch(name, grid, block, smem, args)? {
+            self.launches += 1;
+            return Ok(());
+        }
         let f = self.func(name)?;
         // storage for the argument values; cuLaunchKernel wants void*[] to them
         let mut store = [0u64; 48];
@@ -700,6 +730,11 @@ impl NvBackend {
 
 impl Drop for NvBackend {
     fn drop(&mut self) {
+        // launches still recorded go out before the context goes
+        if self.replay.is_some() {
+            let _ = self.enter();
+            let _ = self.flush_deferred();
+        }
         unsafe {
             (self.cu.ctx_set_current)(self.ctx);
             (self.cu.ctx_synchronize)();

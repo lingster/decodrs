@@ -24,6 +24,24 @@ pub type CUfunction = *mut c_void;
 pub type CUstream = *mut c_void;
 pub type CUevent = *mut c_void;
 pub type CUdeviceptr = u64;
+pub type CUgraph = *mut c_void;
+pub type CUgraphNode = *mut c_void;
+pub type CUgraphExec = *mut c_void;
+
+/// `CUDA_KERNEL_NODE_PARAMS_v2` (cuda.h): `kern` and `ctx` null = `func`
+/// in the current context.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KernelNodeParams {
+    pub func: CUfunction,
+    pub grid: [c_uint; 3],
+    pub block: [c_uint; 3],
+    pub shared: c_uint,
+    pub params: *mut *mut c_void,
+    pub extra: *mut *mut c_void,
+    pub kern: *mut c_void,
+    pub ctx: CUcontext,
+}
 
 pub const CUDA_SUCCESS: CUresult = 0;
 
@@ -141,6 +159,14 @@ cuda_api! {
     stream_create = "cuStreamCreate": fn(*mut CUstream, c_uint);
     stream_destroy = "cuStreamDestroy_v2": fn(CUstream);
     stream_synchronize = "cuStreamSynchronize": fn(CUstream);
+    graph_create = "cuGraphCreate": fn(*mut CUgraph, c_uint);
+    graph_destroy = "cuGraphDestroy": fn(CUgraph);
+    graph_add_kernel_node = "cuGraphAddKernelNode_v2": fn(*mut CUgraphNode, CUgraph, *const CUgraphNode, usize, *const KernelNodeParams);
+    graph_instantiate = "cuGraphInstantiateWithFlags": fn(*mut CUgraphExec, CUgraph, u64);
+    graph_exec_set_kernel = "cuGraphExecKernelNodeSetParams_v2": fn(CUgraphExec, CUgraphNode, *const KernelNodeParams);
+    graph_upload = "cuGraphUpload": fn(CUgraphExec, CUstream);
+    graph_launch = "cuGraphLaunch": fn(CUgraphExec, CUstream);
+    graph_exec_destroy = "cuGraphExecDestroy": fn(CUgraphExec);
     get_error_name = "cuGetErrorName": fn(CUresult, *mut *const c_char);
     get_error_string = "cuGetErrorString": fn(CUresult, *mut *const c_char);
 }

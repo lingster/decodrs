@@ -102,7 +102,11 @@ impl Backend for NvBackend {
 
     fn mem_info(&self) -> Result<(usize, usize)> {
         let (mut free, mut total) = (0usize, 0usize);
-        cu!(self, (self.cu.mem_get_info)(&mut free, &mut total));
+        // (not stream-ordered: no flush of the recorded pass, see nv/replay.rs)
+        let r = unsafe { (self.cu.mem_get_info)(&mut free, &mut total) };
+        if r != super::ffi::CUDA_SUCCESS {
+            return Err(crate::Error::Device(format!("cuMemGetInfo: {}", self.cu.describe(r))));
+        }
         Ok((free, total))
     }
 

@@ -17,6 +17,14 @@ pub(crate) const Q3_GROUP: usize = 2;
 /// mostly empty CTA and the merge per row: 12.9k -> 11.7k tok/s with the K
 /// split also on); 512 keeps short rows in one CTA.
 const DEC_CHUNK_STEPS: usize = 16;
+
+/// The f32 decode kernel's key steps per CTA: [`DEC_CHUNK_STEPS`], or 8 with
+/// `DECODRS_Q3_DEC_CHUNK=256` (another arithmetic; the reference point of
+/// the chunk-size measurements, served c1 / c8 5% / 8% faster with it).
+fn dec_chunk_steps() -> usize {
+    static STEPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEPS.get_or_init(|| if std::env::var("DECODRS_Q3_DEC_CHUNK").is_ok_and(|v| v == "256") { 8 } else { DEC_CHUNK_STEPS })
+}
 /// Counters kept zeroed between calls (one per row and KV head).
 const Q3_COUNTERS: usize = 1 << 16;
 
@@ -101,18 +109,34 @@ impl NvBackend {
             return Err(Error::Shape(format!("q3_attention: shared_keys {} is not a multiple of {} rows within max_kv", a.shared_keys, kv.page_rows)));
         }
         if nd > 0 && self.dm_enabled() {
-            let dm = super::q3_attn_dm::DmArgs { q, out, pos, seq, kbase: kd.kbase, vbase: kd.vbase, table: kd.table, stride: kv.table_stride as u32, page_rows: kv.page_rows as u32, block_bytes: kv.block_bytes as u64, n_head: nh, n_head_kv: nkv, scale: a.scale, n_dec: nd, max_kv: a.rows.max_kv, shared_keys: a.shared_keys };
+            // a call of decode rows only may hand its output on rounded (Q3Attn::carry)
+            let carry = match a.carry {
+                Some(dt) if nd == nr && dt != crate::DType::F32 && super::q3_carry::enabled() => Some(dt == crate::DType::BF16),
+                _ => None,
+            };
+            let (out, half) = match carry {
+                Some(bf) => {
+                    let oh = self.scratch("q3_oh", nr * nh * a.hd * 2)?;
+                    (self.ptr(oh.into(), nr * nh * a.hd * 2)?, 1 + bf as u32)
+                }
+                None => (out, 0),
+            };
+            let dm = super::q3_attn_dm::DmArgs { q, out, pos, seq, kbase: kd.kbase, vbase: kd.vbase, table: kd.table, stride: kv.table_stride as u32, page_rows: kv.page_rows as u32, block_bytes: kv.block_bytes as u64, n_head: nh, n_head_kv: nkv, scale: a.scale, n_dec: nd, max_kv: a.rows.max_kv, shared_keys: a.shared_keys, half };
             self.q3_attn_dm(&dm)?;
+            if let Some(bf) = carry {
+                let y = self.ptr_f32(a.out, nr * nh * a.hd)?;
+                self.q3_carry = Some(super::q3_carry::Q3Carry { y, rows: nr, cols: nh * a.hd, bf, half: out, launches: self.launches });
+            }
         } else if nd > 0 {
             // keys in chunks of DEC_CHUNK_STEPS x 32 (absolute), one CTA each
-            let maxch = a.rows.max_kv.div_ceil(32).div_ceil(DEC_CHUNK_STEPS).max(1);
+            let maxch = a.rows.max_kv.div_ceil(32).div_ceil(dec_chunk_steps()).max(1);
             let rec = (Q3_HD + 4) * 4;
             let part = self.scratch("q3_attn_dec_part", nd * nh * maxch * rec)?;
             let pp = self.ptr(part.into(), nd * nh * maxch * rec)?;
-            let (ck, mc) = (Arg::U32(DEC_CHUNK_STEPS as u32), Arg::U32(maxch as u32));
+            let (ck, mc) = (Arg::U32(dec_chunk_steps() as u32), Arg::U32(maxch as u32));
             self.launch("q3_attn_dec", ((nd * maxch) as u32, nkv as u32), 128, 0, &[Arg::Ptr(q), Arg::Ptr(out), Arg::Ptr(pos), Arg::Ptr(seq), Arg::Ptr(kd.kbase), Arg::Ptr(kd.vbase), tbl, stride, prows, bb, Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale), Arg::Ptr(pp), ck, mc, Arg::U32(nd as u32)])?;
             if maxch > 1 {
-                self.launch("q3_attn_dec_merge", (nd as u32, nh as u32), 64, 0, &[Arg::Ptr(out), Arg::Ptr(pp), Arg::Ptr(pos), Arg::U32(nh as u32), ck, mc])?;
+                self.launch("q3_attn_dec_merge", (nd as u32, nh as u32), 64, 0, &[Arg::Ptr(out), Arg::Ptr(pp), Arg::Ptr(pos), Arg::U32(nh as u32), ck, mc, Arg::U32(0), Arg::U32(1)])?;
             }
         }
         if nd == nr {
@@ -189,7 +213,25 @@ impl NvBackend {
     }
 }
 
+/// Rows per pass up to which the recorded pass applies (`DECODRS_Q3_REPLAY_ROWS`).
+fn replay_rows() -> usize {
+    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ROWS.get_or_init(|| std::env::var("DECODRS_Q3_REPLAY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+}
+
 impl Qwen3Ops for NvBackend {
+    fn q3_launch_count(&self) -> u64 {
+        self.launch_count()
+    }
+
+    /// The recorded pass (when on) only for passes of at most
+    /// [`replay_rows`] rows: a graph saves about 0.2 ms per pass whatever its
+    /// size, and served passes of many rows rarely repeat a shape (measured:
+    /// 1-3% slower at 64-256 concurrent requests when recorded).
+    fn q3_begin_pass(&mut self, rows: usize) -> Result<()> {
+        self.set_pass_replay_paused(rows > replay_rows())
+    }
+
     fn q3_linear(&mut self, a: &Q3Linear) -> Result<()> {
         self.enter()?;
         self.q3_linear_nv(a)

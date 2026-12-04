@@ -56,6 +56,16 @@ fn decode_reserve() -> usize {
     std::env::var("DECODRS_Q3_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_RESERVE)
 }
 
+/// The recorded pass (`decodrs_gpu::nv::replay`), on unless
+/// `DECODRS_Q3_REPLAY=0`: the kernel launches of a pass of few rows (up to
+/// `DECODRS_Q3_REPLAY_ROWS`, 16) are replayed as one driver-API graph per
+/// pass shape: the same kernels, arguments and order, so the same bits.
+/// Measured on one RTX 3090: a one-row pass 2.81 -> 2.63 ms, c1 +5-7%,
+/// c8 +2-4%, no change at 128-256 concurrent requests.
+fn pass_replay() -> bool {
+    !std::env::var("DECODRS_Q3_REPLAY").is_ok_and(|v| v == "0")
+}
+
 /// The pool budget in bytes (0 = what is free, less [`KEEP_FREE`]).
 fn pool_bytes() -> usize {
     std::env::var("DECODRS_Q3_POOL_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_POOL_MIB) * MIB
@@ -94,7 +104,11 @@ pub fn nv_replica(a: &SchedArgs, device: i32) -> Result<Arc<dyn Engine>, String>
     if let Some((ta, tb)) = std::env::var("DECODRS_Q3_NULL").ok().and_then(|v| decodrs_sched::NullForward::parse_times(&v)) {
         return null_replica(a, ta, tb);
     }
-    let be = NvBackend::with_options(NvOptions { device, ..NvOptions::default() }).map_err(|e| e.to_string())?;
+    let mut be = NvBackend::with_options(NvOptions { device, ..NvOptions::default() }).map_err(|e| e.to_string())?;
+    if pass_replay() {
+        be.set_pass_replay(true).map_err(|e| e.to_string())?;
+        eprintln!("srv    load_model: device {device}: recorded pass on (DECODRS_Q3_REPLAY=0 turns it off): the launches of a pass of few rows replayed as one driver-API graph per shape");
+    }
     replica(a, be, &format!("device {device}"), pool_bytes())
 }
 
