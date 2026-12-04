@@ -41,19 +41,22 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | reference: llama.cpp | 78.4 / 75.9 / 74.2 | | 373 / 1386 / 1558 | |
 | | | decodrs | 115.8 / 112.8 / 111.0 | +48% / +49% / +50% | 1260 / 2064 / 1900 | +238% / +49% / +22% |
 | Qwen3.8-Flash-Next (GSQ-RCO Q2_0) | 2x RTX 3090, layers split | reference: llama.cpp | 77.8 / 75.7 / 73.5 | | 531 / 1751 / 1983 | |
-| | | decodrs (branch `port/qwen4exp`) | 94.5 / 91.6 / 92.7 | +21% / +21% / +26% | 1362 / 2730 / 1875 | +157% / +56% / -5% |
+| | | decodrs (branch `port/qwen4exp`) | 98.7 / 95.4 / 95.7 | +27% / +26% / +30% | 1711 / 3247 / 2241 | +222% / +85% / +13% |
 | Qwen3.8-Flash-Next Coder (256 experts) | 2x RTX 3090, layers split | reference: llama.cpp | 70.4 / 69.1 / 68.4 | | 368 / 1615 / 2029 | |
 | | | decodrs | not measured yet | | not measured yet | |
 | Qwen4-35B-A3B (UD-IQ4_XS) | RTX 3090 | reference: llama.cpp | 110.3 / 109.0 / 107.1 | | 586 / 2760 / 3358 | |
-| | | decodrs | device bring-up in progress | | | |
+| | | decodrs (branch `port/qwen4exp`, provisional) | 130.2 / 126.9 / 127.1 | +18% / +16% / +19% | 2038 / 3077 / 2916 | +248% / +11% / -13% |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
 
 The chart shows the 2,000-token column. Where the RTX 3080 reference prefill was measured as a
 range, the change and the bar use the middle of the range. Bonsai decodes with one drafted token
 per pass in both servers; Inkling and Qwen have no drafting in either. The Qwen3.8-Flash-Next
-decodrs row was taken with identical prompts (`--reasoning-effort default`) before a mixer change
-that trades about 3% of single-stream decode for about 15% of prefill; it will be re-measured.
+decodrs row was taken with identical prompts (`--reasoning-effort default`) on the build whose
+real-model checks pass (17 of 17 next-token prompts, greedy differences at near-ties only). The
+Qwen4-35B-A3B decodrs rows are provisional: on that model 14 of 17 next-token prompts are inside
+the limits and one greedy check fails, and llama.cpp itself gives different answers there
+depending on how it batches the same tokens, so how to check it is not settled.
 
 ### Many short requests (Qwen3-0.6B)
 
@@ -113,11 +116,12 @@ against the reference server.
 | | decodrs agentic, one card | 40.5 s | -60% | 1.21 / 2.78 s | 42.6 tok/s |
 | | decodrs agentic, a replica per card | 31.4 s | -69% | 0.49 / 2.49 s | 75.6 tok/s |
 | Qwen3.8-Flash-Next | reference: llama.cpp `-np 8`, split over two cards | 68.2 s | | 2.10 / 21.35 s | 33.8 tok/s |
-| | decodrs agentic, split over two cards (branch `port/qwen4exp`) | 34.3 s | -50% | 0.69 / 1.89 s | 44.3 tok/s |
+| | decodrs agentic, split over two cards (branch `port/qwen4exp`) | 31.3 s | -54% | 0.55 / 1.72 s | 50.0 tok/s |
 | Qwen3.8-Flash-Next Coder | reference: llama.cpp `-np 8`, split over two cards | 71.7 s | | 2.30 / 21.88 s | 30.3 tok/s |
 | | decodrs agentic | not measured yet | | | |
 | Qwen4-35B-A3B | reference: llama.cpp `-np 8`, one card | 50.1 s | | 1.38 / 12.8 s | 39.8 tok/s |
-| | decodrs agentic | device bring-up in progress | | | |
+| | decodrs agentic, one card (branch `port/qwen4exp`, provisional) | 29.7 s | -41% | 0.57 s / not recorded | 65-70 tok/s |
+| | decodrs agentic, a copy per card (provisional) | 34.5 s | -31% | not recorded | 88-97 tok/s |
 
 ![Wall time of the agent benchmark per model and server](docs/agentic.svg)
 
@@ -129,6 +133,26 @@ model better than they compare models. Everything else measured (several sequenc
 opencode game, two-card serving, how each number was taken, what was not measured) is in
 [`docs/model-benchmarks.md`](docs/model-benchmarks.md). Regenerate the charts with
 `python3 tools/plot_speeds.py` after adding a row.
+
+### Measured on branches, not yet in the tables above (2026-12-04)
+
+- **Repeat runs on one server.** With the scheduler's eviction order rewritten (branch
+  `merge/qwen4`), Inkling's agent benchmark run three times in a row on one server and one card
+  took 38.9, 38.4 and 39.2 s, evaluating 32,714, 30,678 and 31,564 prompt tokens. Before, the
+  second run took 60.6 s against 46.3 s for the first, because a new session's fresh checkpoints
+  were evicted before a finished session's leftovers. The host was busy during the new runs.
+- **Qwen3-0.6B at one and eight requests** (branch `perf/pass-replay-q3`): replaying recorded
+  small passes and an attention kernel variant for few rows give 383 and 2,115 tok/s without a
+  prefix (SGLang 399 and 2,177, vLLM 358 and 2,068) and 350 and 1,853 with the 1,000-token prefix
+  (SGLang 388 and 1,995), with identical output. A smaller key-chunk size, which served these two
+  columns 5-8% faster in an earlier build, is being measured.
+- **Qwen3.8-Flash-Next Coder:** its real-model checks pass on both cards (4 next-token prompts,
+  greedy differences at near-ties only). Its speed on decodrs has not been measured.
+- **SGLang for the other models:** only Qwen3-0.6B could be measured so far. A 4-bit AWQ build of
+  Bonsai's base model ran out of memory on one 24 GB card (the weights take 19.1 GB); a two-card
+  run and an unmerged-patch build for Qwen4-35B-A3B were prepared but not run. SGLang 1.0.0
+  cannot run Inkling-2-Mini on these cards (its attention path has no kernels for this GPU
+  generation), and Qwen3.8-Flash-Next does not fit in 48 GB there.
 
 ### Writing a small game with opencode (a sanity check, not a benchmark)
 
@@ -144,6 +168,8 @@ server exactly as you would run it.
 | Inkling-2-Mini | reference: llama.cpp, `-np 4` | 1 | 1,567 s | 82 | 98,719 | 245,634 | 48.8 tok/s |
 | Inkling-2-Mini | decodrs, `-np 8` | 1 | 381 s | 47 | 39,577 | 50,604 | 64.5 tok/s |
 | Inkling-2-Mini | decodrs, `--backend gpu2 -np 8` | 2 | 238 s | 43 | 29,098 | 45,204 | 81.8 tok/s |
+| Qwen3.8-Flash-Next | reference: llama.cpp, `-np 4`, split | 2 | did not finish (1,760 s) | 104 | 90,135 | 191,212 | 58.8 tok/s |
+| Qwen3.8-Flash-Next | decodrs, `--backend gpu2 -np 4` (branch `port/qwen4exp`) | 2 | 327 s | 44 | 31,465 | 31,596 | 83.1 tok/s |
 | Qwen4-35B-A3B | reference: llama.cpp, `-np 4` | 1 | 588 s | 37 | 21,509 | 57,022 | 38.7 tok/s |
 | Qwen4-35B-A3B | decodrs, `-np 4` (branch `port/qwen4exp`) | 1 | 335 s | 49 | 44,235 | 113,295 | 75.4 tok/s |
 
@@ -152,12 +178,16 @@ This is not scientific; read it as a reference for what day-to-day agent work fe
 - One run per row. An agent takes a different path every time (more or fewer requests, longer or
   shorter answers), so wall time mixes the server's speed with how much work the model chose to
   do. Tokens generated per second over the whole run is the steadier figure: for Qwen4-35B-A3B,
-  132 on decodrs against 37 on llama.cpp.
+  132 on decodrs against 37 on llama.cpp; for Qwen3.8-Flash-Next, 96 against 51.
 - Every run produced a complete game whose files pass `node --check`. No game was opened or
   played, and nothing here says which model writes better code.
 - The Qwen4-35B-A3B rows shared the host with other CPU work, and that model's accuracy checks
   on decodrs are not finished, so its decodrs row is provisional.
-- Not run: Bonsai on its reference server or on one card, Qwen3.8-Flash-Next, Qwen3-0.6B.
+- The Qwen3.8-Flash-Next run on llama.cpp did not end by itself: its game files were complete
+  after 1,147 s, the lead agent went on testing, then tried to read a screenshot, which
+  llama-server rejects without a vision projector, and opencode retried until the run was
+  stopped. Its figures cover the 1,760 s up to the last completed request.
+- Not run: Bonsai on its reference server or on one card, Qwen3-0.6B.
 
 The method and the full table are in [`docs/model-benchmarks.md`](docs/model-benchmarks.md).
 

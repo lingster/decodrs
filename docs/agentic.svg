@@ -61,8 +61,8 @@
 <text class="ink val" x="563.3" y="267">68.2</text>
 <text class="sub note" x="336" y="283">decodrs, single-request server: not applicable (does not fit one card)</text>
 <text class="sub note" x="336" y="299">decodrs agentic, one card: not applicable (does not fit one card)</text>
-<path class="s-ag2" d="M330,304h110.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-110.3z"/>
-<text class="ink val" x="450.3" y="315">34.3</text>
+<path class="s-ag2" d="M330,304h100.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-100.3z"/>
+<text class="ink val" x="440.3" y="315">31.3</text>
 <text class="ink" x="320" y="366.0" text-anchor="end">Qwen3.8-Flash-Next Coder (256 experts)</text>
 <text class="sub" x="320" y="381.0" text-anchor="end">vs llama.cpp -np 8, split over two cards</text>
 <path class="s-ref" d="M330,338h235.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-235.0z"/>
@@ -71,10 +71,12 @@
 <text class="sub note" x="336" y="381">decodrs agentic, one card: not measured yet</text>
 <text class="sub note" x="336" y="397">decodrs agentic, two cards: not measured yet</text>
 <text class="ink" x="320" y="448.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
-<text class="sub" x="320" y="463.0" text-anchor="end">vs llama.cpp -np 8, one card</text>
+<text class="sub" x="320" y="463.0" text-anchor="end">vs llama.cpp -np 8, one card · provisional</text>
 <path class="s-ref" d="M330,420h163.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-163.0z"/>
 <text class="ink val" x="503.0" y="431">50.1</text>
-<text class="sub note" x="336" y="447">decodrs, single-request server: bring-up in progress</text>
-<text class="sub note" x="336" y="463">decodrs agentic, one card: bring-up in progress</text>
-<text class="sub note" x="336" y="479">decodrs agentic, two cards: bring-up in progress</text>
+<text class="sub note" x="336" y="447">decodrs, single-request server: not measured</text>
+<path class="s-ag1" d="M330,452h95.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-95.0z"/>
+<text class="ink val" x="435.0" y="463">29.7</text>
+<path class="s-ag2" d="M330,468h111.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-111.0z"/>
+<text class="ink val" x="451.0" y="479">34.5</text>
 </svg>
