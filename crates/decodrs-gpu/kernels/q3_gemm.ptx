@@ -131,9 +131,11 @@ L_exit:
 .visible .entry $(NAME)(
     .param .u64 p_a, .param .u64 p_w, .param .u64 p_y,
     .param .u32 p_m, .param .u32 p_n, .param .u32 p_k, .param .u32 p_add,
-    .param .u64 p_x, .param .u64 p_nw, .param .f32 p_eps, .param .u32 p_fuse)
+    .param .u64 p_x, .param .u64 p_nw, .param .f32 p_eps, .param .u32 p_fuse,
+    .param .u32 p_split, .param .u64 p_part, .param .u64 p_cnt)
 {
     .reg .pred %p, %q, %fz, %hn;
+    .reg .b32 %S, %sg, %tile;
     .reg .b32 %me, %lane, %warp, %wk, %wl, %m0, %n0, %M, %N, %K, %nk, %it, %u, %v, %sm, %sb, %slot, %ld;
     .reg .b32 %baseA, %baseB, %xa<4>, %xb<4>, %dst, %g, %t4;
     .reg .b32 %fa<$(4 * (MT / (WM * 16)))>, %fb<$(2 * (NT / (WN * 8)))>, %fu<$(2 * (NT / (WN * 8)))>;
@@ -156,12 +158,21 @@ L_exit:
     rem.u32 %wl, %warp, $(WM * WN);
     mov.u32 %u, %ctaid.y;
     mul.lo.u32 %m0, %u, $(MT);
+    // split over CTAs (p_split = S > 1, WK = 1 only): ctaid.x = column tile * S + segment
+    ld.param.u32 %S, [p_split];
+#if WK > 1
+    mov.u32 %S, 1;
+#endif
     mov.u32 %u, %ctaid.x;
+    rem.u32 %sg, %u, %S;
+    div.u32 %u, %u, %S;
     mul.lo.u32 %n0, %u, $(NT);
     ld.param.u32 %M, [p_m];
     ld.param.u32 %N, [p_n];
     ld.param.u32 %K, [p_k];
     shr.u32 %nk, %K, 6;
+    setp.gt.u32 %p, %S, 1;
+    @%p mov.u32 %nk, 16;
 #if WK > 1
     mov.u32 %nk, 16;
 #endif
@@ -250,6 +261,14 @@ L_exit:
     shl.b32 %g, %u, 4;
     add.u32 %v, %v, %g;
     cvt.u64.u32 %off, %v;
+    add.u64 %pb$(i), %pb$(i), %off;
+#endrep
+    // a split CTA reads its segment's 1024 columns
+    mul.wide.u32 %off, %sg, 2048;
+#rep i 0 MT * 8 / (32 * WM * WN)
+    add.u64 %pa$(i), %pa$(i), %off;
+#endrep
+#rep i 0 NT * (1 + GLU) * 8 / (32 * WM * WN)
     add.u64 %pb$(i), %pb$(i), %off;
 #endrep
 
@@ -372,6 +391,70 @@ L_noseg:
     setp.lt.u32 %p, %it, %nk;
     @%p bra L_main;
     cp.async.wait_all;
+#if WK == 1
+    // ---- split: each CTA of a tile holds one segment's total (from +0, as
+    // the unsplit kernel's tot after that segment's 16 chunks); the last to
+    // finish (a counter per tile) adds them in segment order from +0
+    setp.gt.u32 %p, %S, 1;
+    @!%p bra L_split_done;
+    mov.u32 %u, %nctaid.x;
+    div.u32 %u, %u, %S;
+    mov.u32 %v, %ctaid.y;
+    mul.lo.u32 %tile, %v, %u;
+    mov.u32 %v, %ctaid.x;
+    div.u32 %v, %v, %S;
+    add.u32 %tile, %tile, %v;
+    // partial of (tile, segment): [z][thread] floats
+    mad.lo.u32 %u, %tile, %S, %sg;
+    mul.wide.u32 %off, %u, $(MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU) * 32 * WM * WN * 4);
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %a, %off;
+#rep z 0 MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)
+    st.global.cg.f32 [%a + $(z * 32 * WM * WN * 4)], %tot$(z);
+#endrep
+    membar.gl;
+    bar.sync 0;
+    setp.ne.u32 %p, %me, 0;
+    @%p bra L_split_flag;
+    ld.param.u64 %y, [p_cnt];
+    mul.wide.u32 %off, %tile, 4;
+    add.u64 %y, %y, %off;
+    atom.global.add.u32 %u, [%y], 1;
+    sub.u32 %v, %S, 1;
+    setp.eq.u32 %q, %u, %v;
+    selp.u32 %u, 1, 0, %q;
+    @%q st.global.u32 [%y], 0;       // the last: reset for the next call
+    st.shared.u32 [%sm], %u;
+L_split_flag:
+    bar.sync 0;
+    ld.shared.u32 %u, [%sm];
+    setp.eq.u32 %p, %u, 0;
+    @%p bra L_done;
+    membar.gl;
+    // total = ((+0 + p0) + p1) + ..., this CTA's own segment from registers
+    mul.wide.u32 %off, %sg, $(MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU) * 32 * WM * WN * 4);
+    sub.u64 %a, %a, %off;            // the tile's segment 0
+#rep z 0 MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)
+    mov.f32 %acc$(z), 0f00000000;
+#endrep
+#rep k 0 3
+    setp.gt.u32 %p, %S, $(k);
+    @!%p bra L_split_sum$(k);
+    setp.eq.u32 %q, %sg, $(k);
+#rep z 0 MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)
+    @!%q ld.global.cg.f32 %f, [%a + $(k * (MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)) * 32 * WM * WN * 4 + z * 32 * WM * WN * 4)];
+    @%q mov.f32 %f, %tot$(z);
+    add.f32 %acc$(z), %acc$(z), %f;
+#endrep
+L_split_sum$(k):
+#endrep
+#rep z 0 MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU)
+    mov.f32 %tot$(z), %acc$(z);
+#endrep
+L_split_done:
+#endif
 #if WK > 1
     // ---- the groups' segment totals meet in shared memory, in segment order
     bar.sync 0;

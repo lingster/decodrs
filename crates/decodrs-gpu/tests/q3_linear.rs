@@ -178,7 +178,8 @@ fn q8_down_add() {
 
 
 /// Every tile variant (forced with `DECODRS_Q3_GEMM`), with and without the
-/// fused input path (`DECODRS_Q3_FUSE`), gives the same bits for every row,
+/// fused input path (`DECODRS_Q3_FUSE`) and the K segments split over CTAs
+/// (`DECODRS_Q3_SPLIT`), gives the same bits for every row,
 /// plain and GLU, rows and columns not multiples of a tile.
 /// (Setting the variable affects other tests of this process only in which
 /// variant serves them, which by this test changes nothing.)
@@ -197,19 +198,22 @@ fn every_variant_same_bits() {
         let want = run(&mut cpu, &c, n, 11);
         let mut first: Option<Vec<f32>> = None;
         for v in ["t", "s", "n", "w", "m", "l", "t2", "t3", "n2", "n3"] {
-            // the fused input path (where the variant has one) and q3_xprep + GEMM
-            for fuse in ["0", "1"] {
+            // the fused input path (where the variant has one) and q3_xprep + GEMM;
+            // K segments split over CTAs (where the product allows it) and not
+            for (fuse, split) in [("0", "0"), ("1", "0"), ("0", "1")] {
                 std::env::set_var("DECODRS_Q3_GEMM", v);
                 std::env::set_var("DECODRS_Q3_FUSE", fuse);
+                std::env::set_var("DECODRS_Q3_SPLIT", split);
                 let got = run(&mut nv, &c, n, 11);
                 std::env::remove_var("DECODRS_Q3_GEMM");
                 std::env::remove_var("DECODRS_Q3_FUSE");
+                std::env::remove_var("DECODRS_Q3_SPLIT");
                 let scale = rms(&want);
                 let worst = got.iter().zip(&want).map(|(g, w)| (g - w).abs() / (3e-3 * scale + 1e-5 * w.abs())).fold(0f32, f32::max);
-                assert!(worst <= 1.0, "variant {v} fuse {fuse}: {worst} of tolerance");
+                assert!(worst <= 1.0, "variant {v} fuse {fuse} split {split}: {worst} of tolerance");
                 match &first {
                     None => first = Some(got),
-                    Some(f) => assert!(*f == got, "variant {v} fuse {fuse} differs from variant t unfused ({:?} {}x{} glu {})", c.kind, c.rows, c.cols, c.glu),
+                    Some(f) => assert!(*f == got, "variant {v} fuse {fuse} split {split} differs from variant t unfused ({:?} {}x{} glu {})", c.kind, c.rows, c.cols, c.glu),
                 }
             }
         }

@@ -98,7 +98,7 @@ fn tile(v: &str) -> usize {
 /// * the output head (`n` >= 16384): `s` to 16 rows, `m` to 64, `l` beyond;
 /// * plain products of 2048 / 3072 columns into few outputs (`attn_out`,
 ///   `down`): one warp group per K segment, `t2`/`t3` to 16 rows, `n2`/`n3`
-///   to 128, `w` beyond;
+///   to 128; beyond, `m` with its K segments split over CTAs ([`split`]);
 /// * the rest (`qkv`, `gate_up`): `n` to 32 rows, then `m` (`n` for GLU to
 ///   64 rows, `w` for GLU to 128 rows).
 pub(crate) fn choose(m: usize, n: usize, k: usize, glu: bool, _sms: usize) -> usize {
@@ -120,7 +120,7 @@ pub(crate) fn choose(m: usize, n: usize, k: usize, glu: bool, _sms: usize) -> us
             (0..=16, _) => "t3",
             (17..=128, 2) => "n2",
             (17..=128, _) => "n3",
-            _ => "w",
+            _ => "m",
         }
     } else {
         match (m, glu) {
@@ -132,6 +132,30 @@ pub(crate) fn choose(m: usize, n: usize, k: usize, glu: bool, _sms: usize) -> us
     };
     tile(v)
 }
+
+/// K segments (1024 columns each) split over CTAs, or 1: each CTA of a
+/// tile computes one segment's total and the last to finish adds them in
+/// segment order, the same arithmetic as one CTA doing all of K. For plain
+/// products of 2048 / 3072 columns into at most 1024 outputs (`attn_out`,
+/// `down`: too few tiles to fill the card) on a one-group variant, beyond
+/// 128 rows. `DECODRS_Q3_SPLIT=0|1`: never / whenever it can (tests).
+pub(crate) fn split(t: &GemmTile, m: usize, n: usize, k: usize, glu: bool) -> usize {
+    let s = k / 1024;
+    let can = t.wk == 1 && !glu && k % 1024 == 0 && (2..=3).contains(&s);
+    let on = match std::env::var("DECODRS_Q3_SPLIT").as_deref() {
+        Ok("0") => false,
+        Ok("1") => can,
+        _ => can && n <= 1024 && m > 128,
+    };
+    if on {
+        s
+    } else {
+        1
+    }
+}
+
+/// Split counters kept zeroed between calls (one per output tile).
+const SPLIT_COUNTERS: usize = 1 << 16;
 
 impl NvBackend {
     pub(crate) fn q3_linear_nv(&mut self, a: &Q3Linear) -> Result<()> {
@@ -180,9 +204,27 @@ impl NvBackend {
         let nt = t.nt(h.glu);
         let smem = t.smem(h.glu);
         self.q3_gemm_smem(name, smem as u32)?;
+        let sk = if fuse { 1 } else { split(&t, m, n, k, h.glu) };
+        let tiles = n.div_ceil(nt) * m.div_ceil(t.mt);
+        let (pp, pc) = if sk > 1 {
+            if tiles > SPLIT_COUNTERS {
+                return Err(Error::Shape(format!("q3_linear: {tiles} tiles exceed the split counters")));
+            }
+            let bytes = tiles * sk * t.mt * nt * 4;
+            let part = self.scratch("q3_split_part", bytes)?;
+            let pp = self.ptr(part.into(), bytes)?;
+            let fresh = self.scratch.get("q3_split_cnt").is_none();
+            let cnt = self.scratch("q3_split_cnt", SPLIT_COUNTERS * 4)?;
+            if fresh {
+                crate::Backend::zero(self, cnt.into(), SPLIT_COUNTERS * 4)?;
+            }
+            (pp, self.ptr(cnt.into(), SPLIT_COUNTERS * 4)?)
+        } else {
+            (0, 0)
+        };
         self.launch(
             name,
-            (n.div_ceil(nt) as u32, m.div_ceil(t.mt) as u32),
+            ((n.div_ceil(nt) * sk) as u32, m.div_ceil(t.mt) as u32),
             t.threads,
             smem as u32,
             &[
@@ -197,6 +239,9 @@ impl NvBackend {
                 Arg::Ptr(pn),
                 Arg::F32(eps),
                 Arg::U32(fuse as u32),
+                Arg::U32(sk as u32),
+                Arg::Ptr(pp),
+                Arg::Ptr(pc),
             ],
         )
     }

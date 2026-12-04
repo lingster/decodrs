@@ -92,8 +92,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // accumulators and running totals; the small variants also carry the
     // fused input path: 8 f32 inputs and weights per staged chunk in
     // registers). Budgets keep the residency the stages allow: t/t2/t3 (1-3
-    // warps, 24-45 KiB: 2-4 per SM) <= 176; s (4 warps, 36 / 60 KiB) and n
-    // (4 warps, 32 KiB: 3 per SM) <= 128, n GLU (48 KiB: 2 per SM) <= 160;
+    // warps, 24-45 KiB: 2-4 per SM) <= 176; s (4 warps, 36 / 60 KiB) <= 128;
+    // n (4 warps, 32 / 48 KiB: 3 / 2 per SM) <= 168;
     // n2 (8 warps, 48 KiB: 2 per SM) <= 128, n3 (12 warps, 72 KiB: 1 per SM)
     // <= 168; w (4 warps, 48 / 80 KiB) <= 168; m (4 warps, 32 KiB: 3 per SM)
     // <= 168, its GLU (48 KiB: 2 per SM) and l (8 warps, 96 KiB: 1 per SM) <= 255
@@ -106,10 +106,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q3_gemm_s_bf_glu", 128, 0),
     ("q3_gemm_s_h", 128, 0),
     ("q3_gemm_s_h_glu", 128, 0),
-    ("q3_gemm_n_bf", 128, 0),
-    ("q3_gemm_n_bf_glu", 160, 0),
-    ("q3_gemm_n_h", 128, 0),
-    ("q3_gemm_n_h_glu", 160, 0),
+    ("q3_gemm_n_bf", 168, 0),
+    ("q3_gemm_n_bf_glu", 168, 0),
+    ("q3_gemm_n_h", 168, 0),
+    ("q3_gemm_n_h_glu", 168, 0),
     ("q3_gemm_w_bf", 168, 0),
     ("q3_gemm_w_bf_glu", 168, 0),
     ("q3_gemm_w_h", 168, 0),
