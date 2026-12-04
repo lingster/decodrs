@@ -90,6 +90,7 @@
 pub mod alloc;
 pub mod clock;
 pub mod engine;
+mod evict_trace;
 pub mod fake;
 pub mod forward;
 pub mod gpu;
