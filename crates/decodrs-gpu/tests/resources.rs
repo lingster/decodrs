@@ -382,16 +382,6 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // .maxntid 640): <= 96 (65536 / 640 rounded down to 8)
     ("q4g_mix_pre", 96, 512),
     ("q4g_ple_gate", 80, 2048),
-    // up: 256 threads, 4 streams x 8 rows of sums and 4 steps x 4 streams
-    // of weight words in flight (F32: twice the words); shared: lo of 8
-    // rows x rank <= 512. <= 128 keeps 2 CTAs per SM. _1: one row.
-    ("q4g_mix_up", 128, 8 * 512 * 4),
-    ("q4g_mix_up_f", 128, 8 * 512 * 4),
-    ("q4g_mix_up_1", 64, 512 * 4),
-    ("q4g_mix_up_1f", 96, 512 * 4),
-    // up for 2+ rows: weights of 4 streams x 4 steps resident, 32 sums
-    ("q4g_mix_upr", 128, 8 * 512 * 4),
-    ("q4g_mix_upr_f", 128, 8 * 512 * 4),
     // tiled down: 512 threads, 32 (output, row) pairs x (chain + slice sum)
     // per lane: <= 128 (one CTA per SM); shared: two buffers of xn 16 x 128 + W 32 x 128
     ("q4g_down_t", 128, 2 * (16 + 32) * 128 * 4),
@@ -404,11 +394,31 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // q4g_down_s + the router's selection by the last CTA (a warp per row
     // holding 16 probabilities): one CTA of 8 warps per output
     ("q4g_router1", 80, 2048 + 4),
+    // the mixer's projections on tensor cores (kernels/q4g_tc*.ptx). Tiled
+    // (65+ rows; down 256 threads: 16 accumulators + 16 group sums + 24
+    // raw words, <= 128; up 128 threads: 32 + 32 + 48); shared: two buffers of A and B tiles of 64 x 80
+    // f16 (up's g tile aliases the A buffers)
+    ("q4g_tc_down", 128, 2 * 2 * 64 * 80 * 2 + 4),
+    ("q4g_tc_up", 168, 2 * 2 * 64 * 80 * 2),
+    // few rows: 16 x 8 NT accumulators and 4 chunks of fragments in flight;
+    // shared: the 10 segments' sums (down) or the g tile (up)
+    ("q4g_tcv_down1", 96, 10 * 32 * 4 * 4 + 4),
+    ("q4g_tcv_down2", 128, 10 * 32 * 8 * 4 + 4),
+    ("q4g_tcv_down4", 168, 10 * 32 * 16 * 4 + 4),
+    // 1 .. 2 rows with the pre fused: + xn and res of 2 rows of a stream
+    ("q4g_tcv_downp", 200, 10 * 32 * 4 * 4 + 16 + 2 * 2 * 2560 * 4 + 24 * 4),
+    ("q4g_tcv_up1", 128, 8 * 68 * 4),
+    ("q4g_tcv_up2", 128, 16 * 68 * 4),
+    ("q4g_tcv_up4", 168, 32 * 68 * 4),
     ("q4g_down_w2", 128, 4 * 2 * 8 * 32 * 4),
     ("q4g_down_w4", 128, 4 * 4 * 8 * 32 * 4),
     // a warp per row holding 16 probabilities; a thread per channel and sequence
     ("q4g_topk", 42, 0),
     ("q4g_ple_conv", 42, 0),
+    // the quantized mixer's glue (kernels/q4g_hc.ptx): a thread per element
+    // (lo) or per (row, channel) holding 4 streams (post); no shared memory
+    ("q4g_hc_lo", 42, 0),
+    ("q4g_hc_post", 42, 0),
     // fused decode glue: a fold block in shared memory, or the dense role's
     // 32 warp sums
     ("sigmoid_fold", 42, 4096),

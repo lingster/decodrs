@@ -1,0 +1,117 @@
+// Qwen4-35B-A3B glue: the elementwise halves of the hyper-connection mixer
+// on quantized projections (q4_hc_lo, q4_hc_post; host side
+// src/nv/q4_hc.rs). q4_hc_pre is q4g_mix_pre (kernels/q4g_mix.ptx) as is.
+//
+//   q4g_hc_lo    one thread per element: lo = silu(lo * inv) for i < nlo,
+//                inj = inj * inv for i < ninj (in place). The arithmetic of
+//                the tensor-core down kernels' epilogue (q4g_tcv_down_end.inc:
+//                mul.rn by inv, then SILU).
+//   q4g_hc_post  one thread per (row t, channel j): cur = (((0 + xn_0
+//                sig(g_0)) + xn_1 sig(g_1)) + ...) * inv, streams in order,
+//                mul.rn then add.rn: the gate and mean stage of q4g_tcv_up /
+//                q4g_tc_up with g read from global.
+// Every element is computed by one thread from its own inputs only: a row's
+// bits never depend on the other rows of the launch.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+
+// %i = ctaid.x * ntid.x + tid.x
+#macro HC_GID
+    mov.u32 %c, %ctaid.x;
+    mov.u32 %i, %ntid.x;
+    mov.u32 %t, %tid.x;
+    mad.lo.u32 %i, %c, %i, %t;
+#endmacro
+
+// ---------------------------------------------------------------------
+// q4g_hc_lo(nlo, ninj, lo, inj, inv)    grid covers max(nlo, ninj)
+// ---------------------------------------------------------------------
+.visible .entry q4g_hc_lo(
+    .param .u32 p_nlo, .param .u32 p_ninj, .param .u64 p_lo, .param .u64 p_inj,
+    .param .f32 p_inv)
+{
+    .reg .pred %p;
+    .reg .b32 %c, %i, %t;
+    .reg .b64 %a, %off;
+    .reg .f32 %inv, %f, %res, %e;
+    #HC_GID
+    ld.param.f32 %inv, [p_inv];
+    mul.wide.u32 %off, %i, 4;
+    ld.param.u32 %c, [p_nlo];
+    setp.ge.u32 %p, %i, %c;
+    @%p bra L_inj;
+    ld.param.u64 %a, [p_lo];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %f, [%a];
+    mul.rn.f32 %f, %f, %inv;
+    #SILU %res, %f, %e
+    st.global.f32 [%a], %res;
+L_inj:
+    ld.param.u32 %c, [p_ninj];
+    setp.ge.u32 %p, %i, %c;
+    @%p bra L_done;
+    ld.param.u64 %a, [p_inj];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %f, [%a];
+    mul.rn.f32 %f, %f, %inv;
+    st.global.f32 [%a], %f;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// q4g_hc_post(n, total, xn, g, cur, inv)    total = R n threads; hc = 4
+// xn, g: [R][4][n]; cur: [R][n]
+// ---------------------------------------------------------------------
+.visible .entry q4g_hc_post(
+    .param .u32 p_n, .param .u32 p_total, .param .u64 p_xn, .param .u64 p_g,
+    .param .u64 p_cur, .param .f32 p_inv)
+{
+    .reg .pred %p;
+    .reg .b32 %c, %i, %t, %n, %j;
+    .reg .b64 %a, %b, %off, %nb;
+    .reg .f32 %x<4>, %f<4>, %e, %cur, %inv;
+    #HC_GID
+    ld.param.u32 %c, [p_total];
+    setp.ge.u32 %p, %i, %c;
+    @%p bra L_done;
+    ld.param.u32 %n, [p_n];
+    // t = i / n, j = i - t n; stream 0 of row t at word 4 t n + j
+    div.u32 %t, %i, %n;
+    mul.lo.u32 %c, %t, %n;
+    sub.u32 %j, %i, %c;
+    shl.b32 %c, %c, 2;
+    add.u32 %c, %c, %j;
+    mul.wide.u32 %off, %c, 4;
+    mul.wide.u32 %nb, %n, 4;
+    // every load first (one round trip)
+    ld.param.u64 %a, [p_xn];
+    add.u64 %a, %a, %off;
+    ld.param.u64 %b, [p_g];
+    add.u64 %b, %b, %off;
+#rep s 0 4
+    ld.global.f32 %x$(s), [%a];
+    ld.global.f32 %f$(s), [%b];
+    add.u64 %a, %a, %nb;
+    add.u64 %b, %b, %nb;
+#endrep
+    ld.param.f32 %inv, [p_inv];
+    mov.f32 %cur, 0f00000000;
+#rep s 0 4
+    #SIGMOID %f$(s), %f$(s), %e
+    mul.rn.f32 %x$(s), %x$(s), %f$(s);
+    add.rn.f32 %cur, %cur, %x$(s);
+#endrep
+    mul.rn.f32 %cur, %cur, %inv;
+    mul.wide.u32 %off, %i, 4;
+    ld.param.u64 %a, [p_cur];
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %cur;
+L_done:
+    ret;
+}
