@@ -68,25 +68,29 @@ runs; decodrs used a 6 GiB cache pool. Measured 2026-12-04.
 | reference: vLLM, 16-bit | 358 | 2,068 | 3,928 | 5,072 | 6,087 | 5,847 |
 | reference: SGLang, 16-bit | 399 | 2,177 | 4,246 | 3,352 | 5,114 | 5,870 |
 | reference: llama.cpp, 16-bit | 325 | 1,192 | 1,158 | 1,206 | | |
-| decodrs, 16-bit | 347 | 2,152 | 4,421 | 5,548 | 6,003 | 6,054 |
-| change against vLLM | -3% | +4% | +13% | +9% | -1% | +4% |
-| change against SGLang | -13% | -1% | +4% | +66% | +17% | +3% |
+| decodrs, 16-bit | 338 | 1,986 | 4,485 | 5,605 | 6,094 | 6,034 |
+| change against vLLM | -6% | -4% | +14% | +11% | 0% | +3% |
+| change against SGLang | -15% | -9% | +6% | +67% | +19% | +3% |
 | reference: llama.cpp, Q8_0 | 425 | 1,248 | 1,256 | 1,227 | | |
 | decodrs, Q8_0 | 447 | 2,318 | 4,558 | 5,595 | 5,740 | 5,592 |
 | reference: vLLM, 1,000-token shared prefix | 335 | 1,465 | 2,442 | 2,784 | 2,985 | 2,812 |
 | reference: SGLang, 1,000-token shared prefix | 388 | 1,995 | 3,505 | 3,179 | 4,364 | 4,360 |
 | reference: llama.cpp, 16-bit, shared prefix | 310 | 1,031 | 976 | 798 | | |
-| decodrs, 16-bit, shared prefix | 317 | 1,582 | 3,006 | 3,542 | 3,755 | 3,619 |
-| change against vLLM | -5% | +8% | +23% | +27% | +26% | +29% |
-| change against SGLang | -18% | -21% | -14% | +11% | -14% | -17% |
+| decodrs, 16-bit, shared prefix | 304 | 1,764 | 3,370 | 3,979 | 4,169 | 4,088 |
+| change against vLLM | -9% | +20% | +38% | +43% | +40% | +45% |
+| change against SGLang | -22% | -12% | -4% | +25% | -4% | -6% |
 
-SGLang is ahead of decodrs with the shared prefix at every concurrency but 64, where SGLang's
-own throughput dips below its 32-stream figure in both runs (not investigated). Median time to
-first token at 256 concurrent requests: SGLang 0.62 s, vLLM 0.71 s, decodrs 1.66 s (at 128:
-0.07 s, 0.11 s and 0.32 s). llama.cpp was run up to 64 slots, the most this workload fits on a 24 GB
+The decodrs 16-bit rows are the build on `main` (tensor-core decode attention that reads a
+shared prefix once per group of rows), measured in a later window than the references; in that
+window the previous kernel gave 333 and 2,005 at 1 and 8 requests against 347 and 2,152 in the
+morning, so the low-concurrency figures carry a few percent of host or build variation. SGLang
+is ahead with the shared prefix at every concurrency but 64, where SGLang's own throughput dips
+below its 32-stream figure in both runs (not investigated), and ahead at 1 and 8 requests
+without it. Median time to first token at 256 concurrent requests: SGLang 0.62 s, vLLM 0.71 s,
+decodrs 1.77 s (at 128: 0.07 s, 0.11 s and 0.16 s). llama.cpp was run up to 64 slots, the most this workload fits on a 24 GB
 card; its two runs at 64 with the shared prefix were 936 and 660 tok/s. The Q8_0 file's
 accuracy gates pass at a later commit of the port, with limits set from llama.cpp's own CPU
-against GPU difference on that file; its speed row predates that commit.
+against GPU difference on that file; its speed row predates that commit and the new decode attention.
 In process, decode only, decodrs reached 12,900 tok/s at 256 rows per pass in an earlier build.
 
 ### Agentic serving
