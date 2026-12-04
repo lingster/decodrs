@@ -258,4 +258,21 @@ gap is just over the 0.5 near-tie limit:
 | 83 | 50 (0.122) | 33 (0.681) | 33 -0.341, 85 -2.072, 50 -2.361 | 33 -0.652, 85 -1.179, 50 -3.130 |
 | 298 | 5224 (0.011) | 3421 (0.581) | 3421 -1.943, 78241 -2.542, 2124 -2.748 | 3421 -1.917, 2124 -2.643, 78241 -2.656 |
 
+Further batchings of the same tokens on llama.cpp's CPU backend (split after token 1, after token
+50, last three tokens separate, last token alone) do not pick our token at any of the three steps
+either. Logprob of the two tokens in question, llama.cpp's range over its seven evaluations (CUDA,
+one token per step, one batch, the four splits) and the device
+(`tests/qwen4_35b_steps.rs`, `s7/steps-device.log`, `s7/steps-llama-splits.out`):
+
+| step | oracle's token: llama.cpp range, device | our token: llama.cpp range, device |
+|---|---|---|
+| 10 | 220: -1.54 to -1.96, -1.83 | 496: -2.25 or lower (in the top-5 of two evaluations only), -1.80 |
+| 83 | 33: -0.10 to -0.65, -0.91 | 50: -1.28 to -3.13, -0.79 |
+| 298 | 3421: -1.67 to -2.02, -2.36 | 5224: -2.56 to -2.92, -2.35 |
+
+At step 83 the reference moves its own second token by 1.85 between evaluations, and the device
+is 0.49 above the highest of them; at steps 10 and 298 the device is 0.2-0.5 outside the range
+on one or both tokens, with four tokens within 0.2 of each other in its own distribution at
+step 298.
+
 Nothing was widened for them.
