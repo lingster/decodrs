@@ -2,7 +2,7 @@
 //! gated delta net, attention with the indexer, the MoE.
 
 use decodrs_gpu::q4::{InkDense, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4IdxPrep, Q4Out, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
-use decodrs_gpu::{QLinear, View};
+use decodrs_gpu::{QLinear, QMoe, View};
 
 use super::layout::BlockPlace;
 use super::memory::dev;
@@ -166,12 +166,20 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         self.tick("moe: router")?;
         // u32 expert ids, handed over as their f32 bit patterns
         self.emit(il, "moe_ids", a.ids, k)?;
-        self.experts_glu(&m.experts, a.cur, a.ids, k, a.act, a.act_up, hp.n_ff_exp)?;
-        self.tick("moe: experts gate/up")?;
-        self.be.linear_q_experts(&m.down, a.act, true, a.ids, k, a.src, n).map_err(dev)?;
-        self.tick("moe: experts down")?;
-        self.be.linear_q_glu_down(&m.sh_gate, &m.sh_up, &m.shared_down, a.cur, a.sh_gu, a.shared, n).map_err(dev)?;
-        self.tick("moe: shared expert")?;
+        if let Glu::Fused(glu) = &m.experts {
+            // routed and shared experts in one op (the shared expert's
+            // products ride in the routed launches where the backend can)
+            let q = QMoe { glu: *glu, down: m.down, sh_gate: m.sh_gate, sh_up: m.sh_up, sh_down: m.shared_down, x: a.cur, ids: a.ids, k, act: a.act, y: a.src, sh_gu: a.sh_gu, sh_y: a.shared, n_rows: n };
+            self.be.linear_q_moe(&q).map_err(dev)?;
+            self.tick("moe: experts (routed + shared)")?;
+        } else {
+            self.experts_glu(&m.experts, a.cur, a.ids, k, a.act, a.act_up, hp.n_ff_exp)?;
+            self.tick("moe: experts gate/up")?;
+            self.be.linear_q_experts(&m.down, a.act, true, a.ids, k, a.src, n).map_err(dev)?;
+            self.tick("moe: experts down")?;
+            self.be.linear_q_glu_down(&m.sh_gate, &m.sh_up, &m.shared_down, a.cur, a.sh_gu, a.shared, n).map_err(dev)?;
+            self.tick("moe: shared expert")?;
+        }
         Ok(Q4Add { out: Q4Out::Moe { src: a.src, wts: a.wts, k, shared: a.shared, sgate: a.sgate }, inj })
     }
 }

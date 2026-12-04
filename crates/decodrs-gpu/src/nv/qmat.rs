@@ -149,9 +149,15 @@ impl NvBackend {
     /// [`Self::q_act`] of `x = silu_mul(g, u)`, `g` the `n` rows at `x`, `u`
     /// the `n` rows after them (`q8_act_glu`).
     pub(crate) fn q_act_glu(&mut self, x: View, n: usize, cols: usize) -> Result<(u64, u64)> {
+        self.q_act_glu_in(x, n, cols, ["q_act_q", "q_act_d"])
+    }
+
+    /// [`Self::q_act_glu`] into the scratch buffers named `bufs` (codes,
+    /// scales).
+    pub(crate) fn q_act_glu_in(&mut self, x: View, n: usize, cols: usize, bufs: [&'static str; 2]) -> Result<(u64, u64)> {
         let px = self.ptr_f32(x, 2 * n * cols)?;
-        let bq = self.scratch("q_act_q", n * cols)?;
-        let bd = self.scratch("q_act_d", n * cols / 8)?;
+        let bq = self.scratch(bufs[0], n * cols)?;
+        let bd = self.scratch(bufs[1], n * cols / 8)?;
         let (pq, pd) = (self.ptr(bq.into(), n * cols)?, self.ptr(bd.into(), n * cols / 8)?);
         let nblk = n * cols / 32;
         self.launch_1d("q8_act_glu", nblk * 32, 256, &[Arg::Ptr(px), Arg::Ptr(pq), Arg::Ptr(pd), Arg::U32(nblk as u32), Arg::U32((n * cols) as u32)])?;

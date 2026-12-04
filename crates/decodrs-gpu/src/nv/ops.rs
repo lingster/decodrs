@@ -626,6 +626,11 @@ impl Backend for NvBackend {
         self.linear_q_glu_down_impl(gate, up, down, x, gu, y, n_rows)
     }
 
+    fn linear_q_moe(&mut self, m: &crate::QMoe) -> Result<()> {
+        self.enter()?;
+        self.linear_q_moe_impl(m)
+    }
+
     fn argmax(&mut self, x: View, n: usize) -> Result<u32> {
         self.enter()?;
         self.argmax_impl(x, n)

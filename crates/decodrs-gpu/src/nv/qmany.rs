@@ -96,19 +96,7 @@ impl NvBackend {
         let tbl = table_bytes(fmt);
         let nt = n_rows.min(MV_CHUNK).min(mv_chunk_fit(warps, ng, tbl));
         let mut args = vec![Arg::U32(cols as u32), Arg::U32(n_rows as u32), Arg::U32(nt as u32)];
-        let mut end = 0usize;
-        for j in 0..MANY_MAX {
-            match ops.get(j) {
-                Some(o) => {
-                    end += o.w.rows.div_ceil(TILE);
-                    let (xq, xd) = xp[xs.iter().position(|x| *x == o.x).unwrap()];
-                    let pw = self.ptr(o.w.buf.into(), o.w.fmt.device_mat_bytes(o.w.rows, cols))?;
-                    let py = self.ptr_f32(o.y, n_rows * o.w.rows)?;
-                    args.extend([Arg::Ptr(end as u64 | (o.w.rows as u64) << 32), Arg::Ptr(pw), Arg::Ptr(xq), Arg::Ptr(xd), Arg::Ptr(py)]);
-                }
-                None => args.extend([Arg::Ptr(end as u64), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0)]),
-            }
-        }
+        let end = self.many_product_args(ops, &xs, &xp, n_rows, &mut args)?;
         let mut dend = 0usize;
         // dense products: one warp per output, the grid's first CTAs
         for j in 0..if small.is_empty() && !mix { 0 } else { DENSE_MAX } {
@@ -146,8 +134,30 @@ impl NvBackend {
     }
 }
 
+impl NvBackend {
+    /// The [`MANY_MAX`] products' parameters (q_mv.inc's MV_MANY_PARAMS
+    /// after `p_nt`: tile end | rows << 32, weights, activations, output),
+    /// product j's input `xp[i]` for `xs[i] == x`; returns the tile count.
+    pub(crate) fn many_product_args(&mut self, ops: &[QLinear], xs: &[View], xp: &[(u64, u64)], n_rows: usize, args: &mut Vec<Arg>) -> Result<usize> {
+        let mut end = 0usize;
+        for j in 0..MANY_MAX {
+            match ops.get(j) {
+                Some(o) => {
+                    end += o.w.rows.div_ceil(TILE);
+                    let (xq, xd) = xp[xs.iter().position(|x| *x == o.x).unwrap()];
+                    let pw = self.ptr(o.w.buf.into(), o.w.fmt.device_mat_bytes(o.w.rows, o.w.cols))?;
+                    let py = self.ptr_f32(o.y, n_rows * o.w.rows)?;
+                    args.extend([Arg::Ptr(end as u64 | (o.w.rows as u64) << 32), Arg::Ptr(pw), Arg::Ptr(xq), Arg::Ptr(xd), Arg::Ptr(py)]);
+                }
+                None => args.extend([Arg::Ptr(end as u64), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0)]),
+            }
+        }
+        Ok(end)
+    }
+}
+
 /// Format code of a product in the mixed launch (kernels/qmix_mv.ptx).
-fn mix_code(fmt: crate::qmat::QFmt) -> Option<u8> {
+pub(crate) fn mix_code(fmt: crate::qmat::QFmt) -> Option<u8> {
     use crate::qmat::QFmt::*;
     Some(match fmt {
         Q2_0 => 0,

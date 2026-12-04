@@ -158,6 +158,10 @@ impl Backend for Nv2Backend {
         self.linear_q_glu_down_impl(gate, up, down, x, gu, y, n_rows)
     }
 
+    fn linear_q_moe(&mut self, m: &crate::QMoe) -> Result<()> {
+        self.linear_q_moe_impl(m)
+    }
+
     fn load_q6k(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {
         let d = self.place;
         let m = self.nv[d].load_q6k(data, rows, cols)?;
