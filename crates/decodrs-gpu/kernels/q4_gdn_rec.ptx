@@ -1,0 +1,226 @@
+// qwen4exp gated delta net, step 2 of 2 (host side src/nv/q4_gdn.rs): the
+// recurrence over a sequence's rows, the readout, and the gated RMS norm.
+//
+// q4g_rec(span, y, alpha, beta, dt, a, norm, z, pool, blocks, block_bytes,
+//         soff, out, hk, hv, eps, oscale)
+// grid (hv, n_seqs), 1024 threads: a CTA is one value head h (key head
+// h % hk) of one sequence and holds its whole 128 x 128 state in
+// registers for the call (gdn_rows' layout, kernels/gdn_rows.ptx: 8 lanes
+// per state row, 4 rows per warp, lane l8 owns columns 32 j + 4 l8 + {0..3});
+// the state is read once and written once per call, whatever the number of
+// rows. Per row t (y = q4g_conv's output: q^, k^ normalised, v):
+//   beta = sigmoid(beta_raw), eg = exp(a * softplus(alpha_raw + dt))
+//   sweep 1: M *= eg; a_j = <M_j, k^>              (4 partials, 3 shuffles)
+//   d_j = (v_j - a_j) beta
+//   sweep 2: M_j += d_j k^;  b_j = <M_j, q^>       (the new state)
+//   o_j = b_j * oscale
+//   out[t][h] = o * (1 / sqrt(mean(o^2) + eps)) * norm * sigmoid(z[t][h])
+// Every row runs the same instructions in the same order whatever the other
+// rows and sequences of the call: a sequence's state after n rows does not
+// depend on how they were cut into calls.
+// Per block of TB rows: refill k^ | q^, v and the gates in shared memory
+// (one barrier), run the rows (no barrier), then flush the TB outputs with
+// their norm (warp w < TB takes row w: 4 values per lane, butterfly sum).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def TB 16
+#def V_OFF $(TB * 1024)
+#def SC_OFF $(V_OFF + TB * 512)
+#def O_OFF $(SC_OFF + TB * 16)
+
+.shared .align 16 .b8 q4r_sm[$(O_OFF + TB * 512)];
+
+#include "q4_gdn.inc"
+
+.visible .entry q4g_rec(
+    .param .u64 p_span, .param .u64 p_y, .param .u64 p_alpha, .param .u64 p_beta,
+    .param .u64 p_dt, .param .u64 p_a, .param .u64 p_norm, .param .u64 p_z,
+    .param .u64 p_pool, .param .u64 p_blocks, .param .u64 p_bb, .param .u64 p_soff,
+    .param .u64 p_out, .param .u32 p_hk, .param .u32 p_hv, .param .f32 p_eps, .param .f32 p_oscale)
+.maxntid 1024, 1, 1
+{
+    .reg .pred %p, %lead, %pf, %fl;
+    .reg .b32 %me, %lane, %l8, %warp, %h, %hq, %hk, %hv, %row, %fr, %n, %u, %t, %tend, %tb, %tprev;
+    .reg .b32 %x, %e, %z, %r, %base, %pk, %pv, %psc, %po, %wrow;
+    .reg .b64 %a, %off, %sa;
+    .reg .f32 %m<16>, %k<4>, %q<4>, %c<4>, %ft, %eg, %beta, %v, %d, %o, %os, %eps, %f, %g, %w<4>;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    and.b32 %l8, %lane, 7;
+    shr.u32 %warp, %me, 5;
+    shr.u32 %row, %me, 3;
+    setp.eq.u32 %lead, %l8, 0;
+    mov.u32 %h, %ctaid.x;
+    ld.param.u64 %a, [p_span];
+    mov.u32 %x, %ctaid.y;
+    mul.wide.u32 %off, %x, 8;
+    add.u64 %a, %a, %off;
+    ld.global.nc.v2.u32 {%fr, %n}, [%a];
+    setp.eq.u32 %p, %n, 0;
+    @%p bra L_exit;
+    ld.param.u32 %hk, [p_hk];
+    ld.param.u32 %hv, [p_hv];
+    ld.param.f32 %os, [p_oscale];
+    ld.param.f32 %eps, [p_eps];
+    rem.u32 %hq, %h, %hk;
+    shl.b32 %wrow, %hk, 1;
+    add.u32 %wrow, %wrow, %hv;
+    shl.b32 %wrow, %wrow, 7;         // f32 per row of y
+    mov.u32 %base, q4r_sm;
+    // norm[4 lane ..] for the flush
+    ld.param.u64 %a, [p_norm];
+    mul.wide.u32 %off, %lane, 16;
+    add.u64 %a, %a, %off;
+    ld.global.nc.v4.f32 {%w0, %w1, %w2, %w3}, [%a];
+
+    // ---- the row's state -> registers
+    ld.param.u64 %a, [p_blocks];
+    mul.wide.u32 %off, %x, 4;
+    add.u64 %a, %a, %off;
+    ld.global.nc.u32 %e, [%a];
+    ld.param.u64 %sa, [p_bb];
+    cvt.u64.u32 %off, %e;
+    mul.lo.u64 %sa, %sa, %off;
+    ld.param.u64 %off, [p_pool];
+    add.u64 %sa, %sa, %off;
+    ld.param.u64 %off, [p_soff];
+    add.u64 %sa, %sa, %off;
+    shl.b32 %e, %h, 7;
+    add.u32 %e, %e, %row;
+    shl.b32 %e, %e, 7;
+    shl.b32 %z, %l8, 2;
+    add.u32 %e, %e, %z;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %sa, %sa, %off;
+#rep j 0 4
+    ld.global.v4.f32 {%m$(4*j), %m$(4*j+1), %m$(4*j+2), %m$(4*j+3)}, [%sa + $(128 * j)];
+#endrep
+
+    mov.u32 %tb, 0;
+    mov.u32 %tprev, 0;
+    setp.ne.u32 %pf, %tb, 0;         // nothing to flush yet
+    add.u32 %u, %n, -1;
+L_block:
+    bar.sync 0;                      // every warp is done with the previous block
+    // ---- flush: warp w < TB normalises and writes row tprev + w
+    add.u32 %t, %tprev, %warp;
+    setp.lt.u32 %fl, %t, %tb;
+    and.pred %fl, %fl, %pf;
+    @!%fl bra L_flushed;
+    shl.b32 %x, %warp, 9;
+    shl.b32 %z, %lane, 4;
+    add.u32 %x, %x, %z;
+    add.u32 %x, %x, %base;
+    ld.shared.v4.f32 {%c0, %c1, %c2, %c3}, [%x + $(O_OFF)];
+    #GNORM_SCALE
+    add.u32 %t, %t, %fr;              // row of the call
+    mad.lo.u32 %e, %t, %hv, %h;
+    shl.b32 %e, %e, 7;
+    shl.b32 %z, %lane, 2;
+    add.u32 %e, %e, %z;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_z];
+    add.u64 %a, %a, %off;
+    ld.global.nc.v4.f32 {%k0, %k1, %k2, %k3}, [%a];
+    #GNORM_APPLY
+    ld.param.u64 %a, [p_out];
+    add.u64 %a, %a, %off;
+    st.global.v4.f32 [%a], {%c0, %c1, %c2, %c3};
+L_flushed:
+    setp.ge.u32 %p, %tb, %n;
+    @%p bra L_done;
+    // ---- k^ | q^ of rows tb .. tb+TB-1: TB * 64 units of 16 bytes, one per thread
+    shr.u32 %e, %me, 6;
+    add.u32 %e, %e, %tb;
+    min.u32 %e, %e, %u;
+    add.u32 %e, %e, %fr;
+    mul.lo.u32 %e, %e, %wrow;
+    and.b32 %z, %me, 63;
+    setp.lt.u32 %p, %z, 32;
+    add.u32 %x, %hq, %hk;            // k head
+    selp.b32 %x, %x, %hq, %p;        // units 0..31: k, 32..63: q
+    shl.b32 %x, %x, 7;
+    add.u32 %e, %e, %x;
+    and.b32 %x, %me, 31;
+    shl.b32 %x, %x, 2;
+    add.u32 %e, %e, %x;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_y];
+    add.u64 %a, %a, %off;
+    ld.global.nc.v4.f32 {%c0, %c1, %c2, %c3}, [%a];
+    shl.b32 %x, %me, 4;
+    add.u32 %x, %x, %base;
+    st.shared.v4.f32 [%x], {%c0, %c1, %c2, %c3};
+    // ---- v of head h: TB * 32 units, threads below TB * 32
+    setp.lt.u32 %p, %me, $(TB * 32);
+    @!%p bra L_v_done;
+    shr.u32 %e, %me, 5;
+    add.u32 %e, %e, %tb;
+    min.u32 %e, %e, %u;
+    add.u32 %e, %e, %fr;
+    mul.lo.u32 %e, %e, %wrow;
+    shl.b32 %x, %hk, 1;
+    add.u32 %x, %x, %h;
+    shl.b32 %x, %x, 7;
+    add.u32 %e, %e, %x;
+    and.b32 %x, %me, 31;
+    shl.b32 %x, %x, 2;
+    add.u32 %e, %e, %x;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_y];
+    add.u64 %a, %a, %off;
+    ld.global.nc.v4.f32 {%c0, %c1, %c2, %c3}, [%a];
+    shl.b32 %x, %me, 4;
+    add.u32 %x, %x, %base;
+    st.shared.v4.f32 [%x + $(V_OFF)], {%c0, %c1, %c2, %c3};
+L_v_done:
+    // ---- gates of (row, h): threads below TB
+    setp.lt.u32 %p, %me, $(TB);
+    @!%p bra L_g_done;
+    add.u32 %e, %me, %tb;
+    min.u32 %e, %e, %u;
+    add.u32 %e, %e, %fr;
+    #GATES %eg, %beta, %e
+    shl.b32 %x, %me, 4;
+    add.u32 %x, %x, %base;
+    st.shared.v2.f32 [%x + $(SC_OFF)], {%eg, %beta};
+L_g_done:
+    bar.sync 0;
+
+    shl.b32 %pk, %l8, 4;
+    add.u32 %pk, %pk, %base;         // k^[4 l8 ..] of the block's first row
+    shl.b32 %x, %row, 2;
+    add.u32 %pv, %x, %base;
+    add.u32 %po, %pv, $(O_OFF);
+    add.u32 %pv, %pv, $(V_OFF);
+    add.u32 %psc, %base, $(SC_OFF);
+    add.u32 %tend, %tb, $(TB);
+    min.u32 %tend, %tend, %n;
+    mov.u32 %t, %tb;
+L_tok:
+    #ROW_STEP
+    add.u32 %pk, %pk, 1024;
+    add.u32 %pv, %pv, 512;
+    add.u32 %po, %po, 512;
+    add.u32 %psc, %psc, 16;
+    add.u32 %t, %t, 1;
+    setp.lt.u32 %p, %t, %tend;
+    @%p bra L_tok;
+
+    mov.u32 %tprev, %tb;
+    mov.u32 %tb, %tend;
+    setp.ne.u32 %pf, %tb, 0;
+    bra L_block;
+
+L_done:
+#rep j 0 4
+    st.global.v4.f32 [%sa + $(128 * j)], {%m$(4*j), %m$(4*j+1), %m$(4*j+2), %m$(4*j+3)};
+#endrep
+L_exit:
+    ret;
+}
