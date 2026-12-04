@@ -3,7 +3,8 @@
 //! inputs sit between NaN guards and the output starts as NaN (or a guarded
 //! residual). A kernel that reads a register, a byte past its input or
 //! leaves an output element unwritten produces NaN here. Every tile variant
-//! (`DECODRS_Q3_GEMM`), ragged rows and columns.
+//! (`DECODRS_Q3_GEMM`), with and without the fused input path
+//! (`DECODRS_Q3_FUSE`), ragged rows and columns.
 
 mod common;
 
@@ -52,13 +53,15 @@ fn q3_linear_poisoned() {
             let res = rng.normals(m * n, 1.0);
             let (nwo, reso) = (norm.then_some(&nw[..]), add.then_some(&res[..]));
             let want = run(&mut cpu, &|_| {}, &w, rows, cols, glu, &x, nwo, reso, m);
-            for v in ["t", "s", "n", "w", "m", "l", "t2", "t3", "n2", "n3"] {
+            for (v, fuse) in ["t", "s", "n", "w", "m", "l", "t2", "t3", "n2", "n3"].iter().flat_map(|v| [(v, "0"), (v, "1")]) {
                 std::env::set_var("DECODRS_Q3_GEMM", v);
+                std::env::set_var("DECODRS_Q3_FUSE", fuse);
                 let got = run(&mut nv, &|be: &mut decodrs_gpu::nv::NvBackend| be.poison_registers_for_tests().unwrap(), &w, rows, cols, glu, &x, nwo, reso, m);
                 std::env::remove_var("DECODRS_Q3_GEMM");
+                std::env::remove_var("DECODRS_Q3_FUSE");
                 let scale = rms(&want);
                 for (i, (g, e)) in got.iter().zip(&want).enumerate() {
-                    assert!((g - e).abs() <= 3e-3 * scale + 1e-5 * e.abs(), "variant {v} {rows}x{cols} glu {glu} rows {m}: element {i}: got {g} want {e}");
+                    assert!((g - e).abs() <= 3e-3 * scale + 1e-5 * e.abs(), "variant {v} fuse {fuse} {rows}x{cols} glu {glu} rows {m}: element {i}: got {g} want {e}");
                 }
             }
         }

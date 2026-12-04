@@ -3,7 +3,10 @@
 //! 16-bit matrices ([`Q3Mat::Half`]) run on the tensor cores
 //! (`kernels/q3_gemm.ptx`): `q3_xprep` writes the (normed) input rounded to
 //! the matrix's type into a scratch, then one `q3_gemm_*` launch computes the
-//! product with its epilogue (GLU, residual add). Every output element is one
+//! product with its epilogue (GLU, residual add). Up to [`FUSE_MAX_ROWS`]
+//! rows the small variants skip `q3_xprep`: they read the f32 input and norm
+//! and round it while staging, in exactly `q3_xprep`'s order (one launch,
+//! the same bits). Every output element is one
 //! accumulator chain over K in increasing order, so the variant (tile size,
 //! chosen by the row count) never changes a bit. Q8_0 matrices stay on the
 //! composition of the existing ops ([`q3_linear_composed`]).
@@ -26,6 +29,8 @@ pub(crate) struct GemmTile {
     pub wk: usize,
     pub threads: u32,
     pub stages: usize,
+    /// Has the fused input path (the input normed / rounded while staging).
+    pub fuse: bool,
     pub names: [[&'static str; 2]; 2],
 }
 
@@ -47,18 +52,34 @@ impl GemmTile {
     }
 }
 
+/// Rows up to which a variant with the fused input path uses it (one launch
+/// instead of `q3_xprep` + GEMM: each CTA reads its rows of the input, twice
+/// with a norm, so the saving holds for few rows). `DECODRS_Q3_FUSE=0|1`:
+/// never / whenever the variant can (tests). Not yet tuned by measurement.
+pub const FUSE_MAX_ROWS: usize = 16;
+
+/// Use the fused input path for `m` rows of `k` columns on tile `t`?
+fn fused(t: &GemmTile, m: usize, k: usize) -> bool {
+    let can = t.fuse && k <= 3072;
+    match std::env::var("DECODRS_Q3_FUSE").as_deref() {
+        Ok("0") => false,
+        Ok("1") => can,
+        _ => can && m <= FUSE_MAX_ROWS,
+    }
+}
+
 /// The variants, as `kernels/q3_gemm.ptx` instantiates them.
 pub(crate) const TILES: [GemmTile; 10] = [
-    GemmTile { v: "t", mt: 16, nt: 8, nt_glu: 8, wk: 1, threads: 32, stages: 8, names: [["q3_gemm_t_h", "q3_gemm_t_bf"], ["q3_gemm_t_h_glu", "q3_gemm_t_bf_glu"]] },
-    GemmTile { v: "s", mt: 16, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 6, names: [["q3_gemm_s_h", "q3_gemm_s_bf"], ["q3_gemm_s_h_glu", "q3_gemm_s_bf_glu"]] },
-    GemmTile { v: "n", mt: 32, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 4, names: [["q3_gemm_n_h", "q3_gemm_n_bf"], ["q3_gemm_n_h_glu", "q3_gemm_n_bf_glu"]] },
-    GemmTile { v: "w", mt: 64, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 4, names: [["q3_gemm_w_h", "q3_gemm_w_bf"], ["q3_gemm_w_h_glu", "q3_gemm_w_bf_glu"]] },
-    GemmTile { v: "m", mt: 64, nt: 64, nt_glu: 64, wk: 1, threads: 128, stages: 2, names: [["q3_gemm_m_h", "q3_gemm_m_bf"], ["q3_gemm_m_h_glu", "q3_gemm_m_bf_glu"]] },
-    GemmTile { v: "l", mt: 128, nt: 128, nt_glu: 64, wk: 1, threads: 256, stages: 3, names: [["q3_gemm_l_h", "q3_gemm_l_bf"], ["q3_gemm_l_h_glu", "q3_gemm_l_bf_glu"]] },
-    GemmTile { v: "t2", mt: 16, nt: 8, nt_glu: 8, wk: 2, threads: 64, stages: 6, names: [["q3_gemm_t2_h", "q3_gemm_t2_bf"], ["", ""]] },
-    GemmTile { v: "t3", mt: 16, nt: 8, nt_glu: 8, wk: 3, threads: 96, stages: 5, names: [["q3_gemm_t3_h", "q3_gemm_t3_bf"], ["", ""]] },
-    GemmTile { v: "n2", mt: 32, nt: 32, nt_glu: 32, wk: 2, threads: 256, stages: 3, names: [["q3_gemm_n2_h", "q3_gemm_n2_bf"], ["", ""]] },
-    GemmTile { v: "n3", mt: 32, nt: 32, nt_glu: 32, wk: 3, threads: 384, stages: 3, names: [["q3_gemm_n3_h", "q3_gemm_n3_bf"], ["", ""]] },
+    GemmTile { v: "t", mt: 16, nt: 8, nt_glu: 8, wk: 1, threads: 32, stages: 8, fuse: true, names: [["q3_gemm_t_h", "q3_gemm_t_bf"], ["q3_gemm_t_h_glu", "q3_gemm_t_bf_glu"]] },
+    GemmTile { v: "s", mt: 16, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 6, fuse: true, names: [["q3_gemm_s_h", "q3_gemm_s_bf"], ["q3_gemm_s_h_glu", "q3_gemm_s_bf_glu"]] },
+    GemmTile { v: "n", mt: 32, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 4, fuse: true, names: [["q3_gemm_n_h", "q3_gemm_n_bf"], ["q3_gemm_n_h_glu", "q3_gemm_n_bf_glu"]] },
+    GemmTile { v: "w", mt: 64, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 4, fuse: false, names: [["q3_gemm_w_h", "q3_gemm_w_bf"], ["q3_gemm_w_h_glu", "q3_gemm_w_bf_glu"]] },
+    GemmTile { v: "m", mt: 64, nt: 64, nt_glu: 64, wk: 1, threads: 128, stages: 2, fuse: false, names: [["q3_gemm_m_h", "q3_gemm_m_bf"], ["q3_gemm_m_h_glu", "q3_gemm_m_bf_glu"]] },
+    GemmTile { v: "l", mt: 128, nt: 128, nt_glu: 64, wk: 1, threads: 256, stages: 3, fuse: false, names: [["q3_gemm_l_h", "q3_gemm_l_bf"], ["q3_gemm_l_h_glu", "q3_gemm_l_bf_glu"]] },
+    GemmTile { v: "t2", mt: 16, nt: 8, nt_glu: 8, wk: 2, threads: 64, stages: 6, fuse: true, names: [["q3_gemm_t2_h", "q3_gemm_t2_bf"], ["", ""]] },
+    GemmTile { v: "t3", mt: 16, nt: 8, nt_glu: 8, wk: 3, threads: 96, stages: 5, fuse: true, names: [["q3_gemm_t3_h", "q3_gemm_t3_bf"], ["", ""]] },
+    GemmTile { v: "n2", mt: 32, nt: 32, nt_glu: 32, wk: 2, threads: 256, stages: 3, fuse: true, names: [["q3_gemm_n2_h", "q3_gemm_n2_bf"], ["", ""]] },
+    GemmTile { v: "n3", mt: 32, nt: 32, nt_glu: 32, wk: 3, threads: 384, stages: 3, fuse: true, names: [["q3_gemm_n3_h", "q3_gemm_n3_bf"], ["", ""]] },
 ];
 
 fn tile(v: &str) -> usize {
@@ -140,11 +161,17 @@ impl NvBackend {
         if (px | pn | py) % 16 != 0 || pw % 16 != 0 {
             return Err(Error::Shape("q3_linear: x, norm, y and the matrix are 16-byte aligned".into()));
         }
-        let xh = self.scratch("q3_xh", m * k * 2)?;
-        let pxh = self.ptr(xh.into(), m * k * 2)?;
         let eps = a.eps;
-        self.launch("q3_xprep", (m as u32, 1), 256, 32, &[Arg::Ptr(px), Arg::Ptr(pn), Arg::Ptr(pxh), Arg::U32(k as u32), Arg::F32(eps), Arg::U32(bf as u32)])?;
         let t = TILES[choose(m, n, k, h.glu, self.info.sm_count as usize)];
+        let fuse = fused(&t, m, k);
+        let pxh = if fuse {
+            px
+        } else {
+            let xh = self.scratch("q3_xh", m * k * 2)?;
+            let pxh = self.ptr(xh.into(), m * k * 2)?;
+            self.launch("q3_xprep", (m as u32, 1), 256, 32, &[Arg::Ptr(px), Arg::Ptr(pn), Arg::Ptr(pxh), Arg::U32(k as u32), Arg::F32(eps), Arg::U32(bf as u32)])?;
+            pxh
+        };
         let name = t.names[h.glu as usize][bf as usize];
         let nt = t.nt(h.glu);
         let smem = t.smem(h.glu);
@@ -154,7 +181,19 @@ impl NvBackend {
             (n.div_ceil(nt) as u32, m.div_ceil(t.mt) as u32),
             t.threads,
             smem as u32,
-            &[Arg::Ptr(pxh), Arg::Ptr(pw), Arg::Ptr(py), Arg::U32(m as u32), Arg::U32(n as u32), Arg::U32(k as u32), Arg::U32(a.add as u32)],
+            &[
+                Arg::Ptr(pxh),
+                Arg::Ptr(pw),
+                Arg::Ptr(py),
+                Arg::U32(m as u32),
+                Arg::U32(n as u32),
+                Arg::U32(k as u32),
+                Arg::U32(a.add as u32),
+                Arg::Ptr(px),
+                Arg::Ptr(pn),
+                Arg::F32(eps),
+                Arg::U32(fuse as u32),
+            ],
         )
     }
 

@@ -127,12 +127,13 @@ L_exit:
 // NA / NB: A / B chunk loads per thread and stage; SUB: bytes of one
 // segment's tiles; NACC: accumulators per thread (GLU: gate then up).
 // ---------------------------------------------------------------------
-#macro Q3GEMM NAME, MT, NT, WM, WN, WK, GLU, BF, STAGES
+#macro Q3GEMM NAME, MT, NT, WM, WN, WK, GLU, BF, STAGES, FUSE
 .visible .entry $(NAME)(
     .param .u64 p_a, .param .u64 p_w, .param .u64 p_y,
-    .param .u32 p_m, .param .u32 p_n, .param .u32 p_k, .param .u32 p_add)
+    .param .u32 p_m, .param .u32 p_n, .param .u32 p_k, .param .u32 p_add,
+    .param .u64 p_x, .param .u64 p_nw, .param .f32 p_eps, .param .u32 p_fuse)
 {
-    .reg .pred %p, %q;
+    .reg .pred %p, %q, %fz, %hn;
     .reg .b32 %me, %lane, %warp, %wk, %wl, %m0, %n0, %M, %N, %K, %nk, %it, %u, %v, %sm, %sb, %slot, %ld;
     .reg .b32 %baseA, %baseB, %xa<4>, %xb<4>, %dst, %g, %t4;
     .reg .b32 %fa<$(4 * (MT / (WM * 16)))>, %fb<$(2 * (NT / (WN * 8)))>, %fu<$(2 * (NT / (WN * 8)))>;
@@ -141,6 +142,12 @@ L_exit:
     .reg .b64 %pa<$(WK * MT * 8 / (32 * WM * WN * WK))>, %pb<$(WK * NT * (1 + GLU) * 8 / (32 * WM * WN * WK))>, %a, %off, %y, %kof;
     .reg .f32 %acc<$(MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU))>, %tot<$(MT / (WM * 16) * (NT / (WN * 8)) * 4 * (1 + GLU))>;
     .reg .f32 %f, %e, %o0, %o1;
+#if FUSE
+    .reg .pred %pv<4>, %pl<12>;
+    .reg .b32 %ra<$(MT * 8 / (32 * WM * WN))>, %h<4>, %lim, %scb, %pp, %pq, %r1, %r2, %r3;
+    .reg .b64 %px<$(MT * 8 / (32 * WM * WN))>, %pw<$(MT * 8 / (32 * WM * WN))>, %kx, %xg, %nwg, %b;
+    .reg .f32 %xv<$(8 * MT * 8 / (32 * WM * WN))>, %wv<$(8 * MT * 8 / (32 * WM * WN))>, %sc<$(MT * 8 / (32 * WM * WN))>, %y<48>, %sq;
+#endif
 
     mov.u32 %me, %tid.x;
     and.b32 %lane, %me, 31;
@@ -159,6 +166,17 @@ L_exit:
     mov.u32 %nk, 16;
 #endif
     mov.u32 %sm, q3g_sm;
+    // fused (p_fuse): A from the f32 input, normed (p_nw) and rounded while staging
+    ld.param.u32 %u, [p_fuse];
+    setp.ne.u32 %fz, %u, 0;
+#if FUSE == 0
+    setp.ne.u32 %fz, %u, %u;         // never: this variant has no fused path
+#endif
+#if FUSE
+    ld.param.u64 %xg, [p_x];
+    ld.param.u64 %nwg, [p_nw];
+    setp.ne.u64 %hn, %nwg, 0;
+#endif
 
     // ---- loads: load i of this thread is chunk id = me + i T of the stage:
     // segment s = id / (rows * 8), tile row r, chunk ch = me & 7 (T is a
@@ -175,11 +193,25 @@ L_exit:
     shl.b32 %g, %g, 4;
     mad.lo.u32 %g, %ld, 128, %g;
     mad.lo.u32 %da$(i), %v, $((MT + NT * (1 + GLU)) * 128), %g;
+#if FUSE
+    mov.u32 %ra$(i), %ld;
+#endif
     add.u32 %ld, %ld, %m0;
     setp.lt.u32 %p, %ld, %M;
     selp.b32 %za$(i), 16, 0, %p;
     selp.b32 %ld, %ld, 0, %p;
     mul.wide.u32 %off, %ld, %K;
+#if FUSE
+    // f32 row, segment v, chunk u: x + (row K + 1024 v + 8 u) * 4; the norm weight likewise
+    shl.b64 %kx, %off, 2;
+    add.u64 %px$(i), %xg, %kx;
+    mul.wide.u32 %kx, %v, 4096;
+    add.u64 %pw$(i), %nwg, %kx;
+    add.u64 %px$(i), %px$(i), %kx;
+    mul.wide.u32 %kx, %u, 32;
+    add.u64 %pw$(i), %pw$(i), %kx;
+    add.u64 %px$(i), %px$(i), %kx;
+#endif
     shl.b64 %off, %off, 1;
     add.u64 %pa$(i), %a, %off;
     shl.b32 %v, %v, 11;              // segment * 1024 columns * 2 bytes
@@ -266,6 +298,9 @@ L_exit:
 L_pro$(s):
     cp.async.commit_group;
 #endrep
+#if FUSE
+    #Q3G_FUSE_PRO $(MT), $(MT * 8 / (32 * WM * WN)), $(WM * WN * WK), $(STAGES), $(WK * (MT + NT * (1 + GLU)) * 128), $(BF)
+#endif
 
     mov.u32 %it, 0;
     mov.u32 %slot, 0;
@@ -281,6 +316,16 @@ L_main:
     rem.u32 %v, %v, $(STAGES);
     mad.lo.u32 %sb, %v, $(WK * (MT + NT * (1 + GLU)) * 128), %sm;
     #Q3G_LOAD $(MT * 8 / (32 * WM * WN)), $(NT * (1 + GLU) * 8 / (32 * WM * WN))
+#if FUSE
+    // fused: the chunk prefetched last iteration into this slot, then prefetch the next
+    @!%fz bra L_noload;
+    #Q3G_XSTORE $(MT * 8 / (32 * WM * WN)), $(BF)
+    add.u32 %u, %it, $(STAGES);
+    setp.lt.u32 %p, %u, %nk;
+    @!%p bra L_noload;
+    mul.wide.u32 %kx, %u, 256;
+    #Q3G_XLOAD $(MT * 8 / (32 * WM * WN))
+#endif
 L_noload:
     cp.async.commit_group;
     mad.lo.u32 %sb, %slot, $(WK * (MT + NT * (1 + GLU)) * 128), %sm;
@@ -420,13 +465,159 @@ L_done:
 #rep i 0 NA
     add.u64 %a, %pa$(i), %kof;
     add.u32 %u, %sb, %da$(i);
-    cp.async.cg.shared.global [%u], [%a], 16, %za$(i);
+    @!%fz cp.async.cg.shared.global [%u], [%a], 16, %za$(i);
 #endrep
 #rep i 0 NB
     add.u64 %a, %pb$(i), %kof;
     add.u32 %u, %sb, %db$(i);
     cp.async.cg.shared.global [%u], [%a], 16, %zb$(i);
 #endrep
+#endmacro
+
+// fused: this thread's NA chunks of 8 f32 inputs (and norm weights) of k
+// chunk %kx (bytes of f32) into registers; rows past M read nothing
+#macro Q3G_XLOAD NA
+#rep i 0 NA
+    setp.ne.u32 %p, %za$(i), 0;
+    add.u64 %a, %px$(i), %kx;
+    @%p ld.global.v4.f32 {%xv$(8 * i), %xv$(8 * i + 1), %xv$(8 * i + 2), %xv$(8 * i + 3)}, [%a];
+    @%p ld.global.v4.f32 {%xv$(8 * i + 4), %xv$(8 * i + 5), %xv$(8 * i + 6), %xv$(8 * i + 7)}, [%a + 16];
+#rep c 0 8
+    @!%p mov.f32 %xv$(8 * i + c), 0f00000000;
+#endrep
+    add.u64 %a, %pw$(i), %kx;
+    @%hn ld.global.v4.f32 {%wv$(8 * i), %wv$(8 * i + 1), %wv$(8 * i + 2), %wv$(8 * i + 3)}, [%a];
+    @%hn ld.global.v4.f32 {%wv$(8 * i + 4), %wv$(8 * i + 5), %wv$(8 * i + 6), %wv$(8 * i + 7)}, [%a + 16];
+#endrep
+#endmacro
+
+// fused: the registers as q3_xprep computes them, (x * scale) * w rounded
+// to the matrix type, into this thread's chunks of the slot at %sb (rows
+// past M: zeros)
+#macro Q3G_XSTORE NA, BF
+#rep i 0 NA
+    setp.ne.u32 %p, %za$(i), 0;
+#rep c 0 8
+    @%hn mul.f32 %xv$(8 * i + c), %xv$(8 * i + c), %sc$(i);
+    @%hn mul.f32 %xv$(8 * i + c), %xv$(8 * i + c), %wv$(8 * i + c);
+#endrep
+#rep c 0 4
+#if BF
+    cvt.rn.bf16x2.f32 %h$(c), %xv$(8 * i + 2 * c + 1), %xv$(8 * i + 2 * c);
+#else
+    cvt.rn.f16x2.f32 %h$(c), %xv$(8 * i + 2 * c + 1), %xv$(8 * i + 2 * c);
+#endif
+    @!%p mov.b32 %h$(c), 0;
+#endrep
+    add.u32 %u, %sb, %da$(i);
+    st.shared.v4.b32 [%u], {%h0, %h1, %h2, %h3};
+#endrep
+#endmacro
+
+// fused prologue (after the W stages are in flight): the rows' RMS scales
+// in exactly q3_xprep's order -- virtual thread t = 32 w + lane of virtual
+// warp w (8 of them) sums x[4 t + 1024 j] (j in order, the float4's lanes
+// in order) with fma from +0, a butterfly sums each virtual warp, the 8 sums
+// add in order from +0, then / K, + eps, sqrt.rn, rcp.rn -- computed as
+// (row, virtual warp) pairs, 4 per warp per round, partials and scales in
+// the A tile of slot STAGES-1 (not written before the main loop); then the
+// first STAGES-1 chunks staged, the next one prefetched
+#macro Q3G_FUSE_PRO MT, NA, NW, STAGES, STG, BF
+    @!%fz bra L_fz_done;
+#rep i 0 NA
+    mov.f32 %sc$(i), 0f00000000;
+#endrep
+    @!%hn bra L_fz_stage;
+    sub.u32 %u, %M, %m0;
+    min.u32 %u, %u, $(MT);
+    shl.b32 %lim, %u, 3;
+    add.u32 %scb, %sm, $((STAGES - 1) * STG);
+    mov.u32 %pp, %warp;
+L_sc_loop:
+    setp.ge.u32 %p, %pp, %lim;
+    @%p bra L_sc_done;
+#rep q 0 4
+    add.u32 %pq, %pp, $(q * NW);
+    setp.lt.u32 %pv$(q), %pq, %lim;
+    shr.u32 %r1, %pq, 3;
+    add.u32 %r1, %r1, %m0;
+    and.b32 %r2, %pq, 7;
+    shl.b32 %r2, %r2, 5;
+    add.u32 %r2, %r2, %lane;
+    shl.b32 %r2, %r2, 2;             // k = 4 (32 w + lane)
+    mul.wide.u32 %off, %r1, %K;
+    shl.b64 %off, %off, 2;
+    add.u64 %a, %xg, %off;
+#rep j 0 3
+    add.u32 %r3, %r2, $(1024 * j);
+    setp.lt.u32 %pl$(3 * q + j), %r3, %K;
+    and.pred %pl$(3 * q + j), %pl$(3 * q + j), %pv$(q);
+    mul.wide.u32 %off, %r3, 4;
+    add.u64 %b, %a, %off;
+    @%pl$(3 * q + j) ld.global.v4.f32 {%y$(4 * (3 * q + j)), %y$(4 * (3 * q + j) + 1), %y$(4 * (3 * q + j) + 2), %y$(4 * (3 * q + j) + 3)}, [%b];
+#endrep
+#endrep
+#rep q 0 4
+    mov.f32 %sq, 0f00000000;
+#rep j 0 3
+#rep c 0 4
+    @%pl$(3 * q + j) fma.rn.f32 %sq, %y$(4 * (3 * q + j) + c), %y$(4 * (3 * q + j) + c), %sq;
+#endrep
+#endrep
+    #WARPSUM %sq, %r1, %f
+    setp.eq.u32 %p, %lane, 0;
+    and.pred %p, %p, %pv$(q);
+    add.u32 %pq, %pp, $(q * NW);
+    shl.b32 %r1, %pq, 2;
+    add.u32 %r1, %r1, %scb;
+    @%p st.shared.f32 [%r1], %sq;
+#endrep
+    add.u32 %pp, %pp, $(4 * NW);
+    bra L_sc_loop;
+L_sc_done:
+    bar.sync 0;
+    shr.u32 %u, %lim, 3;
+    setp.lt.u32 %p, %me, %u;
+    @!%p bra L_sc_rows;
+    shl.b32 %r1, %me, 5;
+    add.u32 %r1, %r1, %scb;
+    mov.f32 %sq, 0f00000000;
+#rep c 0 8
+    ld.shared.f32 %f, [%r1 + $(4 * c)];
+    add.f32 %sq, %sq, %f;
+#endrep
+    cvt.rn.f32.u32 %f, %K;
+    div.rn.f32 %sq, %sq, %f;
+    ld.param.f32 %f, [p_eps];
+    add.f32 %sq, %sq, %f;
+    sqrt.rn.f32 %sq, %sq;
+    rcp.rn.f32 %sq, %sq;
+    shl.b32 %r1, %me, 2;
+    add.u32 %r1, %r1, %scb;
+    st.shared.f32 [%r1 + $(MT * 32)], %sq;
+L_sc_rows:
+    bar.sync 0;
+#rep i 0 NA
+    setp.ne.u32 %p, %za$(i), 0;
+    shl.b32 %r1, %ra$(i), 2;
+    add.u32 %r1, %r1, %scb;
+    @%p ld.shared.f32 %sc$(i), [%r1 + $(MT * 32)];
+#endrep
+L_fz_stage:
+#rep s 0 STAGES - 1
+    setp.gt.u32 %p, %nk, $(s);
+    @!%p bra L_fzp$(s);
+    mov.u64 %kx, $(s * 256);
+    #Q3G_XLOAD $(NA)
+    add.u32 %sb, %sm, $(s * STG);
+    #Q3G_XSTORE $(NA), $(BF)
+L_fzp$(s):
+#endrep
+    setp.gt.u32 %p, %nk, $(STAGES - 1);
+    @!%p bra L_fz_done;
+    mov.u64 %kx, $((STAGES - 1) * 256);
+    #Q3G_XLOAD $(NA)
+L_fz_done:
 #endmacro
 
 #macro Q3G_MMA BF, d0, d1, d2, d3, a0, a1, a2, a3, b0, b1
@@ -442,37 +633,40 @@ L_done:
 // 64 (2 x 2 of 32 x 32), l 128 x 128 (2 x 4 of 64 x 32; GLU 128 x 64);
 // t2, t3, n2, n3: t and n with 2 or 3 warp groups, one per segment of 1024
 // columns (K = 2048, 3072; plain products only). Every variant computes
-// every element the same way. (Tried and dropped, ledger kloop-q06: m, 128 x
+// every element the same way. The small variants (t, s, n, t2, t3, n2, n3)
+// also have the fused path (p_fuse != 0): the input read as f32 and normed /
+// rounded while staging, bit for bit as q3_xprep does it, so a product is
+// one launch. (Tried and dropped, ledger kloop-q06: m, 128 x
 // 64 and l without the running total for K <= 1024: no faster.)
-#Q3GEMM q3_gemm_t_bf, 16, 8, 1, 1, 1, 0, 1, 8
-#Q3GEMM q3_gemm_t_bf_glu, 16, 8, 1, 1, 1, 1, 1, 8
-#Q3GEMM q3_gemm_s_bf, 16, 32, 1, 4, 1, 0, 1, 6
-#Q3GEMM q3_gemm_s_bf_glu, 16, 32, 1, 4, 1, 1, 1, 6
-#Q3GEMM q3_gemm_n_bf, 32, 32, 2, 2, 1, 0, 1, 4
-#Q3GEMM q3_gemm_n_bf_glu, 32, 32, 2, 2, 1, 1, 1, 4
-#Q3GEMM q3_gemm_w_bf, 64, 32, 2, 2, 1, 0, 1, 4
-#Q3GEMM q3_gemm_w_bf_glu, 64, 32, 2, 2, 1, 1, 1, 4
-#Q3GEMM q3_gemm_m_bf, 64, 64, 2, 2, 1, 0, 1, 2
-#Q3GEMM q3_gemm_m_bf_glu, 64, 64, 2, 2, 1, 1, 1, 2
-#Q3GEMM q3_gemm_l_bf, 128, 128, 2, 4, 1, 0, 1, 3
-#Q3GEMM q3_gemm_l_bf_glu, 128, 64, 2, 4, 1, 1, 1, 3
-#Q3GEMM q3_gemm_t2_bf, 16, 8, 1, 1, 2, 0, 1, 6
-#Q3GEMM q3_gemm_t3_bf, 16, 8, 1, 1, 3, 0, 1, 5
-#Q3GEMM q3_gemm_n2_bf, 32, 32, 2, 2, 2, 0, 1, 3
-#Q3GEMM q3_gemm_n3_bf, 32, 32, 2, 2, 3, 0, 1, 3
-#Q3GEMM q3_gemm_t_h, 16, 8, 1, 1, 1, 0, 0, 8
-#Q3GEMM q3_gemm_t_h_glu, 16, 8, 1, 1, 1, 1, 0, 8
-#Q3GEMM q3_gemm_s_h, 16, 32, 1, 4, 1, 0, 0, 6
-#Q3GEMM q3_gemm_s_h_glu, 16, 32, 1, 4, 1, 1, 0, 6
-#Q3GEMM q3_gemm_n_h, 32, 32, 2, 2, 1, 0, 0, 4
-#Q3GEMM q3_gemm_n_h_glu, 32, 32, 2, 2, 1, 1, 0, 4
-#Q3GEMM q3_gemm_w_h, 64, 32, 2, 2, 1, 0, 0, 4
-#Q3GEMM q3_gemm_w_h_glu, 64, 32, 2, 2, 1, 1, 0, 4
-#Q3GEMM q3_gemm_m_h, 64, 64, 2, 2, 1, 0, 0, 2
-#Q3GEMM q3_gemm_m_h_glu, 64, 64, 2, 2, 1, 1, 0, 2
-#Q3GEMM q3_gemm_l_h, 128, 128, 2, 4, 1, 0, 0, 3
-#Q3GEMM q3_gemm_l_h_glu, 128, 64, 2, 4, 1, 1, 0, 3
-#Q3GEMM q3_gemm_t2_h, 16, 8, 1, 1, 2, 0, 0, 6
-#Q3GEMM q3_gemm_t3_h, 16, 8, 1, 1, 3, 0, 0, 5
-#Q3GEMM q3_gemm_n2_h, 32, 32, 2, 2, 2, 0, 0, 3
-#Q3GEMM q3_gemm_n3_h, 32, 32, 2, 2, 3, 0, 0, 3
+#Q3GEMM q3_gemm_t_bf, 16, 8, 1, 1, 1, 0, 1, 8, 1
+#Q3GEMM q3_gemm_t_bf_glu, 16, 8, 1, 1, 1, 1, 1, 8, 1
+#Q3GEMM q3_gemm_s_bf, 16, 32, 1, 4, 1, 0, 1, 6, 1
+#Q3GEMM q3_gemm_s_bf_glu, 16, 32, 1, 4, 1, 1, 1, 6, 1
+#Q3GEMM q3_gemm_n_bf, 32, 32, 2, 2, 1, 0, 1, 4, 1
+#Q3GEMM q3_gemm_n_bf_glu, 32, 32, 2, 2, 1, 1, 1, 4, 1
+#Q3GEMM q3_gemm_w_bf, 64, 32, 2, 2, 1, 0, 1, 4, 0
+#Q3GEMM q3_gemm_w_bf_glu, 64, 32, 2, 2, 1, 1, 1, 4, 0
+#Q3GEMM q3_gemm_m_bf, 64, 64, 2, 2, 1, 0, 1, 2, 0
+#Q3GEMM q3_gemm_m_bf_glu, 64, 64, 2, 2, 1, 1, 1, 2, 0
+#Q3GEMM q3_gemm_l_bf, 128, 128, 2, 4, 1, 0, 1, 3, 0
+#Q3GEMM q3_gemm_l_bf_glu, 128, 64, 2, 4, 1, 1, 1, 3, 0
+#Q3GEMM q3_gemm_t2_bf, 16, 8, 1, 1, 2, 0, 1, 6, 1
+#Q3GEMM q3_gemm_t3_bf, 16, 8, 1, 1, 3, 0, 1, 5, 1
+#Q3GEMM q3_gemm_n2_bf, 32, 32, 2, 2, 2, 0, 1, 3, 1
+#Q3GEMM q3_gemm_n3_bf, 32, 32, 2, 2, 3, 0, 1, 3, 1
+#Q3GEMM q3_gemm_t_h, 16, 8, 1, 1, 1, 0, 0, 8, 1
+#Q3GEMM q3_gemm_t_h_glu, 16, 8, 1, 1, 1, 1, 0, 8, 1
+#Q3GEMM q3_gemm_s_h, 16, 32, 1, 4, 1, 0, 0, 6, 1
+#Q3GEMM q3_gemm_s_h_glu, 16, 32, 1, 4, 1, 1, 0, 6, 1
+#Q3GEMM q3_gemm_n_h, 32, 32, 2, 2, 1, 0, 0, 4, 1
+#Q3GEMM q3_gemm_n_h_glu, 32, 32, 2, 2, 1, 1, 0, 4, 1
+#Q3GEMM q3_gemm_w_h, 64, 32, 2, 2, 1, 0, 0, 4, 0
+#Q3GEMM q3_gemm_w_h_glu, 64, 32, 2, 2, 1, 1, 0, 4, 0
+#Q3GEMM q3_gemm_m_h, 64, 64, 2, 2, 1, 0, 0, 2, 0
+#Q3GEMM q3_gemm_m_h_glu, 64, 64, 2, 2, 1, 1, 0, 2, 0
+#Q3GEMM q3_gemm_l_h, 128, 128, 2, 4, 1, 0, 0, 3, 0
+#Q3GEMM q3_gemm_l_h_glu, 128, 64, 2, 4, 1, 1, 0, 3, 0
+#Q3GEMM q3_gemm_t2_h, 16, 8, 1, 1, 2, 0, 0, 6, 1
+#Q3GEMM q3_gemm_t3_h, 16, 8, 1, 1, 3, 0, 0, 5, 1
+#Q3GEMM q3_gemm_n2_h, 32, 32, 2, 2, 2, 0, 0, 3, 1
+#Q3GEMM q3_gemm_n3_h, 32, 32, 2, 2, 3, 0, 0, 3, 1
