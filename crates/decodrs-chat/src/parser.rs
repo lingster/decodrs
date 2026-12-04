@@ -144,6 +144,11 @@ pub struct OutputParser {
     param_quote_open: bool,
     msg: ParsedMessage,
     id_gen: IdGen,
+    /// The model opens its own `<think>` block (Qwen3: the generation prompt
+    /// does not): a leading `<think>` switches to reasoning.
+    open_think: bool,
+    /// JSON-style tool calls keep `arguments` as written (Qwen3, Hermes style).
+    raw_args: bool,
 }
 
 impl OutputParser {
@@ -170,7 +175,17 @@ impl OutputParser {
             param_quote_open: false,
             msg: ParsedMessage::default(),
             id_gen: IdGen::new(),
+            open_think: false,
+            raw_args: false,
         }
+    }
+
+    /// Qwen3's output (Hermes-style JSON tool calls, the model opens its own
+    /// `<think>`): see [`crate::Qwen3Format`].
+    pub fn qwen3(mut self) -> Self {
+        self.open_think = true;
+        self.raw_args = true;
+        self
     }
 
     /// Use deterministic tool-call ids (`<prefix><n>`), for tests.
@@ -366,6 +381,18 @@ impl OutputParser {
         if !self.section_started {
             if !self.skip_ws(false) {
                 return false;
+            }
+            if self.open_think && self.cfg.extract_reasoning && self.msg.content.is_empty() && self.msg.reasoning_content.is_empty() {
+                const OPEN: &str = "<think>";
+                if self.buf.starts_with(OPEN) {
+                    self.consume(OPEN.len());
+                    self.open_think = false;
+                    self.state = State::Reasoning;
+                    return true;
+                }
+                if OPEN.starts_with(self.buf.as_str()) && !finishing {
+                    return false;
+                }
             }
             self.section_started = true;
         }
@@ -658,8 +685,10 @@ impl OutputParser {
             .ok()
             .and_then(|v| {
                 let name = v.get("name")?.as_str()?.to_string();
-                let args = match v.get("arguments").or_else(|| v.get("parameters")) {
+                let key = if v.get("arguments").is_some() { "arguments" } else { "parameters" };
+                let args = match v.get(key) {
                     Some(Value::String(s)) => s.clone(),
+                    Some(a) if self.raw_args => crate::json_span::raw_member(body.trim(), key).map_or_else(|| a.to_string(), str::to_string),
                     Some(a) => a.to_string(),
                     None => "{}".to_string(),
                 };
