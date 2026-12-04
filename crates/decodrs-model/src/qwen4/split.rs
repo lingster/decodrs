@@ -73,6 +73,21 @@ impl Shards {
     }
 }
 
+/// Ask the kernel to drop `path`'s pages from the page cache
+/// (`posix_fadvise(POSIX_FADV_DONTNEED)`; pages mapped by a process stay).
+pub fn drop_page_cache(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    extern "C" {
+        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+    }
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    let f = std::fs::File::open(path)?;
+    match unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) } {
+        0 => Ok(()),
+        e => Err(std::io::Error::from_raw_os_error(e)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

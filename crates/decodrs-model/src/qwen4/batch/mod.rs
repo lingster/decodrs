@@ -101,14 +101,9 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
     /// in `model`; every other weight is uploaded.
     pub fn new(mut be: B, model: std::sync::Arc<Qwen4Model>, o: &Q4BatchOptions) -> Result<Self, String> {
         let hp = model.hparams().clone();
-        // the n-gram table is read 16 scattered rows per token: no readahead;
-        // token_embd (0.27 GB) is read in now
-        if let Some(t) = &model.weights().ple_table {
-            t.advise(true);
-        }
-        model.weights().token_embd.advise(false);
         let split = o.split.unwrap_or(hp.n_layer / 2);
         let w = DevWeights::upload(&mut be, &hp, model.weights(), split, o.n_ctx)?;
+        host::settle_page_cache(&model);
         let arena = Arena::new(&mut be, &hp, o.max_rows, o.max_seqs.min(o.max_rows))?;
         let budget = match o.budget_bytes {
             0 => be.mem_info().map_err(dev)?.0.checked_sub(o.keep_free).ok_or("qwen4 batch: no device memory left for a sequence pool")?,
