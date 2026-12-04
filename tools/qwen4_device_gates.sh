@@ -44,7 +44,7 @@ serve() {
         "tools":[{"type":"function","function":{"name":"get_weather","description":"Current weather of a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}' >"$LOGS/tool.json"
     python3 bench/agentbench.py run "$u" --trace "$REF/agentbench/trace.json" --label decodrs --out "$LOGS/agentbench1.json" >"$LOGS/agentbench1.txt" 2>&1
     python3 bench/agentbench.py run "$u" --trace "$REF/agentbench/trace.json" --label decodrs-2nd --salt second --out "$LOGS/agentbench2.json" >"$LOGS/agentbench2.txt" 2>&1
-    kill "$pid"; wait "$pid"
+    kill "$pid"; wait "$pid"; sleep 5
     # single stream, as the reference was measured (-np 1)
     "$bin" -m "$GEN" -np 1 -c 32768 --port "$PORT" >"$LOGS/server-np1.log" 2>&1 &
     pid=$!
@@ -54,7 +54,7 @@ serve() {
     python3 .claude/skills/gguf-port/scripts/bench_openai.py run "$u" --label decodrs --out "$LOGS/bench.json" --text bench/prompt.md --sizes "$sizes" --gen 200 --runs 3
     python3 .claude/skills/gguf-port/scripts/bench_openai.py compare "$REF/ref.json" "$LOGS/bench.json"
     kill "$pid"; wait "$pid"
-    grep -q '"tool_calls"' "$LOGS/tool.json" && grep -q 'Paris' "$LOGS/chat.json"
+    grep -q '"tool_calls"' "$LOGS/tool.json" && grep -q 'Paris' "$LOGS/chat.json" && [ -s "$LOGS/bench.json" ] && [ -s "$LOGS/agentbench2.json" ]
 }
 
 for s in "${stages[@]}"; do
