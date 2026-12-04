@@ -64,7 +64,7 @@
     sub.u64 %a, %wp, %off;
     ld.global.nc.u32 %dd, [%a + $(512 * NP + 256 * META)];
     // the activations' round trip overlaps the weights'
-    #TOK_STAGE
+    #TOK_STAGE 0
     #KG_DECODE $(FMT)
     #KQ_PAIR_LOOP $(UNIT), 0
     #MV_EPILOGUE $(MANY)

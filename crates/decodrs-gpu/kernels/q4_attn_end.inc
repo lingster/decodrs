@@ -1,7 +1,7 @@
-// q4_attn (kernels/q4_attn.ptx), inline: the end of a chunk. The warps'
-// partial sums meet in shared memory (over the queries, no longer read) as
-// ((w3 + w2) + w1) + w0; warp 0 writes each head's record
-// ((t * n_head + head) * maxch + c) * REC floats: m, l, pad, pad, acc[256].
+// q4_attn (kernels/q4_attn.ptx), inline: the end of a record (entries jsb ..
+// ib). The warps' partial sums meet in shared memory as ((w3 + w2) + w1) +
+// w0; warp 0 writes each head's record ((t * n_head + head) * maxch + jsb /
+// SUB) * REC floats: m, l, pad, pad, acc[256].
     shl.b32 %w, %lane, 5;
     add.u32 %w, %w, %base;
 #rep st 0 4
@@ -26,13 +26,14 @@ L_red_$(st):
 #endif
 #endrep
     setp.ne.u32 %p, %warp, 0;
-    @%p bra L_exit;
+    @%p bra L_rec_done;
     ld.param.u64 %b, [p_part];
+    shr.u32 %c, %jsb, $(7);          // the record's slot (SUB = 128)
     ld.param.u32 %u, [p_maxch];
     setp.eq.u32 %q, %lane, 0;
     mul.wide.u32 %rowk, %lane, 32;
 #rep v 0 G
-    mul.lo.u32 %e, %g, $(G);
+    mov.u32 %e, %h0;
     mad.lo.u32 %e, %t, %nh, %e;
     add.u32 %e, %e, $(v);
     mad.lo.u32 %e, %e, %u, %c;
@@ -46,3 +47,4 @@ L_red_$(st):
     st.global.v4.f32 [%a + 16], {%acc$(v * 8), %acc$(v * 8 + 1), %acc$(v * 8 + 2), %acc$(v * 8 + 3)};
     st.global.v4.f32 [%a + 32], {%acc$(v * 8 + 4), %acc$(v * 8 + 5), %acc$(v * 8 + 6), %acc$(v * 8 + 7)};
 #endrep
+L_rec_done:

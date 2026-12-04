@@ -366,10 +366,17 @@ impl NvBackend {
     /// `Ok(backend)` or `None` when no usable NVIDIA device/driver exists
     /// (prints the reason to stderr). Tests use this to skip gracefully.
     pub fn try_new() -> Option<NvBackend> {
-        match Self::new() {
+        Self::try_with_options(NvOptions::default())
+    }
+
+    /// [`Self::with_options`], or `None` (reason on stderr) for a test to
+    /// skip; under `DECODRS_REQUIRE_GPU=1` a failure panics instead
+    /// ([`crate::require`]).
+    pub fn try_with_options(opts: NvOptions) -> Option<NvBackend> {
+        match Self::with_options(opts) {
             Ok(b) => Some(b),
             Err(e) => {
-                eprintln!("decodrs-gpu: NVIDIA backend not available, skipping: {}", e);
+                crate::require::unavailable("NVIDIA backend", 1, &e);
                 None
             }
         }

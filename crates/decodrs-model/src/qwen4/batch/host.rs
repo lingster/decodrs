@@ -10,6 +10,7 @@ use rayon::prelude::*;
 use decodrs_gpu::q4::Qwen4Ops;
 
 use super::super::hc::hc_init;
+use super::super::model::Qwen4Model;
 use super::super::ple::ngram_rows;
 use super::{Q4Entry, Qwen4Batch};
 
@@ -40,5 +41,41 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
             _ => None,
         };
         (hc_init(hp, &emb), ngram)
+    }
+}
+
+/// After the upload, what the host keeps reading should stay in the page
+/// cache: the 28.8 GB n-gram table (16 scattered rows per token) and
+/// `token_embd`. The uploaded weights of the first shard are dropped from
+/// the page cache (both do not fit 62 GB of RAM), `token_embd` is read back
+/// in, and the table is read in by a background thread, after which faults
+/// on it read no ahead. `DECODRS_Q4_WARM_TABLE=0` leaves the page cache alone.
+pub(super) fn settle_page_cache(model: &std::sync::Arc<Qwen4Model>) {
+    let w = model.weights();
+    if let Some(t) = &w.ple_table {
+        t.advise(true);
+    }
+    if std::env::var("DECODRS_Q4_WARM_TABLE").is_ok_and(|v| v == "0") {
+        w.token_embd.advise(false);
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    if let Err(e) = model.shards().meta().release_pages() {
+        eprintln!("qwen4: could not unmap the first shard's pages: {e}");
+    }
+    if let Some(first) = model.shards().paths.first() {
+        if let Err(e) = super::super::split::drop_page_cache(first) {
+            eprintln!("qwen4: could not drop {} from the page cache: {e}", first.display());
+        }
+    }
+    w.token_embd.advise(false);
+    eprintln!("qwen4: the first shard's weights left the page cache ({:.1} s)", t0.elapsed().as_secs_f64());
+    if let Some(t) = &w.ple_table {
+        let t = t.clone();
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            let n = t.prefetch();
+            eprintln!("qwen4: n-gram table ({:.1} GiB) read into the page cache in {:.1} s", n as f64 / (1u64 << 30) as f64, t0.elapsed().as_secs_f64());
+        });
     }
 }

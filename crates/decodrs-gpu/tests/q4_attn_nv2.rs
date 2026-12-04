@@ -15,8 +15,8 @@ use decodrs_gpu::cpu::CpuBackend;
 use decodrs_gpu::nv2::Nv2Backend;
 use decodrs_gpu::q4::Qwen4Ops;
 use decodrs_gpu::View;
-use q4::ops::{attention, get, get_u32, prep, select, upload, Dev};
-use q4::{Cfg, Host, HD, NH};
+use q4::ops::{attention, free, get, get_u32, prep, select, upload, Dev};
+use q4::{Cfg, Host, HD};
 
 fn dense<B: Qwen4Ops>(be: &mut B, x: &[f32]) -> View {
     let b: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -31,8 +31,10 @@ fn chain<B: Qwen4Ops>(be: &mut B, h: &Host, part: usize) -> (Vec<f32>, Vec<u32>,
     prep(be, h, &d).unwrap();
     select(be, h, &d, Some(d.iq_out)).unwrap();
     attention(be, h, &d, Some(d.q_out), true).unwrap();
-    let q = get(be, d.q_out, h.n_rows * NH * HD);
-    (q, get_u32(be, d.sel, h.n_rows * h.cfg.n_top), get(be, d.out, h.n_rows * NH * HD))
+    let q = get(be, d.q_out, h.n_rows * h.cfg.nh * HD);
+    let r = (q, get_u32(be, d.sel, h.n_rows * h.cfg.n_top), get(be, d.out, h.n_rows * h.cfg.nh * HD));
+    free(be, &d);
+    r
 }
 
 #[test]
@@ -42,7 +44,14 @@ fn both_cards_match_the_cpu() {
         return;
     };
     let mut cpu = CpuBackend::new();
-    for (cfg, seqs) in [(Cfg { page_rows: 16, ..Cfg::new(8) }, vec![(40, 1), (103, 2), (0, 9)]), (Cfg::new(512), vec![(2049, 5), (3000, 1)])] {
+    let cases = [
+        (Cfg { page_rows: 16, ..Cfg::new(8) }, vec![(40, 1), (103, 2), (0, 9)]),
+        (Cfg::new(512), vec![(2049, 5), (3000, 1)]),
+        // Qwen4-35B-A3B: 16 query heads
+        (Cfg { nh: 16, page_rows: 16, ..Cfg::new(8) }, vec![(40, 1), (103, 2), (0, 9)]),
+        (Cfg { nh: 16, ..Cfg::new(512) }, vec![(2049, 5), (3000, 1)]),
+    ];
+    for (cfg, seqs) in cases {
         let h = Host::new(Cfg { prefill_rows: false, ..cfg }, &seqs);
         let (qc, sc, oc) = chain(&mut cpu, &h, 0);
         for part in [5, 40] {

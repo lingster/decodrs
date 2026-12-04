@@ -52,7 +52,9 @@ fn u32s(nv: &mut NvBackend, bufs: &mut Vec<Buf>, x: &[u32]) -> View {
     b.into()
 }
 
-fn case(nv: &mut NvBackend, seqs: &[(usize, usize)]) -> Case {
+/// `shared`: every sequence's page table points at sequence 0's blocks (a
+/// common prefix covering the whole context; the rows still differ in queries).
+fn case(nv: &mut NvBackend, seqs: &[(usize, usize)], shared: bool) -> Case {
     let mut rng = Rng(seqs.len() as u64 * 977 + seqs[0].0 as u64);
     let mut bufs = Vec::new();
     let nr: usize = seqs.iter().map(|s| s.1).sum();
@@ -62,15 +64,17 @@ fn case(nv: &mut NvBackend, seqs: &[(usize, usize)]) -> Case {
     let block_bytes = pooled_off + PR / 4 * IHD * 2;
     let n_blocks = seqs.len() * stride;
     let pool = nv.alloc(n_blocks * block_bytes).unwrap();
-    // random f16 rows: one random block copied everywhere
-    let one: Vec<f32> = (0..block_bytes / 2).map(|_| (rng.next_u64() % 2001) as f32 / 1000.0 - 1.0).collect();
+    // random f16 rows: a random block plus 4,096 values, copied to each block
+    // from a different offset (no two blocks' keys alike)
+    let one: Vec<f32> = (0..block_bytes / 2 + 4096).map(|_| (rng.next_u64() % 2001) as f32 / 1000.0 - 1.0).collect();
     let src = nv.alloc_f32(&one).unwrap();
     for b in 0..n_blocks {
-        nv.store_f16(src.into(), View { buf: pool, off: b * block_bytes }, block_bytes / 2).unwrap();
+        let from = View::from(src).add_f32((b * 997) % 4096);
+        nv.store_f16(from, View { buf: pool, off: b * block_bytes }, block_bytes / 2).unwrap();
     }
     nv.free(src).unwrap();
     bufs.push(pool);
-    let table: Vec<u32> = (0..n_blocks as u32).collect();
+    let table: Vec<u32> = (0..n_blocks).map(|i| if shared { i % stride } else { i } as u32).collect();
     let (mut pos, mut seq, mut span) = (Vec::new(), Vec::new(), Vec::new());
     for (s, &(start, n)) in seqs.iter().enumerate() {
         span.extend([pos.len() as u32, n as u32]);
@@ -120,7 +124,7 @@ fn attn(nv: &mut NvBackend, c: &Case) {
     nv.q4_attention(&a).unwrap();
 }
 
-/// (name, sequences as (first position, rows))
+/// (name, sequences as (first position, rows)); names with "shared" share pages
 fn cases() -> Vec<(String, Vec<(usize, usize)>)> {
     let mut v = Vec::new();
     for r in [1usize, 4, 16] {
@@ -130,6 +134,9 @@ fn cases() -> Vec<(String, Vec<(usize, usize)>)> {
         for &r in rs {
             v.push((format!("dec sel ctx {}K R={r}", ctx / 1024), (0..r).map(|_| (ctx - 1, 1)).collect()));
         }
+    }
+    for ctx in [2051usize, 16384, 65536] {
+        v.push((format!("shared dec ctx {} R=16", ctx), (0..16).map(|_| (ctx - 1, 1)).collect()));
     }
     v.push(("prompt 256 at 0".into(), vec![(0, 256)]));
     v.push(("prompt 256 at 2048 +3 dec".into(), vec![(2048, 256), (3000, 1), (7000, 1), (9000, 1)]));
@@ -145,7 +152,7 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>) {
             if only.is_some_and(|o| !o.split('|').any(|x| full.contains(x))) {
                 continue;
             }
-            let c = case(nv, &seqs);
+            let c = case(nv, &seqs, name.contains("shared"));
             let f = |nv: &mut NvBackend| match op {
                 "q4_attn" => attn(nv, &c),
                 "q4_select" => select(nv, &c),

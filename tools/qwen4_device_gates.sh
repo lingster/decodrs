@@ -30,11 +30,11 @@ step() { # name, command...: run, log, record pass/fail
     echo "$name: $r ($((SECONDS - t0)) s)" >>"$LOGS/summary.txt"
 }
 
-t() { cargo test --release -p decodrs-model --test "$@"; }
+T=(cargo test --release -p decodrs-model --test)
 
 serve() {
     local bin=$CARGO_TARGET_DIR/release/decodrs-server
-    "$bin" -m "$GEN" -np 4 -c 65536 --port "$PORT" >"$LOGS/server.log" 2>&1 &
+    "$bin" -m "$GEN" -np 4 -c 65536 --reasoning-effort default --port "$PORT" >"$LOGS/server.log" 2>&1 &
     local pid=$!
     for _ in $(seq 600); do curl -sf "localhost:$PORT/health" >/dev/null && break; sleep 1; done
     local u="http://localhost:$PORT"
@@ -44,9 +44,9 @@ serve() {
         "tools":[{"type":"function","function":{"name":"get_weather","description":"Current weather of a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}' >"$LOGS/tool.json"
     python3 bench/agentbench.py run "$u" --trace "$REF/agentbench/trace.json" --label decodrs --out "$LOGS/agentbench1.json" >"$LOGS/agentbench1.txt" 2>&1
     python3 bench/agentbench.py run "$u" --trace "$REF/agentbench/trace.json" --label decodrs-2nd --salt second --out "$LOGS/agentbench2.json" >"$LOGS/agentbench2.txt" 2>&1
-    kill "$pid"; wait "$pid"
+    kill "$pid"; wait "$pid"; sleep 5
     # single stream, as the reference was measured (-np 1)
-    "$bin" -m "$GEN" -np 1 -c 32768 --port "$PORT" >"$LOGS/server-np1.log" 2>&1 &
+    "$bin" -m "$GEN" -np 1 -c 32768 --reasoning-effort default --port "$PORT" >"$LOGS/server-np1.log" 2>&1 &
     pid=$!
     for _ in $(seq 600); do curl -sf "localhost:$PORT/health" >/dev/null && break; sleep 1; done
     local sizes
@@ -54,20 +54,22 @@ serve() {
     python3 .claude/skills/gguf-port/scripts/bench_openai.py run "$u" --label decodrs --out "$LOGS/bench.json" --text bench/prompt.md --sizes "$sizes" --gen 200 --runs 3
     python3 .claude/skills/gguf-port/scripts/bench_openai.py compare "$REF/ref.json" "$LOGS/bench.json"
     kill "$pid"; wait "$pid"
-    grep -q '"tool_calls"' "$LOGS/tool.json" && grep -q 'Paris' "$LOGS/chat.json"
+    grep -q '"tool_calls"' "$LOGS/tool.json" && grep -q 'Paris' "$LOGS/chat.json" && [ -s "$LOGS/bench.json" ] && [ -s "$LOGS/agentbench2.json" ]
 }
 
 for s in "${stages[@]}"; do
     case $s in
     build) step build cargo build --release --workspace --examples --tests ;;
     tiny)
-        step tiny-nv env DECODRS_Q4_BACKEND=nv t qwen4_batch -- --test-threads=1 --nocapture
-        step tiny-nv2 env DECODRS_Q4_BACKEND=nv2 t qwen4_batch -- --test-threads=1 --nocapture ;;
+        step tiny-nv env DECODRS_Q4_BACKEND=nv "${T[@]}" qwen4_batch -- --test-threads=1 --nocapture
+        step tiny-nv2 env DECODRS_Q4_BACKEND=nv2 "${T[@]}" qwen4_batch -- --test-threads=1 --nocapture ;;
     bench)
         step bench-512 cargo run --release -p decodrs-model --example q4_bench -- "$GEN" 512 1,8
         step bench-4096 cargo run --release -p decodrs-model --example q4_bench -- "$GEN" 4096 1,8 ;;
-    real) step real-general env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" t qwen4_batch_real -- --test-threads=1 --nocapture ;;
-    coder) step real-coder env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_CODER_MODEL="$CODER" t qwen4_batch_real -- --test-threads=1 --nocapture coder ;;
+    real)
+        step real-next env DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture next_
+        step real-greedy env DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture greedy_general ;;
+    coder) step real-coder env DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_CODER_MODEL="$CODER" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture coder ;;
     serve) step serve serve ;;
     regress)
         step workspace cargo test --release --workspace --no-fail-fast

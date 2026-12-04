@@ -17,7 +17,7 @@ use common::assert_close;
 use decodrs_gpu::q4::Qwen4Ops;
 use decodrs_gpu::nv::NvBackend;
 use q4::ops::{attention, get, get_u32, prep, select, upload};
-use q4::{Cfg, Host, HD, NH};
+use q4::{Cfg, Host, HD};
 
 trait Poison: Qwen4Ops {
     fn poison(&mut self) {}
@@ -38,7 +38,7 @@ fn chain<B: Poison>(be: &mut B, h: &Host) -> (Vec<u32>, Vec<f32>) {
     select(be, h, &d, Some(d.iq_out)).unwrap();
     be.poison();
     attention(be, h, &d, Some(d.q_out), true).unwrap();
-    (get_u32(be, d.sel, h.n_rows * h.cfg.n_top), get(be, d.out, h.n_rows * NH * HD))
+    (get_u32(be, d.sel, h.n_rows * h.cfg.n_top), get(be, d.out, h.n_rows * h.cfg.nh * HD))
 }
 
 fn run(cfg: Cfg, seqs: &[(usize, usize)]) {
@@ -63,4 +63,11 @@ fn prompt_rows() {
     // 64 rows crossing the budget edge, plus decode rows of other sequences
     run(Cfg::new(512), &[(2020, 64), (3000, 1), (7, 3)]);
     run(Cfg { page_rows: 48, ..Cfg::new(8) }, &[(0, 130), (61, 7)]);
+}
+
+/// Qwen4-35B-A3B: 16 query heads over 2 KV heads.
+#[test]
+fn sixteen_query_heads() {
+    run(Cfg { nh: 16, page_rows: 16, ..Cfg::new(8) }, &[(40, 1), (103, 1), (0, 70), (31, 1)]);
+    run(Cfg { nh: 16, ..Cfg::new(512) }, &[(2040, 30), (6000, 1)]);
 }

@@ -168,3 +168,40 @@ fn many_products_in_one_call() {
         }
     }
 }
+
+/// Skewed routing (real prompts send most rows to a few experts): the
+/// prefill path puts experts of more than 8 pairs in 32-pair tiles (a
+/// second tile table and launch); every result is still the host
+/// definition's, every format family.
+#[test]
+fn skewed_routing_two_tables() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(29);
+    for fmt in [QFmt::Q2_0, QFmt::Q4K, QFmt::Iq3S] {
+        let (rows, cols, n_mat, k, n_rows) = (96usize, 512usize, 48usize, 10usize, 200usize);
+        let w = random_matrix(fmt, &mut rng, rows, cols, n_mat);
+        // per row: experts 0..3 most of the time, then a geometric tail
+        let mut ids = Vec::new();
+        for _ in 0..n_rows {
+            let mut row: Vec<u32> = Vec::new();
+            while row.len() < k {
+                let r = rng.uniform();
+                let e = if r < 0.5 { (rng.next_u64() % 4) as u32 } else { (rng.next_u64() % n_mat as u64) as u32 };
+                if !row.contains(&e) {
+                    row.push(e);
+                }
+            }
+            ids.extend(row);
+        }
+        for per_slot in [false, true] {
+            let x = x_for(&mut rng, if per_slot { n_rows * k } else { n_rows }, cols);
+            let c = Case { fmt, w: &w, rows, cols, n_mat, scale: None, x: &x, n_rows, experts: Some((&ids, k, per_slot)) };
+            let want = c.reference();
+            for kk in [QKernels::Mma, QKernels::Auto] {
+                nv.set_q_kernels(kk);
+                same_bits(&format!("{fmt:?} skewed per_slot={per_slot} {kk:?}"), &c.run(&mut nv), &want);
+            }
+            nv.set_q_kernels(QKernels::Auto);
+        }
+    }
+}

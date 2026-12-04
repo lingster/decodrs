@@ -101,7 +101,7 @@ fn contents_follow_the_ops_across_devices() {
 #[test]
 fn weights_are_placed_by_the_split() {
     for (split, want) in [(0.0f32, [1, 1, 1, 1]), (0.5, [0, 0, 1, 1]), (1.0, [0, 0, 0, 0])] {
-        let Ok(mut nv) = Nv2Backend::with_options(Nv2Options { split, ..Default::default() }) else { return };
+        let Some(mut nv) = Nv2Backend::try_with_options(Nv2Options { split, ..Default::default() }) else { return };
         let mut cpu = CpuBackend::new();
         let mut seed = 3u64;
         for (part, dev) in want.into_iter().enumerate() {

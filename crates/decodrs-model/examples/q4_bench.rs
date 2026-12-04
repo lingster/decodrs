@@ -120,4 +120,31 @@ fn main() {
     for (name, s, n) in prof {
         println!("  {name:28} {:8.3} ms  {n:4} calls  {:6.1} us/call", s * 1e3, s * 1e6 / n as f64);
     }
+    // real routing: a 256-row chunk of real text (p3000_prose), distinct
+    // experts per block, and one block's (row, slot) ids to a file
+    let fx: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/qwen4exp/next_token_top20.json")).unwrap();
+    let text: Vec<u32> = fx["cases"]["p3000_prose"]["prompt_ids"].as_array().unwrap().iter().take(256).map(|x| x.as_u64().unwrap() as u32 % VOCAB.get().unwrap()).collect();
+    let ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(usize, Vec<u32>)>::new()));
+    let sink = ids.clone();
+    bench.b.set_trace(Some(Box::new(move |il, name, data: &[f32]| {
+        if name == "moe_ids" {
+            sink.lock().unwrap().push((il, data.iter().map(|x| x.to_bits()).collect()));
+        }
+    })));
+    let mut real = bench.open(max_seqs as u32 + 2);
+    bench.pass(&mut [(&mut real, text.clone())]);
+    bench.b.set_trace(None);
+    let ids = ids.lock().unwrap();
+    let mut distinct: Vec<usize> = ids.iter().map(|(_, v)| v.iter().collect::<std::collections::BTreeSet<_>>().len()).collect();
+    distinct.sort_unstable();
+    if !distinct.is_empty() {
+        println!("real routing, {} rows of p3000_prose, distinct experts per block: min {} / median {} / max {} (of {} experts, k = {})", text.len(), distinct[0], distinct[distinct.len() / 2], distinct[distinct.len() - 1], bench.b.hparams().n_expert, bench.b.hparams().n_expert_used);
+        let dir = std::env::var("DECODRS_Q4_ROUTING_DIR").unwrap_or_else(|_| "/data/cache/bonsai/q-dev-logs".into());
+        let k = bench.b.hparams().n_expert_used;
+        let (il, v) = &ids[ids.len() / 2];
+        let path = format!("{dir}/routing_p3000_prose_256rows_block{il}.txt");
+        let body: String = v.chunks(k).enumerate().map(|(r, e)| format!("{r} {}\n", e.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" "))).collect();
+        std::fs::write(&path, format!("# row, then the {k} expert ids of its slots 0..{k} (descending router weight); block {il}, 256 rows of p3000_prose\n{body}")).unwrap();
+        println!("block {il}'s (row, slot) expert ids written to {path}");
+    }
 }

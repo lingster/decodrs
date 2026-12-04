@@ -154,10 +154,17 @@ impl Nv2Backend {
     /// `Some(backend)`, or `None` (reason on stderr) when two usable NVIDIA
     /// devices are not present. Tests use this to skip.
     pub fn try_new() -> Option<Nv2Backend> {
-        match Self::new() {
+        Self::try_with_options(Nv2Options::default())
+    }
+
+    /// [`Self::with_options`], or `None` (reason on stderr) for a test to
+    /// skip; under `DECODRS_REQUIRE_GPU=2` a failure panics instead
+    /// ([`crate::require`]).
+    pub fn try_with_options(opts: Nv2Options) -> Option<Nv2Backend> {
+        match Self::with_options(opts) {
             Ok(b) => Some(b),
             Err(e) => {
-                eprintln!("decodrs-gpu: two-device NVIDIA backend not available, skipping: {}", e);
+                crate::require::unavailable("two-device NVIDIA backend", 2, &e);
                 None
             }
         }

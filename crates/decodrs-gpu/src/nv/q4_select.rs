@@ -1,5 +1,6 @@
 //! [`Qwen4Ops::q4_select`](crate::q4::Qwen4Ops) on the NVIDIA backend: the
-//! indexer's scores (`kernels/q4_score.ptx`, a thread per (row, pool)) into
+//! indexer's scores (`kernels/q4_score.ptx`, a thread per pool for a tile of
+//! up to 8 consecutive rows of one sequence, which read each key once) into
 //! a scratch row per call row, then the per-row top `n_top`
 //! (`kernels/q4_topk.ptx`, a CTA per row, radix select + ordered compaction).
 //!
@@ -14,11 +15,15 @@ use super::{Arg, NvBackend};
 use crate::q4::Q4Select;
 use crate::Result;
 
+/// Rows of one sequence sharing a score CTA's key reads (`RT` of the tiled entry).
+const Q4_SCORE_TILE: usize = 8;
+
 impl NvBackend {
     pub(crate) fn q4_select_nv(&mut self, a: &Q4Select) -> Result<()> {
         const W: &str = "q4_select";
         let nr = a.rows.n_rows;
-        let entry = Q4_IHEADS.iter().find(|h| h.0 == a.idx_heads).map(|h| h.1);
+        // tiles of 8 rows while a sequence has several rows in the call
+        let entry = Q4_IHEADS.iter().find(|h| h.0 == a.idx_heads).map(|h| if a.rows.max_seq_rows > 1 { h.2 } else { h.1 });
         let Some(entry) = entry.filter(|_| a.idx_hd == Q4_IHD && a.ratio > 0 && a.n_top > 0) else {
             return Err(shape(W, format!("the kernels serve {:?} heads of {Q4_IHD}, ratio > 0, n_top > 0 (got {} x {}, {}, {})", Q4_IHEADS.map(|h| h.0), a.idx_heads, a.idx_hd, a.ratio, a.n_top)));
         };
@@ -31,7 +36,7 @@ impl NvBackend {
         let q = self.ptr_f32(a.q, nr * a.idx_heads * Q4_IHD)?;
         let sel = self.ptr(a.sel, nr * a.n_top * 4)?;
         let pos = self.ptr(a.rows.pos, nr * 4)?;
-        let seq = self.ptr(a.rows.seq, nr * 4)?;
+        let span = self.ptr(a.rows.span, a.rows.n_seqs * 8)?;
         let scs = max_vis.next_multiple_of(32);
         if nr * scs > u32::MAX as usize {
             return Err(shape(W, format!("{nr} rows of {max_vis} pools is too many")));
@@ -42,7 +47,7 @@ impl NvBackend {
         let inv = 1.0 / (a.idx_hd as f32).sqrt();
         self.launch(
             entry,
-            (max_vis.div_ceil(128) as u32, nr as u32),
+            (max_vis.div_ceil(128) as u32, if a.rows.max_seq_rows > 1 { nr.div_ceil(Q4_SCORE_TILE) + a.rows.n_seqs } else { nr } as u32),
             128,
             0,
             &[
@@ -53,7 +58,8 @@ impl NvBackend {
                 prows,
                 bb,
                 Arg::Ptr(pos),
-                Arg::Ptr(seq),
+                Arg::Ptr(span),
+                Arg::U32(a.rows.n_seqs as u32),
                 Arg::Ptr(sc),
                 Arg::U32(scs as u32),
                 Arg::U32(a.ratio as u32),

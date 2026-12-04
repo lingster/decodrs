@@ -74,16 +74,21 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ink_prep", 96, 256),
     // Qwen3.8 attention (128-thread CTAs, 12 query heads x 8 dims of
     // accumulators per thread): at <= 255 regs 2 CTAs per SM; 19.2 KiB shared
-    ("q4_attn", 255, 20 * 1024),
+    ("q4_attn", 255, 32 * 1024),
     ("q4_attn_g2", 255, 20 * 1024),
+    ("q4_attn_h6", 255, 20 * 1024),
+    ("q4_attn_g8", 255, 28 * 1024),
+    ("q4_attn_h4", 255, 16 * 1024),
     ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),
-    // indexer: a thread per pool (4 dots, a key half in registers) with the
-    // row's 4 x 128 queries in shared memory; top-k: 512 threads, 2048 bins
-    ("q4_score", 96, 2048),
-    ("q4_score_h2", 96, 2048),
-    ("q4_topk", 64, 9 * 1024),
+    // indexer: a thread per pool (8 rows x 4 dots, a key half in registers) with the
+    // tile's 8 x 4 x 128 queries in shared memory; top-k: 512 threads (32 keys each
+    // in registers, <= 128 regs), 2048 bins
+    ("q4_score", 128, 2 * 1024),
+    ("q4_score_t8", 128, 16 * 1024),
+    ("q4_score_h2", 128, 8 * 1024),
+    ("q4_topk", 128, 9 * 1024),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),
@@ -207,6 +212,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("fp4_mma_j4", 136, 0),
     // the expert sort: one 1024-thread CTA, dynamic shared memory
     ("moe_sort", 32, 0),
+    // the two-table sort of the qwen4exp formats' expert prefill
+    ("moe_sort2", 32, 0),
     // --- qwen4exp weight formats ---
     // the few-row kernels with the SiLU GLU epilogue (gate and up tile per
     // CTA, as the SITU ones): <= 80
@@ -306,6 +313,33 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("iq3s_mma_j2", 96, 0),
     ("iq3s_mma_j3", 168, 0),
     ("iq3s_mma_j4", 168, 0),
+    // products of different formats in one launch (kernels/qmix_mv.ptx):
+    // the bodies' budget (and fp4_mv_many_d's for the dense part)
+    ("qmix_mv_many_d", 96, 0),
+    // few-row kernels reading a gate/up pair through silu_mul (the shared
+    // expert's down product): the few-row budget
+    ("q2_mv_gin", 80, 0),
+    ("q3k_mv_gin", 80, 0),
+    ("q4k_mv_gin", 80, 0),
+    ("q5k_mv_gin", 80, 0),
+    ("q6k_mv_gin", 80, 0),
+    ("iq4xs_mv_gin", 80, 0),
+    ("q4_0_mv_gin", 80, 0),
+    ("q5_0_mv_gin", 80, 0),
+    ("iq4nl_mv_gin", 80, 0),
+    ("q8_act_glu", 42, 0),
+    // 64-pair tensor-core tiles (wide dense calls): 32 accumulators and
+    // 32 partial sums per thread plus the decode: one or two 128-thread
+    // CTAs per SM
+    ("q2_mma_j8", 255, 0),
+    ("q3k_mma_j8", 255, 0),
+    ("q4k_mma_j8", 255, 0),
+    ("q5k_mma_j8", 255, 0),
+    ("q6k_mma_j8", 255, 0),
+    ("iq4xs_mma_j8", 255, 0),
+    ("q4_0_mma_j8", 255, 0),
+    ("q5_0_mma_j8", 255, 0),
+    ("iq4nl_mma_j8", 255, 0),
     // the GLU of a stacked gate/up product (kernels/qglu.ptx): elementwise
     ("glu_split", 42, 0),
     // --- Inkling-2 glue (kernels/inkg_*.ptx) ---

@@ -118,6 +118,12 @@ impl Mat {
         self.gguf.advise(&self.info, random);
     }
 
+    /// Read the whole tensor into the page cache ([`GgufFile::prefetch`]);
+    /// blocks until done, returns the bytes read.
+    pub fn prefetch(&self) -> usize {
+        self.gguf.prefetch(&self.info)
+    }
+
     pub fn tensor_bytes(&self) -> &[u8] {
         self.gguf.tensor_bytes(&self.info)
     }

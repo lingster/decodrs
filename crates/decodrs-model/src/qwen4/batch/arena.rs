@@ -34,15 +34,15 @@ pub struct Arena {
     pub o: View,
     pub out: View,
     /// MoE: ids, weights, shared gate, activations, an up product when gate
-    /// and up are separate, routed products, shared activations / product.
+    /// and up are separate, routed products, the shared expert's scratch and product.
     pub ids: View,
     pub wts: View,
     pub sgate: View,
     pub act: View,
     pub act_up: View,
     pub src: View,
-    pub sh_act: View,
-    pub sh_up: View,
+    /// Shared expert scratch `[2][R][nff]`.
+    pub sh_gu: View,
     pub shared: View,
     /// Output head: gathered rows `[L][n_embd]`, logits `[L][n_vocab]`.
     pub head_in: View,
@@ -91,8 +91,7 @@ impl Arena {
             act: take(rows * k * nff)?,
             act_up: take(rows * k * nff)?,
             src: take(rows * k * ne)?,
-            sh_act: take(rows * nff)?,
-            sh_up: take(rows * nff)?,
+            sh_gu: take(2 * rows * hp.n_ff_shexp)?,
             shared: take(rows * ne)?,
             head_in: take(logit_rows * ne)?,
             logits: take(logit_rows * hp.n_vocab)?,
