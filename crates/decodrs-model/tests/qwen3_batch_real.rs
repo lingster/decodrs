@@ -12,12 +12,16 @@
 //! ```
 //!
 //! Tolerances (`common/qwen3_fx.rs`), each file against its own oracle
-//! (the reference server on the same file): scale 1 for bf16, scale 2 for
-//! Q8_0. Its activations are rounded to int8 per 32 columns in front of
+//! (the reference server on the same file): scale 1 for bf16, scale 3.5 for
+//! Q8_0. The Q8_0 file rounds activations to int8 per 32 columns in front of
 //! every matmul (ours as `qmat::arith`, the reference's as q8_1: the same
-//! class, not the same bits), a noise ~30x larger than bf16's rounding: at
-//! scale 1 the device missed by 0.02 in one mean (p100_prose) and one
-//! greedy step had a reference gap of 0.29 against our 0.01.
+//! class, not the same bits), which makes the network chaotic at the level
+//! of one rounding step. Measured: the reference against itself on this
+//! file (llama.cpp's CPU backend vs its GPU backend, `q06-logs/q8_cpu_ref.sh`)
+//! differs by up to 0.44 in a head logprob and 0.149 in the mean on the same
+//! prompts, against 0.115 / 0.029 for bf16 (3.8x / 5x). Scale 3.5 puts our
+//! Q8_0 gates at head 0.875 / mean 0.28 / tie 0.875, about twice the
+//! reference's own Q8_0 noise, as the bf16 gates are about twice its bf16 noise.
 
 mod common;
 #[path = "common/q3_driver.rs"]
@@ -48,7 +52,7 @@ fn driver(var: &str) -> Option<(Driver<NvBackend>, bool)> {
 
 fn scale(q8: bool) -> f64 {
     if q8 {
-        2.0
+        3.5
     } else {
         1.0
     }
