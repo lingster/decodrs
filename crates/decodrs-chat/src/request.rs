@@ -379,6 +379,15 @@ impl ChatFormatter {
         } else {
             EffortLevels::default()
         };
+        // a server-wide default effort this template raises on (e.g. `medium`
+        // for a template that takes xhigh / high / low / off) would fail every
+        // request that names none: leave the choice to the template instead
+        let mut defaults = defaults;
+        let rejected = defaults.template_kwargs.get("reasoning_effort").and_then(|v| v.as_str()).filter(|e| effort.rejected.iter().any(|r| r == e)).map(str::to_string);
+        if let Some(e) = rejected {
+            eprintln!("chat: the template rejects the default reasoning effort '{e}'; using the template's own default");
+            defaults.template_kwargs.remove("reasoning_effort");
+        }
         Ok(Self {
             template,
             format,
