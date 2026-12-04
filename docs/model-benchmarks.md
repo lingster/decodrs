@@ -104,6 +104,8 @@ same kind of base as Inkling's. About 12 s of every run is tool time on the crit
 | **Inkling** (2026-12-03), llama.cpp one card, `-np 4` (40,960 per slot) | 1,567 s | 82 | 98,719 | 245,634 | 12.0 / 48.8 / 67.5 | complete; one request hit the cap |
 | Inkling, decodrs one card, `-np 8 -c 65536` | 381 s | 47 | 39,577 | 50,604 | 18.9 / 64.5 / 106.3 | complete |
 | Inkling, decodrs two cards, `--backend gpu2 -np 8 -c 65536` | 238 s | 43 | 29,098 | 45,204 | 30.4 / 81.8 / 107.8 | complete |
+| **Qwen4-35B-A3B** (2026-12-04), llama.cpp one card, `-np 4` (40,960 per slot) | 588 s | 37 | 21,509 | 57,022 | 0.8 / 38.7 / 99.1 | complete; figures computed from the timing lines (stats.py does not parse this log format) |
+| Qwen4-35B-A3B, decodrs one card, `-np 4 -c 65536` (branch port/qwen4exp, provisional: accuracy checks open) | 335 s | 49 | 44,235 | 113,295 | 29.9 / 75.4 / 122.9 | complete; pool 2.3 GiB, no preemptions; other CPU work on the host during both 35B runs |
 
 Generated tokens per second over the whole run: Bonsai 117 (failed run) and 69; Inkling 103.9 on
 one card and 122.5 on two. In every run most of the time has one request in flight (the lead

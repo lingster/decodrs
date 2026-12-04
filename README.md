@@ -126,6 +126,37 @@ opencode game, two-card serving, how each number was taken, what was not measure
 [`docs/model-benchmarks.md`](docs/model-benchmarks.md). Regenerate the charts with
 `python3 tools/plot_speeds.py` after adding a row.
 
+### Writing a small game with opencode (a sanity check, not a benchmark)
+
+One opencode session per row, same prompt each time (`bench/opencode_game/PROMPT.md`): a lead
+agent writes a contract, starts four subagents in parallel that each write one module of a small
+canvas game, then integrates and syntax-checks the result. It exercises what real agent work
+exercises (long shared prompts, tool calls, several requests at once, long generations) on a
+server exactly as you would run it.
+
+| Model | Server | Cards | Wall time | Requests | Tokens generated | Prompt tokens evaluated | Decode per request, median |
+|---|---|---|---|---|---|---|---|
+| Ternary Bonsai 2 27B | decodrs, `--backend gpu2` | 2 | 2,771 s | 87 | 190,157 | 134,353 | 50.1 tok/s |
+| Inkling-2-Mini | reference: llama.cpp, `-np 4` | 1 | 1,567 s | 82 | 98,719 | 245,634 | 48.8 tok/s |
+| Inkling-2-Mini | decodrs, `-np 8` | 1 | 381 s | 47 | 39,577 | 50,604 | 64.5 tok/s |
+| Inkling-2-Mini | decodrs, `--backend gpu2 -np 8` | 2 | 238 s | 43 | 29,098 | 45,204 | 81.8 tok/s |
+| Qwen4-35B-A3B | reference: llama.cpp, `-np 4` | 1 | 588 s | 37 | 21,509 | 57,022 | 38.7 tok/s |
+| Qwen4-35B-A3B | decodrs, `-np 4` (branch `port/qwen4exp`) | 1 | 335 s | 49 | 44,235 | 113,295 | 75.4 tok/s |
+
+This is not scientific; read it as a reference for what day-to-day agent work feels like:
+
+- One run per row. An agent takes a different path every time (more or fewer requests, longer or
+  shorter answers), so wall time mixes the server's speed with how much work the model chose to
+  do. Tokens generated per second over the whole run is the steadier figure: for Qwen4-35B-A3B,
+  132 on decodrs against 37 on llama.cpp.
+- Every run produced a complete game whose files pass `node --check`. No game was opened or
+  played, and nothing here says which model writes better code.
+- The Qwen4-35B-A3B rows shared the host with other CPU work, and that model's accuracy checks
+  on decodrs are not finished, so its decodrs row is provisional.
+- Not run: Bonsai on its reference server or on one card, Qwen3.8-Flash-Next, Qwen3-0.6B.
+
+The method and the full table are in [`docs/model-benchmarks.md`](docs/model-benchmarks.md).
+
 ## Build and run
 
 Needs Rust, an NVIDIA driver (`libcuda.so.1`), and optionally `ptxas` (set `PTXAS`, default
