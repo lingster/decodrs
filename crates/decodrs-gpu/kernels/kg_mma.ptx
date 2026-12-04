@@ -1,0 +1,242 @@
+// Grid-format products (IQ3_XXS, IQ2_S, IQ3_S) for many rows: the
+// tensor-core kernel of q_mma.ptx (q_mma.inc) with A fragments decoded
+// from the staged grid cells (kg.inc; layout src/qmat/iqgrid.rs) through
+// the format's grid in shared memory (after the pair lists). Units of 32
+// columns (IQ3_XXS, IQ3_S) take one m16n8k32 per unit, units of 16 (IQ2_S)
+// one m16n8k16. Thread (r4, q4) decodes columns 4n..4n+3, n = base + q4,
+// of rows r4 and r4 + 8 of its warp's 16. Then as src/qmat/arith.rs:
+// acc = fma(I, scale * dx, acc) per unit, tot += acc per group.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+#include "kg.inc"
+#include "iq_grids.inc"
+
+.extern .shared .align 16 .b8 qmma_sm[];
+
+#include "q_mma.inc"
+
+// $(dst) = word n = NB + q4 of the row with plane base $(ra) (cell-relative
+// row * 16 + %bsm) and meta base $(rm) (row * 8 + %bsm + META)
+#macro KG_A dst, ra, rm, NB, FMT
+#if FMT == 0
+    // index byte n (plane n / 16), aux word of unit n / 8 (plane 2)
+    add.u32 %t, $(ra), %q4;
+    ld.shared.u8 %t, [%t + $((NB / 16) * 512 + NB % 16)];
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %tbl;
+    ld.shared.u32 %g0, [%t];
+    ld.shared.u32 %sb, [$(ra) + $(2 * 512 + 4 * (NB / 8))];
+    // sign index (n % 8) / 2 = (NB % 8 + q4) / 2, nibble q4 & 1
+    add.u32 %u, %q4, $(NB % 8);
+    shr.u32 %u, %u, 1;
+    mul.lo.u32 %u, %u, 7;
+    shr.u32 %sb, %sb, %u;
+    and.b32 %sb, %sb, 127;
+    popc.b32 %v, %sb;
+    and.b32 %v, %v, 1;
+    shl.b32 %v, %v, 7;
+    or.b32 %sb, %sb, %v;
+    shr.u32 %sb, %sb, %qh4;
+    and.b32 %u, %sb, 15;
+    #KG_SIGN $(dst), %g0, %u, %kx
+#endif
+#if FMT == 1
+    // 8-column group k = n / 2 = NB / 2 + (q4 >> 1): qs byte k | qh bits;
+    // the grid half q4 & 1; signs byte k, nibble q4 & 1
+    add.u32 %t, $(ra), %qk;
+    ld.shared.u8 %t, [%t + $(NB / 2)];
+    // qh bits of group k at bit 2k = 2 NB / 2 + 2 (q4 >> 1)
+    ld.shared.u32 %u, [$(rm)];
+    add.u32 %v, %qhs0, $(NB);
+    shr.u32 %u, %u, %v;
+    and.b32 %u, %u, 3;
+    shl.b32 %u, %u, 8;
+    or.b32 %t, %t, %u;
+    shl.b32 %t, %t, 3;
+    add.u32 %t, %t, %tbl;
+    add.u32 %t, %t, %qh4;
+    ld.shared.u32 %g0, [%t];
+    add.u32 %t, $(ra), %qk;
+    ld.shared.u8 %sb, [%t + $(512 + NB / 2)];
+    shr.u32 %sb, %sb, %qh4;
+    and.b32 %u, %sb, 15;
+    #KG_SIGN $(dst), %g0, %u, %kx
+#endif
+#if FMT == 2
+    // index byte n | qh bit n << 8; signs byte n / 2 (plane 2), nibble n % 2
+    add.u32 %t, $(ra), %q4;
+    ld.shared.u8 %t, [%t + $((NB / 16) * 512 + NB % 16)];
+    ld.shared.u32 %u, [$(rm)];
+    add.u32 %v, %q4, $(NB);
+    shr.u32 %u, %u, %v;
+    and.b32 %u, %u, 1;
+    shl.b32 %u, %u, 8;
+    or.b32 %t, %t, %u;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %tbl;
+    ld.shared.u32 %g0, [%t];
+    add.u32 %t, $(ra), %qk;
+    ld.shared.u8 %sb, [%t + $(2 * 512 + NB / 2)];
+    shr.u32 %sb, %sb, %qh4;
+    and.b32 %u, %sb, 15;
+    #KG_SIGN $(dst), %g0, %u, %kx
+#endif
+#endmacro
+
+// unit scales of row $(R) into %rs$(8 r + u)
+#macro KG_ROW_SCALES r, R, FMT, NP, META
+    shl.b32 %t, $(R), 2;
+    add.u32 %t, %t, %bsm;
+    ld.shared.u32 %dd, [%t + $(512 * NP + 256 * META)];
+    mov.b32 {%h0, %h1}, %dd;
+    cvt.f32.f16 %kd, %h0;
+#if META
+    shl.b32 %t, $(R), 3;
+    add.u32 %t, %t, %bsm;
+    ld.shared.v2.u32 {%m0, %m1}, [%t + $(512 * NP)];
+#endif
+#if FMT == 0
+#rep u 0 4
+    shl.b32 %t, $(R), 4;
+    add.u32 %t, %t, %bsm;
+    ld.shared.u32 %t, [%t + $(2 * 512 + 4 * u)];
+    shr.u32 %t, %t, 28;
+    cvt.rn.f32.u32 %rs$(8 * r + u), %t;
+    add.rn.f32 %rs$(8 * r + u), %rs$(8 * r + u), 0f3F000000;
+    mul.rn.f32 %rs$(8 * r + u), %kd, %rs$(8 * r + u);
+    mul.rn.f32 %rs$(8 * r + u), %rs$(8 * r + u), 0f3F000000;
+#endrep
+#endif
+#if FMT == 1
+#rep v 0 8
+    bfe.u32 %t, %m1, $(4 * v), 4;
+    cvt.rn.f32.u32 %rs$(8 * r + v), %t;
+    add.rn.f32 %rs$(8 * r + v), %rs$(8 * r + v), 0f3F000000;
+    mul.rn.f32 %rs$(8 * r + v), %kd, %rs$(8 * r + v);
+    mul.rn.f32 %rs$(8 * r + v), %rs$(8 * r + v), 0f3E800000;
+#endrep
+#endif
+#if FMT == 2
+#rep u 0 4
+    bfe.u32 %t, %m1, $(4 * u), 4;
+    shl.b32 %t, %t, 1;
+    add.u32 %t, %t, 1;
+    cvt.rn.f32.u32 %rs$(8 * r + u), %t;
+    mul.rn.f32 %rs$(8 * r + u), %kd, %rs$(8 * r + u);
+#endrep
+#endif
+#endmacro
+
+#macro KG_MMA_BODY NJ, FMT, NP, META, UNIT, TBL, WORDS
+    .reg .b32 %c<4>, %a<4>, %b<2>, %m<2>, %dd, %ra<2>, %rm<2>, %R<2>, %tbl, %g0, %sb, %kx, %ki, %kv;
+    .reg .b32 %qk, %qh4, %qhs0;
+    .reg .f32 %tot<16>, %acc<16>, %rs<16>, %dx<2>, %kd;
+    .reg .b16 %h<2>;
+    .reg .b64 %ka;
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %tot$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+    #MMA_PROLOGUE $(32 * (16 * NP + 8 * META + 4)), $((2 * 32 * (16 * NP + 8 * META + 4) / 16 + 127) / 128), $(8 * NJ)
+    // the grid table after the pair lists, filled once
+    setp.ne.u32 %p, %g, 0;
+    mov.u32 %tbl, qmma_sm;
+    add.u32 %tbl, %tbl, $(2 * (2 * 32 * (16 * NP + 8 * META + 4) + 8 * NJ * 144) + 256);
+    @%p bra L_kg_filled;
+    {
+    .reg .b32 %u;
+    #KG_FILL $(TBL), $(WORDS)
+    }
+L_kg_filled:
+    // per-thread pieces: q4 >> 1, 4 (q4 & 1), the IQ2_S qh shifts
+    shr.u32 %qk, %q4, 1;
+    and.b32 %qh4, %q4, 1;
+    shl.b32 %qh4, %qh4, 2;
+    shl.b32 %qhs0, %qk, 1;
+    add.u32 %R0, %row0, %r4;
+    add.u32 %R1, %R0, 8;
+    mad.lo.u32 %ra0, %R0, 16, %bsm;
+    mad.lo.u32 %ra1, %R1, 16, %bsm;
+    mad.lo.u32 %rm0, %R0, 8, %bsm;
+    mad.lo.u32 %rm1, %R1, 8, %bsm;
+    add.u32 %rm0, %rm0, $(512 * NP);
+    add.u32 %rm1, %rm1, $(512 * NP);
+    #KG_ROW_SCALES 0, %R0, $(FMT), $(NP), $(META)
+    #KG_ROW_SCALES 1, %R1, $(FMT), $(NP), $(META)
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %acc$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+#if UNIT == 32
+#rep b 0 4
+#rep i 0 4
+    #KG_A %a$(i), %ra$(i % 2), %rm$(i % 2), $(8 * b + 4 * (i / 2)), $(FMT)
+#endrep
+#rep j 0 NJ
+    mad.lo.u32 %t, %r4, 144, %asm;
+    shl.b32 %u, %q4, 2;
+    add.u32 %t, %t, %u;
+    ld.shared.u32 %b0, [%t + $(j * 8 * 144 + 32 * b)];
+    ld.shared.u32 %b1, [%t + $(j * 8 * 144 + 32 * b + 16)];
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {0, 0, 0, 0};
+    shl.b32 %t, %q4, 1;
+    mad.lo.u32 %t, %t, 144, %asm;
+    ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * b)];
+    ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * b)];
+#rep i 0 4
+    mul.rn.f32 %pr, %rs$(8 * (i / 2) + b), %dx$(i % 2);
+    cvt.rn.f32.s32 %fi, %c$(i);
+    fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#endrep
+#endrep
+#endrep
+#else
+#rep u 0 8
+#rep i 0 2
+    #KG_A %a$(i), %ra$(i), %rm$(i), $(4 * u), $(FMT)
+#endrep
+#rep j 0 NJ
+    mad.lo.u32 %t, %r4, 144, %asm;
+    shl.b32 %u, %q4, 2;
+    add.u32 %t, %t, %u;
+    ld.shared.u32 %b0, [%t + $(j * 8 * 144 + 16 * u)];
+    mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1}, {%b0}, {0, 0, 0, 0};
+    shl.b32 %t, %q4, 1;
+    mad.lo.u32 %t, %t, 144, %asm;
+    ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * (u / 2))];
+    ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * (u / 2))];
+#rep i 0 4
+    mul.rn.f32 %pr, %rs$(8 * (i / 2) + u), %dx$(i % 2);
+    cvt.rn.f32.s32 %fi, %c$(i);
+    fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#endrep
+#endrep
+#endrep
+#endif
+#rep j 0 NJ
+#rep i 0 4
+    add.rn.f32 %tot$(j * 4 + i), %tot$(j * 4 + i), %acc$(j * 4 + i);
+#endrep
+#endrep
+    #MMA_EPILOGUE $(NJ)
+#endmacro
+
+#macro KG_MMA_ENTRIES name, FMT, NP, META, UNIT, TBL, WORDS
+#rep nj 1 5
+#MMA_PARAMS $(name)_mma_j$(nj)
+{
+    #KG_MMA_BODY $(nj), $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS)
+}
+
+#endrep
+#endmacro
+
+#KG_MMA_ENTRIES iq3xxs, 0, 3, 0, 32, iq3xxs_grid, 256
+#KG_MMA_ENTRIES iq2s, 1, 2, 1, 16, iq2s_grid, 2048
+#KG_MMA_ENTRIES iq3s, 2, 3, 1, 32, iq3s_grid, 512

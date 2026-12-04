@@ -1,4 +1,4 @@
-//! [`Nv2Backend`] for Q8_0 / NVFP4 matrices: a matrix (and its scales)
+//! [`Nv2Backend`] for the int8-activation weight matrices (every `QFmt`): a matrix (and its scales)
 //! lives on the device it was placed on, its products run there, the
 //! activations and the expert ids are made current there first. The
 //! arithmetic is the single-card backend's.
@@ -64,6 +64,23 @@ impl Nv2Backend {
         let y = self.wr(d, y, n_rows * k * w.rows * 4)?;
         self.cur = d;
         self.nv[d].linear_q_experts(&wi, x, x_per_slot, ids, k, y, n_rows)
+    }
+
+    pub(crate) fn linear_q_experts_glu_impl(&mut self, w: &QMat, x: View, ids: View, k: usize, act: View, n_rows: usize) -> Result<()> {
+        let (d, wi) = self.qmat_on(w)?;
+        let x = self.rd(d, x, n_rows * w.cols * 4)?;
+        let ids = self.rd(d, ids, n_rows * k * 4)?;
+        let act = self.wr(d, act, n_rows * k * (w.rows / 2) * 4)?;
+        self.cur = d;
+        self.nv[d].linear_q_experts_glu(&wi, x, ids, k, act, n_rows)
+    }
+
+    pub(crate) fn linear_q_glu_impl(&mut self, w: &QMat, x: View, act: View, n_rows: usize) -> Result<()> {
+        let (d, wi) = self.qmat_on(w)?;
+        let x = self.rd(d, x, n_rows * w.cols * 4)?;
+        let act = self.wr(d, act, n_rows * (w.rows / 2) * 4)?;
+        self.cur = d;
+        self.nv[d].linear_q_glu(&wi, x, act, n_rows)
     }
 
     pub(crate) fn embed_q_impl(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {

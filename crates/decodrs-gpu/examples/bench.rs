@@ -36,6 +36,9 @@ mod serving_fx;
 // Inkling-2-Mini's Q8_0 / NVFP4 products (`bench -- q`)
 #[path = "serving/qmat.rs"]
 mod serving_qmat;
+// Qwen3.8-Flash-Next's weight products (`bench -- qw`)
+#[path = "serving/qwen.rs"]
+mod serving_qwen;
 // Inkling-2-Mini's glue ops (`bench -- ink`)
 #[path = "serving/ink_glue.rs"]
 mod serving_ink;
@@ -1066,6 +1069,17 @@ fn main() {
         use decodrs_gpu::nv::qmat::QKernels;
         let k = if has("--plain") { QKernels::Plain } else if has("--mv") { QKernels::Mv } else if has("--mma") { QKernels::Mma } else { QKernels::Auto };
         serving_qmat::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, k);
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
+    if has("qw") {
+        // bench -- qw [--only SUBSTR] [--rs 1,4,16,256] [--mv | --mma] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,2,4,8,16,64,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        use decodrs_gpu::nv::qmat::QKernels;
+        let k = if has("--mv") { QKernels::Mv } else if has("--mma") { QKernels::Mma } else { QKernels::Auto };
+        serving_qwen::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, k);
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
         }

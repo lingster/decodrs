@@ -6,6 +6,7 @@
 //! as every other kernel of [`crate::qmat::arith`].
 
 use super::qmat::Pairs;
+use super::qnames::{kernel, table_bytes, QVar};
 use super::{Arg, NvBackend};
 use crate::{QMat, Result};
 
@@ -40,6 +41,10 @@ impl NvBackend {
             let (pl, pt) = (self.ptr(bl.into(), n * 4)?, self.ptr(bt.into(), (1 + 3 * max_tiles) * 4)?);
             let nch = n.div_ceil(32);
             let smem = (nch * w.n_mat * 2).div_ceil(16) * 16 + 12 * w.n_mat;
+            if smem > 48 * 1024 && !self.q_sort_smem_set {
+                self.set_max_smem("moe_sort", 96 * 1024)?;
+                self.q_sort_smem_set = true;
+            }
             self.launch(
                 "moe_sort",
                 (1, 1),
@@ -49,20 +54,11 @@ impl NvBackend {
             )?;
             (pl, pt, max_tiles)
         };
-        let name = match (w.fmt, nj) {
-            (crate::qmat::QFmt::Q8_0, 1) => "q8_mma_j1",
-            (crate::qmat::QFmt::Q8_0, 2) => "q8_mma_j2",
-            (crate::qmat::QFmt::Q8_0, 3) => "q8_mma_j3",
-            (crate::qmat::QFmt::Q8_0, _) => "q8_mma_j4",
-            (crate::qmat::QFmt::Nvfp4, 1) => "fp4_mma_j1",
-            (crate::qmat::QFmt::Nvfp4, 2) => "fp4_mma_j2",
-            (crate::qmat::QFmt::Nvfp4, 3) => "fp4_mma_j3",
-            (crate::qmat::QFmt::Nvfp4, _) => "fp4_mma_j4",
-        };
+        let name = kernel(w.fmt, QVar::Mma(nj)).ok_or_else(|| crate::Error::Unavailable(format!("{:?}: no tensor-core kernel", w.fmt)))?;
         // two stages of (two weight cells, tn x 144 activation bytes), the
         // pair ids and x offsets
         // (NVFP4: + the 256-entry ue4m3 table)
-        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256 + if w.fmt == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 };
+        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256 + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 } + table_bytes(w.fmt);
         self.launch(
             name,
             (w.rows.div_ceil(64) as u32, grid_y as u32),

@@ -1,0 +1,238 @@
+// Code-plane products (Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, Q4_0, Q5_0, IQ4_NL)
+// for many rows: the
+// tensor-core kernel of q_mma.ptx (q_mma.inc) with A fragments decoded
+// from the staged K cells (kq.inc's layout). Units of 32 columns
+// (Q4_K, Q5_K, IQ4_XS) take one m16n8k32 per unit, units of 16 (Q3_K,
+// Q6_K) one m16n8k16; Q4_K / Q5_K add S = sum of a pair's activations per
+// unit with an m16n8k32 of an all-ones A. Then per unit, as
+// src/qmat/arith.rs: acc = fma(I, scale * dx, acc) [acc = fma(S, off * dx,
+// acc)], tot += acc per group.
+//
+// Thread (r4, q4) decodes columns 4n..4n+3, n = base + q4, of rows r4 and
+// r4 + 8 of its warp's 16: the low word and shift depend on q4 at run time
+// (LO = 4: word + (q4 >> 1), shift 4 (q4 & 1); LO = 2: shift 2 q4), the
+// high shift too (HI = 1: + q4; HI = 2: 2 q4).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+#include "kq.inc"
+
+.extern .shared .align 16 .b8 qmma_sm[];
+
+#include "q_mma.inc"
+
+// $(dst) = codes of columns 4n..4n+3, n = NB + q4, of the row whose plane
+// base is $(ra): lo word at LOFF (+ %qoff for LO = 4), hi word at HOFF
+// (compile-time shift HS plus %shi). Scratch %t, %u.
+#macro KQ_A dst, ra, LOFF, HOFF, HS, LO, HI, BIAS, TABLE
+#if LO == 4
+    add.u32 %t, $(ra), %qoff;
+    ld.shared.u32 %t, [%t + $(LOFF)];
+    shr.u32 %t, %t, %slo;
+    and.b32 %t, %t, 0x0F0F0F0F;
+#else
+    ld.shared.u32 %t, [$(ra) + $(LOFF)];
+    shr.u32 %t, %t, %slo;
+    and.b32 %t, %t, 0x03030303;
+#endif
+#if HI
+    ld.shared.u32 %u, [$(ra) + $(HOFF)];
+    shr.u32 %u, %u, $(HS);
+    shr.u32 %u, %u, %shi;
+#if HI == 1
+    and.b32 %u, %u, 0x01010101;
+#else
+    and.b32 %u, %u, 0x03030303;
+#endif
+    shl.b32 %u, %u, $(LO);
+    or.b32 %t, %t, %u;
+#endif
+#if TABLE
+    // byte indices -> a 16-bit nibble selector, then the 16-entry lookup
+    shr.u32 %u, %t, 4;
+    or.b32 %t, %t, %u;
+    prmt.b32 %sel, %t, %t, 0x0020;
+    and.b32 %hs, %sel, 0x8888;
+    shr.u32 %hs, %hs, 1;
+    or.b32 %hs, %hs, 0x3210;
+    and.b32 %sel, %sel, 0x7777;
+    prmt.b32 %ta, %tb0, %tb1, %sel;
+    prmt.b32 %tbb, %tb2, %tb3, %sel;
+    prmt.b32 $(dst), %ta, %tbb, %hs;
+#else
+#if BIAS
+    or.b32 %t, %t, 0x80808080;
+    sub.u32 %t, %t, $(BIAS * 0x01010101);
+    xor.b32 $(dst), %t, 0x80808080;
+#else
+    mov.b32 $(dst), %t;
+#endif
+#endif
+#endmacro
+
+// scales of row R (meta at META + R * 8, d at D + R * 4 of the cell): into
+// %ws$(8 r + u) / %wo$(4 r + u)
+#macro KQ_ROW_SCALES r, R, UNIT, MIN, META, DSEC
+    shl.b32 %t, $(R), 3;
+    add.u32 %t, %t, %bsm;
+    ld.shared.v2.u32 {%m0, %m1}, [%t + $(META)];
+#if DSEC
+    shl.b32 %t, $(R), 2;
+    add.u32 %t, %t, %bsm;
+    ld.shared.u32 %dd, [%t + $(META + 256)];
+#endif
+    #KQ_SCALES $(UNIT), $(MIN), $(DSEC)
+#if UNIT == 16
+#rep u 0 8
+    mov.f32 %rs$(8 * r + u), %ws$(u);
+#endrep
+#else
+#rep u 0 4
+    mov.f32 %rs$(8 * r + u), %ws$(u);
+#endrep
+#endif
+#if MIN
+#rep u 0 4
+    mov.f32 %ro$(4 * r + u), %wo$(u);
+#endrep
+#endif
+#endmacro
+
+#macro KQ_MMA_BODY NJ, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
+    .reg .b32 %c<4>, %e<4>, %a<4>, %b<2>, %m<2>, %dd, %ra<2>, %qoff, %slo, %shi, %R<2>;
+    .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb;
+    .reg .f32 %tot<16>, %acc<16>, %ws<8>, %wo<4>, %rs<16>, %ro<8>, %dx<2>, %kd, %kdm;
+    .reg .b16 %h<2>;
+#if TABLE
+    #IQ4_TABLE
+#endif
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %tot$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+    #MMA_PROLOGUE $(32 * (16 * (LO + HI) + 8 + 4 * DSEC)), $((2 * 32 * (16 * (LO + HI) + 8 + 4 * DSEC) / 16 + 127) / 128), $(8 * NJ)
+    // per-thread decode offsets and shifts (q4)
+#if LO == 4
+    shr.u32 %qoff, %q4, 1;
+    shl.b32 %qoff, %qoff, 2;
+    and.b32 %slo, %q4, 1;
+    shl.b32 %slo, %slo, 2;
+#else
+    mov.u32 %qoff, 0;
+    shl.b32 %slo, %q4, 1;
+#endif
+#if HI == 2
+    shl.b32 %shi, %q4, 1;
+#else
+    mov.u32 %shi, %q4;
+#endif
+    // the two rows of this thread and their plane bases
+    add.u32 %R0, %row0, %r4;
+    add.u32 %R1, %R0, 8;
+    mad.lo.u32 %ra0, %R0, 16, %bsm;
+    mad.lo.u32 %ra1, %R1, 16, %bsm;
+    #KQ_ROW_SCALES 0, %R0, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
+    #KQ_ROW_SCALES 1, %R1, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %acc$(j * 4 + i), 0f00000000;
+#endrep
+#endrep
+#if UNIT == 32
+#rep b 0 4
+    // a0 / a1: n = 8b + q4 (lo word 4b + (q4 >> 1): plane b, word q4 >> 1;
+    // hi word b, bit q4); a2 / a3: n = 8b + 4 + q4 (plane b, word 2 + ..;
+    // hi bit 4 + q4)
+#rep i 0 4
+    #KQ_A %a$(i), %ra$(i % 2), $(b * 512 + 8 * (i / 2)), $(LO * 512 + 4 * b), $(4 * (i / 2)), $(LO), $(HI), $(BIAS), $(TABLE)
+#endrep
+#rep j 0 NJ
+    mad.lo.u32 %t, %r4, 144, %asm;
+    shl.b32 %u, %q4, 2;
+    add.u32 %t, %t, %u;
+    ld.shared.u32 %b0, [%t + $(j * 8 * 144 + 32 * b)];
+    ld.shared.u32 %b1, [%t + $(j * 8 * 144 + 32 * b + 16)];
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {0, 0, 0, 0};
+#if MIN
+    mov.b32 %u, 0x01010101;
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%e0, %e1, %e2, %e3}, {%u, %u, %u, %u}, {%b0, %b1}, {0, 0, 0, 0};
+#endif
+    shl.b32 %t, %q4, 1;
+    mad.lo.u32 %t, %t, 144, %asm;
+    ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * b)];
+    ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * b)];
+#rep i 0 4
+    mul.rn.f32 %pr, %rs$(8 * (i / 2) + b), %dx$(i % 2);
+    cvt.rn.f32.s32 %fi, %c$(i);
+    fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#if MIN
+    mul.rn.f32 %pr, %ro$(4 * (i / 2) + b), %dx$(i % 2);
+    cvt.rn.f32.s32 %fi, %e$(i);
+    fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#endif
+#endrep
+#endrep
+#endrep
+#else
+#rep u 0 8
+    // a0 / a1: n = 4u + q4. LO = 4: lo word 2u + (q4 >> 1) = plane u / 2,
+    // word 2 (u % 2) + ..; LO = 2: word u = plane u / 4, word u % 4, crumb
+    // q4. HI = 1: word u / 2, bit 4 (u % 2) + q4; HI = 2: word u = plane
+    // LO + u / 4, word u % 4, crumb q4
+#if LO == 4
+#rep i 0 2
+    #KQ_A %a$(i), %ra$(i), $((u / 2) * 512 + 8 * (u % 2)), $((LO + u / 4) * 512 + 4 * (u % 4)), 0, $(LO), $(HI), $(BIAS), $(TABLE)
+#endrep
+#else
+#rep i 0 2
+    #KQ_A %a$(i), %ra$(i), $((u / 4) * 512 + 4 * (u % 4)), $(LO * 512 + 4 * (u / 2)), $(4 * (u % 2)), $(LO), $(HI), $(BIAS), $(TABLE)
+#endrep
+#endif
+#rep j 0 NJ
+    mad.lo.u32 %t, %r4, 144, %asm;
+    shl.b32 %u, %q4, 2;
+    add.u32 %t, %t, %u;
+    ld.shared.u32 %b0, [%t + $(j * 8 * 144 + 16 * u)];
+    mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1}, {%b0}, {0, 0, 0, 0};
+    shl.b32 %t, %q4, 1;
+    mad.lo.u32 %t, %t, 144, %asm;
+    ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * (u / 2))];
+    ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * (u / 2))];
+#rep i 0 4
+    mul.rn.f32 %pr, %rs$(8 * (i / 2) + u), %dx$(i % 2);
+    cvt.rn.f32.s32 %fi, %c$(i);
+    fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#endrep
+#endrep
+#endrep
+#endif
+#rep j 0 NJ
+#rep i 0 4
+    add.rn.f32 %tot$(j * 4 + i), %tot$(j * 4 + i), %acc$(j * 4 + i);
+#endrep
+#endrep
+    #MMA_EPILOGUE $(NJ)
+#endmacro
+
+#macro KQ_MMA_ENTRIES name, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
+#rep nj 1 5
+#MMA_PARAMS $(name)_mma_j$(nj)
+{
+    #KQ_MMA_BODY $(nj), $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC)
+}
+
+#endrep
+#endmacro
+
+#KQ_MMA_ENTRIES q3k, 2, 1, 16, 0, 4, 0, 1
+#KQ_MMA_ENTRIES q4k, 4, 0, 32, 1, 0, 0, 1
+#KQ_MMA_ENTRIES q5k, 4, 1, 32, 1, 0, 0, 1
+#KQ_MMA_ENTRIES q6k, 4, 2, 16, 0, 32, 0, 1
+#KQ_MMA_ENTRIES iq4xs, 4, 0, 32, 0, 0, 1, 1
+#KQ_MMA_ENTRIES q4_0, 4, 0, 32, 0, 8, 0, 0
+#KQ_MMA_ENTRIES q5_0, 4, 1, 32, 0, 16, 0, 0
+#KQ_MMA_ENTRIES iq4nl, 4, 0, 32, 0, 0, 1, 0

@@ -7,8 +7,10 @@
 //! the tiles compute them with `ink_linear_small`'s arithmetic.
 
 use super::qmat::{QKernels, MV_CHUNK, MV_FUSED_MAX, MV_GROUPS_PER_WARP};
+use super::qmv::mv_chunk_fit;
+use super::qnames::{kernel, mv_entries, table_bytes, QVar};
 use super::{Arg, NvBackend};
-use crate::qmat::{QFmt, GROUP, TILE};
+use crate::qmat::{GROUP, TILE};
 use crate::ink::InkDense;
 use crate::{DType, QLinear, Result, View};
 
@@ -37,8 +39,9 @@ impl NvBackend {
     /// The products can share one few-row launch.
     fn many_fits(&self, ops: &[QLinear], n_rows: usize) -> bool {
         let first = &ops[0].w;
-        ops.iter().all(|o| o.w.n_mat == 1 && o.w.scale.is_none() && o.w.fmt == first.fmt && o.w.cols == first.cols)
-            && ops.iter().all(|o| self.q_kind(o.w.rows, false, n_rows) == QKernels::Mv)
+        kernel(first.fmt, QVar::MvMany).is_some()
+            && ops.iter().all(|o| o.w.n_mat == 1 && o.w.scale.is_none() && o.w.fmt.image() == first.fmt.image() && o.w.cols == first.cols)
+            && ops.iter().all(|o| self.q_kind(o.w.fmt, o.w.rows, false, n_rows) == QKernels::Mv)
     }
 
     /// `linear_q_many` + `ink_linear_small` in one launch when both fit
@@ -49,7 +52,7 @@ impl NvBackend {
         if n_rows == 0 {
             return Ok(());
         }
-        if ops.is_empty() || small.is_empty() || ops.len() > MANY_MAX || small.len() > DENSE_MAX || !small.iter().all(dense_ok) || !self.many_fits(ops, n_rows) {
+        if ops.is_empty() || small.is_empty() || kernel(ops[0].w.fmt, QVar::MvManyD).is_none() || ops.len() > MANY_MAX || small.len() > DENSE_MAX || !small.iter().all(dense_ok) || !self.many_fits(ops, n_rows) {
             self.linear_q_many_impl(ops, n_rows)?;
             return self.ink_linear_small_impl(small, n_rows);
         }
@@ -70,7 +73,11 @@ impl NvBackend {
         for (i, x) in xs.iter().enumerate() {
             xp.push(if fused { (0, self.ptr_f32(*x, n_rows * cols)?) } else { self.q_act_at(*x, n_rows, cols, i * n_rows, xs.len() * n_rows)? });
         }
-        let mut args = vec![Arg::U32(cols as u32), Arg::U32(n_rows as u32), Arg::U32(n_rows.min(MV_CHUNK) as u32)];
+        let ng = cols / GROUP;
+        let warps = ng.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
+        let tbl = table_bytes(fmt);
+        let nt = n_rows.min(MV_CHUNK).min(mv_chunk_fit(warps, ng, tbl));
+        let mut args = vec![Arg::U32(cols as u32), Arg::U32(n_rows as u32), Arg::U32(nt as u32)];
         let mut end = 0usize;
         for j in 0..MANY_MAX {
             match ops.get(j) {
@@ -84,8 +91,6 @@ impl NvBackend {
                 None => args.extend([Arg::Ptr(end as u64), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0)]),
             }
         }
-        let ng = cols / GROUP;
-        let warps = ng.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
         let mut dend = 0usize;
         // dense products: one warp per output, the grid's first CTAs
         for j in 0..if small.is_empty() { 0 } else { DENSE_MAX } {
@@ -106,16 +111,11 @@ impl NvBackend {
                 None => args.extend([Arg::Ptr(dend as u64), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0), Arg::Ptr(0)]),
             }
         }
-        let nt = n_rows.min(MV_CHUNK);
-        let smem = warps * (256 + nt * 144) + ng * nt * 128;
-        let name = match (fmt, small.is_empty()) {
-            (QFmt::Q8_0, true) => "q8_mv_many",
-            (QFmt::Nvfp4, true) => "fp4_mv_many",
-            (QFmt::Q8_0, false) => "q8_mv_many_d",
-            (QFmt::Nvfp4, false) => "fp4_mv_many_d",
-        };
+        let smem = warps * (256 + nt * 144) + ng * nt * 128 + tbl;
+        let var = if small.is_empty() { QVar::MvMany } else { QVar::MvManyD };
+        let name = kernel(fmt, var).expect("checked by the callers");
         if !self.q_mv_many_smem_set {
-            for n in ["q8_mv_many", "fp4_mv_many", "q8_mv_many_d", "fp4_mv_many_d"] {
+            for n in mv_entries() {
                 self.set_max_smem(n, 96 * 1024)?;
             }
             self.q_mv_many_smem_set = true;

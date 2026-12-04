@@ -37,22 +37,10 @@
 
 .extern .shared .align 16 .b8 qmv_sm[];
 
+#def MV_FAST 0
 #include "q_mv.inc"
 #include "q_mv_stage.inc"
 
-// %wp = this lane's weights of group %g (MANY 2: groups ng.. are the up
-// tile's), %ga = the activation group
-#macro GROUP_BASE CELL
-    mov.u32 %ga, %g;
-    mov.u64 %wp, %wbase;
-    setp.lt.u32 %p, %g, %ng;
-    @%p bra L_gb$(UID);
-    sub.u32 %ga, %g, %ng;
-    mov.u64 %wp, %wbase2;
-L_gb$(UID):
-    mul.wide.u32 %off, %ga, $(CELL);
-    add.u64 %wp, %wp, %off;
-#endmacro
 
 #macro Q8_MV_BODY MANY, DENSE
     .reg .b32 %w<32>, %sc<2>, %x<4>, %I;
@@ -108,6 +96,11 @@ L_gb$(UID):
 #MV_SITU_PARAMS q8_mv_situ
 {
     #Q8_MV_BODY 2, 0
+}
+
+#MV_PARAMS q8_mv_glu
+{
+    #Q8_MV_BODY 3, 0
 }
 
 #MV_MANY_D_PARAMS q8_mv_many_d
@@ -174,6 +167,11 @@ L_gb$(UID):
 #MV_SITU_PARAMS fp4_mv_situ
 {
     #FP4_MV_BODY 2, 0
+}
+
+#MV_PARAMS fp4_mv_glu
+{
+    #FP4_MV_BODY 3, 0
 }
 
 #MV_MANY_D_PARAMS fp4_mv_many_d

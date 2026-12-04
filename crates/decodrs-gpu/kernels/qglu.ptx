@@ -1,0 +1,46 @@
+// The GLU step of a stacked [gate ; up] product (linear_q_experts_glu,
+// linear_q_glu when the fused few-row kernel does not serve the call).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// glu_split(gu, act, nff, n): act[p][i] = silu_mul(gu[p][i], gu[p][nff + i])
+// for i < nff, element e = p * nff + i < n; the instructions of elem.ptx's
+// silu_mul (y = g / (1 + exp(-g)) * u), so the fused kernels match it.
+.visible .entry glu_split(
+    .param .u64 p_gu, .param .u64 p_act, .param .u32 p_nff, .param .u32 p_n)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %nff, %pr, %c;
+    .reg .b64 %g, %y, %off;
+    .reg .f32 %fg, %fx, %fe;
+    ld.param.u64 %g, [p_gu];
+    ld.param.u64 %y, [p_act];
+    ld.param.u32 %nff, [p_nff];
+    ld.param.u32 %n, [p_n];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    div.u32 %pr, %i, %nff;
+    rem.u32 %c, %i, %nff;
+    // gate at pr * 2 nff + c, up nff further
+    shl.b32 %t, %nff, 1;
+    mad.lo.u32 %t, %pr, %t, %c;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %g, %g, %off;
+    ld.global.f32 %fg, [%g];
+    mul.wide.u32 %off, %nff, 4;
+    add.u64 %g, %g, %off;
+    ld.global.f32 %fx, [%g];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %y, %y, %off;
+    #EXPNEG %fe, %fg
+    add.f32 %fe, %fe, $(f32 1.0);
+    div.rn.f32 %fg, %fg, %fe;
+    mul.f32 %fg, %fg, %fx;
+    st.global.f32 [%y], %fg;
+L_done:
+    ret;
+}

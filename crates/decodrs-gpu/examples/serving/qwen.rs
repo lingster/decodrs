@@ -1,0 +1,130 @@
+//! `bench -- qw [--only SUBSTR] [--rs 1,4,16,256] [--mv | --mma] [--json F]`:
+//! the weight products of Qwen3.8-Flash-Next (qwen4exp) on its real shapes,
+//! random weights in the real formats, per row count. Expert products route
+//! each row to 10 random distinct experts of 512; their bytes are the
+//! device bytes of the distinct experts the call reads, which is what a
+//! kernel has to stream; "% ceil" is against 828 GB/s.
+use super::{Rec, Report};
+use decodrs_gpu::host::Rng;
+use decodrs_gpu::nv::qmat::QKernels;
+use decodrs_gpu::nv::NvBackend;
+use decodrs_gpu::qmat::{random_matrix, QFmt};
+use decodrs_gpu::{Backend, QMat};
+
+/// What a shape runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    /// `linear_q`
+    Dense,
+    /// `linear_q_experts_glu` of a stacked gate/up stack (`rows` = 2 nff)
+    ExpGlu,
+    /// `linear_q_experts`, x per slot (the down product)
+    ExpDown,
+    /// `linear_q_glu` of one stacked gate/up matrix (a shared expert)
+    DenseGlu,
+}
+
+/// (name, format, rows, cols, experts, op)
+const SHAPES: &[(&str, QFmt, usize, usize, usize, Op)] = &[
+    ("q2/exp_gate_up+glu 2560->2x640", QFmt::Q2_0, 1280, 2560, 512, Op::ExpGlu),
+    ("q2/exp_down 640->2560", QFmt::Q2_0, 2560, 640, 512, Op::ExpDown),
+    ("q2/shexp_gate_up+glu 2560->2x640", QFmt::Q2_0, 1280, 2560, 1, Op::DenseGlu),
+    ("q2/shexp_down 640->2560", QFmt::Q2_0, 2560, 640, 1, Op::Dense),
+    ("q2/ple_key 2560->10240", QFmt::Q2_0, 10240, 2560, 1, Op::Dense),
+    ("q2/attn_q 2560->12288", QFmt::Q2_0, 12288, 2560, 1, Op::Dense),
+    ("q3k/attn_qkv 2560->10240", QFmt::Q3K, 10240, 2560, 1, Op::Dense),
+    ("iq4xs/attn_qkv 2560->10240", QFmt::Iq4Xs, 10240, 2560, 1, Op::Dense),
+    ("q4k/attn_qkv 2560->10240", QFmt::Q4K, 10240, 2560, 1, Op::Dense),
+    ("q3k/attn_gate 2560->6144", QFmt::Q3K, 6144, 2560, 1, Op::Dense),
+    ("iq4xs/ssm_out 6144->2560", QFmt::Iq4Xs, 2560, 6144, 1, Op::Dense),
+    ("q4k/ssm_out 6144->2560", QFmt::Q4K, 2560, 6144, 1, Op::Dense),
+    ("q5k/attn_output 6144->2560", QFmt::Q5K, 2560, 6144, 1, Op::Dense),
+    ("q6k/attn_output 6144->2560", QFmt::Q6K, 2560, 6144, 1, Op::Dense),
+    ("q3k/shexp_gate_up+glu 2560->2x640", QFmt::Q3K, 1280, 2560, 1, Op::DenseGlu),
+    ("q4k/attn_k 2560->512", QFmt::Q4K, 512, 2560, 1, Op::Dense),
+    ("q4_0/shexp_down 640->2560", QFmt::Q4_0, 2560, 640, 1, Op::Dense),
+    ("q5k/head 2560->248320", QFmt::Q5K, 248320, 2560, 1, Op::Dense),
+    // the coder build's experts (256 per layer)
+    ("iq3xxs/exp_gate_up+glu 2560->2x640", QFmt::Iq3Xxs, 1280, 2560, 256, Op::ExpGlu),
+    ("iq2s/exp_gate_up+glu 2560->2x640", QFmt::Iq2S, 1280, 2560, 256, Op::ExpGlu),
+    ("iq3s/exp_gate_up+glu 2560->2x640", QFmt::Iq3S, 1280, 2560, 256, Op::ExpGlu),
+    ("iq4nl/exp_down 640->2560", QFmt::Iq4Nl, 2560, 640, 256, Op::ExpDown),
+];
+
+const K: usize = 10;
+const CEILING: f64 = 828.0;
+
+fn route(rng: &mut Rng, n: usize, n_mat: usize) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for _ in 0..n {
+        let mut row: Vec<u32> = Vec::new();
+        while row.len() < K {
+            let e = (rng.next_u64() % n_mat as u64) as u32;
+            if !row.contains(&e) {
+                row.push(e);
+            }
+        }
+        ids.extend(row);
+    }
+    ids
+}
+
+fn load(nv: &mut NvBackend, rng: &mut Rng, fmt: QFmt, rows: usize, cols: usize, n_mat: usize, op: Op) -> QMat {
+    if matches!(op, Op::ExpGlu | Op::DenseGlu) {
+        let (g, u) = (random_matrix(fmt, rng, rows / 2, cols, n_mat), random_matrix(fmt, rng, rows / 2, cols, n_mat));
+        return nv.load_qmat_glu(fmt, &g, &u, rows / 2, cols, n_mat).unwrap();
+    }
+    nv.load_qmat(fmt, &random_matrix(fmt, rng, rows, cols, n_mat), rows, cols, n_mat, None).unwrap()
+}
+
+pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usize], kernels: QKernels) {
+    nv.set_q_kernels(kernels);
+    println!("== qwen4exp weight products ({kernels:?} kernels), ceiling {CEILING} GB/s ==");
+    println!("{:<36} {:>5} {:>10} {:>9} {:>7} {:>6}", "product", "rows", "us/call", "MB read", "GB/s", "% ceil");
+    for &(name, fmt, rows, cols, n_mat, op) in SHAPES {
+        if only.is_some_and(|o| !name.contains(o)) {
+            continue;
+        }
+        let mut rng = Rng(rows as u64 * 7 + cols as u64 + n_mat as u64);
+        let w = load(nv, &mut rng, fmt, rows, cols, n_mat, op);
+        let mat_bytes = fmt.device_mat_bytes(rows, cols) as f64;
+        for &r in rs {
+            // inputs and routes depend on the shape and row count only
+            let mut rng = Rng(rows as u64 * 7 + cols as u64 + n_mat as u64 + 1000 * r as u64);
+            let experts = matches!(op, Op::ExpGlu | Op::ExpDown);
+            let pairs = if experts { r * K } else { r };
+            let nx = if op == Op::ExpDown { pairs } else { r };
+            let x = nv.alloc_f32(&rng.normals(nx * cols, 1.0)).unwrap();
+            let y = nv.alloc(pairs * rows * 4).unwrap();
+            let ids = route(&mut rng, r, n_mat.max(K));
+            let mut d = ids.clone();
+            d.sort();
+            d.dedup();
+            let bi = nv.alloc(ids.len() * 4).unwrap();
+            nv.upload(bi.into(), &ids.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            let reps = if rows * cols > 100_000_000 { 20 } else { 100 };
+            let secs = rep.time(nv, reps, |nv| match op {
+                Op::Dense => nv.linear_q(&w, x.into(), y.into(), r).unwrap(),
+                Op::DenseGlu => nv.linear_q_glu(&w, x.into(), y.into(), r).unwrap(),
+                Op::ExpGlu => nv.linear_q_experts_glu(&w, x.into(), bi.into(), K, y.into(), r).unwrap(),
+                Op::ExpDown => nv.linear_q_experts(&w, x.into(), true, bi.into(), K, y.into(), r).unwrap(),
+            });
+            let mb = mat_bytes * if experts { d.len() as f64 } else { 1.0 } / 1e6;
+            let gbs = mb * 1e6 / secs / 1e9;
+            println!("{:<36} {:>5} {:>10.1} {:>9.2} {:>7.0} {:>5.0}%", name, r, secs * 1e6, mb, gbs, gbs / CEILING * 100.0);
+            rep.recs.push(Rec { name: format!("{name}/r{r}"), n_tok: r, us: secs * 1e6 });
+            for b in [x, y, bi] {
+                nv.free(b).unwrap();
+            }
+        }
+        nv.free(w.buf).unwrap();
+    }
+    if only.is_none_or(|o| "floor".contains(o)) {
+        // the launch floor: a 32-element elementwise kernel back to back
+        let (g, y) = (nv.alloc_f32(&[0.5; 64]).unwrap(), nv.alloc(32 * 4).unwrap());
+        let secs = rep.time(nv, 200, |nv| nv.silu_mul(g.into(), g.into(), y.into(), 32).unwrap());
+        println!("{:<36} {:>5} {:>10.1}", "floor/silu_mul 32", 1, secs * 1e6);
+        rep.recs.push(Rec { name: "floor/silu_mul 32".into(), n_tok: 1, us: secs * 1e6 });
+    }
+    nv.set_q_kernels(QKernels::Auto);
+}
