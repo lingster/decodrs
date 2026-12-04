@@ -36,10 +36,18 @@ pub fn tie(kind: &str) -> f64 {
     }
 }
 
+/// Qwen4-35B-A3B (`a3b_` fixtures): llama.cpp's own CPU backend against its
+/// GPU oracle reaches head 0.830 / mean 0.461 on this model
+/// (`qwen4_35b_reference.rs`).
+pub const A3B_HEAD_TOL: f64 = 1.0;
+pub const A3B_MEAN_TOL: f64 = 0.5;
+
 /// `(head, mean)` tolerances of a fixture kind.
 pub fn tolerances(kind: &str) -> (f64, f64) {
     if kind.starts_with("coder_") {
         (CODER_HEAD_TOL, CODER_MEAN_TOL)
+    } else if kind.starts_with("a3b_") {
+        (A3B_HEAD_TOL, A3B_MEAN_TOL)
     } else {
         (HEAD_TOL, MEAN_TOL)
     }
@@ -80,7 +88,7 @@ fn load(cell: &'static OnceLock<Option<Qwen4Model>>, env: &str) -> Option<&'stat
 }
 
 fn fixture(kind: &str) -> &'static Value {
-    static F: OnceLock<[Value; 6]> = OnceLock::new();
+    static F: OnceLock<[Value; 9]> = OnceLock::new();
     let all = F.get_or_init(|| {
         [
             include_str!("../fixtures/qwen4exp/next_token_top20.json"),
@@ -89,10 +97,13 @@ fn fixture(kind: &str) -> &'static Value {
             include_str!("../fixtures/qwen4exp/coder_greedy_300.json"),
             include_str!("../fixtures/qwen4exp/ggml_cpu_next_token_top20.json"),
             include_str!("../fixtures/qwen4exp/coder_ggml_cpu_next_token_top20.json"),
+            include_str!("../fixtures/qwen4_35b/next_token_top20.json"),
+            include_str!("../fixtures/qwen4_35b/greedy_300.json"),
+            include_str!("../fixtures/qwen4_35b/ggml_cpu_next_token_top20.json"),
         ]
         .map(|s| serde_json::from_str(s).unwrap())
     });
-    let i = ["next_token_top20", "greedy_300", "coder_next_token_top20", "coder_greedy_300", "ggml_cpu_next_token_top20", "coder_ggml_cpu_next_token_top20"]
+    let i = ["next_token_top20", "greedy_300", "coder_next_token_top20", "coder_greedy_300", "ggml_cpu_next_token_top20", "coder_ggml_cpu_next_token_top20", "a3b_next_token_top20", "a3b_greedy_300", "a3b_ggml_cpu_next_token_top20"]
         .iter()
         .position(|&k| k == kind)
         .unwrap_or_else(|| panic!("no fixture {kind}"));
@@ -106,6 +117,12 @@ pub fn case(kind: &str, name: &str) -> &'static Value {
     let c = &fixture(kind)["cases"][name];
     assert!(!c.is_null(), "no {kind} fixture {name}");
     c
+}
+
+/// [`case`], or `None` when the fixture lacks it.
+pub fn case_opt(kind: &str, name: &str) -> Option<&'static Value> {
+    let c = &fixture(kind)["cases"][name];
+    (!c.is_null()).then_some(c)
 }
 
 pub fn ids(v: &Value) -> Vec<u32> {
