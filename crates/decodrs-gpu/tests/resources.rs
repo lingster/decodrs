@@ -72,6 +72,18 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // its one-row tiles (decode): 6 KiB of shared memory, 5 CTAs per SM at <= 96 regs
     ("ink_attn_r1", 96, 6 * 1024),
     ("ink_prep", 96, 256),
+    // Qwen3.8 attention (128-thread CTAs, 12 query heads x 8 dims of
+    // accumulators per thread): at <= 255 regs 2 CTAs per SM; 19.2 KiB shared
+    ("q4_attn", 255, 20 * 1024),
+    ("q4_attn_g2", 255, 20 * 1024),
+    ("q4_attn_merge", 64, 0),
+    // prep: a CTA per (row, head job), 4 f64 warp sums
+    ("q4_prep", 64, 64),
+    // indexer: a thread per pool (4 dots, a key half in registers) with the
+    // row's 4 x 128 queries in shared memory; top-k: 512 threads, 2048 bins
+    ("q4_score", 96, 2048),
+    ("q4_score_h2", 96, 2048),
+    ("q4_topk", 64, 9 * 1024),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),
@@ -294,6 +306,33 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("iq3s_mma_j2", 96, 0),
     ("iq3s_mma_j3", 168, 0),
     ("iq3s_mma_j4", 168, 0),
+    // products of different formats in one launch (kernels/qmix_mv.ptx):
+    // the bodies' budget (and fp4_mv_many_d's for the dense part)
+    ("qmix_mv_many_d", 96, 0),
+    // few-row kernels reading a gate/up pair through silu_mul (the shared
+    // expert's down product): the few-row budget
+    ("q2_mv_gin", 80, 0),
+    ("q3k_mv_gin", 80, 0),
+    ("q4k_mv_gin", 80, 0),
+    ("q5k_mv_gin", 80, 0),
+    ("q6k_mv_gin", 80, 0),
+    ("iq4xs_mv_gin", 80, 0),
+    ("q4_0_mv_gin", 80, 0),
+    ("q5_0_mv_gin", 80, 0),
+    ("iq4nl_mv_gin", 80, 0),
+    ("q8_act_glu", 42, 0),
+    // 64-pair tensor-core tiles (wide dense calls): 32 accumulators and
+    // 32 partial sums per thread plus the decode: one or two 128-thread
+    // CTAs per SM
+    ("q2_mma_j8", 255, 0),
+    ("q3k_mma_j8", 255, 0),
+    ("q4k_mma_j8", 255, 0),
+    ("q5k_mma_j8", 255, 0),
+    ("q6k_mma_j8", 255, 0),
+    ("iq4xs_mma_j8", 255, 0),
+    ("q4_0_mma_j8", 255, 0),
+    ("q5_0_mma_j8", 255, 0),
+    ("iq4nl_mma_j8", 255, 0),
     // the GLU of a stacked gate/up product (kernels/qglu.ptx): elementwise
     ("glu_split", 42, 0),
     // --- Inkling-2 glue (kernels/inkg_*.ptx) ---
@@ -330,11 +369,51 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // 4 queries and 4 outputs x 4 elements; <= 96 allows rows of 2560.
     // Shared: 40 partial slots x 32 warps, 48 scalars
     ("inkg_mix", 96, 40 * 128 + 192),
+    // --- Qwen3.8-Flash-Next glue (kernels/q4g_*.ptx) ---
+    // one CTA per row of up to 640 threads (widths <= 2560, 16 values of
+    // 4 streams per thread; mix_pre also holds 10 MoE slots in flight,
+    // .maxntid 640): <= 96 (65536 / 640 rounded down to 8)
+    ("q4g_mix_pre", 96, 512),
+    ("q4g_ple_gate", 80, 2048),
+    // up: 256 threads, 4 streams x 8 rows of sums and 4 steps x 4 streams
+    // of weight words in flight (F32: twice the words); shared: lo of 8
+    // rows x rank <= 512. <= 128 keeps 2 CTAs per SM. _1: one row.
+    ("q4g_mix_up", 128, 8 * 512 * 4),
+    ("q4g_mix_up_f", 128, 8 * 512 * 4),
+    ("q4g_mix_up_1", 64, 512 * 4),
+    ("q4g_mix_up_1f", 96, 512 * 4),
+    // up for 2+ rows: weights of 4 streams x 4 steps resident, 32 sums
+    ("q4g_mix_upr", 128, 8 * 512 * 4),
+    ("q4g_mix_upr_f", 128, 8 * 512 * 4),
+    // tiled down: 512 threads, 32 (output, row) pairs x (chain + slice sum)
+    // per lane: <= 128 (one CTA per SM); shared: two buffers of xn 16 x 128 + W 32 x 128
+    ("q4g_down_t", 128, 2 * (16 + 32) * 128 * 4),
+    ("q4g_down_t_f", 128, 2 * (16 + 32) * 128 * 4),
+    // down: the inkg_dense variants with the mixer's epilogue (same budgets),
+    // and the blocked few-row ones (4 outputs x 2 / 4 rows per warp, 8 slice
+    // warps; shared: the slices' lane partials): one or two CTAs per SM
+    ("q4g_down", 80, 0),
+    ("q4g_down_s", 64, 2048),
+    // q4g_down_s + the router's selection by the last CTA (a warp per row
+    // holding 16 probabilities): one CTA of 8 warps per output
+    ("q4g_router1", 80, 2048 + 4),
+    ("q4g_down_w2", 128, 4 * 2 * 8 * 32 * 4),
+    ("q4g_down_w4", 128, 4 * 4 * 8 * 32 * 4),
+    // a warp per row holding 16 probabilities; a thread per channel and sequence
+    ("q4g_topk", 42, 0),
+    ("q4g_ple_conv", 42, 0),
     // fused decode glue: a fold block in shared memory, or the dense role's
     // 32 warp sums
     ("sigmoid_fold", 42, 4096),
     ("reduce_gated_fold", 42, 4096),
     ("gdn_in", 42, 128),
+    // qwen4exp gdn (src/nv/q4_gdn.rs): the conv one head of 128 channels per
+    // CTA, full occupancy; the recurrence 256 threads holding 32 state rows
+    // in registers (16 per thread), 4 CTAs per SM need <= 64 regs; shared:
+    // 16 rows of k | q, v (32), gates, outputs (32)
+    ("q4g_conv", 42, 32),
+    ("q4g_rec", 64, 16 * 1024 + 16 * 128 + 16 * 16 + 16 * 128),
+    ("q4g_norm", 42, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),

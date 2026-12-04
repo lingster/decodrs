@@ -42,6 +42,7 @@ impl NvBackend {
         let nt = nt.min(mv_chunk_fit(warps, ngl, tbl));
         let smem = warps * (256 + nt * 144) + ngl * nt * 128 + tbl;
         let var = match pairs.epi {
+            Epi::None if pairs.gin => QVar::MvGin,
             Epi::None => QVar::Mv,
             Epi::Situ(..) => QVar::MvSitu,
             Epi::Glu => QVar::MvGlu,

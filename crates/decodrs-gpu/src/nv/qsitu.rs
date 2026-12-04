@@ -27,7 +27,7 @@ impl NvBackend {
         }
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(act, n * nff)?;
-        let pairs = Pairs { ids: pid, n, xdiv: k, rows: n_rows, epi: Epi::Situ(beta, lbeta) };
+        let pairs = Pairs { ids: pid, n, xdiv: k, rows: n_rows, epi: Epi::Situ(beta, lbeta), gin: false };
         self.q_run(w, x, n_rows, &pairs, py)
     }
 }

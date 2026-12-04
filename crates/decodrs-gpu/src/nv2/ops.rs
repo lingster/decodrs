@@ -42,8 +42,10 @@ impl Backend for Nv2Backend {
         if data.is_empty() {
             return Ok(());
         }
-        // where this upload was read first the last time, else the first device
-        let d = self.affinity.get(&(dst.buf.0, dst.off)).copied().unwrap_or(0);
+        // a one-device buffer (weights, placed pools) on its device; else where
+        // this upload was read first the last time, else the first device
+        let home = self.entry(dst.buf)?.home;
+        let d = home.unwrap_or_else(|| self.affinity.get(&(dst.buf.0, dst.off)).copied().unwrap_or(0));
         let was_param = self.entry(dst.buf)?.param;
         self.taint = None;
         let v = self.wr(d, dst, data.len())?;
@@ -81,7 +83,9 @@ impl Backend for Nv2Backend {
                 self.nv[d].zero(v, bytes)?;
             }
         }
-        self.entry_mut(dst.buf)?.valid.set(dst.off, dst.off + bytes, BOTH);
+        // a buffer living on one device (weights, placed pools) stays there
+        let on = self.entry(dst.buf)?.home.map_or(BOTH, |h| 1 << h);
+        self.entry_mut(dst.buf)?.valid.set(dst.off, dst.off + bytes, on);
         Ok(())
     }
 
@@ -149,6 +153,9 @@ impl Backend for Nv2Backend {
     }
     fn linear_q_glu(&mut self, w: &crate::QMat, x: View, act: View, n_rows: usize) -> Result<()> {
         self.linear_q_glu_impl(w, x, act, n_rows)
+    }
+    fn linear_q_glu_down(&mut self, gate: &crate::QMat, up: &crate::QMat, down: &crate::QMat, x: View, gu: View, y: View, n_rows: usize) -> Result<()> {
+        self.linear_q_glu_down_impl(gate, up, down, x, gu, y, n_rows)
     }
 
     fn load_q6k(&mut self, data: &[u8], rows: usize, cols: usize) -> Result<Q6Mat> {

@@ -418,14 +418,23 @@ impl PrefixTree {
     /// `pinned`: by class, then those without live descendants first, then
     /// least recently used.
     pub fn evict_order(&self, live: &[LiveView<'_>], pinned: &[NodeId]) -> Vec<NodeId> {
-        let mut v: Vec<(u8, bool, u64, NodeId)> = self
+        self.evict_order_stale(live, pinned, 0)
+    }
+
+    /// [`Self::evict_order`] with the checkpoints last used before tick
+    /// `stale_before` first, whatever their class (in their own order).
+    pub fn evict_order_stale(&self, live: &[LiveView<'_>], pinned: &[NodeId], stale_before: u64) -> Vec<NodeId> {
+        let mut v: Vec<(bool, u8, bool, u64, NodeId)> = self
             .classes(live)
             .into_iter()
             .filter(|(id, _, _)| !pinned.contains(id))
-            .map(|(id, class, live)| (class, live, self.get(id).last_used, id))
+            .map(|(id, class, live)| {
+                let used = self.get(id).last_used;
+                (used >= stale_before, class, live, used, id)
+            })
             .collect();
         v.sort();
-        v.into_iter().map(|x| x.3).collect()
+        v.into_iter().map(|x| x.4).collect()
     }
 
     /// Structural self-check (tests): every non-root node without a

@@ -1,0 +1,26 @@
+// Qwen3.8-Flash-Next attention (Qwen4Ops::q4_attention, first launch): partial
+// softmax records per (row, query head, chunk); kernels/q4_attn_merge.ptx
+// merges them in chunk order and applies the gate.
+//
+// A row's key list: dense, positions 0..=p (no selection, or n_vis <= n_top),
+// or gathered, entry i < n_top * ratio = position sel[t][i / ratio] * ratio +
+// i % ratio, then the tail n_vis * ratio ..= p. Chunks are fixed blocks of
+// p_ck list entries (a multiple of SUB): a chunk's record is a function of
+// the row's query and list only, so a row's bits never depend on the call.
+//
+// grid (chunk c, row t * n_head_kv + kv head g), 128 threads; the G = 12
+// query heads of g share every key and value row the CTA reads. Sub-blocks
+// of SUB = 128 entries (thread = entry for the scores; warp w = entries
+// 32w..32w+31 and lane L = dims 8L..8L+7 for the values), online softmax.
+// Entries past the chunk's last one read that entry's (valid) rows and get
+// probability exactly 0. Record: m, l, 2 floats of padding, acc[256].
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// 12 query heads per KV head (the model); q4_attn_g2.ptx: 2 (test models)
+#def G 12
+#def ENTRY q4_attn
+#include "q4_attn_body.inc"

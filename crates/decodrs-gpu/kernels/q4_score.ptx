@@ -1,0 +1,21 @@
+// Qwen3.8-Flash-Next indexer scores (Qwen4Ops::q4_select, first launch):
+// score[t][j] = (sum_{h < 4 in order} max(<q[t][h], pooled_j>, 0)) * inv
+// for every visible pool j < (p_t + 1) / ratio of a row with more than
+// n_top of them (other rows: nothing).
+//
+// grid (pool block of 128, row t), 128 threads, thread = pool. The row's 4
+// query heads sit in shared memory; a thread reads its pool's f16 key (two
+// halves of 64 dims, the loads of a half in flight together) and keeps 4
+// dot products, each an fma chain over dims 0..127 in order from 0. The
+// arithmetic is a function of the row's query and the pool's key only:
+// bitwise the same in any call.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// 4 indexer heads (the model); q4_score_h2.ptx: 2 (test models)
+#def IH 4
+#def ENTRY q4_score
+#include "q4_score_body.inc"

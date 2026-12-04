@@ -14,6 +14,18 @@ use crate::{QMat, Result};
 /// cut into slices of rows.
 pub(crate) const SORT_MAX: usize = 2048;
 
+/// Most pairs one sort of an `n_mat`-expert stack takes: Q8_0 / NVFP4
+/// keep [`SORT_MAX`]; the qwen4exp formats take as many 32-pair chunks as
+/// the sort's histogram (2 bytes per chunk and expert) fits in 96 KiB of
+/// shared memory, so that a 256-row prompt chunk of 10 of 512 experts is
+/// one sort and one pass over the experts' weights, not two.
+pub(crate) fn sort_max(fmt: crate::qmat::QFmt, n_mat: usize) -> usize {
+    if matches!(fmt.image(), crate::qmat::QFmt::Q8_0 | crate::qmat::QFmt::Nvfp4) {
+        return SORT_MAX;
+    }
+    ((96 * 1024 - 12 * n_mat - 16) / (2 * n_mat) * 32).max(32)
+}
+
 impl NvBackend {
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` on the tensor cores, from
     /// int8 activations `xq` / `xd` (`q8_act`). `pairs.n <= SORT_MAX` for
@@ -31,6 +43,10 @@ impl NvBackend {
             13..=18 => 3,
             _ => 4,
         };
+        // a wide dense call (a prompt chunk's projections) takes 64-pair
+        // tiles where the format has them: each weight tile decoded for
+        // twice the pairs
+        let nj = if pairs.ids == 0 && n >= 64 && kernel(w.fmt, QVar::Mma(8)).is_some() { 8 } else { nj };
         let tn = 8 * nj;
         let (plist, ptiles, grid_y) = if pairs.ids == 0 {
             (0, 0, n.div_ceil(tn))
@@ -58,7 +74,10 @@ impl NvBackend {
         // two stages of (two weight cells, tn x 144 activation bytes), the
         // pair ids and x offsets
         // (NVFP4: + the 256-entry ue4m3 table)
-        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256 + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 } + table_bytes(w.fmt);
+        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256.max(8 * tn) + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 } + table_bytes(w.fmt);
+        if smem > 48 * 1024 {
+            self.set_max_smem(name, 96 * 1024)?;
+        }
         self.launch(
             name,
             (w.rows.div_ceil(64) as u32, grid_y as u32),

@@ -11,11 +11,13 @@
 #endmacro
 
 #macro MMA_PROLOGUE CELL, NPASS, TN
-    .reg .pred %p, %pv<3>, %pt1;
+    // activation copies per thread: 3 (TN <= 32), more for wider tiles
+    #def NACT $(3 + ((TN * 9 + 127) / 128 > 3) * ((TN * 9 + 127) / 128 - 3))
+    .reg .pred %p, %pv<$(NACT)>, %pt1;
     .reg .b32 %t, %u, %v, %th, %warp, %lane, %bx, %by, %ng, %cols, %rows, %np, %xdiv, %e, %nm1;
     .reg .b32 %start, %ntok, %g, %buf, %wsm, %asm, %tok, %xo, %ntile, %q4, %r4, %row0;
-    .reg .b32 %ad<3>, %ainc<3>, %wrow, %bsm;
-    .reg .b64 %a, %off, %wt0, %wt1, %list, %tiles, %xq, %xd, %as<3>;
+    .reg .b32 %ad<$(NACT)>, %ainc<$(NACT)>, %wrow, %bsm;
+    .reg .b64 %a, %off, %wt0, %wt1, %list, %tiles, %xq, %xd, %as<$(NACT)>;
     .reg .f32 %fi, %pr, %fs;
 
     mov.u32 %th, %tid.x;
@@ -55,7 +57,7 @@ L_tiled:
     mov.u32 %wsm, qmma_sm;
     mov.u32 %t, $(2 * (2 * CELL + TN * 144));
     add.u32 %tok, %wsm, %t;
-    add.u32 %xo, %tok, 128;
+    add.u32 %xo, %tok, $(128 + (TN > 32) * (4 * TN - 128));
     // pair ids and x offsets of the tile
     setp.ge.u32 %p, %th, $(TN);
     @%p bra L_listed;
@@ -97,7 +99,7 @@ L_listed:
     setp.lt.u32 %pt1, %t, %ntile;
     // activation copies of this thread: chunk c = tid + 128k (k < 3) of
     // the 32 x 9 sixteen-byte pieces: pair c / 9, piece c % 9
-#rep k 0 3
+#rep k 0 NACT
     add.u32 %t, %th, $(128 * k);
     div.u32 %u, %t, 9;
     rem.u32 %v, %t, 9;
@@ -164,6 +166,7 @@ L_staged:
 
 // issue the cp.async copies of group %g into buffer %buf
 #macro MMA_STAGE CELL, NPASS, TN
+    #def NACT $(3 + ((TN * 9 + 127) / 128 > 3) * ((TN * 9 + 127) / 128 - 3))
     mul.lo.u32 %v, %buf, $(2 * CELL + TN * 144);
     add.u32 %v, %v, %wsm;
     mul.wide.u32 %off, %g, $(CELL);
@@ -189,7 +192,7 @@ L_wc$(UID)_$(k):
     cp.async.cg.shared.global [%u], [%a], 16;
 L_ws$(UID)_$(k):
 #endrep
-#rep k 0 3
+#rep k 0 NACT
     @!%pv$(k) bra L_as$(UID)_$(k);
     mul.lo.u32 %t, %g, %ainc$(k);
     cvt.u64.u32 %a, %t;

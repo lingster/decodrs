@@ -24,8 +24,10 @@
 //! | [`state`] | what a sequence carries |
 //! | [`model`] | the block schedule and the output head |
 //! | [`forward`] | [`decodrs_api::Forward`] with snapshots |
+//! | [`batch`] | the many-sequence pass on a `decodrs_gpu` backend |
 
 pub mod attn;
+pub mod batch;
 pub mod forward;
 pub mod gdn;
 pub mod hc;

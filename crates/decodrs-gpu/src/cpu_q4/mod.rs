@@ -1,0 +1,153 @@
+//! [`Qwen4Ops`] on [`CpuBackend`]: plain loops, the definition of correct
+//! for the device kernels. This file: the row-independent ops (mixer with
+//! combine, router); [`seq`]: n-gram block and GDN; [`attn`]: attention
+//! prep, pool selection, attention.
+
+mod attn;
+mod seq;
+
+use super::CpuBackend;
+use super::ink::math::{dot64, matvec, rms_inplace, sigmoid};
+use crate::q4::{InkDense, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Out, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use crate::{Error, Result};
+
+pub(crate) fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+impl CpuBackend {
+    /// The block output a combine adds, `[R][n]`.
+    fn q4_out(&self, o: &Q4Out, n_rows: usize, n: usize) -> Result<Vec<f32>> {
+        match *o {
+            Q4Out::Plain(v) => self.rd(v, n_rows * n),
+            Q4Out::Moe { src, wts, k, shared, sgate } => {
+                let (src, wts) = (self.rd(src, n_rows * k * n)?, self.rd(wts, n_rows * k)?);
+                let (shared, sgate) = (self.rd(shared, n_rows * n)?, self.rd(sgate, n_rows)?);
+                let mut out = vec![0.0f32; n_rows * n];
+                for (t, o) in out.chunks_exact_mut(n).enumerate() {
+                    for j in 0..k {
+                        let w = wts[t * k + j];
+                        o.iter_mut().zip(&src[(t * k + j) * n..][..n]).for_each(|(o, &v)| *o += v * w);
+                    }
+                    let g = sgate[t];
+                    o.iter_mut().zip(&shared[t * n..][..n]).for_each(|(o, &v)| *o += v * g);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// `res[t][s] += out[t] * 2 sigmoid(inj[t][s])`.
+    pub(crate) fn q4_combine(&self, res: &mut [f32], add: &Q4Add, nr: usize, n: usize, hc: usize) -> Result<()> {
+        let out = self.q4_out(&add.out, nr, n)?;
+        let inj = self.rd(add.inj, nr * hc)?;
+        for t in 0..nr {
+            for s in 0..hc {
+                let g = 2.0 * sigmoid(inj[t * hc + s]);
+                res[(t * hc + s) * n..][..n].iter_mut().zip(&out[t * n..][..n]).for_each(|(r, &o)| *r += o * g);
+            }
+        }
+        Ok(())
+    }
+
+    fn q4_mix_impl(&mut self, a: &Q4Mix) -> Result<()> {
+        let (nr, n, hc, rank) = (a.n_rows, a.n, a.hc, a.rank);
+        let w = hc * n;
+        let mut res = self.rd(a.res, nr * w)?;
+        if let Some(add) = &a.add {
+            self.q4_combine(&mut res, add, nr, n, hc)?;
+            self.wr(a.res, &res)?;
+        }
+        let gamma = self.rd(a.norm, w)?;
+        let down = self.rd_dense(a.down, a.dtype, rank * w)?;
+        let up = self.rd_dense(a.up, a.dtype, w * rank)?;
+        let inject = match a.inject {
+            Some(v) => Some(self.rd_dense(v, a.dtype, hc * w)?),
+            None => None,
+        };
+        let inv = 1.0 / hc as f32;
+        let mut cur = vec![0.0f32; nr * n];
+        let mut inj = vec![0.0f32; nr * hc];
+        for t in 0..nr {
+            let mut xn = res[t * w..(t + 1) * w].to_vec();
+            for (s, xs) in xn.chunks_exact_mut(n).enumerate() {
+                rms_inplace(xs, a.eps, Some(&gamma[s * n..(s + 1) * n]));
+            }
+            let mut lo = matvec(&down, &xn, rank);
+            lo.iter_mut().for_each(|v| *v = silu(*v * inv));
+            let g = matvec(&up, &lo, w);
+            let c = &mut cur[t * n..(t + 1) * n];
+            for s in 0..hc {
+                for i in 0..n {
+                    c[i] += xn[s * n + i] * sigmoid(g[s * n + i]);
+                }
+            }
+            c.iter_mut().for_each(|v| *v *= inv);
+            if let Some(m) = &inject {
+                for s in 0..hc {
+                    inj[t * hc + s] = dot64(&m[s * w..(s + 1) * w], &xn) * inv;
+                }
+            }
+        }
+        self.wr(a.cur, &cur)?;
+        if inject.is_some() {
+            self.wr(a.inj, &inj)?;
+        }
+        Ok(())
+    }
+
+    fn q4_router_impl(&mut self, a: &Q4Router) -> Result<()> {
+        if a.k == 0 || a.k > a.n_exp {
+            return Err(Error::Shape(format!("q4_router: top {} of {}", a.k, a.n_exp)));
+        }
+        let (nr, cols, ne, k) = (a.n_rows, a.cols, a.n_exp, a.k);
+        let w = self.rd_dense(a.w, a.dtype, ne * cols)?;
+        let sh = self.rd_dense(a.shared, a.dtype, cols)?;
+        let x = self.rd(a.x, nr * cols)?;
+        let (mut ids, mut wts, mut sg) = (Vec::with_capacity(nr * k), Vec::with_capacity(nr * k), Vec::with_capacity(nr));
+        for xr in x.chunks_exact(cols) {
+            let l = matvec(&w, xr, ne);
+            let max = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = l.iter().map(|&v| (v - max).exp()).collect();
+            let inv = 1.0 / e.iter().sum::<f32>();
+            let p: Vec<f32> = e.iter().map(|&v| v * inv).collect();
+            let mut idx: Vec<usize> = (0..ne).collect();
+            idx.sort_by(|&i, &j| p[j].total_cmp(&p[i]).then(i.cmp(&j)));
+            idx.truncate(k);
+            let sum = idx.iter().map(|&i| p[i]).sum::<f32>().max(6.103_515_6e-5);
+            ids.extend(idx.iter().map(|&i| i as u32));
+            wts.extend(idx.iter().map(|&i| p[i] / sum));
+            sg.push(sigmoid(dot64(&sh, xr)));
+        }
+        self.wr_u32(a.ids, &ids)?;
+        self.wr(a.wts, &wts)?;
+        self.wr(a.sgate, &sg)
+    }
+}
+
+impl Qwen4Ops for CpuBackend {
+    fn q4_linear_small(&mut self, ops: &[InkDense], n_rows: usize) -> Result<()> {
+        ops.iter().try_for_each(|o| self.small_impl(o, n_rows))
+    }
+    fn q4_mix(&mut self, a: &Q4Mix) -> Result<()> {
+        self.q4_mix_impl(a)
+    }
+    fn q4_router(&mut self, a: &Q4Router) -> Result<()> {
+        self.q4_router_impl(a)
+    }
+    fn q4_ple(&mut self, a: &Q4Ple) -> Result<()> {
+        self.q4_ple_impl(a)
+    }
+    fn q4_gdn(&mut self, a: &Q4Gdn) -> Result<()> {
+        self.q4_gdn_impl(a)
+    }
+    fn q4_attn_prep(&mut self, a: &Q4AttnPrep) -> Result<()> {
+        self.q4_attn_prep_impl(a)
+    }
+    fn q4_select(&mut self, a: &Q4Select) -> Result<()> {
+        self.q4_select_impl(a)
+    }
+    fn q4_attention(&mut self, a: &Q4Attn) -> Result<()> {
+        self.q4_attention_impl(a)
+    }
+}
