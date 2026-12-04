@@ -1,0 +1,208 @@
+# Serving decodrs: build, configure, run as a service, connect clients
+
+`decodrs-server` is one binary that serves an OpenAI-compatible HTTP API (the subset of
+`llama-server --jinja` that coding clients such as opencode use).
+
+## 1. Build
+
+Needs Rust, an NVIDIA driver (`libcuda.so.1`), and optionally `ptxas` (set `PTXAS`; default
+`/opt/cuda/bin/ptxas`; without it the driver JIT-compiles the PTX). No CUDA runtime libraries are used.
+
+```bash
+cargo build --release -p decodrs-server
+./target/release/decodrs-server -m /models/model.gguf -c 65536 --port 8080
+```
+
+`--mock` serves a scripted fake model and `--backend cpu` the slow CPU reference; neither touches a GPU.
+
+## 2. Options
+
+Every option is a command-line flag and a config-file key of the same name (section 3).
+
+**Network**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--host` | `127.0.0.1` | Address to listen on. `0.0.0.0` serves the network; without `--api-key` a warning is printed. |
+| `--port` | `8080` | Port. |
+| `--api-key KEY` | none | Require `Authorization: Bearer KEY` (section 4). Repeat or comma-separate for several. Env `DECODRS_API_KEY`. |
+
+**Model**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-m, --model` | none | GGUF path. Required unless `--mock`. |
+| `-a, --alias` | file name | Name reported by `/v1/models`; clients put it in the `model` field. |
+
+**Capacity**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-c, --ctx` | `4096` | Context in tokens. With `--parallel 1` the one slot's context; with more, the longest sequence. |
+| `--parallel`, `-np` | `1` | Slots (section 7). |
+| `--backend` | `gpu` | `cpu`, `gpu` (one card), `gpu2` (two cards). |
+| `--route` | `balance` | `--parallel` > 1 on two cards: `affinity` or `balance`. |
+| `--no-mirror` | off | `--parallel` > 1 on two cards: do not warm the idle card with a long prompt. |
+| `--no-shared-attention` | off | `--parallel` > 1: each decode row reads its whole cache. |
+| `--mixed-rows` | `128` | `--parallel` > 1: rows per pass while a sequence generates. More rows read prompts faster and slow generating sequences. |
+
+**Sampling defaults** (a request's own fields win)
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--temp` | `1.0` | Temperature. |
+| `--top-p` | `0.95` | Top-p. |
+| `--top-k` | `20` | Top-k, 0 = off. |
+| `--min-p` | `0.05` | Min-p, 0 = off. |
+
+**Reasoning**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--reasoning-effort` | `medium` | Given to the chat template: `low`, `medium`, `xhigh`, or `default` (template default). |
+| `--reasoning` | `auto` | Thinking `on`, `off`, `auto`. |
+| `--reasoning-format` | `deepseek` | `deepseek`: thinking in `reasoning_content`; `none`: inline in `content`. |
+
+**Prompt cache and drafting**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--snapshots` | `8` | Recurrent-state snapshots (about 157 MB of VRAM each) for `--parallel 1`. 0 = reuse only the live state. |
+| `--snapshot-interval` | `4096` | Snapshot every N positions during long prefills, 0 = off. |
+| `--prefill-chunk` | 512 (4096 on `gpu2`) | Tokens per forward call while reading the prompt. |
+| `--spec-type` | `draft-mtp` if the model has the head | `none` turns drafting off. |
+| `--spec-draft-n-max` | `1` | Tokens drafted per step; 0 = off; more than one only on `gpu2`. |
+| `--no-draft` | off | Same as `--spec-type none`. |
+
+**Configuration and diagnostics**
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--config FILE` | search path | YAML defaults (section 3). Env `DECODRS_CONFIG`. |
+| `--print-config` | off | Print the effective settings as YAML and exit. |
+| `--log-requests` | off | Log request bodies and rendered prompts to stderr (they contain your code). |
+| `--mock`, `--mock-delay-ms` | off, `0` | Fake model, with a per-token delay. |
+
+llama-server flags `-ngl`, `-fa`, `-ctk`, `-ctv`, `--jinja` are accepted and ignored.
+
+## 3. Config file
+
+A flat YAML map; keys are the long option names, with dashes or underscores. Booleans for flags, a
+list or `"a,b"` for repeatable options. Start from `contrib/config.example.yaml`, or let the server
+write one from what you run now: `decodrs-server -m model.gguf -c 65536 --print-config > config.yaml`.
+
+```yaml
+host: 127.0.0.1
+port: 8080
+model: /models/model.gguf
+alias: decodrs
+ctx: 65536
+backend: gpu2
+parallel: 8
+```
+
+**Where it is read from**, first match wins: `--config FILE`, env `DECODRS_CONFIG`, `./config.yaml`,
+`$XDG_CONFIG_HOME/decodrs/config.yaml` (or `~/.config/decodrs/config.yaml`). No file is fine; a file
+named explicitly that does not exist is an error. The start-up log says which file was loaded.
+
+**Precedence:** command line, then environment variables (`DECODRS_CONFIG`, `DECODRS_API_KEY`), then
+the config file, then the built-in default. An unknown key is an error naming the key and the file; a
+value of the wrong type gets the usual option error. Every option, including ones added later, is
+configurable: the file's entries are turned into arguments in front of the real ones before parsing
+(`crates/decodrs-server/src/config.rs`). `--print-config` leaves the API key out.
+
+## 4. API key
+
+Without `--api-key` there is no check. With one or more keys, every route except `/health` and
+`/v1/health` needs `Authorization: Bearer <key>`, else the answer is 401 with an OpenAI-style error:
+
+```json
+{"error":{"message":"Missing API key: send 'Authorization: Bearer <key>'.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
+```
+
+Keys are compared in constant time and never logged. Put the key in `DECODRS_API_KEY` (for the service:
+`~/.config/decodrs/env`, mode 600) rather than a world-readable file. Listening beyond loopback without
+a key prints a warning at start-up. The key authenticates, it does not encrypt: for use across a network
+put a reverse proxy (nginx, Caddy) with TLS in front.
+
+## 5. Run as a systemd user service
+
+```bash
+cargo build --release -p decodrs-server
+install -Dm755 target/release/decodrs-server ~/.local/bin/decodrs-server
+install -Dm644 contrib/config.example.yaml ~/.config/decodrs/config.yaml   # edit model, ctx, parallel
+install -Dm644 contrib/decodrs.service ~/.config/systemd/user/decodrs.service
+systemctl --user daemon-reload
+systemctl --user enable --now decodrs
+journalctl --user -u decodrs -f          # logs; the model load takes a while
+```
+
+A user service stops at logout; `loginctl enable-linger $USER` keeps it running and starts it at boot.
+The unit restarts the server on failure and reads optional environment (for the key) from
+`~/.config/decodrs/env`. After editing the config: `systemctl --user restart decodrs`.
+
+## 6. Connect clients
+
+**Endpoints** (`crates/decodrs-server/src/lib.rs`): `GET /health` (also `/v1/health`), `GET /v1/models`
+(also `/models`), `POST /v1/chat/completions` (also `/chat/completions`; streaming and not),
+`GET /props`, `POST /tokenize`, `POST /detokenize`, `POST /apply-template`. There is no
+`/v1/completions` and no embeddings endpoint.
+
+**opencode**: merge `contrib/opencode.example.json` into `~/.config/opencode/opencode.json`. The
+`provider.decodrs.models` key must equal the server's `alias`, and `limit.context` the server's `ctx`.
+With no `--api-key`, leave `apiKey` out or put any text.
+
+**curl**
+
+```bash
+curl -s http://127.0.0.1:8080/v1/models
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"decodrs","messages":[{"role":"user","content":"Say hi"}]}'
+# with --api-key:
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer sk-change-me' \
+  -d '{"model":"decodrs","messages":[{"role":"user","content":"Say hi"}],"stream":true}'
+```
+
+**OpenAI Python SDK**
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="sk-change-me")  # any text if no key is set
+r = client.chat.completions.create(model="decodrs", messages=[{"role": "user", "content": "Say hi"}])
+print(r.choices[0].message.content)
+```
+
+## 7. `--parallel 1` versus `--parallel N`
+
+`-np 1` is the single-request engine: one request at a time (others wait), with MTP drafting when the
+model has the head, and a prompt cache of `--snapshots` snapshots. It gives the best single-stream speed.
+
+`-np N` (N > 1, GPU backends) is the scheduler: up to N sequences advance in each forward pass, and a
+prefix cache is shared between requests, so subagents that start from the same system prompt and tool
+list read it once. Single-stream speed is a little lower; the total throughput of concurrent agents is
+much higher. With `--backend gpu2` there is one replica per card. Design and measurements:
+`docs/agentic-serving.md`. Some models (Inkling-2) always use the scheduler.
+
+## 8. Choosing `-c` and `--parallel`
+
+Memory is the weights plus, per sequence, the key/value cache (grows with `-c`) and the recurrent state.
+With `-np` > 1 the server sizes a sequence pool from the free memory after the weights and prints the plan
+at start-up, for example `sequence pool 9000 MiB = N pages ...; a live sequence or checkpoint takes X MiB;
+8 sequences at once`. Read that line: if the pool is small, lower `-c` or `--parallel`. Rules of thumb: set `-c` to what your client uses (opencode `limit.context`),
+set `--parallel` to the number of subagents you run at once, and leave a gigabyte or two free for the driver.
+
+## 9. Troubleshooting
+
+- **Model does not fit** (`not enough device memory ...`, or a CUDA out-of-memory error at load): lower
+  `-c`, lower `--parallel`, use `--backend gpu2`, or free the cards (`nvidia-smi` shows who holds memory).
+- **Port in use** (`cannot bind 127.0.0.1:8080: Address already in use`): another server, or a service
+  already running (`systemctl --user status decodrs`); change `port` or stop the other one.
+- **Reasoning effort rejected**: the template accepts `low`, `medium`, `xhigh`; use one of them or
+  `--reasoning-effort default`.
+- **401 from a client**: the server has an `--api-key` (look for "API key required" in the log) and the
+  client sends none or another; set the client's `apiKey` / `api_key` to a key the server knows. `/health`
+  never needs one, which makes it the way to tell a down server from a rejected key.
+- **Config not applied**: the start-up line `config file: ...` names the file used (or `none`);
+  `--print-config` shows the result. A flag on the command line, or `DECODRS_*` in the environment, beats the file.
+- **Service starts then stops after logout**: `loginctl enable-linger $USER`.
