@@ -44,7 +44,7 @@ fn matvec_small_shapes_both_layouts() {
     for layout in [PtqLayout::BlockMajor, PtqLayout::RowMajor] {
         let mut o = NvOptions::default();
         o.ptq_layout = layout;
-        let Ok(mut nv) = NvBackend::with_options(o) else { return };
+        let Some(mut nv) = NvBackend::try_with_options(o) else { return };
         for (i, (rows, cols)) in [(1usize, 128usize), (3, 128), (48, 256), (700, 384), (513, 1280), (2049, 640), (5000, 256)].iter().enumerate() {
             let (c, g, s) = run_linear(&mut nv, *rows, *cols, 1, 100 + i as u64);
             check_exact(&format!("{:?} {}x{}", layout, rows, cols), &c, &g, s);
@@ -104,7 +104,7 @@ fn mma_batches_both_layouts() {
         let mut o = NvOptions::default();
         o.ptq_layout = layout;
         o.mma_min_tokens = 1; // force the tensor-core path for every n_tok
-        let Ok(mut nv) = NvBackend::with_options(o) else { return };
+        let Some(mut nv) = NvBackend::try_with_options(o) else { return };
         for (i, (rows, cols, n_tok)) in
             [(16usize, 128usize, 8usize), (1, 128, 1), (130, 256, 5), (257, 384, 17), (1000, 1280, 64), (300, 640, 67), (129, 256, 200)].iter().enumerate()
         {

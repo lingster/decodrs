@@ -37,6 +37,7 @@ pub mod ptq;
 pub mod q3;
 pub mod q6;
 pub mod qmat;
+pub mod require;
 pub mod verify;
 
 use std::fmt;
