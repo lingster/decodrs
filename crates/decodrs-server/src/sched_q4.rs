@@ -20,6 +20,11 @@ const MIB: usize = 1 << 20;
 /// Rows per pass, and rows of one sequence per pass.
 const MAX_ROWS: usize = 256;
 
+/// Chunk checkpoints every this many positions unless `--snapshot-interval`
+/// says otherwise: a checkpoint is a 124 MiB state slot, as much memory as the
+/// pages of about 4,600 positions, so 4,096 would double a long prompt's cost.
+pub const SNAPSHOT_INTERVAL: usize = 8192;
+
 /// Device memory left free on each card after the pool (kernel scratch, driver).
 const KEEP_FREE: usize = 768 * MIB;
 
@@ -37,7 +42,7 @@ pub fn replica<B: Qwen4Ops + Send + 'static>(a: &SchedArgs, be: B, what: &str, b
     let m = Qwen4Model::load(a.path).map_err(|e| e.to_string())?;
     let b = Qwen4Batch::new(be, Arc::new(m), &options(a, budget_bytes))?;
     eprintln!("srv    load_model: {what}: qwen4exp, {}", b.memory_plan());
-    eprintln!("srv    load_model: {what}: {} sequences at once, {} rows per pass, context up to {} positions per sequence", a.parallel.max(1), MAX_ROWS, a.n_ctx);
+    eprintln!("srv    load_model: {what}: {} sequences at once, {} rows per pass, context up to {} positions per sequence, chunk checkpoints every {} positions", a.parallel.max(1), MAX_ROWS, a.n_ctx, a.snapshot_interval);
     let v = vocab(a.path)?;
     let boundary = v.eog_ids();
     let cfg = SchedConfig { mixed_row_cap: a.mixed_rows.min(MAX_ROWS), row_cap: MAX_ROWS, max_live: a.parallel.max(1), snapshot_interval: a.snapshot_interval, boundary, ..SchedConfig::default() };

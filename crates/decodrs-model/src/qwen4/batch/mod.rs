@@ -150,7 +150,8 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
              per part a pool of {} MiB = {} units of {:.2} MiB; a page = {} positions of the part's attention blocks (one unit per part, shared by prefix); \
              a state slot (live sequence or checkpoint) = {} units per part, {} MiB in all; \
              a sequence of {} positions = {} units per part ({} MiB in all): {} fit alone; with {} live at full length, {} checkpoints fit beside them; \
-             with {} live sequences of 16,384 positions (no sharing), {} checkpoints",
+             with {} live sequences of 16,384 positions (no sharing), {} checkpoints; \
+             a state slot costs as much as the pages of {} positions, so chunk checkpoints every 8,192 positions (the server's default for this model)",
             mib(self.w.bytes),
             l.split.saturating_sub(1),
             l.split,
@@ -169,6 +170,7 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
             ckpts,
             agent_live,
             agent_ckpts,
+            ups * l.page_rows,
         )
     }
 

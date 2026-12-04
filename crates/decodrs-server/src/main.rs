@@ -42,9 +42,10 @@ struct Args {
     /// of VRAM each on the GPU backend). 0 = only reuse the live state.
     #[arg(long, default_value_t = 8)]
     snapshots: usize,
-    /// Snapshot every N absolute positions during long prefills (0 = off).
-    #[arg(long, default_value_t = 4096)]
-    snapshot_interval: usize,
+    /// Snapshot every N absolute positions during long prefills (0 = off;
+    /// default 4096, 8192 for qwen4exp whose snapshots are 124 MiB).
+    #[arg(long)]
+    snapshot_interval: Option<usize>,
     /// Tokens per forward call during prompt processing (default 512; 4096
     /// on `--backend gpu2`, whose two cards only overlap within one call).
     #[arg(long)]
@@ -236,7 +237,7 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     };
     // Qwen3.8-Flash-Next: one replica over two cards, always through the scheduler
     if sched_q4::is_qwen4(path) {
-        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices: &[], route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows };
+        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(sched_q4::SNAPSHOT_INTERVAL), devices: &[], route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows };
         return if args.backend == "cpu" { sched_q4::cpu_replica(&a) } else { sched_q4::nv2_replica(&a) };
     }
     // Inkling-2 has no single-request engine: every -np goes through the scheduler
@@ -244,11 +245,11 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     if (args.parallel > 1 || inkling) && args.backend != "cpu" {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[decodrs_gpu::nv::NvOptions::default().device] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
-        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows });
+        return sched_engine::load(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route, mirror: !args.no_mirror, shared_attention: !args.no_shared_attention, mixed_rows: args.mixed_rows });
     }
     if inkling {
         let devices: &[i32] = &[];
-        return sched_ink::cpu_replica(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval, devices, route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows });
+        return sched_ink::cpu_replica(&sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(4096), devices, route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows });
     }
     let forward: Box<dyn Forward> = match args.backend.as_str() {
         "cpu" => Box::new(CpuForward::load(path, args.ctx)?),
@@ -264,7 +265,7 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     };
     let cache = CacheConfig {
         max_snapshots: args.snapshots,
-        snapshot_interval: args.snapshot_interval,
+        snapshot_interval: args.snapshot_interval.unwrap_or(4096),
         prefill_chunk: args.prefill_chunk.unwrap_or(if args.backend == "gpu2" { 4096 } else { 512 }),
         verbose: true,
         ..CacheConfig::default()
