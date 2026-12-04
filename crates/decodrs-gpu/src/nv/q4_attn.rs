@@ -12,11 +12,13 @@ use crate::{Error, Result};
 pub(crate) const Q4_HD: usize = 256;
 pub(crate) const Q4_NROT: usize = 64;
 pub(crate) const Q4_IHD: usize = 128;
-/// Query heads per KV head with a kernel (`G` in `kernels/q4_attn*.ptx`):
-/// the model's 12, and 2 for small test models.
-pub(crate) const Q4_GROUPS: [(usize, &str); 2] = [(12, "q4_attn"), (2, "q4_attn_g2")];
-/// Indexer heads with a score kernel (`IH` in `kernels/q4_score*.ptx`).
-pub(crate) const Q4_IHEADS: [(usize, &str); 2] = [(4, "q4_score"), (2, "q4_score_h2")];
+/// Query heads per CTA with a kernel (`G` in `kernels/q4_attn*.ptx`): all 12
+/// of a Qwen3.8 KV head or half of them, all 8 of a Qwen4-35B-A3B KV head or
+/// half of them, the 2 of small test models.
+pub(crate) const Q4_GROUPS: [(usize, &str); 5] = [(12, "q4_attn"), (6, "q4_attn_h6"), (8, "q4_attn_g8"), (4, "q4_attn_h4"), (2, "q4_attn_g2")];
+/// Indexer heads with score kernels (`IH` in `kernels/q4_score*.ptx`): the
+/// entry for tiles of one row and the one for tiles of 8 rows.
+pub(crate) const Q4_IHEADS: [(usize, &str, &str); 2] = [(4, "q4_score", "q4_score_t8"), (2, "q4_score_h2", "q4_score_h2")];
 
 pub(crate) fn shape(what: &str, msg: String) -> Error {
     Error::Shape(format!("{what}: {msg}"))

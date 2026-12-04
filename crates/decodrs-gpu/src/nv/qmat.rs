@@ -56,6 +56,9 @@ pub(crate) struct Pairs {
     /// the input is a `[gate rows ; up rows]` pair, `x = silu_mul(g, u)`
     /// (`linear_q_glu_down`; u at `+ n_x * cols`)
     pub gin: bool,
+    /// the activations already rounded (`q8_act` codes and scales): one
+    /// rounding shared by several products of the same input
+    pub act: Option<(u64, u64)>,
 }
 
 /// The epilogue of a stacked `[gate ; up]` product: the output is
@@ -165,7 +168,9 @@ impl NvBackend {
         };
         // few rows: the kernel rounds the activations itself (no launch)
         let fused = kind == QKernels::Mv && pairs.rows <= MV_FUSED_MAX;
+        let fused = fused && pairs.act.is_none();
         let (xq, xd) = match (fused, pairs.gin) {
+            _ if pairs.act.is_some() => pairs.act.unwrap(),
             (true, gin) => (0, self.ptr_f32(x, if gin { 2 } else { 1 } * n_x * w.cols)?),
             (false, false) => self.q_act(x, n_x, w.cols)?,
             (false, true) => self.q_act_glu(x, n_x, w.cols)?,
@@ -186,7 +191,7 @@ impl NvBackend {
                 while r0 < pairs.rows {
                     let r = per.min(pairs.rows - r0);
                     let x_row0 = r0 * k / pairs.xdiv;
-                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r, epi: Epi::None, gin: false };
+                    let sl = Pairs { ids: if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 }, n: r * k, xdiv: pairs.xdiv, rows: r, epi: Epi::None, gin: false, act: None };
                     let (q0, d0) = ((x_row0 * w.cols) as u64, (x_row0 * w.cols / 8) as u64);
                     self.q_mma(w, pw, mb, psc, xq + q0, xd + d0, &sl, py + (r0 * k * w.rows * 4) as u64)?;
                     r0 += r;
@@ -225,7 +230,7 @@ impl NvBackend {
             return Ok(());
         }
         let py = self.ptr_f32(y, n_rows * w.rows)?;
-        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None, gin: false }, py)
+        self.q_run(w, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None, gin: false, act: None }, py)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -237,7 +242,7 @@ impl NvBackend {
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(y, n * w.rows)?;
         let n_x = if x_per_slot { n } else { n_rows };
-        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows, epi: Epi::None, gin: false };
+        let pairs = Pairs { ids: pid, n, xdiv: if x_per_slot { 1 } else { k }, rows: n_rows, epi: Epi::None, gin: false, act: None };
         self.q_run(w, x, n_x, &pairs, py)
     }
 

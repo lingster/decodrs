@@ -74,16 +74,21 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ink_prep", 96, 256),
     // Qwen3.8 attention (128-thread CTAs, 12 query heads x 8 dims of
     // accumulators per thread): at <= 255 regs 2 CTAs per SM; 19.2 KiB shared
-    ("q4_attn", 255, 20 * 1024),
+    ("q4_attn", 255, 32 * 1024),
     ("q4_attn_g2", 255, 20 * 1024),
+    ("q4_attn_h6", 255, 20 * 1024),
+    ("q4_attn_g8", 255, 28 * 1024),
+    ("q4_attn_h4", 255, 16 * 1024),
     ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),
-    // indexer: a thread per pool (4 dots, a key half in registers) with the
-    // row's 4 x 128 queries in shared memory; top-k: 512 threads, 2048 bins
-    ("q4_score", 96, 2048),
-    ("q4_score_h2", 96, 2048),
-    ("q4_topk", 64, 9 * 1024),
+    // indexer: a thread per pool (8 rows x 4 dots, a key half in registers) with the
+    // tile's 8 x 4 x 128 queries in shared memory; top-k: 512 threads (32 keys each
+    // in registers, <= 128 regs), 2048 bins
+    ("q4_score", 128, 2 * 1024),
+    ("q4_score_t8", 128, 16 * 1024),
+    ("q4_score_h2", 128, 8 * 1024),
+    ("q4_topk", 128, 9 * 1024),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),
@@ -207,6 +212,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("fp4_mma_j4", 136, 0),
     // the expert sort: one 1024-thread CTA, dynamic shared memory
     ("moe_sort", 32, 0),
+    // the two-table sort of the qwen4exp formats' expert prefill
+    ("moe_sort2", 32, 0),
     // --- qwen4exp weight formats ---
     // the few-row kernels with the SiLU GLU epilogue (gate and up tile per
     // CTA, as the SITU ones): <= 80

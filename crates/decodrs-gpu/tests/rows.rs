@@ -73,7 +73,7 @@ fn check(nv: &mut NvBackend, what: &str, rows: usize, cols: usize, n: usize, seg
 fn rows_equal_single_launches_bitwise_small_shapes() {
     for layout in [PtqLayout::BlockMajor, PtqLayout::RowMajor] {
         let o = NvOptions { ptq_layout: layout, ..NvOptions::default() };
-        let Ok(mut nv) = NvBackend::with_options(o) else { return };
+        let Some(mut nv) = NvBackend::try_with_options(o) else { return };
         for (i, (rows, cols)) in [(1usize, 128usize), (3, 128), (48, 256), (700, 384), (513, 1280), (2049, 640), (5000, 256)].iter().enumerate() {
             for n in 1..=17 {
                 check(&mut nv, &format!("{layout:?} {rows}x{cols}"), *rows, *cols, n, &[*rows], n % 2 == 0, 900 + (i * 20 + n) as u64);

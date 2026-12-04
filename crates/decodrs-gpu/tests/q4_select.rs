@@ -95,7 +95,9 @@ fn long_context() {
     let Some(mut nv) = NvBackend::try_new() else { return };
     let mut cpu = CpuBackend::new();
     run(&mut cpu, &mut nv, Cfg::new(512), &[(20000, 2), (5000, 1)]);
+    // 16,384 pools: the top-k's keys in registers; 17,500: from global memory
     run(&mut cpu, &mut nv, Cfg::new(512), &[(65535, 1)]);
+    run(&mut cpu, &mut nv, Cfg::new(512), &[(69999, 1)]);
 }
 
 /// A row's selection is the same alone as in a call with other rows.

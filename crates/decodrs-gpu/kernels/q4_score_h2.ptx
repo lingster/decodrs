@@ -6,5 +6,6 @@
 #include "common.inc"
 
 #def IH 2
+#def RT 8
 #def ENTRY q4_score_h2
 #include "q4_score_body.inc"

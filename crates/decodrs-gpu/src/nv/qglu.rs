@@ -29,7 +29,7 @@ impl NvBackend {
         }
         let pid = self.ptr(ids, n * 4)?;
         let py = self.ptr_f32(act, n * nff)?;
-        let pairs = Pairs { ids: pid, n, xdiv: k, rows: n_rows, epi: Epi::Glu, gin: false };
+        let pairs = Pairs { ids: pid, n, xdiv: k, rows: n_rows, epi: Epi::Glu, gin: false, act: None };
         self.q_run(w, x, n_rows, &pairs, py)
     }
 
@@ -44,7 +44,7 @@ impl NvBackend {
             return self.glu_split(gu.into(), act, n_rows, nff);
         }
         let py = self.ptr_f32(act, n_rows * nff)?;
-        let pairs = Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::Glu, gin: false };
+        let pairs = Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::Glu, gin: false, act: None };
         self.q_run(w, x, n_rows, &pairs, py)
     }
 
@@ -69,13 +69,22 @@ impl NvBackend {
         }
         let nff = gate.rows;
         let u = gu.add_f32(n_rows * nff);
-        self.linear_q_many_impl(&[crate::QLinear { w: *gate, x, y: gu }, crate::QLinear { w: *up, x, y: u }], n_rows)?;
+        let few = self.q_kind(gate.fmt, gate.rows, false, n_rows) == QKernels::Mv && self.q_kind(up.fmt, up.rows, false, n_rows) == QKernels::Mv;
+        if few || n_rows <= super::qmat::MV_FUSED_MAX {
+            self.linear_q_many_impl(&[crate::QLinear { w: *gate, x, y: gu }, crate::QLinear { w: *up, x, y: u }], n_rows)?;
+        } else {
+            // many rows: x rounded once for both products
+            let act = Some(self.q_act(x, n_rows, gate.cols)?);
+            let (pg, pu) = (self.ptr_f32(gu, n_rows * nff)?, self.ptr_f32(u, n_rows * nff)?);
+            self.q_run(gate, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None, gin: false, act }, pg)?;
+            self.q_run(up, x, n_rows, &Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None, gin: false, act }, pu)?;
+        }
         if down.n_mat != 1 || kernel(down.fmt, QVar::MvGin).is_none() {
             crate::Backend::silu_mul(self, gu, u, gu, n_rows * nff)?;
             return self.linear_q_impl(down, gu, y, n_rows);
         }
         let py = self.ptr_f32(y, n_rows * down.rows)?;
-        let pairs = Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None, gin: true };
+        let pairs = Pairs { ids: 0, n: n_rows, xdiv: 1, rows: n_rows, epi: Epi::None, gin: true, act: None };
         self.q_run(down, gu, n_rows, &pairs, py)
     }
 }
