@@ -1,0 +1,181 @@
+// qwen4exp gated delta net, step 1 of 2 (host side src/nv/q4_gdn.rs):
+// the causal conv of width 4 over the qkv channels with per-sequence
+// history, silu, and the per-head L2 norm of q and k (eps inside the root).
+//
+// q4g_conv(span, mch, qkv, taps, pool, blocks, block_bytes, soff, y, ch, nqk, eps)
+// grid (ch / 128, n_seqs * mch), 128 threads: a CTA is one head of 128
+// channels of one chunk of CH rows of one sequence (inkg_conv's plan:
+// kernels/inkg_conv.ptx). Window = the 3 raw inputs before the chunk: the
+// sequence's history for chunk 0, else rows of the call. Per row:
+//   s = ((((0 + w0 t0) + w1 t1) + w2 t2) + x t3)       (mul, add: cpu order)
+//   y = s / (1 + e^-s)
+//   heads below nqk / 128 (q and k): y *= 1 / sqrt(sum_head y^2 + eps)
+// The head sum is a fixed tree (butterfly per warp, then the four warps in
+// order), so a row's y never depends on the other rows of the call. Only
+// the chunk-0 thread of (sequence, channel) reads and then rewrites the
+// history ([3][ch], oldest first): no other thread touches it.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def CH 8
+
+.shared .align 16 .b8 q4c_sm[32];
+
+// dst = qkv[%rw][%c]
+#macro XIN dst
+    mad.lo.u32 %ij, %rw, %ch, %c;
+    mul.wide.u32 %ia, %ij, 4;
+    add.u64 %ia, %ia, %x;
+    ld.global.nc.f32 $(dst), [%ia];
+#endmacro
+
+.visible .entry q4g_conv(
+    .param .u64 p_span, .param .u32 p_mch, .param .u64 p_qkv, .param .u64 p_taps,
+    .param .u64 p_pool, .param .u64 p_blocks, .param .u64 p_bb, .param .u64 p_soff,
+    .param .u64 p_y, .param .u32 p_ch, .param .u32 p_nqk, .param .f32 p_eps)
+.maxntid 128, 1, 1
+{
+    .reg .pred %p, %c0, %qk, %lead;
+    .reg .b32 %c, %ch, %mch, %s, %m, %f, %n, %r0, %cnt, %tb, %rw, %j, %ij, %blk, %r, %ps, %warp;
+    .reg .b64 %x, %ia, %a, %st, %off, %chb, %y;
+    .reg .f32 %w0, %w1, %w2, %t<4>, %xt, %sm, %pr, %o, %e, %ss, %ft, %eps;
+
+    ld.param.u32 %ch, [p_ch];
+    mov.u32 %c, %ctaid.x;
+    mov.u32 %j, %tid.x;
+    mad.lo.u32 %c, %c, 128, %j;
+    and.b32 %r, %j, 31;
+    setp.eq.u32 %lead, %r, 0;
+    shr.u32 %warp, %j, 5;
+    setp.ge.u32 %p, %c, %ch;
+    @%p bra L_done;
+    ld.param.u32 %r, [p_nqk];
+    setp.lt.u32 %qk, %c, %r;
+    ld.param.f32 %eps, [p_eps];
+    ld.param.u32 %mch, [p_mch];
+    mov.u32 %j, %ctaid.y;
+    div.u32 %s, %j, %mch;
+    rem.u32 %m, %j, %mch;
+    ld.param.u64 %a, [p_span];
+    mul.wide.u32 %off, %s, 8;
+    add.u64 %a, %a, %off;
+    ld.global.nc.v2.u32 {%f, %n}, [%a];
+    mul.lo.u32 %r0, %m, $(CH);
+    setp.ge.u32 %p, %r0, %n;
+    @%p bra L_done;
+    ld.param.u64 %x, [p_qkv];
+    mul.wide.u32 %chb, %ch, 4;
+    ld.param.u64 %y, [p_y];
+    ld.param.u64 %a, [p_taps];
+    mul.wide.u32 %off, %c, 16;
+    add.u64 %a, %a, %off;
+    ld.global.nc.v4.f32 {%t0, %t1, %t2, %t3}, [%a];
+    setp.eq.u32 %c0, %m, 0;
+    mov.u32 %ps, q4c_sm;
+    mov.u32 %j, 0;                   // rows done by this thread (partial-sum slot parity)
+L_chunk:
+    sub.u32 %cnt, %n, %r0;
+    min.u32 %cnt, %cnt, $(CH);
+    add.u32 %tb, %f, %r0;
+    setp.ne.u32 %p, %r0, 0;
+    @%p bra L_win_call;
+    ld.param.u64 %a, [p_blocks];
+    mul.wide.u32 %off, %s, 4;
+    add.u64 %a, %a, %off;
+    ld.global.nc.u32 %blk, [%a];
+    ld.param.u64 %st, [p_bb];
+    cvt.u64.u32 %off, %blk;
+    mul.lo.u64 %st, %st, %off;
+    ld.param.u64 %off, [p_pool];
+    add.u64 %st, %st, %off;
+    ld.param.u64 %off, [p_soff];
+    add.u64 %st, %st, %off;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %st, %st, %off;
+    ld.global.f32 %w0, [%st];
+    add.u64 %a, %st, %chb;
+    ld.global.f32 %w1, [%a];
+    add.u64 %a, %a, %chb;
+    ld.global.f32 %w2, [%a];
+    bra L_rows;
+L_win_call:
+    sub.u32 %rw, %tb, 3;
+    #XIN %w0
+    sub.u32 %rw, %tb, 2;
+    #XIN %w1
+    sub.u32 %rw, %tb, 1;
+    #XIN %w2
+L_rows:
+    add.u32 %cnt, %cnt, %tb;         // end row
+    mov.u32 %rw, %tb;
+L_row:
+    #XIN %xt
+    mov.f32 %sm, 0f00000000;
+    mul.rn.f32 %pr, %w0, %t0;
+    add.rn.f32 %sm, %sm, %pr;
+    mul.rn.f32 %pr, %w1, %t1;
+    add.rn.f32 %sm, %sm, %pr;
+    mul.rn.f32 %pr, %w2, %t2;
+    add.rn.f32 %sm, %sm, %pr;
+    mul.rn.f32 %pr, %xt, %t3;
+    add.rn.f32 %sm, %sm, %pr;
+    #EXPNEG %e, %sm
+    add.f32 %e, %e, $(f32 1.0);
+    div.rn.f32 %o, %sm, %e;
+    @!%qk bra L_store;
+    // ---- L2 norm over the head (CTA-uniform branch)
+    mul.f32 %ss, %o, %o;
+    #WARPSUM %ss, %r, %ft
+    and.b32 %r, %j, 1;
+    shl.b32 %r, %r, 4;
+    add.u32 %r, %r, %ps;             // slot of this row's parity: [2][4] f32
+    shl.b32 %ij, %warp, 2;
+    add.u32 %ij, %ij, %r;
+    @%lead st.shared.f32 [%ij], %ss;
+    bar.sync 0;
+    ld.shared.v4.f32 {%ss, %ft, %pr, %e}, [%r];
+    add.f32 %ss, %ss, %ft;
+    add.f32 %ss, %ss, %pr;
+    add.f32 %ss, %ss, %e;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %ss, %ss;
+    mul.f32 %o, %o, %ss;
+L_store:
+    mad.lo.u32 %ij, %rw, %ch, %c;
+    mul.wide.u32 %off, %ij, 4;
+    add.u64 %a, %y, %off;
+    st.global.f32 [%a], %o;
+    mov.f32 %w0, %w1;
+    mov.f32 %w1, %w2;
+    mov.f32 %w2, %xt;
+    add.u32 %j, %j, 1;
+    add.u32 %rw, %rw, 1;
+    setp.lt.u32 %p, %rw, %cnt;
+    @%p bra L_row;
+    mad.lo.u32 %r0, %mch, $(CH), %r0;
+    setp.lt.u32 %p, %r0, %n;
+    @%p bra L_chunk;
+    // ---- the chunk-0 thread rewrites the history: the last 3 raw inputs
+    @!%c0 bra L_done;
+    setp.le.u32 %p, %n, $(CH);
+    @%p bra L_st;
+    add.u32 %rw, %f, %n;
+    sub.u32 %rw, %rw, 3;
+    #XIN %w0
+    add.u32 %rw, %rw, 1;
+    #XIN %w1
+    add.u32 %rw, %rw, 1;
+    #XIN %w2
+L_st:
+    st.global.f32 [%st], %w0;
+    add.u64 %a, %st, %chb;
+    st.global.f32 [%a], %w1;
+    add.u64 %a, %a, %chb;
+    st.global.f32 [%a], %w2;
+L_done:
+    ret;
+}

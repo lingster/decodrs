@@ -23,8 +23,8 @@ impl Qwen4Ops for NvBackend {
     fn q4_ple(&mut self, _a: &Q4Ple) -> Result<()> {
         Err(missing("q4_ple"))
     }
-    fn q4_gdn(&mut self, _a: &Q4Gdn) -> Result<()> {
-        Err(missing("q4_gdn"))
+    fn q4_gdn(&mut self, a: &Q4Gdn) -> Result<()> {
+        self.q4_gdn_impl(a)
     }
     fn q4_attn_prep(&mut self, _a: &Q4AttnPrep) -> Result<()> {
         Err(missing("q4_attn_prep"))
