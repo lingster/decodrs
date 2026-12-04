@@ -20,23 +20,24 @@
 
 #def TR 64
 #def KB 64
-#def SS 72
+#def SS 80
 // g tile: [64 rows][64 outputs + 4 pad] f32
 #def GS 68
+#def SPT 32
+#def NTW 8
 
-.shared .align 16 .b16 tu_a[$(64 * SS)];
-.shared .align 16 .b16 tu_b[$(TR * SS)];
-.shared .align 16 .f32 tu_g[$(TR * GS)];
+.shared .align 16 .b16 tu_a[$(2 * 64 * SS)];
+.shared .align 16 .b16 tu_b[$(2 * TR * SS)];
 
 .visible .entry q4g_tc_up(.param .u32 p_n, .param .u32 p_rank, .param .u32 p_nrows,
     .param .u64 p_lo, .param .u64 p_up, .param .u64 p_xn, .param .u64 p_cur, .param .f32 p_inv)
     .maxntid 128, 1, 1
 {
     .reg .pred %p, %q, %pa, %pb;
-    .reg .b32 %c, %u, %tx, %lane, %warp, %g8, %tig, %kk, %n, %nr, %i0, %t0, %nkb, %kb, %kb0, %kb1, %sr, %scol, %row, %col, %s;
+    .reg .b32 %wo, %wr, %buf, %c, %u, %tx, %lane, %warp, %g8, %tig, %kk, %n, %nr, %i0, %t0, %nkb, %kb, %kb0, %kb1, %sr, %scol, %row, %col, %s;
     .reg .b32 %aw<16>, %bw<16>, %fa<4>, %fb<2>, %as, %bs;
     .reg .b64 %a, %wrow, %xrow, %b;
-    .reg .f32 %acc<32>, %grp<32>, %xv<32>, %f, %e, %inv, %cur, %x;
+    .reg .f32 %acc<32>, %grp<32>, %xv<48>, %f, %e, %inv, %cur, %x;
     mov.u32 %tx, %tid.x;
     and.b32 %lane, %tx, 31;
     shr.u32 %warp, %tx, 5;
@@ -83,9 +84,13 @@
     mov.f32 %acc$(z), 0f00000000;
     mov.f32 %grp$(z), 0f00000000;
 #endrep
+    mul.lo.u32 %wo, %warp, $(16 * SS * 2);
+    mov.u32 %wr, 0;
     #TC_BLOCKS tu_a, tu_b
+    // g to shared (aliases the A buffers: every warp is past the loop's
+    // last barrier, and no one reads them again)
     // g to shared: element (j, e): output 16 warp + g8 + 8 (e / 2), row 8 j + 2 tig + e % 2
-    mov.u32 %u, tu_g;
+    mov.u32 %u, tu_a;
 #rep j 0 8
 #rep e 0 4
     mad.lo.u32 %row, %tig, 2, $(8 * j + e % 2);

@@ -13,7 +13,7 @@ use decodrs_gpu::DType;
 use q4::{assert_rel, backends, bf, bits, run_mix, MixCase, OutIn};
 
 /// Row counts run on the device; the cpu runs the largest once.
-const RS: &[usize] = &[1, 2, 3, 8, 17, 33, 257];
+const RS: &[usize] = &[1, 2, 3, 8, 17, 33, 129, 257];
 
 #[derive(Clone, Copy)]
 enum Add {

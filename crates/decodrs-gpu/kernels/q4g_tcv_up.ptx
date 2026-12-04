@@ -17,7 +17,6 @@
 #include "inkg_math.inc"
 #include "q4g_common.inc"
 
-#def UC 4
 #def GS 68
 
 #macro TCV_UP NAME
@@ -60,7 +59,8 @@
     mul.wide.u32 %w1, %c, %kk;
     shl.b64 %w1, %w1, 1;
     add.u64 %w1, %w1, %a;
-    shl.b32 %c, %tig, 2;
+    // permuted k slots: thread tig holds columns 4 tig .. 4 tig + 3 of a chunk
+    shl.b32 %c, %tig, 3;
     cvt.u64.u32 %wst, %c;
     add.u64 %w0, %w0, %wst;
     add.u64 %w1, %w1, %wst;
@@ -71,7 +71,7 @@
     sub.u32 %u, %nr, 1;
     min.u32 %c, %c, %u;
     mul.lo.u32 %c, %c, %kk;
-    shl.b32 %u, %tig, 1;
+    shl.b32 %u, %tig, 2;
     add.u32 %c, %c, %u;
     mul.wide.u32 %xp$(j), %c, 4;
     add.u64 %xp$(j), %xp$(j), %a;
@@ -90,16 +90,13 @@ L_ch:
     shl.b32 %c, %c, 5;
     cvt.u64.u32 %wst, %c;
     add.u64 %a, %w0, %wst;
-    @%pc$(v) ld.global.nc.b32 %wq$(4*v), [%a];
-    @%pc$(v) ld.global.nc.b32 %wq$(4*v+2), [%a + 16];
+    @%pc$(v) ld.global.nc.v2.b32 {%wq$(4*v), %wq$(4*v+2)}, [%a];
     add.u64 %a, %w1, %wst;
-    @%pc$(v) ld.global.nc.b32 %wq$(4*v+1), [%a];
-    @%pc$(v) ld.global.nc.b32 %wq$(4*v+3), [%a + 16];
+    @%pc$(v) ld.global.nc.v2.b32 {%wq$(4*v+1), %wq$(4*v+3)}, [%a];
     shl.b64 %wst, %wst, 1;
 #rep j 0 NT
     add.u64 %a, %xp$(j), %wst;
-    @%pc$(v) ld.global.v2.f32 {%xv$(4*(v*NT+j)), %xv$(4*(v*NT+j)+1)}, [%a];
-    @%pc$(v) ld.global.v2.f32 {%xv$(4*(v*NT+j)+2), %xv$(4*(v*NT+j)+3)}, [%a + 32];
+    @%pc$(v) ld.global.v4.f32 {%xv$(4*(v*NT+j)), %xv$(4*(v*NT+j)+1), %xv$(4*(v*NT+j)+2), %xv$(4*(v*NT+j)+3)}, [%a];
 #endrep
 #endrep
 #rep v 0 UC
@@ -190,8 +187,11 @@ L_c$(m):
 #endmacro
 
 #def NT 1
+#def UC 8
 #TCV_UP q4g_tcv_up1
 #def NT 2
+#def UC 4
 #TCV_UP q4g_tcv_up2
 #def NT 4
+#def UC 2
 #TCV_UP q4g_tcv_up4

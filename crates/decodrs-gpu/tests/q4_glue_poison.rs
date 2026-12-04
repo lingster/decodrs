@@ -22,7 +22,7 @@ fn q4_mix_poisoned() {
     let mut rng = Rng(401);
     for (n, rank, dtype) in [(16usize, 32usize, DType::BF16), (48, 32, DType::BF16), (112, 64, DType::BF16), (528, 96, DType::BF16), (48, 512, DType::BF16), (2560, 320, DType::BF16)] {
         let w = 4 * n;
-        for r in [1usize, 3, 17, 33] {
+        for r in [1usize, 3, 17, 33, 129] {
             for add in 0..3 {
                 let round = |v: Vec<f32>| if dtype == DType::BF16 { bf(v) } else { v };
                 let res = rng.normals(r * w, 1.0);

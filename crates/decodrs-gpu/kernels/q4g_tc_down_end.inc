@@ -1,18 +1,19 @@
 // q4g_tc_down's end: one group -> the epilogue; several -> the group sum to
 // part, then the last CTA of the tile adds the groups in order and runs the
-// epilogue. Element (j, e) of the warp: output o0 + 16 warp + g8 + 8 (e / 2),
-// row t0 + 8 j + 2 tig + e % 2.
+// epilogue. Element (j, e) of the warp: output o0 + wob + g8 + 8 (e / 2),
+// row t0 + wrb + 8 j + 2 tig + e % 2.
     ld.param.f32 %inv, [p_inv];
     setp.eq.u32 %p, %ng, 1;
     @%p bra L_epi;
     ld.param.u64 %pa64, [p_part];
-#rep j 0 8
+#rep j 0 NTW
 #rep e 0 4
-    mad.lo.u32 %row, %warp, 16, %g8;
+    add.u32 %row, %wob, %g8;
     add.u32 %row, %row, $(8 * (e / 2));
     add.u32 %row, %row, %o0;
     mad.lo.u32 %col, %tig, 2, $(8 * j + e % 2);
     add.u32 %col, %col, %t0;
+    add.u32 %col, %col, %wrb;
     setp.lt.u32 %p, %row, %nout;
     setp.lt.and.u32 %p, %col, %nr, %p;
     mad.lo.u32 %c, %gi, %nr, %col;
@@ -48,13 +49,14 @@ L_cw:
     @%p bra L_end;
     membar.gl;
     ld.param.u64 %pa64, [p_part];
-#rep j 0 8
+#rep j 0 NTW
 #rep e 0 4
-    mad.lo.u32 %row, %warp, 16, %g8;
+    add.u32 %row, %wob, %g8;
     add.u32 %row, %row, $(8 * (e / 2));
     add.u32 %row, %row, %o0;
     mad.lo.u32 %col, %tig, 2, $(8 * j + e % 2);
     add.u32 %col, %col, %t0;
+    add.u32 %col, %col, %wrb;
     setp.lt.u32 %p, %row, %nout;
     setp.lt.and.u32 %p, %col, %nr, %p;
     mov.f32 %grp$(4*j+e), 0f00000000;
@@ -80,13 +82,14 @@ L_g$(j)_$(e):
 L_epi:
     ld.param.u32 %c, [p_raw];
     setp.ne.u32 %pb, %c, 0;
-#rep j 0 8
+#rep j 0 NTW
 #rep e 0 4
-    mad.lo.u32 %row, %warp, 16, %g8;
+    add.u32 %row, %wob, %g8;
     add.u32 %row, %row, $(8 * (e / 2));
     add.u32 %row, %row, %o0;
     mad.lo.u32 %col, %tig, 2, $(8 * j + e % 2);
     add.u32 %col, %col, %t0;
+    add.u32 %col, %col, %wrb;
     setp.lt.u32 %p, %row, %nout;
     setp.lt.and.u32 %p, %col, %nr, %p;
     @!%p bra L_e$(j)_$(e);

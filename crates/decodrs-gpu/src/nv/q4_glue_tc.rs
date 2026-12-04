@@ -7,8 +7,8 @@
 //!
 //! | rows | down + inject | up |
 //! |---|---|---|
-//! | 1 .. 8 / 16 / 32 | `q4g_tcv_down{1,2,4}`: a CTA per 16 outputs, group and 8 / 16 / 32 rows, a warp per segment | `q4g_tcv_up{1,2,4}`: 16 channels x 4 streams x 8 / 16 / 32 rows |
-//! | 33 + | `q4g_tc_down`: 64 outputs x 64 rows per CTA through shared memory | `q4g_tc_up`: 16 channels x 4 streams x 64 rows |
+//! | 1 .. 8 / 16, then tiles of 32 below 129 | `q4g_tcv_down{1,2,4}`: a CTA per 16 outputs, group and 8 / 16 / 32 rows, a warp per segment | `q4g_tcv_up{1,2,4}`: 16 channels x 4 streams x 8 / 16 / 32 rows |
+//! | 129 + | `q4g_tc_down`: 64 outputs x 64 rows per CTA of 8 warps through shared memory | `q4g_tc_up`: 16 channels x 4 streams x 64 rows |
 //!
 //! Several groups (K > 2560): each CTA writes its group's sums to a scratch
 //! `part [G][R][nout]` and the last CTA of the tile (an arrival count it
@@ -16,6 +16,13 @@
 
 use super::{Arg, NvBackend};
 use crate::Result;
+
+/// Fewest rows that take the tiled kernels (below: the few-row ones, in
+/// tiles of 32 rows); `DECODRS_Q4G_TILED` overrides, for measurements.
+fn tiled_min() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("DECODRS_Q4G_TILED").ok().and_then(|v| v.parse().ok()).unwrap_or(129))
+}
 
 /// The pointers and sizes of the down + inject launch.
 pub(super) struct TcDown {
@@ -43,15 +50,15 @@ fn nt(r: usize) -> usize {
 impl NvBackend {
     pub(super) fn tc_down(&mut self, d: &TcDown) -> Result<()> {
         let ng = d.k.div_ceil(2560);
-        let (name, ot, rt, threads) = if d.r <= 32 {
+        let (name, ot, rt, threads) = if d.r < tiled_min() {
             let t = nt(d.r);
             (["q4g_tcv_down1", "q4g_tcv_down2", "", "q4g_tcv_down4"][t - 1], d.nout.div_ceil(16), d.r.div_ceil(8 * t), 320)
         } else {
-            ("q4g_tc_down", d.nout.div_ceil(64), d.r.div_ceil(64), 128)
+            ("q4g_tc_down", d.nout.div_ceil(64), d.r.div_ceil(64), 256)
         };
         let part = self.scratch("q4g_tc_part", (ng * d.r * d.nout * 4).max(4))?;
         let pp = self.ptr(part.into(), 4)?;
-        let pc = self.zeroed_scratch(if d.r <= 32 { "q4g_tcv_cnt" } else { "q4g_tc_cnt" }, ot * rt * 4)?;
+        let pc = self.zeroed_scratch(if d.r < tiled_min() { "q4g_tcv_cnt" } else { "q4g_tc_cnt" }, ot * rt * 4)?;
         let args = [
             Arg::U32(d.r as u32),
             Arg::U32(d.k as u32),
@@ -73,7 +80,7 @@ impl NvBackend {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tc_up(&mut self, n: usize, rank: usize, r: usize, plo: u64, pup: u64, pxn: u64, pcur: u64, inv: f32) -> Result<()> {
         let args = [Arg::U32(n as u32), Arg::U32(rank as u32), Arg::U32(r as u32), Arg::Ptr(plo), Arg::Ptr(pup), Arg::Ptr(pxn), Arg::Ptr(pcur), Arg::F32(inv)];
-        if r <= 32 {
+        if r < tiled_min() {
             let t = nt(r);
             let name = ["q4g_tcv_up1", "q4g_tcv_up2", "", "q4g_tcv_up4"][t - 1];
             return self.launch(name, (n.div_ceil(16) as u32, r.div_ceil(8 * t) as u32), 128, 0, &args);

@@ -361,16 +361,17 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // holding 16 probabilities): one CTA of 8 warps per output
     ("q4g_router1", 80, 2048 + 4),
     // the mixer's projections on tensor cores (kernels/q4g_tc*.ptx). Tiled
-    // (33+ rows, 128 threads): 32 accumulators + 32 group sums + 32 staged
-    // floats; shared: A and B tiles of 64 x 72 f16 (+ up's g tile)
-    ("q4g_tc_down", 168, 2 * 64 * 72 * 2 + 4),
-    ("q4g_tc_up", 168, 2 * 64 * 72 * 2 + 64 * 68 * 4),
+    // (65+ rows; down 256 threads: 16 accumulators + 16 group sums + 24
+    // raw words, <= 128; up 128 threads: 32 + 32 + 48); shared: two buffers of A and B tiles of 64 x 80
+    // f16 (up's g tile aliases the A buffers)
+    ("q4g_tc_down", 128, 2 * 2 * 64 * 80 * 2 + 4),
+    ("q4g_tc_up", 168, 2 * 2 * 64 * 80 * 2),
     // few rows: 16 x 8 NT accumulators and 4 chunks of fragments in flight;
     // shared: the 10 segments' sums (down) or the g tile (up)
     ("q4g_tcv_down1", 96, 10 * 32 * 4 * 4 + 4),
     ("q4g_tcv_down2", 128, 10 * 32 * 8 * 4 + 4),
     ("q4g_tcv_down4", 168, 10 * 32 * 16 * 4 + 4),
-    ("q4g_tcv_up1", 96, 8 * 68 * 4),
+    ("q4g_tcv_up1", 128, 8 * 68 * 4),
     ("q4g_tcv_up2", 128, 16 * 68 * 4),
     ("q4g_tcv_up4", 168, 32 * 68 * 4),
     ("q4g_down_w2", 128, 4 * 2 * 8 * 32 * 4),
