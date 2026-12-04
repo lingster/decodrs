@@ -1,0 +1,89 @@
+// Qwen3.8-Flash-Next attention prep (Qwen4Ops::q4_attn_prep, crate::q4::Q4AttnPrep):
+// per-head RMS norms with weights, RoPE on the first 64 dims, the f16 K/V
+// append, the indexer's raw-key append, pool completion and the indexer
+// queries, in one launch.
+//
+// grid (row t, job y), 128 threads; a thread holds elements 2i, 2i + 1 of a
+// vector (i = its index in the vector's group of threads), so the RoPE pairs
+// (e, e + 32), e < 32, of a vector sit in one warp (lanes l and l ^ 16).
+//   y < nh                    query head y          (256: the whole CTA)
+//   nh <= y < nh + nkv        K head y - nh (+ its V row copied as f16)
+//   then ih / 2 CTAs          indexer query heads 2c, 2c + 1 (128: 64 threads each)
+//   last                      threads 64..127: the raw key's f16 append;
+//                             threads 0..63: the pool p / ratio when (p+1) % ratio == 0
+// The pool's mean reads the raw keys of its earlier positions from the
+// call's own input rows (rounded to f16, the value the append stores) when
+// they are rows of this call, else from the cache: no CTA waits for another.
+//
+// Arithmetic follows the CPU definition (cpu_q4/attn.rs) operation by
+// operation with explicit rounding (no contraction): squares in f32, their
+// sum in f64 (a fixed tree instead of the CPU's left-to-right order), mean
+// to f32, + eps, sqrt, 1 / x, (x * s) * w, u c - v s / u s + v c.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.shared .align 8 .b8 q4_prep_sm[32];
+
+.visible .entry q4_prep(
+    .param .u64 p_qg, .param .u64 p_k, .param .u64 p_v, .param .u64 p_qn, .param .u64 p_kn,
+    .param .u64 p_rope, .param .u64 p_q,
+    .param .u64 p_raw, .param .u64 p_qraw, .param .u64 p_ikn, .param .u64 p_iqn, .param .u64 p_iq,
+    .param .u64 p_kbase, .param .u64 p_vbase, .param .u64 p_rbase, .param .u64 p_obase,
+    .param .u64 p_table, .param .u32 p_tstride, .param .u32 p_prows, .param .u64 p_bb,
+    .param .u64 p_pos, .param .u64 p_seq, .param .u64 p_span,
+    .param .u32 p_nh, .param .u32 p_nkv, .param .u32 p_ih, .param .u32 p_ratio, .param .f32 p_eps)
+{
+    .reg .pred %p, %q, %half, %pool;
+    .reg .b32 %me, %lane, %warp, %t, %y, %s, %pos, %nh, %nkv, %ih, %ratio, %prows, %rowin, %mode;
+    .reg .b32 %li, %hh, %rp, %e, %u, %w, %f0, %i, %pp, %back, %blk;
+    .reg .b64 %a, %b, %off, %tbl, %bb, %blkoff, %koff;
+    .reg .f32 %x0, %x1, %g0, %g1, %y0, %y1, %z0, %z1, %c0, %s0, %c1, %s1, %f, %sc, %eps;
+    .reg .f64 %d0, %d1, %ss, %dt;
+    .reg .b32 %lo, %hi;
+    .reg .b16 %h0, %h1;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %t, %ctaid.x;
+    mov.u32 %y, %ctaid.y;
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %ih, [p_ih];
+    ld.param.u32 %ratio, [p_ratio];
+    ld.param.u32 %prows, [p_prows];
+    ld.param.u64 %bb, [p_bb];
+    // the row's sequence, position and cache block
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_seq];
+    add.u64 %a, %a, %off;
+    ld.global.u32 %s, [%a];
+    ld.param.u64 %a, [p_pos];
+    add.u64 %a, %a, %off;
+    ld.global.u32 %pos, [%a];
+    ld.param.u64 %tbl, [p_table];
+    ld.param.u32 %e, [p_tstride];
+    mul.lo.u32 %e, %e, %s;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %tbl, %tbl, %off;
+    div.u32 %e, %pos, %prows;
+    rem.u32 %rowin, %pos, %prows;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %tbl, %off;
+    ld.global.u32 %blk, [%a];
+    cvt.u64.u32 %blkoff, %blk;
+    mul.lo.u64 %blkoff, %blkoff, %bb;
+    mov.u32 %rp, %pos;
+    setp.ne.u32 %pool, %me, %me;     // false
+    // the job's input vector, gamma and half-CTA mode
+#include "q4_prep_in.inc"
+    // norm and rope (all threads, uniform barriers)
+#include "q4_prep_norm.inc"
+    // stores
+#include "q4_prep_out.inc"
+L_exit:
+    ret;
+}
