@@ -20,63 +20,28 @@
 #include "q_mv.inc"
 #include "q_mv_stage.inc"
 
-#macro KQ_MV_BODY MANY, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
-    .reg .b32 %w<32>, %c<16>, %hw<8>, %m<2>, %dd, %x<4>, %I, %SQ, %one;
-    .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb, %tc;
-    .reg .f32 %ws<8>, %wo<4>, %dx<4>, %kd, %kdm;
-    .reg .b16 %h<2>;
-#if TABLE
-    #IQ4_TABLE
-#endif
-    mov.b32 %one, 0x01010101;
-    #MV_PROLOGUE $(32 * (16 * (LO + HI) + 8 + 4 * DSEC)), $(MANY), 0
-    #GROUP_BASE $(32 * (16 * (LO + HI) + 8 + 4 * DSEC))
-#rep p 0 LO
-    ld.global.nc.v4.u32 {%c$(4 * p), %c$(4 * p + 1), %c$(4 * p + 2), %c$(4 * p + 3)}, [%wp + $(p * 512)];
-#endrep
-#rep p 0 HI
-    ld.global.nc.v4.u32 {%hw$(4 * p), %hw$(4 * p + 1), %hw$(4 * p + 2), %hw$(4 * p + 3)}, [%wp + $((LO + p) * 512)];
-#endrep
-    // meta at META + lane * 8 = %wp - lane * 8 + META; d at D + lane * 4
-    mul.wide.u32 %off, %lane, 8;
-    sub.u64 %a, %wp, %off;
-    ld.global.nc.v2.u32 {%m0, %m1}, [%a + $(512 * (LO + HI))];
-#if DSEC
-    mul.wide.u32 %off, %lane, 12;
-    sub.u64 %a, %wp, %off;
-    ld.global.nc.u32 %dd, [%a + $(512 * (LO + HI) + 256)];
-#endif
-    // the activations' round trip overlaps the weights'
-    #TOK_STAGE
-    #KQ_SCALES $(UNIT), $(MIN), $(DSEC)
-#if TABLE
-#rep k 0 16
-    #FP4_DEC %w$(2 * k), %w$(2 * k + 1), %c$(k), %sel, %hs, %ta, %tbb, %tc
-#endrep
-#else
-#rep n 0 32
-    #KQ_WORD $(n), $(LO), $(HI), $(BIAS)
-#endrep
-#endif
-    #KQ_PAIR_LOOP $(UNIT), $(MIN)
-    #MV_EPILOGUE $(MANY)
-#endmacro
+#include "kq_mv.inc"
 
 // (LO, HI, UNIT, MIN, BIAS, TABLE, DSEC) per format
 #macro KQ_ENTRIES name, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
 #MV_PARAMS $(name)_mv
 {
-    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC)
+    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
 }
 
 #MV_MANY_PARAMS $(name)_mv_many
 {
-    #KQ_MV_BODY 1, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC)
+    #KQ_MV_BODY 1, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
+}
+
+#MV_PARAMS $(name)_mv_gin
+{
+    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 1
 }
 
 #MV_PARAMS $(name)_mv_glu
 {
-    #KQ_MV_BODY 3, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC)
+    #KQ_MV_BODY 3, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
 }
 #endmacro
 

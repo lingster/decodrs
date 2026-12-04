@@ -621,6 +621,11 @@ impl Backend for NvBackend {
         self.linear_q_glu_impl(w, x, act, n_rows)
     }
 
+    fn linear_q_glu_down(&mut self, gate: &QMat, up: &QMat, down: &QMat, x: View, gu: View, y: View, n_rows: usize) -> Result<()> {
+        self.enter()?;
+        self.linear_q_glu_down_impl(gate, up, down, x, gu, y, n_rows)
+    }
+
     fn argmax(&mut self, x: View, n: usize) -> Result<u32> {
         self.enter()?;
         self.argmax_impl(x, n)
