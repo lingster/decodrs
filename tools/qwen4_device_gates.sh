@@ -67,9 +67,9 @@ for s in "${stages[@]}"; do
         step bench-512 cargo run --release -p decodrs-model --example q4_bench -- "$GEN" 512 1,8
         step bench-4096 cargo run --release -p decodrs-model --example q4_bench -- "$GEN" 4096 1,8 ;;
     real)
-        step real-next env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture next_
-        step real-greedy env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture greedy_general ;;
-    coder) step real-coder env DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_CODER_MODEL="$CODER" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture coder ;;
+        step real-next env DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture next_
+        step real-greedy env DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_MODEL="$GEN" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture greedy_general ;;
+    coder) step real-coder env DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 DECODRS_QWEN4_CODER_MODEL="$CODER" "${T[@]}" qwen4_batch_real -- --test-threads=1 --nocapture coder ;;
     serve) step serve serve ;;
     regress)
         step workspace cargo test --release --workspace --no-fail-fast

@@ -142,7 +142,9 @@ fn gate_c<B: Qwen4Ops>(d: &mut Driver<B>, kind: &str, names: &[&str]) -> Vec<Vec
         logits.push(l);
     }
     let want: Vec<Vec<u32>> = cases.iter().map(|c| ids(&c["gen"])).collect();
-    let n_steps = want.iter().map(Vec::len).max().unwrap_or(0);
+    // DECODRS_Q4_GREEDY_STEPS=n: stop after n steps (debugging)
+    let cap = std::env::var("DECODRS_Q4_GREEDY_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let n_steps = want.iter().map(Vec::len).max().unwrap_or(0).min(cap);
     let mut ties = vec![Vec::new(); names.len()];
     let mut fps = vec![Vec::new(); names.len()];
     for step in 0..n_steps {
@@ -187,6 +189,10 @@ fn gate_c<B: Qwen4Ops>(d: &mut Driver<B>, kind: &str, names: &[&str]) -> Vec<Vec
 /// every step are bit-identical (rows independent of the pass), and a
 /// repeated run reproduces them (bit-reproducible).
 fn greedy_all<B: Qwen4Ops>(d: &mut Driver<B>, kind: &str, names: &[&str]) {
+    // DECODRS_Q4_GREEDY=a,b: only these fixtures (debugging)
+    let only: Option<Vec<String>> = std::env::var("DECODRS_Q4_GREEDY").ok().map(|v| v.split(',').map(str::to_string).collect());
+    let names: Vec<&str> = names.iter().copied().filter(|n| only.as_ref().is_none_or(|o| o.iter().any(|x| x == n))).collect();
+    let names = &names[..];
     let alone: Vec<Vec<u64>> = names.iter().flat_map(|n| gate_c(d, kind, &[n])).collect();
     let together = gate_c(d, kind, names);
     if !alone.is_empty() {

@@ -41,6 +41,43 @@ impl<D: Qwen4Ops> Mixed<D> {
         v.join(", ")
     }
 
+    /// `DECODRS_Q4_CHECK_OPS`: ops (that write no buffer they read:
+    /// `select`, `attention`) whose device result is compared with the CPU
+    /// definition on the same inputs after every call (after call
+    /// `DECODRS_Q4_CHECK_FROM`, counted from 1 per op).
+    fn checked(&self, op: &str) -> bool {
+        std::env::var("DECODRS_Q4_CHECK_OPS").is_ok_and(|v| v.split(',').any(|x| x.trim() == op))
+    }
+
+    /// Run the CPU definition on host copies taken after the device op and
+    /// report where the written buffers differ (device stays as it is).
+    fn check<A>(&mut self, op: &'static str, a: &A, map: impl FnOnce(&mut Self, &A) -> Result<()>) -> Result<()> {
+        self.written.clear();
+        map(self, a)?;
+        let call = self.log[op].0;
+        for b in std::mem::take(&mut self.written) {
+            let n = self.d.size_of(b)?;
+            let (mut dv, mut hv) = (vec![0u8; n], vec![0u8; n]);
+            self.d.download(b.at(0), &mut dv)?;
+            self.cpu.download(self.shadow[&b].at(0), &mut hv)?;
+            let (mut words, mut worst, mut at, mut scale) = (0usize, 0f32, 0usize, 0f32);
+            for (i, (x, y)) in dv.chunks_exact(4).zip(hv.chunks_exact(4)).enumerate() {
+                if x != y {
+                    words += 1;
+                    let (x, y) = (f32::from_le_bytes(x.try_into().unwrap()), f32::from_le_bytes(y.try_into().unwrap()));
+                    if (x - y).abs() > worst {
+                        (worst, at) = ((x - y).abs(), i);
+                    }
+                }
+                scale = scale.max(f32::from_le_bytes(y.try_into().unwrap()).abs());
+            }
+            if words > 0 {
+                eprintln!("check {op} call {call}: {words} words differ; as f32 max |d| {worst:.3e} at word {at} (CPU values up to {scale:.3e})");
+            }
+        }
+        Ok(())
+    }
+
     fn forced(&self, op: &str) -> bool {
         self.force.iter().any(|f| f == op || f == "all")
     }
@@ -80,6 +117,10 @@ impl<D: Qwen4Ops> Mixed<D> {
                         eprintln!("mixed: {op} runs on the device");
                     }
                     self.log.entry(op).or_default().0 += 1;
+                    let from = std::env::var("DECODRS_Q4_CHECK_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
+                    if r.is_ok() && self.checked(op) && self.log[op].0 > from {
+                        self.check(op, a, map)?;
+                    }
                     return r;
                 }
             }
