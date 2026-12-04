@@ -11,6 +11,25 @@ use super::ink::math::{dot64, matvec, rms_inplace, sigmoid};
 use crate::q4::{InkDense, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Out, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
 use crate::{Error, Result};
 
+/// The mixer's projection definition. Default: the tensor-core one — the
+/// operands of the down, inject and up products (weights, `xn`, and
+/// `silu(lo / hc)`) rounded to f16 (round to nearest even, subnormals kept),
+/// then exact products summed (in f64 here; f32 mma sums on the device).
+/// `DECODRS_Q4_MIX_F32=1`: the earlier f32 definition (no rounding), for
+/// comparison.
+pub fn mix_tc_round(x: f32) -> f32 {
+    crate::host::f16_to_f32(crate::host::f32_to_f16(x))
+}
+
+fn mix_rounding() -> fn(f32) -> f32 {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *V.get_or_init(|| std::env::var("DECODRS_Q4_MIX_F32").is_ok_and(|v| v == "1")) {
+        |x| x
+    } else {
+        mix_tc_round
+    }
+}
+
 pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
@@ -59,10 +78,14 @@ impl CpuBackend {
             self.wr(a.res, &res)?;
         }
         let gamma = self.rd(a.norm, w)?;
-        let down = self.rd_dense(a.down, a.dtype, rank * w)?;
-        let up = self.rd_dense(a.up, a.dtype, w * rank)?;
+        // the projections' operands as the tensor-core definition holds them
+        // (mix_tc_round); identity under the f32 definition
+        let rnd = mix_rounding();
+        let wr = |v: Vec<f32>| v.into_iter().map(rnd).collect::<Vec<f32>>();
+        let down = wr(self.rd_dense(a.down, a.dtype, rank * w)?);
+        let up = wr(self.rd_dense(a.up, a.dtype, w * rank)?);
         let inject = match a.inject {
-            Some(v) => Some(self.rd_dense(v, a.dtype, hc * w)?),
+            Some(v) => Some(wr(self.rd_dense(v, a.dtype, hc * w)?)),
             None => None,
         };
         let inv = 1.0 / hc as f32;
@@ -73,8 +96,9 @@ impl CpuBackend {
             for (s, xs) in xn.chunks_exact_mut(n).enumerate() {
                 rms_inplace(xs, a.eps, Some(&gamma[s * n..(s + 1) * n]));
             }
-            let mut lo = matvec(&down, &xn, rank);
-            lo.iter_mut().for_each(|v| *v = silu(*v * inv));
+            let xr: Vec<f32> = xn.iter().map(|&v| rnd(v)).collect();
+            let mut lo = matvec(&down, &xr, rank);
+            lo.iter_mut().for_each(|v| *v = rnd(silu(*v * inv)));
             let g = matvec(&up, &lo, w);
             let c = &mut cur[t * n..(t + 1) * n];
             for s in 0..hc {
@@ -85,7 +109,7 @@ impl CpuBackend {
             c.iter_mut().for_each(|v| *v *= inv);
             if let Some(m) = &inject {
                 for s in 0..hc {
-                    inj[t * hc + s] = dot64(&m[s * w..(s + 1) * w], &xn) * inv;
+                    inj[t * hc + s] = dot64(&m[s * w..(s + 1) * w], &xr) * inv;
                 }
             }
         }

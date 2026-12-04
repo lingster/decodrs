@@ -20,7 +20,7 @@ fn finite(what: &str, v: &[f32]) {
 fn q4_mix_poisoned() {
     let Some((mut cpu, mut nv)) = backends() else { return };
     let mut rng = Rng(401);
-    for (n, rank, dtype) in [(4usize, 4usize, DType::F32), (36, 4, DType::BF16), (100, 12, DType::F32), (516, 36, DType::BF16), (40, 508, DType::F32), (2560, 320, DType::BF16)] {
+    for (n, rank, dtype) in [(16usize, 32usize, DType::BF16), (48, 32, DType::BF16), (112, 64, DType::BF16), (528, 96, DType::BF16), (48, 512, DType::BF16), (2560, 320, DType::BF16)] {
         let w = 4 * n;
         for r in [1usize, 3, 17, 33] {
             for add in 0..3 {
@@ -38,7 +38,8 @@ fn q4_mix_poisoned() {
                 let c2 = MixCase { add: mk(), ..c1 };
                 let (want, got) = (run_mix(&mut cpu, &c1, true), run_mix(&mut nv, &c2, true));
                 let what = format!("poisoned mix n={n} rank={rank} r={r} add={add}");
-                for (g, h, tol) in [(&got.0, &want.0, 1e-6f32), (&got.1, &want.1, 2e-6), (&got.2, &want.2, 2e-6)] {
+                // cur, inj: the f16-rounded operands (tests/q4_glue_mix.rs TOL)
+                for (g, h, tol) in [(&got.0, &want.0, 1e-6f32), (&got.1, &want.1, 3e-4), (&got.2, &want.2, 3e-4)] {
                     finite(&what, g);
                     assert_rel(&what, g, h, tol);
                 }

@@ -1,8 +1,9 @@
 //! `q4_mix` (hyper-connection mixer with its combine) on the device against
 //! `CpuBackend`: the model's shape (4 x 2560, rank 320, BF16) with the MoE
 //! combine, the plain combine and none (the output mixer), awkward widths
-//! and ranks (CTAs whose last warp is partly idle, a single partial warp,
-//! odd pair counts), 1 to 257 rows. The device must also give every row the
+//! and ranks (multiples of 16 / 32 that leave tiles, warps and groups
+//! partly empty; K = 4 n over 2560 so several groups), 1 to 257 rows,
+//! against the CPU's tensor-core definition (f16-rounded operands). The device must also give every row the
 //! same bits whatever rows share the call.
 #[path = "q4_common/mod.rs"]
 mod q4;
@@ -22,8 +23,14 @@ enum Add {
 }
 
 /// Relative tolerances (of `assert_rel`) for res, cur and inj. res differs
-/// only by the sigmoid of the combine; cur and inj by f32 vs f64 sums.
-const TOL: (f32, f32, f32) = (1e-6, 2e-6, 2e-6);
+/// only by the sigmoid of the combine. cur and inj by f32 vs f64 sums and,
+/// since the definition rounds operands to f16, by the rare operand whose
+/// f32 value differs by an ulp between cpu and device (norm sums f64 vs
+/// f32, exp vs ex2.approx, f64 vs mma sums) across a rounding boundary:
+/// that product moves by 2^-11 of itself. One silu(lo) operand moves every
+/// g of its row (measured up to 3e-5 absolute on these shapes, cur ~ 0.2
+/// rms), one xn operand one inj / lo sum.
+const TOL: (f32, f32, f32) = (1e-6, 3e-4, 3e-4);
 
 fn case(n: usize, rank: usize, dtype: DType, add: Add, inject: bool, rmax: usize, seed: u64) {
     let Some((mut cpu, mut nv)) = backends() else { return };
@@ -101,13 +108,13 @@ fn q4_mix_output_mixer() {
 #[test]
 fn q4_mix_awkward_shapes() {
     for (i, &(n, rank, dtype, add)) in [
-        (36usize, 4usize, DType::F32, Add::Moe(3)),
-        (100, 12, DType::BF16, Add::Plain),
-        (516, 36, DType::F32, Add::None),
-        (2052, 132, DType::BF16, Add::Moe(1)),
-        (4, 4, DType::F32, Add::Plain),
-        (260, 508, DType::BF16, Add::Plain),
-        (40, 512, DType::F32, Add::Moe(2)),
+        (48usize, 32usize, DType::BF16, Add::Moe(3)),
+        (112, 64, DType::BF16, Add::Plain),
+        (528, 96, DType::BF16, Add::None),
+        (2064, 160, DType::BF16, Add::Moe(1)),
+        (16, 32, DType::BF16, Add::Plain),
+        (272, 512, DType::BF16, Add::Plain),
+        (656, 480, DType::BF16, Add::Moe(2)),
     ]
     .iter()
     .enumerate()
