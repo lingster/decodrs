@@ -112,7 +112,7 @@ fn greedy_all(var: &str) {
                 work.push((s, std::slice::from_ref(&gens[j][i])));
             }
         }
-        d.pass(&mut work);
+        d.decode(&mut work);
         for (j, s) in seqs.iter().enumerate() {
             if let Some(l) = d.out.get(&(s.id, s.pos)) {
                 logits[j] = l.clone();

@@ -57,8 +57,17 @@ impl<B: Qwen3Ops> Driver<B> {
         self.next_page - 1
     }
 
-    /// One pass: `(sequence, tokens)` per entry, dense logits after every entry.
+    /// One pass of prompt rows: `(sequence, tokens)` per entry, dense logits after every entry.
     pub fn pass(&mut self, work: &mut [(&mut Seq, &[u32])]) {
+        self.pass_kind(work, false)
+    }
+
+    /// One pass of generated tokens (one row per entry, `RowKind::Decode`).
+    pub fn decode(&mut self, work: &mut [(&mut Seq, &[u32])]) {
+        self.pass_kind(work, true)
+    }
+
+    fn pass_kind(&mut self, work: &mut [(&mut Seq, &[u32])], decode: bool) {
         let pr = self.b.layout().page_rows;
         for (s, t) in work.iter_mut() {
             while s.pages.len() * pr < s.pos + t.len() {
@@ -66,7 +75,7 @@ impl<B: Qwen3Ops> Driver<B> {
                 s.pages.push(p);
             }
         }
-        let entries: Vec<Q3Entry> = work.iter().map(|(s, t)| Q3Entry { seq: s.id, pos: s.pos, tokens: t, pages: &s.pages, logits: Some(0) }).collect();
+        let entries: Vec<Q3Entry> = work.iter().map(|(s, t)| Q3Entry { seq: s.id, pos: s.pos, tokens: t, pages: &s.pages, logits: Some(0), decode }).collect();
         let res = self.b.eval(&entries).unwrap();
         for ((s, t), l) in work.iter_mut().zip(res) {
             s.pos += t.len();

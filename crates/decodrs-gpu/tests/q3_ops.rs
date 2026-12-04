@@ -49,9 +49,14 @@ fn prep_matches_cpu() {
 }
 
 fn attention<B: Qwen3Ops>(be: &mut B, h: &Host, shared_keys: usize) -> Vec<f32> {
+    attention_dec(be, h, shared_keys, 0)
+}
+
+/// With the first `decode_rows` (single-row) sequences as decode rows.
+fn attention_dec<B: Qwen3Ops>(be: &mut B, h: &Host, shared_keys: usize, decode_rows: usize) -> Vec<f32> {
     let d = upload(be, h);
     let out = be.alloc(h.n_rows * QW * 4).unwrap();
-    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys };
+    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows };
     be.q3_attention(&a).unwrap();
     be.download_f32(out.into(), h.n_rows * QW).unwrap()
 }
@@ -144,4 +149,25 @@ impl<B: Qwen3Ops> Qwen3OpsDyn for B {
         self.q3_embed(&Q3Mat::Half(h), ids, ib.into(), y.into()).unwrap();
         self.download_f32(y.into(), ids.len() * cols).unwrap()
     }
+}
+
+#[test]
+fn decode_rows_match_cpu_and_do_not_depend_on_the_call() {
+    let Some((mut cpu, mut nv)) = backends() else { return };
+    // three decode rows (one at a page and step boundary, one deep), then prompt rows
+    let seqs = [(0, 1), (31, 1), (1500, 1), (300, 17), (40, 5)];
+    let h = Host::new(&seqs, 16, QW, 6);
+    let want = attention_dec(&mut cpu, &h, 0, 3);
+    let got = attention_dec(&mut nv, &h, 0, 3);
+    assert_close("q3_attention decode rows", &got, &want, 2e-4, 2e-5);
+    // the decode rows alone (a call of decode rows only) give the same bits
+    let dec = [(0, 1), (31, 1), (1500, 1)];
+    let mut d = Host::new(&seqs, 16, QW, 6);
+    let blocks: Vec<u32> = (0..3).flat_map(|i| h.words[2 * h.n_rows + 2 * seqs.len()..][i * h.stride..(i + 1) * h.stride].to_vec()).collect();
+    d.seqs = dec.to_vec();
+    d.n_rows = 3;
+    d.x = h.x[..3 * QW].to_vec();
+    d.words = [0u32, 31, 1500, 0, 1, 2, 0, 1, 1, 1, 2, 1].into_iter().chain(blocks).collect();
+    let alone = attention_dec(&mut nv, &d, 0, 3);
+    assert!(alone[..] == got[..3 * QW], "decode rows alone differ from decode rows in a mixed call");
 }

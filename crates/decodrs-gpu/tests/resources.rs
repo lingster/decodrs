@@ -78,6 +78,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q3_attn_r1", 80, 4352),
     // Qwen3 glue: one warp per head / one CTA per row, latency-bound
     ("q3_prep", 40, 0),
+    // decode attention: 64 query and 64 accumulator registers per thread
+    ("q3_attn_dec", 176, 4224),
     ("q3_rms_rows", 32, 64),
     ("q3_embed_h", 24, 0),
     // Qwen3 16-bit tensor-core linears (q3_gemm.ptx; shared memory is

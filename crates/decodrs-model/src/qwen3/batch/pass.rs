@@ -29,6 +29,8 @@ pub struct Pass<'a, B: Qwen3Ops> {
     pub pool: Buf,
     /// Rows in the pass.
     pub n: usize,
+    /// The leading single-row decode sequences (`Q3Attn::decode_rows`).
+    pub decode_rows: usize,
     pub prof: Option<&'a mut Prof>,
 }
 
@@ -70,7 +72,7 @@ impl<B: Qwen3Ops> Pass<'_, B> {
             let prep = Q3Prep { rows, qkv: a.qkv, q: a.q, q_norm: lw.q_norm.into(), k_norm: lw.k_norm.into(), rope: w.rope.into(), n_pos: w.n_pos, kv, n_head: hp.n_head, n_head_kv: hp.n_head_kv, hd: hp.head_dim, eps: hp.f_norm_rms_eps };
             self.be.q3_prep(&prep).map_err(dev)?;
             self.tick("prep")?;
-            let att = Q3Attn { rows, q: a.q, kv, out: a.o, n_head: hp.n_head, n_head_kv: hp.n_head_kv, hd: hp.head_dim, scale: 1.0 / (hp.head_dim as f32).sqrt(), shared_keys: self.t.shared_keys };
+            let att = Q3Attn { rows, q: a.q, kv, out: a.o, n_head: hp.n_head, n_head_kv: hp.n_head_kv, hd: hp.head_dim, scale: 1.0 / (hp.head_dim as f32).sqrt(), shared_keys: self.t.shared_keys, decode_rows: self.decode_rows };
             self.be.q3_attention(&att).map_err(dev)?;
             self.tick("attention")?;
             self.linear(&lw.wo, a.o, None, true, a.x, n)?;

@@ -39,7 +39,7 @@ impl Bench {
     }
 
     /// One pass; every entry wants its top-1. Returns seconds.
-    fn pass(&mut self, work: &mut [(&mut Seq, &[u32])]) -> f64 {
+    fn pass(&mut self, work: &mut [(&mut Seq, &[u32])], decode: bool) -> f64 {
         let pr = self.b.layout().page_rows;
         for (s, t) in work.iter_mut() {
             while s.pages.len() * pr < s.pos + t.len() {
@@ -48,7 +48,7 @@ impl Bench {
             }
         }
         let t0 = Instant::now();
-        let entries: Vec<Q3Entry> = work.iter().map(|(s, t)| Q3Entry { seq: s.id, pos: s.pos, tokens: t, pages: &s.pages, logits: Some(1) }).collect();
+        let entries: Vec<Q3Entry> = work.iter().map(|(s, t)| Q3Entry { seq: s.id, pos: s.pos, tokens: t, pages: &s.pages, logits: Some(1), decode }).collect();
         let out = self.b.eval(&entries).unwrap();
         let dt = t0.elapsed().as_secs_f64();
         for ((s, t), l) in work.iter_mut().zip(out) {
@@ -108,14 +108,14 @@ fn main() {
             if work.is_empty() {
                 break;
             }
-            pre += bench.pass(&mut work);
+            pre += bench.pass(&mut work, false);
         }
         // decode
         let mut dec = 0.0;
         for k in 0..steps {
             let nexts: Vec<[u32; 1]> = seqs.iter().map(|s| [s.next]).collect();
             let mut work: Vec<(&mut Seq, &[u32])> = seqs.iter_mut().zip(&nexts).map(|(s, n)| (s, &n[..])).collect();
-            let dt = bench.pass(&mut work);
+            let dt = bench.pass(&mut work, true);
             if k >= 2 {
                 dec += dt;
             }
@@ -126,7 +126,7 @@ fn main() {
             bench.b.set_profiling(true);
             let nexts: Vec<[u32; 1]> = seqs.iter().map(|s| [s.next]).collect();
             let mut work: Vec<(&mut Seq, &[u32])> = seqs.iter_mut().zip(&nexts).map(|(s, n)| (s, &n[..])).collect();
-            bench.pass(&mut work);
+            bench.pass(&mut work, true);
             let p = bench.b.profile();
             bench.b.set_profiling(false);
             let tot: f64 = p.iter().map(|x| x.1).sum();

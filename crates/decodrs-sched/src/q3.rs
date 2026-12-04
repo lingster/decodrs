@@ -9,7 +9,7 @@
 use decodrs_gpu::q3::Qwen3Ops;
 use decodrs_model::qwen3::batch::{Q3Entry, Qwen3Batch};
 
-use crate::forward::{BatchCaps, BatchForward, PageId, SeqId, SeqOut, SeqRows, SlotId};
+use crate::forward::{BatchCaps, BatchForward, PageId, RowKind, SeqId, SeqOut, SeqRows, SlotId};
 
 pub struct Q3Batch<B: Qwen3Ops + Send> {
     b: Qwen3Batch<B>,
@@ -74,7 +74,7 @@ impl<B: Qwen3Ops + Send> BatchForward for Q3Batch<B> {
             self.pages.extend(r.pages.iter().map(|p| p.0));
         }
         let pages = &self.pages;
-        let entries: Vec<Q3Entry> = rows.iter().zip(&at).map(|(r, &a)| Q3Entry { seq: r.seq.0, pos: r.pos, tokens: r.tokens, pages: &pages[a..a + r.pages.len()], logits: r.logits }).collect();
+        let entries: Vec<Q3Entry> = rows.iter().zip(&at).map(|(r, &a)| Q3Entry { seq: r.seq.0, pos: r.pos, tokens: r.tokens, pages: &pages[a..a + r.pages.len()], logits: r.logits, decode: r.kind == RowKind::Decode }).collect();
         Ok(self.b.eval(&entries)?.into_iter().map(|logits| SeqOut { logits, draft: None }).collect())
     }
 

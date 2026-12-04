@@ -13,7 +13,7 @@ fn batch<B: Qwen3Ops>(path: &str, be: B, toks: &[u32]) -> Vec<f32> {
     let mut b = Qwen3Batch::load(path, be, &o).unwrap();
     b.seq_open(0, 0).unwrap();
     let pages: Vec<u32> = (0..toks.len().div_ceil(16) as u32).collect();
-    let r = b.eval(&[Q3Entry { seq: 0, pos: 0, tokens: toks, pages: &pages, logits: Some(0) }]).unwrap();
+    let r = b.eval(&[Q3Entry { seq: 0, pos: 0, tokens: toks, pages: &pages, logits: Some(0), decode: false }]).unwrap();
     match r.into_iter().next().unwrap().unwrap() {
         Logits::Dense(v) => v,
         Logits::Sparse(_) => unreachable!(),

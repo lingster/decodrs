@@ -142,6 +142,12 @@ pub struct Q3Prep<'a> {
 /// [`Qwen3Ops::q3_attention`], per row `t` at `p`, head `h`, kv head
 /// `g = h / (n_head / n_head_kv)`, over the row's sequence's positions
 /// `j <= p`: `out[t][h] = sum_j softmax_j(<q[t][h], K_j[g]> * scale) V_j[g]`.
+///
+/// The first `decode_rows` sequences have one row each and those rows are
+/// generated tokens (`RowKind::Decode`): a backend may give them an
+/// arithmetic of their own (summation order), the same for every decode
+/// row whatever else is in the call; the other rows (prompt rows) keep
+/// theirs, the same at any cut of the prompt.
 #[derive(Clone, Copy, Debug)]
 pub struct Q3Attn<'a> {
     pub rows: &'a InkRows,
@@ -156,4 +162,6 @@ pub struct Q3Attn<'a> {
     pub scale: f32,
     /// As [`crate::ink::InkAttn::shared_keys`]: a hint, results do not depend on it.
     pub shared_keys: usize,
+    /// Leading single-row decode sequences (see above).
+    pub decode_rows: usize,
 }

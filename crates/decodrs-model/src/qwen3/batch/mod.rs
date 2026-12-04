@@ -68,6 +68,9 @@ pub struct Q3Entry<'a> {
     pub pages: &'a [u32],
     /// `Some(k)`: the logits after the last token, at least the `k` best (0 = all).
     pub logits: Option<usize>,
+    /// One generated token (`RowKind::Decode`): attention takes the decode
+    /// arithmetic (`Q3Attn::decode_rows`). Prompt rows: `false`.
+    pub decode: bool,
 }
 
 pub struct Qwen3Batch<B: Qwen3Ops> {
@@ -222,32 +225,45 @@ impl<B: Qwen3Ops> Qwen3Batch<B> {
     /// One pass. Returns, per entry, the logits it asked for.
     pub fn eval(&mut self, entries: &[Q3Entry]) -> Result<Vec<Option<Logits>>, String> {
         let n = self.check(entries)?;
+        if entries.iter().any(|e| e.decode && e.tokens.len() != 1) {
+            return Err("qwen3 batch: a decode entry has one row".into());
+        }
+        // decode entries first (the attention's decode rows), then the others, each in caller order
+        let order: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].decode).chain((0..entries.len()).filter(|&i| !entries[i].decode)).collect();
+        let decode_rows = entries.iter().filter(|e| e.decode).count();
         let mut seqs = Vec::with_capacity(entries.len());
-        for e in entries {
+        for &i in &order {
+            let e = &entries[i];
             let n_pages = (e.pos + e.tokens.len()).div_ceil(self.lay.page_rows);
             let blocks = e.pages[..n_pages].iter().map(|&p| self.pool.page(p)).collect::<Result<Vec<_>, _>>()?;
             seqs.push(PassSeq { pos: e.pos, tokens: e.tokens, blocks });
         }
-        let (mut want_rows, mut want_k) = (Vec::new(), Vec::new());
+        let (mut want_rows, mut want_k, mut want_of) = (Vec::new(), Vec::new(), Vec::new());
         let mut row = 0;
-        for e in entries {
+        for &i in &order {
+            let e = &entries[i];
             row += e.tokens.len();
             if let Some(k) = e.logits {
                 want_rows.push((row - 1) as u32);
                 want_k.push(k);
+                want_of.push(i);
             }
         }
         let mut words = std::mem::take(&mut self.words);
         let table = RowTable::upload(&mut self.be, &self.lay, self.meta, &seqs, &want_rows, ATTN_CHUNK, &mut words);
         self.words = words;
         let table = table?;
-        let tokens: Vec<u32> = entries.iter().flat_map(|e| e.tokens.iter().copied()).collect();
-        let mut pass = Pass { be: &mut self.be, hp: &self.hp, lay: &self.lay, w: &self.w, a: &self.arena, t: &table, pool: self.pool.buf, n, prof: self.prof.as_mut() };
+        let tokens: Vec<u32> = order.iter().flat_map(|&i| entries[i].tokens.iter().copied()).collect();
+        let mut pass = Pass { be: &mut self.be, hp: &self.hp, lay: &self.lay, w: &self.w, a: &self.arena, t: &table, pool: self.pool.buf, n, decode_rows, prof: self.prof.as_mut() };
         pass.run(&tokens)?;
-        let mut logits = pass.head(&want_k)?.into_iter();
+        let logits = pass.head(&want_k)?;
         for e in entries {
             *self.seqs.get_mut(&e.seq).expect("checked") += e.tokens.len();
         }
-        Ok(entries.iter().map(|e| e.logits.and_then(|_| logits.next())).collect())
+        let mut out: Vec<Option<Logits>> = (0..entries.len()).map(|_| None).collect();
+        for (i, l) in want_of.into_iter().zip(logits) {
+            out[i] = Some(l);
+        }
+        Ok(out)
     }
 }

@@ -77,28 +77,44 @@ impl NvBackend {
         if kv.wrap != 0 {
             return Err(Error::Shape("q3_attention: plain page tables only".into()));
         }
+        let nd = a.decode_rows;
+        if nd > nr || nd > a.rows.n_seqs {
+            return Err(Error::Shape(format!("q3_attention: {nd} decode rows of {nr} rows")));
+        }
         let qw = nh * Q3_HD;
         let kd = self.kv_dev(kv, a.rows.n_seqs)?;
         let q = self.ptr_f32(a.q, nr * qw)?;
         let out = self.ptr_f32(a.out, nr * qw)?;
-        if out % 16 != 0 {
-            return Err(Error::Shape("q3_attention: out is 16-byte aligned".into()));
+        if q % 16 != 0 || out % 16 != 0 {
+            return Err(Error::Shape("q3_attention: q and out are 16-byte aligned".into()));
         }
         let pos = self.ptr(a.rows.pos, nr * 4)?;
-        let span = self.ptr(a.rows.span, a.rows.n_seqs * 8)?;
+        let seq = self.ptr(a.rows.seq, nr * 4)?;
+        let [tbl, stride, _wrap, prows, bb] = kd.args();
+        if nd > 0 {
+            self.launch("q3_attn_dec", (nd as u32, nkv as u32), 128, 0, &[Arg::Ptr(q), Arg::Ptr(out), Arg::Ptr(pos), Arg::Ptr(seq), Arg::Ptr(kd.kbase), Arg::Ptr(kd.vbase), tbl, stride, prows, bb, Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale)])?;
+        }
+        if nd == nr {
+            return Ok(());
+        }
+        // the prompt rows: the tile kernel over the sequences after the decode ones
+        let span = self.ptr(a.rows.span, a.rows.n_seqs * 8)? + 8 * nd as u64;
+        let table = kd.table + 4 * (nd * kv.table_stride) as u64;
+        let n_seqs = a.rows.n_seqs - nd;
         if a.shared_keys % kv.page_rows != 0 || a.shared_keys > a.rows.max_kv {
             return Err(Error::Shape(format!("q3_attention: shared_keys {} is not a multiple of {} rows within max_kv", a.shared_keys, kv.page_rows)));
         }
         let ck = INK_CHUNK_FULL;
-        let sc = a.shared_keys / ck;
+        // shared tiles index the table by absolute sequence: only without decode rows
+        let sc = if nd == 0 { a.shared_keys / ck } else { 0 };
+        let pr = nr - nd;
         let (entry, rt) = if a.rows.max_seq_rows <= 1 && sc == 0 { ("q3_attn_r1", 1) } else { ("q3_attn", INK_TILE) };
         let maxch = a.rows.max_kv.div_ceil(ck).max(1);
-        let normal = nr.div_ceil(rt) + a.rows.n_seqs;
+        let normal = pr.div_ceil(rt) + n_seqs;
         let tiles = normal + if sc > 0 { nr.div_ceil(rt) } else { 0 };
         if nr * nkv > Q3_COUNTERS || tiles * nkv > u16::MAX as usize {
             return Err(Error::Shape(format!("q3_attention: {nr} rows of {} sequences is too many", a.rows.n_seqs)));
         }
-        let seq = self.ptr(a.rows.seq, nr * 4)?;
         let rec = (Q3_HD + 4) * 4;
         let part = self.scratch("q3_attn_part", nr * nh * maxch * rec)?;
         let pp = self.ptr(part.into(), nr * nh * maxch * rec)?;
@@ -108,7 +124,6 @@ impl NvBackend {
             crate::Backend::zero(self, cnt.into(), Q3_COUNTERS * 4)?;
         }
         let pc = self.ptr(cnt.into(), Q3_COUNTERS * 4)?;
-        let [tbl, stride, wrap, prows, bb] = kd.args();
         self.launch(
             entry,
             (maxch.max(sc) as u32, (tiles * nkv) as u32),
@@ -123,14 +138,14 @@ impl NvBackend {
                 Arg::U32(0),
                 Arg::Ptr(kd.kbase),
                 Arg::Ptr(kd.vbase),
-                tbl,
+                Arg::Ptr(table),
                 stride,
-                wrap,
+                Arg::U32(0),
                 prows,
                 bb,
                 Arg::Ptr(pos),
                 Arg::Ptr(span),
-                Arg::U32(a.rows.n_seqs as u32),
+                Arg::U32(n_seqs as u32),
                 Arg::Ptr(pp),
                 Arg::Ptr(pc),
                 Arg::Ptr(0),
