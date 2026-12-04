@@ -17,20 +17,22 @@
 #include "inkg_dot.inc"
 #include "q4g_common.inc"
 
-// q4g_down(nrows, K, rank, nout, down, inject, bf, xn, lo, inj, inv)
+// q4g_down(nrows, K, rank, nout, down, inject, bf, xn, lo, inj, inv, raw)
+// raw != 0: no silu (with inv = 1 the plain products: the router).
 #macro DOWN_KERNEL NAME
 #if SMALL
 .shared .align 16 .f32 $(NAME)_red[$(RT * NSL * 32)];
 #endif
 .visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
     .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject, .param .u32 p_bf,
-    .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv)
+    .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv,
+    .param .u32 p_raw)
 {
     #DOT_REGS
     .reg .b32 %rank, %nout, %red, %ostr, %oo;
     .reg .b64 %y;
     .reg .f32 %res, %inv, %e, %sv;
-    .reg .pred %isd;
+    .reg .pred %isd, %raw;
     mov.u32 %c, %tid.x;
     and.b32 %lane, %c, 31;
     shr.u32 %warp, %c, 5;
@@ -63,6 +65,8 @@
     @%isd ld.param.u64 %y, [p_lo];
     @%isd mov.u32 %ostr, %rank;
     ld.param.f32 %inv, [p_inv];
+    ld.param.u32 %c, [p_raw];
+    setp.ne.u32 %raw, %c, 0;
     ld.param.u64 %x, [p_xn];
     ld.param.u32 %nr, [p_nrows];
     mov.u32 %c, %ctaid.y;
@@ -82,6 +86,9 @@
     setp.ne.u32 %p, %lane, 0;
     @%p bra L_done;
     mul.rn.f32 %res, %res, %inv;
+    ld.param.u32 %c, [p_raw];
+    setp.ne.u32 %p, %c, 0;
+    @%p bra L_ns;
     @!%isd bra L_ns;
     mov.f32 %sv, %res;
     #SILU %res, %sv, %e
@@ -100,6 +107,7 @@ L_ns:
     mul.wide.u32 %xa, %ostr, 4;
 #rep r 0 RT
     mul.rn.f32 %res, %tot$(r), %inv;
+    @%raw bra L_ns$(r);
     @!%isd bra L_ns$(r);
     mov.f32 %sv, %res;
     #SILU %res, %sv, %e

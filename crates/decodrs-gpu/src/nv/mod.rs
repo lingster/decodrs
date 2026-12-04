@@ -131,6 +131,7 @@ mod tuned;
 mod ink_stub;
 mod q4_stub;
 mod q4_glue;
+mod q4_glue_dense;
 mod q4_glue_ple;
 mod q4_glue_router;
 mod ink_glue;

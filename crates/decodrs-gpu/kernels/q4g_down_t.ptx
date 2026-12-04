@@ -4,7 +4,8 @@
 // q4g_down.ptx (inkg_dot.inc order), so a row does not depend on the
 // variant that ran it.
 //
-// q4g_down_t[_f](nrows, K, rank, nout, down, inject, xn, lo, inj, inv)
+// q4g_down_t[_f](nrows, K, rank, nout, down, inject, xn, lo, inj, inv, raw)
+// raw != 0: no silu (with inv = 1 the plain products: the router).
 // grid (ceil(nout / TN), ceil(R / TM)), 16 warps: warp w owns rows
 // 4 (w % 4) .. + 3 and outputs 8 (w / 4) .. + 7 of the CTA's tile; lane l
 // plays lane l of the dense order: per 128-column step it takes columns
@@ -46,7 +47,8 @@
 .shared .align 16 .f32 $(NAME)_w[$(TN * 128)];
 .visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
     .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject,
-    .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv)
+    .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv,
+    .param .u32 p_raw)
     .maxntid 512, 1, 1
 {
     .reg .pred %p, %q, %hb, %px, %pw;
@@ -177,8 +179,12 @@ L_end:
     mul.rn.f32 %res, %cc0, %inv;
     setp.lt.u32 %q, %po, %rank;
     @!%q bra L_inj;
+    ld.param.u32 %c, [p_raw];
+    setp.ne.u32 %p, %c, 0;
+    @%p bra L_lo;
     mov.f32 %f, %res;
     #SILU %res, %f, %e
+L_lo:
     ld.param.u64 %y, [p_lo];
     mov.u32 %oo, %po;
     mov.u32 %ostr, %rank;

@@ -10,6 +10,8 @@
 // go to shared memory; then warp w sums the slices of pairs w, w + NSL, ...
 // in slice order from 0, the butterfly, and lane 0 stores
 //   o < rank: lo[t][o] = silu(dot * inv);  else inj[t][o - rank] = dot * inv.
+// p_raw != 0: no silu (with inv = 1 the plain products; the router's
+// logits and shared logit).
 // Requires rank % OW == 0 (an output group is all down or all inject),
 // K % 4 == 0, weight rows 8-byte (BF16) / 16-byte (F32) aligned.
 .version 8.0
@@ -26,7 +28,8 @@
 .shared .align 16 .f32 $(NAME)_red[$(OW * RT * NSL * 32)];
 .visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
     .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject, .param .u32 p_bf,
-    .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv)
+    .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv,
+    .param .u32 p_raw)
 {
     .reg .pred %p, %q, %isbf, %isd, %pr<$(RT)>, %po<$(OW)>, %pu<$(U)>;
     .reg .b32 %lane, %warp, %l4, %c, %cu, %cols, %t0, %nr, %o0, %ns, %sl, %i, %iend, %s;
@@ -157,6 +160,9 @@ L_pair:
     setp.ne.u32 %p, %lane, 0;
     @%p bra L_next;
     mul.rn.f32 %res, %res, %inv;
+    ld.param.u32 %c, [p_raw];
+    setp.ne.u32 %p, %c, 0;
+    @%p bra L_ns;
     @!%isd bra L_ns;
     mov.f32 %sv, %res;
     #SILU %res, %sv, %e

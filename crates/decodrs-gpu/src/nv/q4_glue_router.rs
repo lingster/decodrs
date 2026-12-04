@@ -1,6 +1,6 @@
 //! [`crate::q4::Qwen4Ops::q4_router`] on the NVIDIA backend, host side:
-//! the logits `W x` and the shared-expert logit in one `inkg_dense` launch
-//! (`kernels/inkg_dot.inc` order), then `q4g_topk` (`kernels/q4g_router.ptx`):
+//! the logits `W x` and the shared-expert logit in one launch
+//! ([`Dense2`], `kernels/inkg_dot.inc` order, the variant by row count), then `q4g_topk` (`kernels/q4g_router.ptx`):
 //! softmax, top-k, weights and the shared gate, a warp per row. Ids stay on
 //! the device as u32.
 //!
@@ -18,7 +18,7 @@
 //!   order, `max(sum, 2^-14)`, one division).
 
 use super::{Arg, NvBackend};
-use crate::ink::InkDense;
+use super::q4_glue_dense::Dense2;
 use crate::q4::Q4Router;
 use crate::{DType, Error, Result, View};
 
@@ -41,11 +41,14 @@ impl NvBackend {
         }
         let lg: View = self.scratch("q4g_lg", r * ne * 4)?.into();
         let sl: View = self.scratch("q4g_sl", r * 4)?.into();
-        let dense = [
-            InkDense { w: a.w, dtype: a.dtype, rows: ne, cols, x: a.x, y: lg },
-            InkDense { w: a.shared, dtype: a.dtype, rows: 1, cols, x: a.x, y: sl },
-        ];
-        self.ink_linear_small_impl(&dense, r)?;
+        let (sz, al) = if a.dtype == DType::BF16 { (2, 8) } else { (4, 16) };
+        let (pw, ps) = (self.ptr(a.w, ne * cols * sz)?, self.ptr(a.shared, cols * sz)?);
+        if pw % al != 0 || ps % al != 0 || cols % 4 != 0 {
+            return Err(Error::Shape(format!("q4_router: weights {al}-byte aligned, cols {cols} a multiple of 4")));
+        }
+        let px = self.ptr_f32x4(a.x, r * cols, "q4_router")?;
+        let (plg, psl) = (self.ptr_f32(lg, r * ne)?, self.ptr_f32(sl, r)?);
+        self.q4_dense2(&Dense2 { r, k: cols, rank: ne, nout: ne + 1, pd: pw, pi: ps, bf: a.dtype == DType::BF16, px, plo: plg, pinj: psl, inv: 1.0, raw: true })?;
         let args = [
             Arg::U32(r as u32),
             Arg::U32(ne as u32),

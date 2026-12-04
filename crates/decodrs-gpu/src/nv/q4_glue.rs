@@ -29,7 +29,7 @@
 //!   cpu accumulates in f64: |error| <~ 1e-6 relative to sum |w x|.
 //! * silu / sigmoid as above. Measured: see `tests/q4_glue_mix.rs`.
 
-use super::ink_glue::{variant, Variant, NSL};
+use super::q4_glue_dense::Dense2;
 use super::{Arg, NvBackend};
 use crate::q4::{Q4Mix, Q4Out};
 use crate::{DType, Error, Result, View};
@@ -65,7 +65,7 @@ pub(super) fn check_width(what: &str, n: usize, hc: usize) -> Result<()> {
 
 impl NvBackend {
     /// `lo = silu(down xn / hc)` and `inj = (inject xn) / hc` in one launch
-    /// (`kernels/q4g_down.ptx`, the dense kernels' order and row tiling).
+    /// ([`Dense2`], `q4_glue_dense.rs`).
     fn mix_down(&mut self, a: &Q4Mix, pxn: u64, lo: View, pinj: u64) -> Result<()> {
         let (r, w, rank, what) = (a.n_rows, a.hc * a.n, a.rank, "q4_mix");
         let (sz, al) = if a.dtype == DType::BF16 { (2, 8) } else { (4, 16) };
@@ -78,35 +78,9 @@ impl NvBackend {
             return Err(shape(format!("{what}: down / inject weights must be {al}-byte aligned")));
         }
         let nout = rank + if a.inject.is_some() { a.hc } else { 0 };
-        // measured (ledger): small up to 1 row, blocked 2 .. 32 (activation
-        // reuse), then the big variant
-        let v = match r {
-            1 => variant("q4g_down", "q4g_down_s", 1, NSL, 4),
-            2 => Variant { name: "q4g_down_w2", rt: 2, per_cta: 4, threads: (NSL * 32) as u32 },
-            3..=32 => Variant { name: "q4g_down_w4", rt: 4, per_cta: 4, threads: (NSL * 32) as u32 },
-            _ => variant("q4g_down", "q4g_down_s", usize::MAX, NSL, 4),
-        };
-        let args = [
-            Arg::U32(r as u32),
-            Arg::U32(w as u32),
-            Arg::U32(rank as u32),
-            Arg::U32(nout as u32),
-            Arg::Ptr(pd),
-            Arg::Ptr(pi),
-            Arg::U32((a.dtype == DType::BF16) as u32),
-            Arg::Ptr(pxn),
-            Arg::Ptr(self.ptr_f32(lo, r * rank)?),
-            Arg::Ptr(pinj),
-            Arg::F32(1.0 / a.hc as f32),
-        ];
-        if r > 32 && w % 8 == 0 && pd % 16 == 0 && pi % 16 == 0 {
-            // tiled: 16 rows x 32 outputs per CTA (kernels/q4g_down_t.ptx)
-            let mut targs: Vec<Arg> = args.to_vec();
-            targs.remove(6);
-            let name = if a.dtype == DType::BF16 { "q4g_down_t" } else { "q4g_down_t_f" };
-            return self.launch(name, (nout.div_ceil(32) as u32, r.div_ceil(16) as u32), 512, 0, &targs);
-        }
-        self.launch(v.name, (nout.div_ceil(v.per_cta) as u32, r.div_ceil(v.rt) as u32), v.threads, 0, &args)
+        let plo = self.ptr_f32(lo, r * rank)?;
+        let bf = a.dtype == DType::BF16;
+        self.q4_dense2(&Dense2 { r, k: w, rank, nout, pd, pi, bf, px: pxn, plo, pinj, inv: 1.0 / a.hc as f32, raw: false })
     }
 
     /// The combine's arguments of `q4g_mix_pre`: out, wts, k, shared, sgate, inj.
