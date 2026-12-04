@@ -19,10 +19,16 @@ use crate::cpu::mix_p1;
 use crate::Result;
 
 /// Fewest rows that take the tiled kernels (below: the few-row ones, in
-/// tiles of 32 rows); `DECODRS_Q4G_TILED` overrides, for measurements.
+/// tiles of 32 rows). Single f16: 129. Two-part (default): never — its
+/// tiled kernels measured slower than the few-row ones at 129 .. 512 rows
+/// (256 rows: 510 against 308 us; ledger 2026-12-04 11:17).
+/// `DECODRS_Q4G_TILED` overrides, for measurements.
 pub(super) fn tiled_min() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("DECODRS_Q4G_TILED").ok().and_then(|v| v.parse().ok()).unwrap_or(129))
+    *V.get_or_init(|| {
+        let def = if mix_p1() { usize::MAX } else { 129 };
+        std::env::var("DECODRS_Q4G_TILED").ok().and_then(|v| v.parse().ok()).unwrap_or(def)
+    })
 }
 
 /// The few-row up kernels load the epilogue's xn before the products

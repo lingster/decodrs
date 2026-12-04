@@ -54,11 +54,12 @@ fn xn_f16() -> bool {
     *V.get_or_init(|| std::env::var("DECODRS_Q4G_XH").map(|v| v != "0").unwrap_or(true))
 }
 
-/// `DECODRS_Q4G_PRE4=1`: at <= 8 rows the pre runs a CTA per (row,
-/// stream) (`q4g_mix_pre4`, same bits). Candidate.
+/// At <= 8 rows the pre runs a CTA per (row, stream) (`q4g_mix_pre4`, same
+/// bits; measured: Flash MoE mixer 1 row 35.7 -> 32.4 us, Qwen4-35B
+/// `q4_hc_pre` 7.1 -> 4.4 us). `DECODRS_Q4G_PRE4=0`: a CTA per row.
 fn pre4() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("DECODRS_Q4G_PRE4").is_ok_and(|v| v == "1"))
+    *V.get_or_init(|| std::env::var("DECODRS_Q4G_PRE4").map(|v| v != "0").unwrap_or(true))
 }
 
 /// The plain pre kernel (no f16 copy) for `r` rows and its grid.
