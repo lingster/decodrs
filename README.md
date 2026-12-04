@@ -6,14 +6,14 @@ server path on an RTX 3080 and was first called bonsai-rs after that model. Mode
 
 - Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights)
 - Inkling-2-Mini (GGUF arch `inkling2_loop`, NVFP4 and Q8_0 weights)
+- Qwen3-0.6B, 16-bit and Q8_0 (arch `qwen3`); see [`docs/qwen3-port.md`](docs/qwen3-port.md)
 
 Ported on branches, not yet on `main` (measured 2026-12-04; see the tables below):
 
 - Qwen3.8-Flash-Next, GSQ-RCO Q2_0 and Coder builds (arch `qwen4exp`; one copy split across two
   cards) on `port/qwen4exp`
 - Qwen4-35B-A3B, UD-IQ4_XS (arch `qwen4exp`; one copy per card): CPU reference and loading done,
-  device bring-up in progress on `port/qwen4exp`
-- Qwen3-0.6B, 16-bit and Q8_0 (arch `qwen3`); see [`docs/qwen3-port.md`](docs/qwen3-port.md)
+  runs on a GPU, accuracy checks against the reference still open, on `port/qwen4exp`
 
 Crates (`crates/*`):
 - `decodrs-api`    shared `Engine` trait
