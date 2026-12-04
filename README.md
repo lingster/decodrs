@@ -85,7 +85,8 @@ own throughput dips below its 32-stream figure in both runs (not investigated). 
 first token at 256 concurrent requests: SGLang 0.62 s, vLLM 0.71 s, decodrs 1.66 s (at 128:
 0.07 s, 0.11 s and 0.32 s). llama.cpp was run up to 64 slots, the most this workload fits on a 24 GB
 card; its two runs at 64 with the shared prefix were 936 and 660 tok/s. The Q8_0 file's
-accuracy gates did not all pass at the time of these runs, so its row is a speed figure only.
+accuracy gates pass at a later commit of the port, with limits set from llama.cpp's own CPU
+against GPU difference on that file; its speed row predates that commit.
 In process, decode only, decodrs reached 12,900 tok/s at 256 rows per pass in an earlier build.
 
 ### Agentic serving
