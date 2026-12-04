@@ -62,11 +62,13 @@ fn case(nv: &mut NvBackend, seqs: &[(usize, usize)]) -> Case {
     let block_bytes = pooled_off + PR / 4 * IHD * 2;
     let n_blocks = seqs.len() * stride;
     let pool = nv.alloc(n_blocks * block_bytes).unwrap();
-    // random f16 rows: one random block copied everywhere
-    let one: Vec<f32> = (0..block_bytes / 2).map(|_| (rng.next_u64() % 2001) as f32 / 1000.0 - 1.0).collect();
+    // random f16 rows: a random block plus 4,096 values, copied to each block
+    // from a different offset (no two blocks' keys alike)
+    let one: Vec<f32> = (0..block_bytes / 2 + 4096).map(|_| (rng.next_u64() % 2001) as f32 / 1000.0 - 1.0).collect();
     let src = nv.alloc_f32(&one).unwrap();
     for b in 0..n_blocks {
-        nv.store_f16(src.into(), View { buf: pool, off: b * block_bytes }, block_bytes / 2).unwrap();
+        let from = View::from(src).add_f32((b * 997) % 4096);
+        nv.store_f16(from, View { buf: pool, off: b * block_bytes }, block_bytes / 2).unwrap();
     }
     nv.free(src).unwrap();
     bufs.push(pool);
