@@ -370,7 +370,100 @@ Differences (none affects text with these files):
 
 ## 11. Verification of the CPU reference
 
-See `crates/decodrs-model/tests/qwen4_*.rs`; results are in the port report. Gate (a): every
-dequantiser equals gguf-py on real tensors of both builds (`qwen4_dequant.rs`, fixtures by
-`tools/qwen4_dequant_fixture.py`) and on random blocks (`decodrs-gguf/tests/dequant_gguf_py.rs`).
-Gates (b) and (c): `qwen4_reference.rs` against the GPU llama-server fixtures.
+Tests (real-model ones skipped unless `DECODRS_QWEN4_MODEL` / `DECODRS_QWEN4_CODER_MODEL` point at
+the first shard; run them with `--release -- --test-threads=1`):
+
+* **Gate (a), dequantisers.** `decodrs-gguf/tests/dequant_gguf_py.rs`: every new decoder (Q2_0,
+  Q4_0, Q5_0, IQ4_NL, Q3_K, Q5_K, IQ4_XS, IQ2_S, IQ3_XXS, IQ3_S) bit-equal to gguf-py on random
+  blocks (`tools/dequant_random_fixture.py`). `decodrs-model/tests/qwen4_dequant.rs`: rows decoded
+  by the forward pass's own decoder (`Mat`) equal gguf-py on real tensors, one tensor of every type
+  in each build (13 types each, both shards: start rows, rows inside the last expert, two slices of
+  the n-gram table at head offsets): sums and sums of squares to 1e-6 relative, extrema and 256
+  sampled values exactly (`tools/qwen4_dequant_fixture.py`). Both builds pass.
+* **State.** `qwen4_state.rs`: a 103-token prompt with an EOS inside, evaluated in one call and as
+  61 + 1 + 41, gives bit-identical logits (GDN states, conv inputs, PLE conv input and window,
+  K/V, raw and pooled indexer keys all carried); caches hold 103 rows and 25 pools; the fixed state
+  is 118,038,528 B (+ 8 B of window); `Forward::snapshot` / `restore` reproduce the logits bit for bit.
+* **Gates (b), (c).** `qwen4_reference.rs` against the GPU llama-server fixtures (`-ngl 99 -fa on`,
+  f16 cache). The CPU reference rounds K, V and the indexer keys to f16 as it caches them, as the
+  reference does (`Qwen4State::f16_cache`; `DECODRS_QWEN4_F32_CACHE=1` runs the f32
+  specification). This matters on repeated text: on `p3000_repeat` the f32 cache moves the tail
+  token 248044 by 1.4 (mean 0.65), the f16 cache brings the mean to 0.17 — the indexer's selection
+  there is within 2e-6 of a tie (below).
+
+**The reference is noisy; the tolerances are its own noise.** llama.cpp's CPU backend
+(`-ngl 0 --device none`, f16 cache; fixture `ggml_cpu_next_token_top20.json`) against its GPU
+oracle, and this reference against the oracle (head = reference top-20 tokens with logprob > -6,
+max |d|; mean over those > -10):
+
+| prompt | tokens | llama.cpp CPU vs GPU | this, f16 cache | this, f32 cache |
+|---|---|---|---|---|
+| `p1_one_token` | 1 | 0.301 / 0.089 | 0.116 / 0.040 | 0.116 / 0.040 |
+| `p10_english` | 10 | 0.133 / 0.098 | 0.017 / 0.100 | 0.017 / 0.100 |
+| `p100_prose` | 100 | 0 / 0 | 0 / 0 | 0 / 0 |
+| `p100_code` | 100 | 0.698 / 0.253 | 0.498 / 0.216 | 0.398 / 0.175 |
+| `p700_prose` | 700 | 0.386 / 0.180 | 0.377 / 0.178 | 0.316 / 0.148 |
+| `p700_chat` | 749 | 0.000 / 0.187 | 0.000 / 0.056 | 0.000 / 0.061 |
+| `p700_repeat` | 700 | 0.454 / 0.196 | 0.379 / 0.413 | 0.384 / 0.235 |
+| `p1500_code` | 1,500 | 0.445 / 0.138 | 0.550 / 0.183 | 0.189 / 0.106 |
+| `p3000_prose` | 3,000 | 0.669 / 0.459 | 0.172 / 0.277 | 0.137 / 0.272 |
+| `p3000_code` | 3,000 | 0.000 / 0.317 | 0.000 / 0.223 | 0.000 / 0.144 |
+| `p3000_repeat` | 3,000 | 0.000 / 0.236 | 0.000 / 0.170 | 0.001 / **0.649** |
+| `p5000_prose`, `p10000_prose` | 5,000, 10,000 | 0.662 / 0.169, 0.624 / 0.164 | not run (ignored tests, 10-25 min) | |
+| coder `p100_code` | 100 | 0.794 / 0.722 | 1.259 / 0.651 (0.899 / 0.432 from the CPU backend) | |
+| coder `p700_chat` | 749 | 0.152 / 0.177 | 0.041 / 0.053 | |
+| coder `p3000_prose` | 3,000 | 0.306 / 0.272 | 0.318 / 0.401 | |
+
+The argmax equals the oracle's on every prompt. Limits: general head 0.8, mean 0.5 (the CPU
+backend reaches 0.70 / 0.46); coder head 1.3, mean 0.8 (coder `p100_code`: the three
+implementations are 0.4-0.9 apart pairwise; a layer-by-layer comparison with
+`llama-eval-callback -ngl 0` on 41 tokens, `examples/qwen4_trace`, shows the hidden-state sums
+agreeing to 0.3 % after block 0 and drifting to a few % by block 46, no step anywhere).
+
+Greedy (teacher-forced on the oracle's 300 tokens; a step may differ only where the oracle's top-2
+gap is below 0.5, coder 0.8, and at most at half of those steps):
+
+| prompt | steps differing | oracle near-ties | largest oracle gap where we differ |
+|---|---|---|---|
+| `p10_english` | 1 of 6 | 1 | 0.11 |
+| `p100_code` | 7 of 300 | 41 | 0.36 |
+| `p700_chat` | 1 of 300 | 37 | 0.06 |
+| `p3000_chat` (prompt and continuation past 2,048 keys) | 6 of 300 | 77 | 0.19 |
+| coder `p100_code` | 18 of 300 | 77 | 0.63 |
+
+On coder `p100_code` llama.cpp's own CPU backend, teacher-forced on the same continuation, picks
+our token (not the oracle's) at steps 69 and 75, and shrinks the oracle's 0.63 gap at step 96 to 0.44.
+
+**Indexer edge.** On the 3,000-token prompts the selection runs on 11,388 (block, position) pairs
+each. The gap between the last pool in and the best pool out was exactly 0 once on `p3000_prose`
+and once on `p3000_repeat` (f16 cache), and otherwise at least 1.2e-6 — ties exist but are rare;
+their order is unspecified upstream (5.4).
+
+**Bug sensitivity** (each planted alone, then reverted; general build):
+
+| planted bug | `p10_english` next | `p100_code` next | `p700_prose` next | `p10_english` greedy |
+|---|---|---|---|---|
+| n-gram hash: multipliers of slots 0 and 1 swapped | fails, mean 0.70 | fails, head 3.74 | fails, head 2.15 | fails at step 5 (no near-tie) |
+| GQA: query head `h` reads kv head `h % 2` instead of `h / 12` | fails, mean 1.55 | fails, head 8.38, argmax | fails, head 4.78, argmax | fails at step 1 (our gap 0.92) |
+| PLE conv taps reversed | fails, mean 0.57 | fails, head 6.33 | fails, head 2.41, argmax | fails at step 5 (our gap 1.16) |
+
+The indexer, checked on `p3000_prose` (11,387 selections):
+* selecting the **worst** 512 pools instead of the best: fails (head 3.22, mean 1.82) — the gate
+  does see the selection;
+* a pool made visible one position late (`n_vis = p/4` instead of `(p+1)/4`, its positions moved
+  to the always-kept tail): **passes** (head 0.04, mean 0.23); the unit tests
+  `qwen4::qsa::tests` fail on it;
+* the pooled key rotated to the pool's last position instead of its first: **passes** (head 0.18,
+  mean 0.24). With base 1e7 only the fastest of the 32 rotary pairs turn noticeably over 3
+  positions; the pool scores move by ~0.02-0.25, inside the 0.03-0.35 by which our scores
+  already differ from `llama-eval-callback`'s (below). This detail rests on reading the two
+  reference implementations, which agree (first member).
+
+**Indexer scores against `llama-eval-callback -ngl 0`** (general build, the 3,069-token `long`
+text of `tokens.json`, ubatch 512 = our chunk, f16 cache; `examples/qwen4_trace --rows
+indexer_score5`): the visible-pool pattern (-inf columns) is identical, and the printed scores
+agree to ~0.5 % in block 3 (e.g. last token: 10.302 / 5.501 / 6.957 / 8.009 / 9.447 against
+10.324 / 5.491 / 6.979 / 8.009 / 9.451) and to ~4 % in block 47.
+
+Not run: the 5,000- and 10,000-token prompts on this reference (CPU time; the tests exist,
+`#[ignore]`d), the coder's `p10000_prose`, and anything with images.

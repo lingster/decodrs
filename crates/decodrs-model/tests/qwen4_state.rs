@@ -5,7 +5,9 @@
 //! `Forward::snapshot` / `restore` reproduce the same logits. Skipped
 //! unless `DECODRS_QWEN4_MODEL` is set.
 
-mod common;
+// not in common/mod.rs: other crates' tests include that module by path
+#[path = "common/qwen4.rs"]
+mod q4;
 
 use std::sync::Arc;
 
@@ -14,8 +16,8 @@ use decodrs_model::qwen4::state::BlockState;
 use decodrs_model::qwen4::{Qwen4Forward, Qwen4Model};
 
 fn prompt() -> Vec<u32> {
-    let c = common::qwen4::case("next_token_top20", "p700_prose");
-    let mut t = common::qwen4::ids(&c["prompt_ids"]);
+    let c = q4::case("next_token_top20", "p700_prose");
+    let mut t = q4::ids(&c["prompt_ids"]);
     // an EOS of the n-gram window inside the prompt, and 3 positions past a pool boundary
     t.splice(50..50, [248044u32, 13257]);
     t.truncate(103);
@@ -24,7 +26,7 @@ fn prompt() -> Vec<u32> {
 
 #[test]
 fn pieces_equal_one_call_and_snapshots_restore() {
-    let Some(m) = common::qwen4::model() else { return };
+    let Some(m) = q4::model() else { return };
     let toks = prompt();
     let mut one = m.new_state();
     let want = m.eval(&mut one, &toks);

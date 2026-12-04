@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Shared pieces of the qwen4exp real-model gates: the model (loaded once
 //! per test binary), the fixtures, and the top-20 comparison.
 

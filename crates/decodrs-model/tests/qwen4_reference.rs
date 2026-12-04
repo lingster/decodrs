@@ -22,9 +22,11 @@
 //! in a head logprob and 0.46 in the mean; see
 //! `docs/qwen4exp-architecture.md`, section 11.
 
-mod common;
+// not in common/mod.rs: other crates' tests include that module by path
+#[path = "common/qwen4.rs"]
+mod q4;
 
-use common::qwen4::{argmax, case, check_top, ids, log_softmax, tie, tolerances, top_of, MAX_TIE_SHARE};
+use q4::{argmax, case, check_top, ids, log_softmax, tie, tolerances, top_of, MAX_TIE_SHARE};
 use decodrs_model::qwen4::Qwen4Model;
 
 /// Gate (b) for one fixture: the next-token distribution after the prompt.
@@ -104,7 +106,7 @@ fn gate_c(m: Option<&Qwen4Model>, kind: &str, name: &str) {
     );
 }
 
-use common::qwen4::{coder_model, model};
+use q4::{coder_model, model};
 
 // ---- gate (b): next-token top-20 ----
 
