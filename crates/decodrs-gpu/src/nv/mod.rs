@@ -129,6 +129,7 @@ mod qnames;
 mod stage;
 mod tuned;
 mod ink_stub;
+mod q4_stub;
 mod ink_glue;
 mod ink_glue_conv;
 mod ink_glue_mix;
