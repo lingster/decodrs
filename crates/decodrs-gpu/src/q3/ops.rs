@@ -5,6 +5,12 @@ use super::{HMat, Q3Attn, Q3Linear, Q3Mat, Q3Prep};
 use crate::{Backend, DType, Result, View};
 
 pub trait Qwen3Ops: Backend {
+    /// Kernel launches issued so far, where the backend counts them (the
+    /// per-op profile of a pass reports the difference); 0 elsewhere.
+    fn q3_launch_count(&self) -> u64 {
+        0
+    }
+
     /// Take a dense 16-bit matrix as stored: `parts` are the row-major bytes
     /// of matrices of `cols` columns (`dtype` F16 or BF16), concatenated by
     /// rows. `glu`: two parts, gate then up, of the same shape.

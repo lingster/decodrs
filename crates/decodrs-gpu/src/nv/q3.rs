@@ -190,6 +190,10 @@ impl NvBackend {
 }
 
 impl Qwen3Ops for NvBackend {
+    fn q3_launch_count(&self) -> u64 {
+        self.launch_count()
+    }
+
     fn q3_linear(&mut self, a: &Q3Linear) -> Result<()> {
         self.enter()?;
         self.q3_linear_nv(a)

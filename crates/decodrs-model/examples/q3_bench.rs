@@ -138,8 +138,8 @@ fn main() {
             }
             pre += bench.pass(&mut work, false);
             if last {
-                for (name, s, c) in bench.b.profile() {
-                    eprintln!("  prefill pass {name:<28} {:>8.3} ms {c:>4} calls", s * 1e3);
+                for (name, s, c, l) in bench.b.profile() {
+                    eprintln!("  prefill pass {name:<28} {:>8.3} ms {c:>4} calls {l:>4} launches", s * 1e3);
                 }
                 bench.b.set_profiling(false);
             }
@@ -168,8 +168,8 @@ fn main() {
             bench.b.set_profiling(false);
             let tot: f64 = p.iter().map(|x| x.1).sum();
             kern = format!("{:.3}", tot * 1e3);
-            for (name, s, c) in &p {
-                eprintln!("  R={r} {name:<28} {:>8.3} ms {c:>4} calls", s * 1e3);
+            for (name, s, c, l) in &p {
+                eprintln!("  R={r} {name:<28} {:>8.3} ms {c:>4} calls {l:>4} launches", s * 1e3);
             }
         }
         println!("| {r} | {:.0} | {:.0} | {:.3} | {kern} |", (r * prompt) as f64 / pre, r as f64 * n_dec / dec, dec / n_dec * 1e3);

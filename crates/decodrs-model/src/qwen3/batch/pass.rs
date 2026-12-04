@@ -11,11 +11,12 @@ use super::arena::Arena;
 use super::memory::{Q3Layout, RowTable};
 use super::weights::{dev, DevWeights};
 
-/// Seconds and calls per op name, accumulated over profiled passes.
+/// Seconds, calls and kernel launches per op name, accumulated over profiled passes.
 #[derive(Default)]
 pub struct Prof {
-    pub ops: std::collections::BTreeMap<&'static str, (f64, usize)>,
+    pub ops: std::collections::BTreeMap<&'static str, (f64, usize, u64)>,
     last: Option<std::time::Instant>,
+    last_launches: u64,
 }
 
 /// What one pass works with.
@@ -44,6 +45,9 @@ impl<B: Qwen3Ops> Pass<'_, B> {
             let e = p.ops.entry(name).or_default();
             e.0 += p.last.map_or(0.0, |t| (now - t).as_secs_f64());
             e.1 += 1;
+            let l = self.be.q3_launch_count();
+            e.2 += l - p.last_launches;
+            p.last_launches = l;
             p.last = Some(now);
         }
         Ok(())
@@ -61,6 +65,7 @@ impl<B: Qwen3Ops> Pass<'_, B> {
         if let Some(p) = self.prof.as_mut() {
             self.be.sync().map_err(dev)?;
             p.last = Some(std::time::Instant::now());
+            p.last_launches = self.be.q3_launch_count();
         }
         self.be.q3_embed(&w.tok_embd, tokens, self.t.tokens, a.x).map_err(dev)?;
         self.tick("embed")?;

@@ -68,6 +68,13 @@ impl<B: Qwen3Ops> Driver<B> {
     }
 
     fn pass_kind(&mut self, work: &mut [(&mut Seq, &[u32])], decode: bool) {
+        let n = if decode { work.len() } else { 0 };
+        self.mixed(work, n)
+    }
+
+    /// One pass whose first `n_decode` entries are generated tokens (one row
+    /// each) and the rest prompt rows, as a scheduler mixes them.
+    pub fn mixed(&mut self, work: &mut [(&mut Seq, &[u32])], n_decode: usize) {
         let pr = self.b.layout().page_rows;
         for (s, t) in work.iter_mut() {
             while s.pages.len() * pr < s.pos + t.len() {
@@ -75,7 +82,7 @@ impl<B: Qwen3Ops> Driver<B> {
                 s.pages.push(p);
             }
         }
-        let entries: Vec<Q3Entry> = work.iter().map(|(s, t)| Q3Entry { seq: s.id, pos: s.pos, tokens: t, pages: &s.pages, logits: Some(0), decode }).collect();
+        let entries: Vec<Q3Entry> = work.iter().enumerate().map(|(i, (s, t))| Q3Entry { seq: s.id, pos: s.pos, tokens: t, pages: &s.pages, logits: Some(0), decode: i < n_decode }).collect();
         let res = self.b.eval(&entries).unwrap();
         for ((s, t), l) in work.iter_mut().zip(res) {
             s.pos += t.len();

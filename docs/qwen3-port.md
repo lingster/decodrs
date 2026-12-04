@@ -228,9 +228,18 @@ latency-bound (~170 launches). The host path (scheduler, sampling, HTTP) is 2-4%
 measured with a null model (`DECODRS_Q3_NULL`, `examples/host_bench`, `DECODRS_SCHED_PROFILE`).
 
 Knobs: `DECODRS_Q3_POOL_MIB` (default 4096), `DECODRS_Q3_ROWS` (rows per pass, 512),
-`DECODRS_Q3_RESERVE`, `DECODRS_Q3_ATTN_PF`, `DECODRS_Q3_ATTN_DEC` (`old`: the f32 decode kernel), `DECODRS_Q3_SPLIT` (K split, off: measured slower),
+`DECODRS_Q3_RESERVE`, `DECODRS_Q3_ATTN_PF`, `DECODRS_Q3_ATTN_DEC` (`old`: the f32 decode kernel), `DECODRS_Q3_REPLAY=1` (server; `DECODRS_PASS_REPLAY=1` for any NVIDIA backend: the recorded pass below, off by default), `DECODRS_Q3_SPLIT` (K split, off: measured slower),
 `DECODRS_Q3_FUSE` (fused input prep, off: measured slower).
 
-Not done: CUDA graphs for small passes; a faster prefill (the GEMMs at 1024 rows run at 35-53
+The recorded pass (`decodrs-gpu/src/nv/replay.rs`, off by default): `NvBackend::launch` appends
+to a list instead of calling the driver; the list goes out before any other stream-ordered driver
+call (a copy, a sync, an allocation) as one driver-API graph, built the second time a sequence of
+kernels and shapes is seen (so one graph per pass shape: rows, key chunks, prompt/decode mix),
+arguments that changed rewritten in place, 64 graphs kept (least recently replayed dropped). Same
+kernels, arguments and order as direct launches, so the same bits (`tests/qwen3_replay.rs`: tiny
+model, changing row counts, the real file; `decodrs-gpu/tests/pass_replay.rs`). A launch is
+counted once either way. Timing: pending a window.
+
+Not done: a faster prefill (the GEMMs at 1024 rows run at 35-53
 TFLOPS); TTFT at 128-256 concurrent requests is 2-3x vLLM's (prefill throughput, not scheduling:
 larger row caps and smaller decode reservations changed nothing on a null model).

@@ -110,3 +110,38 @@ fn strict_mode_rejects_an_allocation_inside_a_pass() {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| nv.alloc(1024)));
     assert!(r.is_err(), "an allocation with a launch pending must panic in strict mode");
 }
+
+/// More shapes than the cache keeps (64): the least recently replayed
+/// graphs are dropped and rebuilt on return, and every flush has the bits of
+/// direct launches.
+#[test]
+fn more_shapes_than_the_cache_keeps() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(107);
+    let max = 72 * 1024;
+    let x = rng.normals(max, 1.0);
+    let (a, y) = (nv.alloc_f32(&x).unwrap(), nv.alloc(max * 4).unwrap());
+    // four launches over the first n elements (one grid per n), then a read
+    let chain = |nv: &mut NvBackend, n: usize| {
+        nv.silu_mul(a.into(), a.into(), y.into(), n).unwrap();
+        for _ in 0..3 {
+            nv.silu_mul(y.into(), a.into(), y.into(), n).unwrap();
+        }
+        nv.download_f32(y.into(), n).unwrap()
+    };
+    let sizes: Vec<usize> = (1..=72).map(|i| i * 1024).collect();
+    let direct: Vec<Vec<f32>> = sizes.iter().map(|&n| chain(&mut nv, n)).collect();
+    nv.set_pass_replay(true).unwrap();
+    // every shape three times (counted, built, replayed), then the first ones again
+    for (&n, want) in sizes.iter().zip(&direct).chain(sizes.iter().zip(&direct).take(8)) {
+        for rep in 0..3 {
+            same_bits(&format!("n={n} repetition {rep}"), &chain(&mut nv, n), want);
+        }
+    }
+    let st = nv.replay_stats().unwrap();
+    eprintln!("{st:?}");
+    assert!(st.builds >= 72 && st.evictions >= 8 && st.replays >= 72, "{st:?}");
+    nv.set_pass_replay(false).unwrap();
+    nv.free(a).unwrap();
+    nv.free(y).unwrap();
+}
