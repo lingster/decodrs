@@ -4,11 +4,12 @@
 //! prep, pool selection, attention.
 
 mod attn;
+mod hc;
 mod seq;
 
 use super::CpuBackend;
 use super::ink::math::{dot64, matvec, rms_inplace, sigmoid};
-use crate::q4::{InkDense, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Out, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use crate::q4::{InkDense, Q4Add, Q4Attn, Q4HcLo, Q4HcPost, Q4HcPre, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Out, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
 use crate::{Error, Result};
 
 pub(crate) fn silu(x: f32) -> f32 {
@@ -134,6 +135,15 @@ impl Qwen4Ops for CpuBackend {
     }
     fn q4_router(&mut self, a: &Q4Router) -> Result<()> {
         self.q4_router_impl(a)
+    }
+    fn q4_hc_pre(&mut self, a: &Q4HcPre) -> Result<()> {
+        self.q4_hc_pre_impl(a)
+    }
+    fn q4_hc_lo(&mut self, a: &Q4HcLo) -> Result<()> {
+        self.q4_hc_lo_impl(a)
+    }
+    fn q4_hc_post(&mut self, a: &Q4HcPost) -> Result<()> {
+        self.q4_hc_post_impl(a)
     }
     fn q4_ple(&mut self, a: &Q4Ple) -> Result<()> {
         self.q4_ple_impl(a)

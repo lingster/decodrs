@@ -33,9 +33,11 @@
 //! A backend may run one op as several launches.
 
 mod attn;
+mod hc;
 mod ops;
 
 pub use attn::{Q4Attn, Q4AttnPrep, Q4Gdn, Q4IdxPrep, Q4Select};
+pub use hc::{mix_q_composed, Q4HcLo, Q4HcPost, Q4HcPre, Q4MixQ};
 pub use ops::Qwen4Ops;
 
 pub use crate::ink::{ConvState, InkDense, InkRows, KvPages};

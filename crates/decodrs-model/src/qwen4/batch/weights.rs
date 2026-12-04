@@ -30,12 +30,16 @@ pub enum Glu {
     Split { gate: QMat, up: QMat },
 }
 
+/// A hyper-connection mixer's projections: dense (F32 / BF16, the fused
+/// `q4_mix`) or quantized (Qwen4-35B-A3B's Q8_0 / Q6_K, `q4_mix_q`).
+pub enum HcProj {
+    Dense { down: Buf, up: Buf, inject: Option<Buf>, dtype: DType },
+    Quant { down: QMat, up: QMat, inject: Option<QMat> },
+}
+
 pub struct DevHc {
     pub norm: Buf,
-    pub down: Buf,
-    pub up: Buf,
-    pub inject: Option<Buf>,
-    pub dtype: DType,
+    pub proj: HcProj,
 }
 
 pub struct DevGdn {
