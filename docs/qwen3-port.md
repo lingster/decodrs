@@ -210,6 +210,16 @@ Gates at this build (`DECODRS_REQUIRE_GPU=1`, one thread): `qwen3_batch_real` 5/
 for 512 (output identical line for line to window w6's), 256 and 128; greedy near-ties over
 6 x 300 steps 2 / 4 / 3 on bf16 and 10 / 13 / 11 on Q8_0 for 512 / 256 / 128.
 
+Window w11 (GPU 1, 2026-12-04 20:55-21:09, build 83262a1: attention output carried rounded, and
+spanning CTAs merging two-chunk rows): gate output for 512 and for 256 identical line for line to
+window w10's. Both carries against none, ms per decode pass at 1 / 8 / 16 / 64 / 256 rows: 2.50 /
+2.72 / 3.31 / 6.76 / 20.1 -> 2.40 / 2.62 / 3.18 / 6.59 / 19.8. 256-key chunks with the in-CTA
+merge against 512, served tok/s (512 / 256; 2 runs without the prefix, 5 with it, interleaved):
+c32 4,599 / 4,720, c64 5,680 / 5,731, c128 6,196 / 6,190, c256 6,138 / 6,108; with the
+1000-token prefix c32 3,422 / 3,402, c64 4,023 / 3,989 (-0.9%), c128 4,253 / 4,193 (-1.4%), c256
+4,138 / 4,108 (-0.7%). So without a prefix the many-row cost of 256 is gone; with a shared prefix
+about 1% remains (attention of a 256-row pass 24.1 -> 24.6 ms), and the default stays 512.
+
 ### Window w6 (GPU 1 exclusive, 2026-12-04 13:27-13:38, build 20ce785, bf16, 6 GiB pool)
 
 Decode attention old (`q3_attn_dec`, f32) against new (`q3_attn_dm`, tensor cores, the default
