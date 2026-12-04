@@ -80,11 +80,12 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),
-    // indexer: a thread per pool (4 dots, a key half in registers) with the
-    // row's 4 x 128 queries in shared memory; top-k: 512 threads (32 keys each
+    // indexer: a thread per pool (8 rows x 4 dots, a key half in registers) with the
+    // tile's 8 x 4 x 128 queries in shared memory; top-k: 512 threads (32 keys each
     // in registers, <= 128 regs), 2048 bins
-    ("q4_score", 96, 2048),
-    ("q4_score_h2", 96, 2048),
+    ("q4_score", 128, 2 * 1024),
+    ("q4_score_t8", 128, 16 * 1024),
+    ("q4_score_h2", 128, 8 * 1024),
     ("q4_topk", 128, 9 * 1024),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs

@@ -15,8 +15,9 @@ pub(crate) const Q4_IHD: usize = 128;
 /// Query heads per CTA with a kernel (`G` in `kernels/q4_attn*.ptx`): all 12
 /// of the model's KV head, half of them, or the 2 of small test models.
 pub(crate) const Q4_GROUPS: [(usize, &str); 3] = [(12, "q4_attn"), (6, "q4_attn_h6"), (2, "q4_attn_g2")];
-/// Indexer heads with a score kernel (`IH` in `kernels/q4_score*.ptx`).
-pub(crate) const Q4_IHEADS: [(usize, &str); 2] = [(4, "q4_score"), (2, "q4_score_h2")];
+/// Indexer heads with score kernels (`IH` in `kernels/q4_score*.ptx`): the
+/// entry for tiles of one row and the one for tiles of 8 rows.
+pub(crate) const Q4_IHEADS: [(usize, &str, &str); 2] = [(4, "q4_score", "q4_score_t8"), (2, "q4_score_h2", "q4_score_h2")];
 
 pub(crate) fn shape(what: &str, msg: String) -> Error {
     Error::Shape(format!("{what}: {msg}"))

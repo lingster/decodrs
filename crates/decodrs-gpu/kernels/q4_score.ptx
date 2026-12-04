@@ -3,12 +3,11 @@
 // for every visible pool j < (p_t + 1) / ratio of a row with more than
 // n_top of them (other rows: nothing).
 //
-// grid (pool block of 128, row t), 128 threads, thread = pool. The row's 4
-// query heads sit in shared memory; a thread reads its pool's f16 key (two
-// halves of 64 dims, the loads of a half in flight together) and keeps 4
-// dot products, each an fma chain over dims 0..127 in order from 0. The
-// arithmetic is a function of the row's query and the pool's key only:
-// bitwise the same in any call.
+// A thread per pool for a tile of RT rows of one sequence
+// (kernels/q4_score_body.inc): each row's dots are fma chains over dims
+// 0..127 in order from 0, a function of the row's query and the pool's key
+// only, so q4_score (tiles of one row, decode) and q4_score_t8 (tiles of 8
+// rows, prompts) give the same bits.
 .version 8.0
 .target sm_86
 .address_size 64
@@ -17,5 +16,9 @@
 
 // 4 indexer heads (the model); q4_score_h2.ptx: 2 (test models)
 #def IH 4
+#def RT 1
 #def ENTRY q4_score
+#include "q4_score_body.inc"
+#def RT 8
+#def ENTRY q4_score_t8
 #include "q4_score_body.inc"
