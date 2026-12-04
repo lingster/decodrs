@@ -211,9 +211,9 @@ For a learner's reference to every PTX kernel and the decode and prefill flows, 
 
 ## Run as a service
 
-Yes, there are flags for host, port and model (`--host`, `--port`, `-m/--model`, plus `-c`, `--backend`,
-`--parallel`, an optional `--api-key`), and yes, defaults can live in a `config.yaml`: every option is also
-a key of the same name, and the command line, then the environment, win over the file. Minimal
+`decodrs-server` takes its settings from flags (`--host`, `--port`, `-m/--model`, `-a/--alias`, `-c`,
+`--backend`, `--parallel`, an optional `--api-key`, and more) or from a `config.yaml` in which every
+option is a key of the same name; the command line, then the environment, win over the file. Minimal
 `~/.config/decodrs/config.yaml`:
 
 ```yaml
