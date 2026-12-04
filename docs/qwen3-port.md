@@ -73,10 +73,14 @@ x  += q3_linear(Wdown, a)
 
 ### Attention
 
-* **Decode rows** (`RowKind::Decode`, one generated token per sequence): `q3_attn_dec.ptx`,
-  one CTA per (row, KV head, chunk of 512 absolute key positions), 4 warps over interleaved 8-key
-  slices, lanes = (key, 32-dim slice), queries in registers; chunks merged in order
-  (`q3_attn_dec_merge`). Near bandwidth at 256 rows (11.9 ms for 8.8 GB of K/V: 740 GB/s).
+* **Decode rows** (`RowKind::Decode`, one generated token per sequence): `q3_attn_dm.ptx` on the
+  tensor cores (the default since window w6), keys in chunks of 512 absolute positions merged in
+  order (`q3_attn_dec_merge`), q and P as two f16 parts like the prompt kernel; a chunk every
+  decode row holds in the same pages (below `Q3Attn::shared_keys`) is loaded once per group of 8
+  rows, which changes loads only, never a row's bits (`tests/q3_attn_dm.rs`).
+  `DECODRS_Q3_ATTN_DEC=old` selects the earlier f32 kernel `q3_attn_dec.ptx`: one CTA per (row,
+  KV head, chunk), 4 warps over interleaved 8-key slices, queries in registers; near bandwidth at
+  256 rows without a prefix (11.4 ms for 8.8 GB of K/V), but it reads a shared prefix once per row.
 * **Prompt rows**: `q3_attn_pf.ptx` on the tensor cores, tiles of 32 absolute positions, keys in
   blocks of 64 absolute positions, q and P each carried as two f16 parts (high + low, ~2^-22),
   f32 accumulation; a row's bits do not depend on how its prompt was cut (tested at cuts of
@@ -124,7 +128,41 @@ generated, greedy, `ignore_eos`; aggregate tok/s and median time to first token.
 `--gpu-memory-utilization 0.35` (about the same memory as decodrs' 6 GiB pool plus weights),
 the PM's clean runs, mean of 2.
 
-### Current: window w3 (GPU 1 exclusive, 2026-12-04 09:03-09:35, build 112bda7, bf16, 6 GiB pool)
+### Current: window w6 (GPU 1 exclusive, 2026-12-04 13:27-13:38, build 20ce785, bf16, 6 GiB pool)
+
+Decode attention old (`q3_attn_dec`, f32) against new (`q3_attn_dm`, tensor cores, the default
+from 71d1848), same server arguments, 2 runs each (they agree within 2%), mean tok/s; vLLM and
+SGLang are the PM's runs on the same card.
+
+| concurrency | 1 | 8 | 32 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|
+| 1000-token shared prefix, decodrs new | 304 | 1,764 | 3,370 | 3,979 | 4,169 | 4,088 |
+| 1000-token shared prefix, decodrs old | 295 | 1,631 | 2,981 | 3,457 | 3,776 | 3,688 |
+| 1000-token shared prefix, SGLang | 388 | 1,995 | 3,505 | 3,179 | 4,364 | 4,360 |
+| 1000-token shared prefix, vLLM | 335 | 1,465 | 2,442 | 2,784 | 2,985 | 2,812 |
+| new, median TTFT with the prefix, ms | 23 | 32 | 46 | 77 | 240 | 2,430 |
+| no prefix, decodrs new | 338 | 1,986 | 4,485 | 5,605 | 6,094 | 6,034 |
+| no prefix, decodrs old | 333 | 2,005 | 4,475 | 5,526 | 5,964 | 5,901 |
+| no prefix, SGLang | 399 | 2,177 | 4,246 | 3,352 | 5,114 | 5,870 |
+| no prefix, vLLM | 358 | 2,068 | 3,928 | 5,072 | 6,087 | 5,847 |
+| new, median TTFT without prefix, ms | 15 | 23 | 33 | 52 | 160 | 1,770 |
+
+With the prefix the new kernel gains 3% (c1) to 15% (c64); SGLang still leads at c1 (22%), c8
+(12%), c32, c128 and c256 (4-6%). Without a prefix the kernels are within 2% of each other.
+
+In process (`q3_bench`, prompt 256, 32 steps, 16 GiB pool, `--shared=N`), decode tok/s old -> new:
+no prefix R=64 9,713 -> 9,630, R=256 13,049 -> 13,257; 1000 shared R=64 5,660 -> 7,066, R=256
+6,908 -> 8,195. A 256-row decode pass with the prefix, ms, old -> new: attention 28.18 -> 23.48,
+gate_up 2.34 -> 2.37, down 1.71 -> 1.74, qkv 1.68 -> 1.71, head 1.45 -> 1.47, attn_output 1.27 ->
+1.29, read logits 0.65 -> 0.66, prep 0.37 -> 0.37; the pass 37.1 -> 31.2 (without prefix 19.6 ->
+19.3, attention 11.4 -> 10.7). Attention is still 75% of the pass with the prefix: a shared chunk
+is read once per 8 rows, 32 times per 256-row pass.
+
+Gates at 71d1848 (`DECODRS_REQUIRE_GPU=1`, one thread): ops 25/25 (the decode tests on both
+kernels), tiny model 3/3 and real files 5/5 with either kernel. The new kernel moves a few greedy
+near-ties (bf16: one each in p100_prose and p100_code, one fewer in p3000_chat), inside the gates.
+
+### Window w3 (GPU 1 exclusive, 2026-12-04 09:03-09:35, build 112bda7, bf16, 6 GiB pool)
 
 | concurrency | 1 | 8 | 32 | 64 | 128 | 256 |
 |---|---|---|---|---|---|---|
@@ -172,8 +210,8 @@ positions included (114,688 B each): at 256 rows of ~1,360 positions that is ~40
 against ~9 GB without the prefix, so decode attention, 12 of 20 ms of a pass without the prefix,
 becomes the whole pass. The decode kernel now launches all rows' CTAs of one 512-key chunk
 together (fb513e9) so the shared chunks are served from L2; reading the shared keys once per
-group of rows (with the per-row arithmetic unchanged) is the next step. Measured split: pending
-a window (`q3_bench --shared=1000`).
+group of 8 rows is `q3_attn_dm` (20ce785; measured in window w6 above: attention 28.2 -> 23.5 ms
+of a 256-row pass).
 
 ### The account in the brief
 
@@ -190,7 +228,7 @@ latency-bound (~170 launches). The host path (scheduler, sampling, HTTP) is 2-4%
 measured with a null model (`DECODRS_Q3_NULL`, `examples/host_bench`, `DECODRS_SCHED_PROFILE`).
 
 Knobs: `DECODRS_Q3_POOL_MIB` (default 4096), `DECODRS_Q3_ROWS` (rows per pass, 512),
-`DECODRS_Q3_RESERVE`, `DECODRS_Q3_ATTN_PF`, `DECODRS_Q3_SPLIT` (K split, off: measured slower),
+`DECODRS_Q3_RESERVE`, `DECODRS_Q3_ATTN_PF`, `DECODRS_Q3_ATTN_DEC` (`old`: the f32 decode kernel), `DECODRS_Q3_SPLIT` (K split, off: measured slower),
 `DECODRS_Q3_FUSE` (fused input prep, off: measured slower).
 
 Not done: CUDA graphs for small passes; a faster prefill (the GEMMs at 1024 rows run at 35-53
