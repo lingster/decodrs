@@ -81,8 +81,10 @@ Inkling's single stream above already goes through its scheduler path.
 | **Bonsai** (2026-12-02), single-request server, one card, drafting, one run | 76.5 s | 7.02 / 13.22 s | 89.3 tok/s | 45,832 |
 | Bonsai, decodrs one card, `-np 8` | 52.8 s, 53.0 s | 1.20 / 2.45 s | 28.2 tok/s | 27,205 |
 | Bonsai, decodrs two cards, `--backend gpu2 -np 8` | 43.9 s, 44.2 s | 0.76 / 1.39 s | 43.6 tok/s | 26,557 |
-| Bonsai, original fork with `-np 6` | not measured | | | |
+| Bonsai (2026-12-03), original fork one card, `-np 8` (8 x 20,480), no drafting | 130.0 s, 132.8 s | 5.26 / 51.71 s, 6.13 / 43.17 s | 18.0 tok/s | 90,174 |
+| Bonsai (2026-12-03), original fork one card, `-np 8`, MTP drafting | 147.2 s, 148.7 s | 8.61 / 54.91 s, 8.69 / 46.29 s | 21.1 tok/s | 90,168 |
 | **Inkling** (2026-12-03), llama.cpp one card, `-np 8` (8 x 20,480) | 103.3 s, 100.6 s | 4.9 / 41.3 s, 3.9 / 42.0 s | 27.3 tok/s | 86,332 |
+| Inkling (2026-12-03), decodrs single-request (`-np 1`), one card | 69.8 s, 136.5 s | 6.87 / 14.05 s, 9.20 / 44.27 s | 106.8 tok/s | 63,374 then 186,335 |
 | Inkling, llama.cpp two cards (layers split), `-np 8` | 454.3 s, 453.9 s | 9.05 / 104.6 s | 1.6 tok/s | 86,362 |
 | Inkling, decodrs one card, `-np 8 -c 65536` | 40.5 s, 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6, 39.6 tok/s | 34,775, 65,075 |
 | Inkling, decodrs two cards, `--backend gpu2` | 31.4 s, 36.4 s | 0.49 / 2.49 s, 0.48 / 6.83 s | 75.6, 74.3 tok/s | 34,020, 38,925 |

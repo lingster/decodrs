@@ -17,27 +17,66 @@ Crates (`crates/*`):
 
 ## Measured speed
 
-Single stream, one card, tokens per second at prompts of about 90 / 2,000 / 8,200 tokens
-(`bench_openai.py`, 200 generated tokens, timed from the client). The reference server is the
-llama.cpp build that runs the same GGUF file.
+### One request at a time
 
-| Model | GPU | Engine | Prefill tok/s | Decode tok/s |
-|---|---|---|---|---|
-| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3080 | llama.cpp fork, MTP drafting | 366-454 / 1107-1160 / 1131-1177 | 91.2 / 89.4 / 85.5 |
-| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3080 | this engine | 850 / 1262 / 1241 | 93.7 / 92.6 / 89.7 |
-| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3090 | llama.cpp fork, MTP drafting | 574 / 1193 / 1200 | 95.8 / 91.7 / 87.5 |
-| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3090 | this engine | 865 / 1288 / 1248 | 101.5 / 100.5 / 97.2 |
-| Ternary Bonsai 2 27B (PTQ1_0) | 2x RTX 3090, layers split | this engine (`--backend gpu2`) | 881 / 2254 / 2290 | 100.8 / 99.8 / 96.7 |
-| Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | llama.cpp | 373 / 1386 / 1558 | 78.4 / 75.9 / 74.2 |
-| Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | this engine | 1260 / 2064 / 1900 | 115.8 / 112.8 / 111.0 |
+Tokens per second at prompts of about 90 / 2,000 / 8,200 tokens (`bench_openai.py`, 200 generated
+tokens, timed from the client). The reference server is the llama.cpp build that runs the same
+GGUF file. The change is decodrs against the reference at each prompt size.
 
-![Decode and prefill speed per model, this engine against its reference server](docs/speeds.svg)
+| Model | GPU | Server | Decode tok/s | Change | Prefill tok/s | Change |
+|---|---|---|---|---|---|---|
+| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3080 | reference: llama.cpp fork, MTP drafting | 91.2 / 89.4 / 85.5 | | 366-454 / 1107-1160 / 1131-1177 | |
+| | | decodrs | 93.7 / 92.6 / 89.7 | +3% / +4% / +5% | 850 / 1262 / 1241 | +107% / +11% / +8% |
+| Ternary Bonsai 2 27B (PTQ1_0) | RTX 3090 | reference: llama.cpp fork, MTP drafting | 95.8 / 91.7 / 87.5 | | 574 / 1193 / 1200 | |
+| | | decodrs | 101.5 / 100.5 / 97.2 | +6% / +10% / +11% | 865 / 1288 / 1248 | +51% / +8% / +4% |
+| | 2x RTX 3090, layers split | decodrs `--backend gpu2` (reference not measured) | 100.8 / 99.8 / 96.7 | | 881 / 2254 / 2290 | |
+| Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | reference: llama.cpp | 78.4 / 75.9 / 74.2 | | 373 / 1386 / 1558 | |
+| | | decodrs | 115.8 / 112.8 / 111.0 | +48% / +49% / +50% | 1260 / 2064 / 1900 | +238% / +49% / +22% |
+| Qwen3.8-Flash-Next (GSQ-RCO Q2_0) | 2x RTX 3090, layers split | reference: llama.cpp | 77.8 / 75.7 / 73.5 | | 531 / 1751 / 1983 | |
+| | | decodrs | port in progress | | port in progress | |
+| Qwen3.8-Flash-Next Coder (256 experts) | 2x RTX 3090, layers split | reference: llama.cpp | 70.4 / 69.1 / 68.4 | | 368 / 1615 / 2029 | |
+| | | decodrs | port in progress | | port in progress | |
 
-The chart shows the 2,000-token column (the RTX 3080 reference prefill is drawn at the middle of
-its measured range). Bonsai decodes with one drafted token per pass in both engines; Inkling has
-no drafting in either. Several sequences at once, the agent benchmarks, two-card serving and how
-each number was measured are in [`docs/model-benchmarks.md`](docs/model-benchmarks.md). Regenerate
-the chart with `python3 tools/plot_speeds.py` after adding a row.
+![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
+
+The chart shows the 2,000-token column. Where the RTX 3080 reference prefill was measured as a
+range, the change and the bar use the middle of the range. Bonsai decodes with one drafted token
+per pass in both servers; Inkling and Qwen have no drafting in either.
+
+### Agentic serving
+
+`bench/agentbench.py`: a lead agent and six subagents sharing a prompt prefix of about 12K tokens,
+34 requests, on the RTX 3090s. "Single-request" is decodrs before agentic serving (one request at a
+time, with drafting); "agentic" is `-np 8` on the scheduler, with several sequences per pass and
+the shared prefix stored once. Best of two runs where two were made; the change is in wall time
+against the reference server.
+
+| Model | Server | Wall time | Change | Time to first token p50 / p95 | Decode per stream p50 |
+|---|---|---|---|---|---|
+| Ternary Bonsai 2 27B | reference: llama.cpp fork `-np 8`, one card, no drafting | 130.0 s | | 5.26 / 51.71 s | 18.0 tok/s |
+| | reference with MTP drafting | 147.2 s | | 8.61 / 54.91 s | 21.1 tok/s |
+| | decodrs single-request, one card | 76.5 s | -41% | 7.02 / 13.22 s | 89.3 tok/s |
+| | decodrs agentic, one card | 52.8 s | -59% | 1.20 / 2.45 s | 28.2 tok/s |
+| | decodrs agentic, a replica per card | 43.9 s | -66% | 0.76 / 1.39 s | 43.6 tok/s |
+| Inkling-2-Mini | reference: llama.cpp `-np 8`, one card | 100.6 s | | 3.86 / 42.0 s | 27.3 tok/s |
+| | decodrs single-request, one card | 69.8 s | -31% | 6.87 / 14.05 s | 106.8 tok/s |
+| | decodrs agentic, one card | 40.5 s | -60% | 1.21 / 2.78 s | 42.6 tok/s |
+| | decodrs agentic, a replica per card | 31.4 s | -69% | 0.49 / 2.49 s | 75.6 tok/s |
+| Qwen3.8-Flash-Next | reference: llama.cpp `-np 8`, split over two cards | 68.2 s | | 2.10 / 21.35 s | 33.8 tok/s |
+| | decodrs agentic | port in progress | | | |
+| Qwen3.8-Flash-Next Coder | reference: llama.cpp `-np 8`, split over two cards | 71.7 s | | 2.30 / 21.88 s | 30.3 tok/s |
+| | decodrs agentic | port in progress | | | |
+
+![Wall time of the agent benchmark per model and server](docs/agentic.svg)
+
+The change is against each model's faster reference run (for Bonsai the fork without drafting,
+130.0 s; with MTP drafting and eight slots it took 147.2 s). A second run on a server whose cache
+is already full can be much slower: Inkling's single-request server took 136.5 s on its second
+run, evaluating three times the prompt tokens. The traces are generated per tokenizer, so wall times compare servers on one
+model better than they compare models. Everything else measured (several sequences per pass, the
+opencode game, two-card serving, how each number was taken, what was not measured) is in
+[`docs/model-benchmarks.md`](docs/model-benchmarks.md). Regenerate the charts with
+`python3 tools/plot_speeds.py` after adding a row.
 
 ## Build and run
 
