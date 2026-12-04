@@ -17,6 +17,14 @@ pub(crate) const Q3_GROUP: usize = 2;
 /// mostly empty CTA and the merge per row: 12.9k -> 11.7k tok/s with the K
 /// split also on); 512 keeps short rows in one CTA.
 const DEC_CHUNK_STEPS: usize = 16;
+
+/// The f32 decode kernel's key steps per CTA: [`DEC_CHUNK_STEPS`], or 8 with
+/// `DECODRS_Q3_DEC_CHUNK=256` (another arithmetic; the reference point of
+/// the chunk-size measurements, served c1 / c8 5% / 8% faster with it).
+fn dec_chunk_steps() -> usize {
+    static STEPS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STEPS.get_or_init(|| if std::env::var("DECODRS_Q3_DEC_CHUNK").is_ok_and(|v| v == "256") { 8 } else { DEC_CHUNK_STEPS })
+}
 /// Counters kept zeroed between calls (one per row and KV head).
 const Q3_COUNTERS: usize = 1 << 16;
 
@@ -105,11 +113,11 @@ impl NvBackend {
             self.q3_attn_dm(&dm)?;
         } else if nd > 0 {
             // keys in chunks of DEC_CHUNK_STEPS x 32 (absolute), one CTA each
-            let maxch = a.rows.max_kv.div_ceil(32).div_ceil(DEC_CHUNK_STEPS).max(1);
+            let maxch = a.rows.max_kv.div_ceil(32).div_ceil(dec_chunk_steps()).max(1);
             let rec = (Q3_HD + 4) * 4;
             let part = self.scratch("q3_attn_dec_part", nd * nh * maxch * rec)?;
             let pp = self.ptr(part.into(), nd * nh * maxch * rec)?;
-            let (ck, mc) = (Arg::U32(DEC_CHUNK_STEPS as u32), Arg::U32(maxch as u32));
+            let (ck, mc) = (Arg::U32(dec_chunk_steps() as u32), Arg::U32(maxch as u32));
             self.launch("q3_attn_dec", ((nd * maxch) as u32, nkv as u32), 128, 0, &[Arg::Ptr(q), Arg::Ptr(out), Arg::Ptr(pos), Arg::Ptr(seq), Arg::Ptr(kd.kbase), Arg::Ptr(kd.vbase), tbl, stride, prows, bb, Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale), Arg::Ptr(pp), ck, mc, Arg::U32(nd as u32)])?;
             if maxch > 1 {
                 self.launch("q3_attn_dec_merge", (nd as u32, nh as u32), 64, 0, &[Arg::Ptr(out), Arg::Ptr(pp), Arg::Ptr(pos), Arg::U32(nh as u32), ck, mc])?;

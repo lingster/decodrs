@@ -174,6 +174,12 @@ pub(crate) struct Q3Carry {
     launches: u64,
 }
 
+/// `DECODRS_Q3_CARRY=0`: never hand a product on rounded (timing, tests).
+fn carry_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("DECODRS_Q3_CARRY").is_ok_and(|v| v == "0"))
+}
+
 /// Split counters kept zeroed between calls (one per output tile).
 const SPLIT_COUNTERS: usize = 1 << 16;
 
@@ -220,7 +226,7 @@ impl NvBackend {
         };
         let fuse = carried.is_none() && fused(&t, m, k);
         // this product handed on rounded (GLU products: their epilogue has the store)
-        let carry_out = a.y_carried && h.glu && !a.add;
+        let carry_out = a.y_carried && h.glu && !a.add && carry_enabled();
         let py = if carry_out {
             let yh = self.scratch("q3_yh", m * n * 2)?;
             self.ptr(yh.into(), m * n * 2)?
