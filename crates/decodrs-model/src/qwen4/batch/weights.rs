@@ -72,8 +72,14 @@ pub enum DevMixer {
     Attn(DevAttn),
 }
 
+/// A projection kept quantized (`linear_q`) or dense (F32 / BF16, `q4_linear_small`).
+pub enum Proj {
+    Q(QMat),
+    D(Dense),
+}
+
 pub struct DevPle {
-    pub key: QMat,
+    pub key: Proj,
     pub value: Dense,
     pub norm_key: Buf,
     pub norm_query: Buf,
@@ -176,7 +182,7 @@ impl DevWeights {
             };
             let ple = match &b.ple {
                 Some(p) => Some(DevPle {
-                    key: up.qmat(&p.key, 1)?,
+                    key: up.proj(&p.key)?,
                     value: up.dense(&p.value)?,
                     norm_key: up.vec(&p.norm_key)?,
                     norm_query: up.vec(&p.norm_query)?,

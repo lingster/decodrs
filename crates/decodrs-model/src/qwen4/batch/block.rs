@@ -7,7 +7,7 @@ use decodrs_gpu::{QLinear, View};
 use super::layout::BlockPlace;
 use super::memory::dev;
 use super::pass::Pass;
-use super::weights::{Dense, DevAttn, DevGdn, DevMoe, DevPle, Glu};
+use super::weights::{Dense, DevAttn, DevGdn, DevMoe, DevPle, Glu, Proj};
 
 fn small(d: &Dense, x: View, y: View) -> InkDense {
     InkDense { w: d.buf.into(), dtype: d.dtype, rows: d.rows, cols: d.cols, x, y }
@@ -19,7 +19,12 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         let (hp, a, n) = (self.hp, self.a, self.n);
         let ple = hp.ple.as_ref().expect("n-gram weights without parameters");
         let (part, u, off) = self.lay.ple_at.expect("n-gram state placed");
-        self.be.q4_linear_q_many_small(&[QLinear { w: p.key, x: a.emb, y: a.ple_key }], &[small(&p.value, a.emb, a.ple_value)], n).map_err(dev)?;
+        let value = small(&p.value, a.emb, a.ple_value);
+        match &p.key {
+            Proj::Q(k) => self.be.q4_linear_q_many_small(&[QLinear { w: *k, x: a.emb, y: a.ple_key }], &[value], n),
+            Proj::D(k) => self.be.q4_linear_small(&[small(k, a.emb, a.ple_key), value], n),
+        }
+        .map_err(dev)?;
         self.tick("ple: projections")?;
         let hist = self.t.state(self.lay, self.pool, part, (u, off));
         let op = Q4Ple {

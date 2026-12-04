@@ -100,7 +100,7 @@ impl Qwen4Hparams {
             let k = format!("{ARCH}.{k}");
             key(g.meta_i64_array(&k), &k)
         };
-        let n_layer = u("block_count")?;
+        let n_layer = u("block_count")?.saturating_sub(u_or("nextn_predict_layers", 0)); // MTP blocks: drafting only
         let n_embd = u("embedding_length")?;
         let n_vocab = g
             .tensor("token_embd.weight")
@@ -117,7 +117,7 @@ impl Qwen4Hparams {
         }
 
         let compress = match g.meta_i64_array(&format!("{ARCH}.attention.compress_ratios")) {
-            Some(v) if v.len() == n_layer => v.iter().map(|&x| x as usize).collect::<Vec<_>>(),
+            Some(v) if v.len() >= n_layer => v.iter().take(n_layer).map(|&x| x as usize).collect::<Vec<_>>(),
             Some(v) => return Err(ModelError::Unsupported(format!("compress_ratios has {} entries", v.len()))),
             None => match g.meta_u64(&format!("{ARCH}.attention.compress_ratios")) {
                 Some(r) => vec![r as usize; n_layer],
@@ -125,7 +125,7 @@ impl Qwen4Hparams {
             },
         };
         let recurrent = match g.meta_i64_array(&format!("{ARCH}.attention.recurrent_layers")) {
-            Some(v) if v.len() == n_layer => v.iter().map(|&x| x != 0).collect(),
+            Some(v) if v.len() >= n_layer => v.iter().take(n_layer).map(|&x| x != 0).collect(),
             _ => {
                 let interval = nonzero(u_or("full_attention_interval", 4), "full_attention_interval")?;
                 (0..n_layer).map(|i| (i + 1) % interval != 0).collect()

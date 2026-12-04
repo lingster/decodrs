@@ -103,6 +103,18 @@ impl Mat {
         Mat { row0: e * self.n_out, scale, ..self.clone() }
     }
 
+    /// Rows `start .. start + n` of this matrix (a fused projection's part).
+    pub fn rows(&self, start: usize, n: usize) -> Mat {
+        assert!(start + n <= self.n_out, "{}: rows {start}+{n} of {}", self.name(), self.n_out);
+        Mat { row0: self.row0 + start, n_out: n, ..self.clone() }
+    }
+
+    /// Raw bytes of this matrix's rows (all of a 2-D tensor, or a [`Mat::rows`] part).
+    pub fn rows_bytes(&self) -> &[u8] {
+        let all = self.gguf.tensor_bytes(&self.info);
+        &all[self.row0 * self.row_bytes..(self.row0 + self.n_out) * self.row_bytes]
+    }
+
     pub fn ggml_type(&self) -> u32 {
         self.info.ggml_type
     }

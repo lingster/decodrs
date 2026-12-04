@@ -1,0 +1,93 @@
+//! The CPU reference (`qwen4::Qwen4Model`) on Qwen4-35B-A3B (`qwen4exp`, 40
+//! blocks plus an MTP block the forward pass skips; fused, quantized mixer
+//! and GDN projections) against the reference llama-server's GPU fixtures
+//! (`fixtures/qwen4_35b/`, from /data/cache/bonsai/qwen4-35b-ref, made by the
+//! reference agent's `tools/fx_completions.py`). Skipped unless
+//! `DECODRS_QWEN4_35B_MODEL` points at the first shard:
+//!
+//! ```text
+//! DECODRS_QWEN4_35B_MODEL=/path/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+//!     cargo test --release -p decodrs-model --test qwen4_35b_reference -- --nocapture --test-threads=1
+//! ```
+//!
+//! K/V and indexer keys are rounded to f16 as cached (the reference's cache).
+//! Tolerances: the Flash-Next limits (head 0.8, mean 0.5: llama.cpp's own
+//! CPU-vs-GPU band there); this model's own band is in the port document.
+
+#[path = "common/qwen4.rs"]
+mod q4;
+
+use std::sync::OnceLock;
+
+use decodrs_model::qwen4::Qwen4Model;
+use q4::{check_top, ids, top_of, HEAD_TOL, MEAN_TOL};
+use serde_json::Value;
+
+fn model() -> Option<&'static Qwen4Model> {
+    static M: OnceLock<Option<Qwen4Model>> = OnceLock::new();
+    M.get_or_init(|| {
+        let Some(p) = std::env::var_os("DECODRS_QWEN4_35B_MODEL") else {
+            eprintln!("DECODRS_QWEN4_35B_MODEL not set; skipping");
+            return None;
+        };
+        Some(Qwen4Model::load(p).unwrap_or_else(|e| panic!("load: {e}")))
+    })
+    .as_ref()
+}
+
+fn case(name: &str) -> &'static Value {
+    static F: OnceLock<Value> = OnceLock::new();
+    let f = F.get_or_init(|| serde_json::from_str(include_str!("fixtures/qwen4_35b/next_token_top20.json")).unwrap());
+    &f["cases"][name]
+}
+
+fn gate_b(name: &str) {
+    let Some(m) = model() else { return };
+    let c = case(name);
+    let toks = ids(&c["prompt_ids"]);
+    let mut st = m.new_state();
+    st.f16_cache = true;
+    let t0 = std::time::Instant::now();
+    let logits = m.eval(&mut st, &toks);
+    eprintln!("{name}: {} prompt tokens in {:.1} s", toks.len(), t0.elapsed().as_secs_f64());
+    check_top(name, &logits, &top_of(&c["top20"]), None, (HEAD_TOL, MEAN_TOL));
+}
+
+#[test]
+fn hparams_skip_the_mtp_block() {
+    let Some(m) = model() else { return };
+    let hp = m.hparams();
+    assert_eq!((hp.n_layer, hp.n_embd, hp.n_head, hp.n_head_kv, hp.n_expert, hp.n_expert_used, hp.hc_low_rank), (40, 2048, 16, 2, 256, 8, 256));
+    assert_eq!(hp.recurrent.iter().filter(|r| !**r).count(), 10);
+    assert_eq!((hp.gdn_v_heads(), hp.gdn_k_heads(), hp.ple.as_ref().map(|p| p.head_dim)), (32, 16, Some(128)));
+}
+
+#[test]
+fn next_p1_one_token() {
+    gate_b("p1_one_token");
+}
+
+#[test]
+fn next_p10_english() {
+    gate_b("p10_english");
+}
+
+#[test]
+fn next_p100_prose() {
+    gate_b("p100_prose");
+}
+
+#[test]
+fn next_p100_code() {
+    gate_b("p100_code");
+}
+
+#[test]
+fn next_p700_chat() {
+    gate_b("p700_chat");
+}
+
+#[test]
+fn next_p700_prose() {
+    gate_b("p700_prose");
+}
