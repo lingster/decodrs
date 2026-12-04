@@ -12,6 +12,7 @@
 //! cargo run --release -p decodrs-gpu --example bench -- attn              # attention kernels vs cache depth
 //! cargo run --release -p decodrs-gpu --example bench -- q [--only S] [--rs 1,16] [--plain]  # Q8_0 / NVFP4 (Inkling)
 //! cargo run --release -p decodrs-gpu --example bench -- q4g [--only S] [--rs 1,8,256]       # Qwen3.8 glue ops
+//! cargo run --release -p decodrs-gpu --example bench -- q4hc [--only S] [--rs 1,8,256]      # Qwen4-35B quantized mixer
 //! ```
 //!
 //! The report has three parts: every PTQ1_0 matrix shape in both regimes
@@ -46,6 +47,9 @@ mod serving_ink;
 // Qwen3.8-Flash-Next's glue ops (`bench -- q4g`)
 #[path = "serving/q4_glue.rs"]
 mod serving_q4g;
+// Qwen4-35B-A3B's quantized mixer (`bench -- q4hc`)
+#[path = "serving/q4_hc.rs"]
+mod serving_q4hc;
 // qwen4exp's gated delta net (`bench -- q4gdn`)
 #[path = "serving/q4_gdn.rs"]
 mod serving_q4_gdn;
@@ -1107,6 +1111,15 @@ fn main() {
         // bench -- q4g [--only SUBSTR] [--rs 1,8,256] [--json F]
         let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,8,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
         serving_q4g::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs);
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
+    if has("q4hc") {
+        // bench -- q4hc [--only SUBSTR] [--rs 1,8,256] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,8,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        serving_q4hc::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs);
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
         }

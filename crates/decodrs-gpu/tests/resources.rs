@@ -415,6 +415,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // a warp per row holding 16 probabilities; a thread per channel and sequence
     ("q4g_topk", 42, 0),
     ("q4g_ple_conv", 42, 0),
+    // the quantized mixer's glue (kernels/q4g_hc.ptx): a thread per element
+    // (lo) or per (row, channel) holding 4 streams (post); no shared memory
+    ("q4g_hc_lo", 42, 0),
+    ("q4g_hc_post", 42, 0),
     // fused decode glue: a fold block in shared memory, or the dense role's
     // 32 warp sums
     ("sigmoid_fold", 42, 4096),

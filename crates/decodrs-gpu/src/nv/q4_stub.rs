@@ -22,16 +22,18 @@ impl Qwen4Ops for NvBackend {
         self.enter()?;
         self.q4_mix_impl(a)
     }
-    // the quantized mixer's glue: not on the device yet (the default q4_mix_q
-    // composition then fails here; tests/common/mixed.rs runs these on the CPU)
-    fn q4_hc_pre(&mut self, _a: &Q4HcPre) -> Result<()> {
-        Err(crate::ink::unimplemented_on_device("q4_hc_pre"))
+    // the quantized mixer's glue (q4_hc.rs); q4_mix_q is the default composition
+    fn q4_hc_pre(&mut self, a: &Q4HcPre) -> Result<()> {
+        self.enter()?;
+        self.q4_hc_pre_nv(a)
     }
-    fn q4_hc_lo(&mut self, _a: &Q4HcLo) -> Result<()> {
-        Err(crate::ink::unimplemented_on_device("q4_hc_lo"))
+    fn q4_hc_lo(&mut self, a: &Q4HcLo) -> Result<()> {
+        self.enter()?;
+        self.q4_hc_lo_nv(a)
     }
-    fn q4_hc_post(&mut self, _a: &Q4HcPost) -> Result<()> {
-        Err(crate::ink::unimplemented_on_device("q4_hc_post"))
+    fn q4_hc_post(&mut self, a: &Q4HcPost) -> Result<()> {
+        self.enter()?;
+        self.q4_hc_post_nv(a)
     }
     fn q4_router(&mut self, a: &Q4Router) -> Result<()> {
         self.enter()?;

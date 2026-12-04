@@ -5,6 +5,8 @@
 
 #[path = "bufs.rs"]
 pub mod ink;
+#[path = "hc.rs"]
+pub mod hc;
 
 use decodrs_gpu::host::f32_to_bf16;
 use decodrs_gpu::ink::ConvState;
@@ -67,7 +69,7 @@ pub struct MixCase<'a> {
 }
 
 /// The pending combine `(out, inj)` of `r` rows as device views.
-fn add_view<B: Q4Be>(be: &mut B, b: &mut Bufs, add: Option<&(OutIn, &[f32])>, r: usize, n: usize) -> Option<Q4Add> {
+pub fn add_view<B: Q4Be>(be: &mut B, b: &mut Bufs, add: Option<&(OutIn, &[f32])>, r: usize, n: usize) -> Option<Q4Add> {
     let hc = 4;
     add.map(|(o, inj)| {
         let out = match o {

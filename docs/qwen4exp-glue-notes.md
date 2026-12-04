@@ -155,3 +155,20 @@ Not yet tried:
   `cur = (((0 + xn_0 sig(g_0)) + ...) + xn_3 sig(g_3)) * inv`, with g read from global instead of from the mma.
   Same SIGMOID macro, same order. One thread per (row, channel).
 - **Definition point:** with quantised linears there are no f16 rounding points in these ops. Their definitions are the f32 CPU ones; write them bit-identical to the CPU except ex2.approx in sigmoid/silu, as the current kernels are.
+
+## 10. The quantised mixer on the device (q-glue2)
+
+- `src/nv/q4_hc.rs` + `kernels/q4g_hc.ptx`; `q4_stub.rs` forwards the three ops (with `enter()`).
+  - `q4_hc_pre` launches `q4g_mix_pre` itself with `q4_mix`'s arguments: the combine and the norm
+    are the same kernel, so the same bits (`tests/q4_hc.rs q4_hc_pre_res_equals_q4_mix` checks res).
+  - `q4g_hc_lo`: one thread per element, `mul.rn` by 1/hc then `SILU` (the down epilogue's order);
+    inj `* 1/hc` (exact for hc = 4). Any rank, any hc.
+  - `q4g_hc_post`: one thread per (row, channel), scalar loads (no alignment demand on g / xn / cur),
+    streams in order: `SIGMOID`, `mul.rn`, `add.rn` from 0, then `* inv` (the up kernels' stage).
+    hc = 4.
+- `q4_mix_q` is still the trait's default composition (5 launches + the linear_q ones).
+- Tests: `tests/q4_hc.rs` (35B and Flash shapes, rows 1..257, row independence, whole `q4_mix_q`
+  with Q8_0/Q6_K), `tests/q4_hc_poison.rs`, `tests/q4_hc_nv2.rs`, budgets in `tests/resources.rs`.
+  Tolerance of the composed mixer against the CPU: 5e-2 (`assert_rel`), set by `linear_q`'s 8-bit
+  activations (one product: 0.55% of output rms, 3.5% worst on random Q8_0 / Q6_K matrices).
+- Scripts for this agent: `/data/cache/bonsai/kloop-q-glue2/{env.sh,san.sh}`.
