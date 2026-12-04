@@ -62,24 +62,31 @@ L_pre_moe$(qq):
 #rep h 0 4
     mov.f32 %po$(h), 0f00000000;
 #endrep
-    // slot j: src[t][j][i4], wts[t][j]
+    // slots in groups of 10, a group's loads in flight together
     mov.u32 %pj, 0;
 L_pre_slot$(qq):
     setp.ge.u32 %p, %pj, %kslots;
     @%p bra L_pre_slots$(qq);
-    mad.lo.u32 %u, %pq, %kslots, %pj;
+#rep z 0 10
+    add.u32 %u, %pj, $(z);
+    setp.lt.u32 %pk$(z), %u, %kslots;
+    mad.lo.u32 %u, %pq, %kslots, %u;
     mul.wide.u32 %wst, %u, 4;
     add.u64 %a, %pwts, %wst;
-    ld.global.f32 %f, [%a];
+    @%pk$(z) ld.global.f32 %pkw$(z), [%a];
     mad.lo.u32 %u, %u, 2560, %pi4;
     mul.wide.u32 %wst, %u, 4;
     add.u64 %a, %pout, %wst;
-    ld.global.v4.f32 {%pv4, %pv5, %pv6, %pv7}, [%a];
-#rep h 0 4
-    mul.rn.f32 %pv$(4+h), %pv$(4+h), %f;
-    add.rn.f32 %po$(h), %po$(h), %pv$(4+h);
+    @%pk$(z) ld.global.v4.f32 {%pkv$(4*z), %pkv$(4*z+1), %pkv$(4*z+2), %pkv$(4*z+3)}, [%a];
 #endrep
-    add.u32 %pj, %pj, 1;
+#rep z 0 10
+    @!%pk$(z) bra L_pre_slots$(qq);
+#rep h 0 4
+    mul.rn.f32 %f, %pkv$(4*z+h), %pkw$(z);
+    add.rn.f32 %po$(h), %po$(h), %f;
+#endrep
+#endrep
+    add.u32 %pj, %pj, 10;
     bra L_pre_slot$(qq);
 L_pre_slots$(qq):
 #rep h 0 4

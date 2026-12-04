@@ -130,8 +130,10 @@ impl NvBackend {
         let inv = 1.0 / hc as f32;
         let d = TcDown { r, k: w, rank, nout, pd, pi, px: pxn, plo, pinj, inv };
         let mut ij = (0, 0);
-        if r <= 2 && n == 2560 && fuse_pre() {
-            // the pre kernel inside the down launch (q4g_tcv_downp)
+        if r <= 2 && n == 2560 && a.add.is_none() && fuse_pre() {
+            // the pre kernel inside the down launch (q4g_tcv_downp): only
+            // without a combine (measured: with one, each CTA recomputing it
+            // costs more than the launch it saves; ledger)
             let ijs: View = self.scratch("q4g_ijs", r * hc * 4)?.into();
             let pijs = self.ptr_f32(ijs, r * hc)?;
             let pre = [Arg::Ptr(pres), add[0], add[1], add[2], add[3], add[4], add[5], Arg::Ptr(pnorm)];

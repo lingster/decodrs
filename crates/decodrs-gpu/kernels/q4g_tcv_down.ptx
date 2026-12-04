@@ -41,7 +41,8 @@
     )
 {
 #if FUSED
-    .reg .pred %hadd, %hmoe;
+    .reg .pred %hadd, %hmoe, %pk<10>;
+    .reg .f32 %pkw<10>, %pkv<40>;
     .reg .b32 %pq, %pi4, %pj, %kslots, %xsa;
     .reg .b64 %pout, %pwts;
     .reg .f32 %pr<8>, %po<4>, %pv<8>, %pss<2>, %pg, %pwt, %eps;
@@ -126,6 +127,24 @@
     mov.f32 %acc$(4*j+3), 0f00000000;
 #endrep
 #if FUSED
+    // the warp's weight rows of its segment (16 rows x 512 bytes) into L2
+    // while phase P runs: lane l, lines l and l + 32 (4 per row)
+    setp.lt.u32 %p, %ch0, %ch1;
+    @!%p bra L_nopf;
+    shr.u32 %c, %lane, 2;
+    and.b32 %u, %lane, 3;
+    shl.b32 %u, %u, 7;
+    shl.b32 %row, %ch0, 5;
+    add.u32 %u, %u, %row;
+    shl.b32 %row, %tig, 3;
+    sub.u32 %u, %u, %row;
+    cvt.u64.u32 %wst, %u;
+    // rows g8 (w0) and g8 + 8 (w1); lanes split by tig cover 4 lines a row
+    add.u64 %a, %w0, %wst;
+    prefetch.global.L2 [%a];
+    add.u64 %a, %w1, %wst;
+    prefetch.global.L2 [%a];
+L_nopf:
     #TCV_PRE $(NAME)_px, $(NAME)_pr, $(NAME)_pw
     // B from shared: row min(8 j + g8, R - 1) (t0 = 0), column of the group
     add.u32 %c, %g8, 0;
