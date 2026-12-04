@@ -52,7 +52,7 @@ pub fn upload(be: &mut dyn Backend, h: &Host) -> Dev {
     let mut f = |x: &[f32]| guarded(be, x);
     let (qg, k, v, raw, qraw) = (f(&h.qg), f(&h.k), f(&h.v), f(&h.raw), f(&h.qraw));
     let (qn, kn, ikn, iqn, rope, q, iq) = (f(&h.qn), f(&h.kn), f(&h.ikn), f(&h.iqn), f(&h.rope), f(&h.q), f(&h.iq));
-    let (q_out, iq_out, out) = (f(&vec![f32::NAN; nr * NH * HD]), f(&vec![f32::NAN; nr * IH * IHD]), f(&vec![f32::NAN; nr * NH * HD]));
+    let (q_out, iq_out, out) = (f(&vec![f32::NAN; nr * h.cfg.nh * HD]), f(&vec![f32::NAN; nr * IH * IHD]), f(&vec![f32::NAN; nr * h.cfg.nh * HD]));
     let sel = u32s(be, &vec![u32::MAX; nr * h.cfg.n_top]);
     let pool = be.alloc(h.pool.len()).unwrap();
     be.upload(pool.into(), &h.pool).unwrap();
@@ -80,7 +80,7 @@ pub fn prep<B: Qwen4Ops + ?Sized>(be: &mut B, h: &Host, d: &Dev) -> decodrs_gpu:
         q: d.q_out,
         idx: Some(idx),
         cache: pages(h, d),
-        n_head: NH,
+        n_head: h.cfg.nh,
         n_head_kv: NKV,
         hd: HD,
         n_rot: NROT,
@@ -107,7 +107,7 @@ pub fn attention<B: Qwen4Ops + ?Sized>(be: &mut B, h: &Host, d: &Dev, q: Option<
         ratio: RATIO,
         n_top: h.cfg.n_top,
         out: d.out,
-        n_head: NH,
+        n_head: h.cfg.nh,
         n_head_kv: NKV,
         hd: HD,
         scale: 1.0 / 16.0,
@@ -140,4 +140,16 @@ pub fn f16_at(pool: &[u8], at: usize) -> f32 {
 /// Upload new pool bytes (same size) into `d.pool`.
 pub fn set_pool(be: &mut dyn Backend, d: &Dev, pool: &[u8]) {
     be.upload(d.pool, pool).unwrap();
+}
+
+/// Free every buffer of `d` (each once).
+pub fn free(be: &mut dyn Backend, d: &Dev) {
+    let views = [d.qg, d.k, d.v, d.raw, d.qraw, d.qn, d.kn, d.ikn, d.iqn, d.rope, d.q, d.iq, d.q_out, d.iq_out, d.out, d.sel, d.pool, d.table, d.rows.pos, d.rows.seq, d.rows.span];
+    let mut seen = Vec::new();
+    for v in views {
+        if !seen.contains(&v.buf) {
+            seen.push(v.buf);
+            be.free(v.buf).unwrap();
+        }
+    }
 }

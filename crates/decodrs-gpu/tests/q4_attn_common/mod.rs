@@ -12,6 +12,7 @@ mod rng;
 use decodrs_gpu::host::f32_to_f16;
 pub use rng::Rng;
 
+/// Query heads of Qwen3.8 (the default; Qwen4-35B-A3B has 16, `Cfg::nh`).
 pub const NH: usize = 24;
 pub const NKV: usize = 2;
 pub const HD: usize = 256;
@@ -33,11 +34,13 @@ pub struct Cfg {
     pub prefill_rows: bool,
     /// pooled keys repeat every 7 pools and every 5th is zero (exact ties)
     pub ties: bool,
+    /// query heads (over NKV KV heads)
+    pub nh: usize,
 }
 
 impl Cfg {
     pub fn new(n_top: usize) -> Cfg {
-        Cfg { page_rows: 256, n_top, seed: 5, prefill_rows: true, ties: false }
+        Cfg { page_rows: 256, n_top, seed: 5, prefill_rows: true, ties: false, nh: NH }
     }
 }
 
@@ -141,7 +144,7 @@ impl Host {
             cfg,
             seqs: seqs.to_vec(),
             n_rows,
-            qg: g.normals(n_rows * NH * 2 * HD, 1.5),
+            qg: g.normals(n_rows * cfg.nh * 2 * HD, 1.5),
             k: g.normals(n_rows * KVW, 1.5),
             v: g.normals(n_rows * KVW, 1.0),
             raw: g.normals(n_rows * IHD, 1.0),
@@ -151,7 +154,7 @@ impl Host {
             ikn: g.around_one(IHD),
             iqn: g.around_one(IHD),
             rope: decodrs_gpu::q4::rope_table(n_pos, NROT, 1e7),
-            q: g.normals(n_rows * NH * HD, 1.5),
+            q: g.normals(n_rows * cfg.nh * HD, 1.5),
             iq: g.normals(n_rows * IH * IHD, 1.0),
             pool,
             table,
@@ -196,8 +199,8 @@ impl Host {
         h.seq = vec![s as u32];
         h.span = (0..self.seqs.len()).flat_map(|j| if j == s { [0, 1] } else { [0, 0] }).collect();
         let pick = |x: &[f32], w: usize| x[r * w..(r + 1) * w].to_vec();
-        (h.qg, h.k, h.v, h.raw, h.qraw) = (pick(&self.qg, NH * 2 * HD), pick(&self.k, KVW), pick(&self.v, KVW), pick(&self.raw, IHD), pick(&self.qraw, IH * IHD));
-        (h.q, h.iq) = (pick(&self.q, NH * HD), pick(&self.iq, IH * IHD));
+        (h.qg, h.k, h.v, h.raw, h.qraw) = (pick(&self.qg, self.cfg.nh * 2 * HD), pick(&self.k, KVW), pick(&self.v, KVW), pick(&self.raw, IHD), pick(&self.qraw, IH * IHD));
+        (h.q, h.iq) = (pick(&self.q, self.cfg.nh * HD), pick(&self.iq, IH * IHD));
         (h.qn, h.kn, h.ikn, h.iqn) = (self.qn.clone(), self.kn.clone(), self.ikn.clone(), self.iqn.clone());
         h
     }
