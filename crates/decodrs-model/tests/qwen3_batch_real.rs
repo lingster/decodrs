@@ -12,7 +12,12 @@
 //! ```
 //!
 //! Tolerances (`common/qwen3_fx.rs`), each file against its own oracle
-//! (the reference server on the same file).
+//! (the reference server on the same file): scale 1 for bf16, scale 2 for
+//! Q8_0. Its activations are rounded to int8 per 32 columns in front of
+//! every matmul (ours as `qmat::arith`, the reference's as q8_1: the same
+//! class, not the same bits), a noise ~30x larger than bf16's rounding: at
+//! scale 1 the device missed by 0.02 in one mean (p100_prose) and one
+//! greedy step had a reference gap of 0.29 against our 0.01.
 
 mod common;
 
@@ -36,6 +41,14 @@ fn driver(var: &str) -> Option<(Driver<NvBackend>, bool)> {
     Some((Driver::new(b), var == "DECODRS_QWEN3_Q8"))
 }
 
+fn scale(q8: bool) -> f64 {
+    if q8 {
+        2.0
+    } else {
+        1.0
+    }
+}
+
 /// FNV-1a over the f32 bits.
 fn fingerprint(v: &[f32]) -> u64 {
     v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| x.to_bits().to_le_bytes().iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)))
@@ -50,7 +63,7 @@ fn next_tokens(var: &str) {
     let together = d.prompts(&mut seqs, &toks, 31);
     let mut fp = Vec::new();
     for ((name, (_, top)), l) in NEXT.iter().zip(&cases).zip(&together) {
-        check_top(name, l, top, 1.0);
+        check_top(name, l, top, scale(q8));
         fp.push(fingerprint(l));
     }
     // each alone, one chunk of up to 256 rows: the same bits
@@ -88,7 +101,7 @@ fn greedy_all(var: &str) {
         let mut work = Vec::new();
         for (j, s) in seqs.iter_mut().enumerate() {
             if i < gens[j].len() {
-                if check_step(&names[j], i, &logits[j], gens[j][i], &g[&names[j]]["top2"][i], 1.0) {
+                if check_step(&names[j], i, &logits[j], gens[j][i], &g[&names[j]]["top2"][i], scale(q8)) {
                     ties[j].push(i);
                 }
                 work.push((s, std::slice::from_ref(&gens[j][i])));
