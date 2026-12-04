@@ -56,7 +56,13 @@ macro_rules! on_backend {
 }
 
 fn driver<B: Qwen4Ops>(path: &std::path::Path, be: B) -> Driver<B> {
-    Driver::new(Qwen4Batch::load(path, be, &tiny_options()).unwrap())
+    let mut o = tiny_options();
+    // DECODRS_Q4_ONE_PART=1: every block on one part, 4-position pages (the
+    // single-device layout of a model served as a replica per card)
+    if std::env::var("DECODRS_Q4_ONE_PART").is_ok_and(|v| v == "1") {
+        (o.split, o.page_rows) = (Some(usize::MAX), 4);
+    }
+    Driver::new(Qwen4Batch::load(path, be, &o).unwrap())
 }
 
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {

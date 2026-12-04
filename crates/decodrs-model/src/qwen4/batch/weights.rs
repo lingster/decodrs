@@ -116,8 +116,8 @@ pub struct DevWeights {
     pub blocks: Vec<DevBlock>,
     pub hc_head: DevHc,
     pub output: QMat,
-    /// RoPE table of each part, `[n_ctx][n_rot / 2][2]`.
-    pub rope: [Buf; 2],
+    /// RoPE table of each part in use, `[n_ctx][n_rot / 2][2]`.
+    pub rope: Vec<Buf>,
     /// Bytes uploaded.
     pub bytes: usize,
 }
@@ -151,8 +151,9 @@ impl DevWeights {
 
     fn upload_all<B: Qwen4Ops>(up: &mut Up<'_, B>, hp: &Qwen4Hparams, w: &Qwen4Weights, split: usize, n_ctx: usize) -> Result<DevWeights, String> {
         let table = decodrs_gpu::q4::rope_table(n_ctx, hp.n_rot, hp.rope_freq_base);
-        let mut rope = Vec::with_capacity(2);
-        for p in 0..2 {
+        let parts = if split >= hp.n_layer { 1 } else { 2 };
+        let mut rope = Vec::with_capacity(parts);
+        for p in 0..parts {
             up.be.place_hint(p, 2).map_err(dev)?;
             rope.push(up.vec(&table)?);
         }
@@ -209,10 +210,10 @@ impl DevWeights {
             };
             blocks.push(DevBlock { hc_attn: up.hc(&b.hc_attn)?, hc_ffn: up.hc(&b.hc_ffn)?, mixer, ple, moe });
         }
-        up.be.place_hint(1, 2).map_err(dev)?;
+        up.be.place_hint(parts - 1, 2).map_err(dev)?;
         let hc_head = up.hc(&w.hc_head)?;
         let output = up.qmat(&w.output, 1)?;
-        Ok(DevWeights { blocks, hc_head, output, rope: [rope[0], rope[1]], bytes: 0 })
+        Ok(DevWeights { blocks, hc_head, output, rope, bytes: 0 })
     }
 }
 

@@ -94,16 +94,17 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
     /// Load the GGUF (first shard) at `path` onto `be`.
     pub fn load(path: impl AsRef<Path>, be: B, o: &Q4BatchOptions) -> Result<Self, String> {
         let m = Qwen4Model::load(path.as_ref()).map_err(|e| e.to_string())?;
-        Self::new(be, std::sync::Arc::new(m), o)
+        let b = Self::new(be, std::sync::Arc::new(m), o)?;
+        b.settle_host_cache();
+        Ok(b)
     }
 
     /// The host side (hyper-parameters, `token_embd`, the n-gram table) stays
     /// in `model`; every other weight is uploaded.
     pub fn new(mut be: B, model: std::sync::Arc<Qwen4Model>, o: &Q4BatchOptions) -> Result<Self, String> {
         let hp = model.hparams().clone();
-        let split = o.split.unwrap_or(hp.n_layer / 2);
+        let split = o.split.unwrap_or(hp.n_layer / 2).min(hp.n_layer);
         let w = DevWeights::upload(&mut be, &hp, model.weights(), split, o.n_ctx)?;
-        host::settle_page_cache(&model);
         let arena = Arena::new(&mut be, &hp, o.max_rows, o.max_seqs.min(o.max_rows))?;
         let budget = match o.budget_bytes {
             0 => be.mem_info().map_err(dev)?.0.checked_sub(o.keep_free).ok_or("qwen4 batch: no device memory left for a sequence pool")?,
@@ -113,6 +114,14 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
         let meta = be.alloc(lay.meta_words() * 4).map_err(dev)?;
         let pool = Pool::new(&mut be, &lay)?;
         Ok(Qwen4Batch { be, model, w, lay, pool, arena, meta, seqs: HashMap::new(), recent: HashMap::new(), prof: None, trace: None })
+    }
+
+    /// After the upload (of every replica sharing this host model): drop
+    /// the first shard from the page cache and read the n-gram table in
+    /// (`host.rs`). [`Self::load`] does it; callers of [`Self::new`] call it
+    /// once their last replica is up.
+    pub fn settle_host_cache(&self) {
+        host::settle_page_cache(&self.model);
     }
 
     pub fn hparams(&self) -> &super::Qwen4Hparams {
@@ -139,18 +148,21 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
         let live = full.min(l.max_seqs);
         let ckpts = (l.n_units - live * seq_units(l.n_ctx)) / ups;
         let (agent, agent_live) = (16384usize, l.max_seqs);
+        let n_layer = self.hparams().n_layer;
+        let parts = match l.parts {
+            1 => format!("all {n_layer} blocks and the head on one device (one part)"),
+            _ => format!("blocks 0-{} on part 0, {}-{} and the head on part 1", l.split - 1, l.split, n_layer - 1),
+        };
         let agent_ckpts = l.n_units.saturating_sub(agent_live * seq_units(agent)) / ups;
         format!(
-            "weights {} MiB (token_embd and the n-gram table on the host); blocks 0-{} on part 0, {}-{} and the head on part 1; \
+            "weights {} MiB (token_embd and the n-gram table on the host); {}; \
              per part a pool of {} MiB = {} units of {:.2} MiB; a page = {} positions of the part's attention blocks (one unit per part, shared by prefix); \
              a state slot (live sequence or checkpoint) = {} units per part, {} MiB in all; \
              a sequence of {} positions = {} units per part ({} MiB in all): {} fit alone; with {} live at full length, {} checkpoints fit beside them; \
              with {} live sequences of 16,384 positions (no sharing), {} checkpoints; \
              a state slot costs as much as the pages of {} positions, so chunk checkpoints every 8,192 positions (the server's default for this model)",
             mib(self.w.bytes),
-            l.split.saturating_sub(1),
-            l.split,
-            self.hparams().n_layer - 1,
+            parts,
             mib(l.n_units * l.unit_bytes),
             l.n_units,
             l.unit_bytes as f64 / (1 << 20) as f64,

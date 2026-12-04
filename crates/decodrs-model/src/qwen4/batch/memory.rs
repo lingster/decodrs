@@ -24,8 +24,8 @@ pub(crate) fn dev(e: decodrs_gpu::Error) -> String {
 
 /// Units bound to page and slot ids on first use, returned on release.
 pub struct Pool {
-    /// One buffer per part.
-    pub bufs: [Buf; 2],
+    /// One buffer per part in use.
+    pub bufs: Vec<Buf>,
     free: Vec<u32>,
     pages: HashMap<u32, u32>,
     slots: HashMap<u32, Vec<u32>>,
@@ -40,7 +40,7 @@ impl Pool {
             be.place_hint(p, 2).map_err(dev)?;
             be.q4_alloc_placed(lay.n_units * lay.unit_bytes).map_err(dev)
         };
-        let bufs = [part(0)?, part(1)?];
+        let bufs = (0..lay.parts).map(&mut part).collect::<Result<Vec<_>, _>>()?;
         Ok(Pool { bufs, free: (0..lay.n_units as u32).rev().collect(), pages: HashMap::new(), slots: HashMap::new(), units_per_slot: lay.units_per_slot })
     }
 
@@ -93,7 +93,7 @@ impl Pool {
 
     /// Copy units `src` to `dst` in both parts.
     pub fn copy_units<B: Backend>(&self, be: &mut B, lay: &Q4Layout, src: &[u32], dst: &[u32]) -> Result<(), String> {
-        for p in 0..2 {
+        for p in 0..self.bufs.len() {
             for (&s, &d) in src.iter().zip(dst) {
                 be.copy(self.unit_view(lay, p, s), self.unit_view(lay, p, d), lay.unit_bytes).map_err(dev)?;
             }
@@ -103,7 +103,7 @@ impl Pool {
 
     /// Zero units `us` in both parts.
     pub fn zero_units<B: Backend>(&self, be: &mut B, lay: &Q4Layout, us: &[u32]) -> Result<(), String> {
-        for p in 0..2 {
+        for p in 0..self.bufs.len() {
             for &u in us {
                 be.zero(self.unit_view(lay, p, u), lay.unit_bytes).map_err(dev)?;
             }

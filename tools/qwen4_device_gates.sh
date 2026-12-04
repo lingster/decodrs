@@ -11,6 +11,8 @@ cd "$(dirname "$0")/.."
 export CARGO_HOME=/data/cache/bonsai/cargo RUSTUP_HOME=/data/cache/bonsai/rustup
 export PATH=/data/cache/bonsai/cargo/bin:/opt/cuda/bin:$PATH
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/data/cache/bonsai/target-qwen-dev}
+# a device test that cannot open its GPU context fails instead of skipping (two cards: 2)
+export DECODRS_REQUIRE_GPU=${DECODRS_REQUIRE_GPU:-2}
 GEN=/data/cache/bonsai/qwen38-gguf/general/Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf
 CODER=/data/cache/bonsai/qwen38-gguf/coder/IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf
 REF=/data/cache/bonsai/qwen38-ref

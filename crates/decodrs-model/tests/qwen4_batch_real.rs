@@ -69,6 +69,7 @@ fn with_driver<B: Qwen4Ops>(slot: &'static Slot<B>, env: &str, mk: fn() -> B, f:
         *g = None;
         let m = Arc::new(Qwen4Model::load(&p).unwrap_or_else(|e| panic!("load {env}: {e}")));
         let mut b = Qwen4Batch::new(mk(), m, &options()).unwrap();
+        b.settle_host_cache();
         eprintln!("{}", b.memory_plan());
         eprintln!("device memory free after weights, arena and pool (bytes, tighter card): {:?}", b.backend().mem_info());
         *g = Some((env.to_string(), Driver::new(b)));
@@ -84,8 +85,8 @@ static CPU: Slot<decodrs_gpu::cpu::CpuBackend> = Mutex::new(None);
 macro_rules! on_driver {
     ($env:expr, $f:ident $(, $a:expr)*) => {
         match backend().as_str() {
-            "nv2" => with_driver(&NV2, $env, || Mixed::new(decodrs_gpu::nv2::Nv2Backend::new().unwrap()), |d| $f(d $(, $a)*)),
-            "nv" => with_driver(&NV, $env, || Mixed::new(decodrs_gpu::nv::NvBackend::new().unwrap()), |d| $f(d $(, $a)*)),
+            "nv2" => with_driver(&NV2, $env, || Mixed::new(decodrs_gpu::nv2::Nv2Backend::try_new().expect("two-device NVIDIA backend")), |d| $f(d $(, $a)*)),
+            "nv" => with_driver(&NV, $env, || Mixed::new(decodrs_gpu::nv::NvBackend::try_new().expect("NVIDIA backend")), |d| $f(d $(, $a)*)),
             _ => with_driver(&CPU, $env, decodrs_gpu::cpu::CpuBackend::new, |d| $f(d $(, $a)*)),
         }
     };
@@ -182,7 +183,7 @@ fn knife_edge_p3000_chat() {
         eprintln!("knife_edge_p3000_chat runs on nv2 only");
         return;
     }
-    let dev = || Mixed::new(decodrs_gpu::nv2::Nv2Backend::new().unwrap());
+    let dev = || Mixed::new(decodrs_gpu::nv2::Nv2Backend::try_new().expect("two-device NVIDIA backend"));
     with_driver(&NV2, GENERAL, dev, |d| {
         let want = ids(&case("greedy_300", "p3000_chat")["gen"])[31];
         d.b.backend().set_forced(&[]);

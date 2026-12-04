@@ -41,8 +41,10 @@ pub struct Q4Layout {
     pub max_rows: usize,
     pub max_seq_rows: usize,
     pub max_seqs: usize,
-    /// First block of part 1.
+    /// First block of part 1 (`n_layer`: everything in part 0).
     pub split: usize,
+    /// Parts in use: 2 for a split model, 1 when one device holds it all.
+    pub parts: usize,
     pub unit_bytes: usize,
     pub units_per_slot: usize,
     /// Units in each part's pool.
@@ -118,30 +120,31 @@ impl Q4Layout {
             (part, u, off)
         });
         let units_per_slot = (0..2).map(|p| at[p].0 + (at[p].1 > 0) as usize).max().unwrap_or(0).max(1);
+        let parts = if split >= hp.n_layer { 1 } else { 2 };
         let n_units = budget_bytes / unit_bytes;
         if n_units < units_per_slot + 1 {
             return Err(format!("qwen4 batch: {budget_bytes} bytes per part hold no sequence (unit {unit_bytes} bytes, state slot {units_per_slot} units)"));
         }
-        Ok(Q4Layout { n_ctx, page_rows, max_rows, max_seq_rows, max_seqs, split, unit_bytes, units_per_slot, n_units, table_len: n_ctx.div_ceil(page_rows), blocks, ple_at })
+        Ok(Q4Layout { n_ctx, page_rows, max_rows, max_seq_rows, max_seqs, split, parts, unit_bytes, units_per_slot, n_units, table_len: n_ctx.div_ceil(page_rows), blocks, ple_at })
     }
 
     pub fn part_of(&self, il: usize) -> usize {
         (il >= self.split) as usize
     }
 
-    /// A state slot in both parts.
+    /// A state slot in every part.
     pub fn state_bytes(&self) -> usize {
-        2 * self.units_per_slot * self.unit_bytes
+        self.parts * self.units_per_slot * self.unit_bytes
     }
 
     /// A page in both parts.
     pub fn page_bytes(&self) -> usize {
-        2 * self.unit_bytes
+        self.parts * self.unit_bytes
     }
 
     /// Both pools.
     pub fn budget_bytes(&self) -> usize {
-        2 * self.n_units * self.unit_bytes
+        self.parts * self.n_units * self.unit_bytes
     }
 
     /// u32 words of a pass's row table (see `memory.rs`).

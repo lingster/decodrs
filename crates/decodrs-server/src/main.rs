@@ -46,6 +46,10 @@ struct Args {
     /// default 4096, 8192 for qwen4exp whose snapshots are 124 MiB).
     #[arg(long)]
     snapshot_interval: Option<usize>,
+    /// qwen4exp models: one replica per card, one model over two cards, or
+    /// by fit (auto | replica | split).
+    #[arg(long, default_value = "auto")]
+    placement: String,
     /// Tokens per forward call during prompt processing (default 512; 4096
     /// on `--backend gpu2`, whose two cards only overlap within one call).
     #[arg(long)]
@@ -237,8 +241,10 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     };
     // Qwen3.8-Flash-Next: one replica over two cards, always through the scheduler
     if sched_q4::is_qwen4(path) {
-        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(sched_q4::SNAPSHOT_INTERVAL), devices: &[], route: sched_engine::Route::Balance, mirror: false, shared_attention: false, mixed_rows: args.mixed_rows };
-        return if args.backend == "cpu" { sched_q4::cpu_replica(&a) } else { sched_q4::nv2_replica(&a) };
+        let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[] };
+        let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
+        let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(sched_q4::SNAPSHOT_INTERVAL), devices, route, mirror: !args.no_mirror, shared_attention: false, mixed_rows: args.mixed_rows };
+        return if args.backend == "cpu" { sched_q4::cpu_replica(&a) } else { sched_q4::load(&a, &args.placement) };
     }
     // Inkling-2 has no single-request engine: every -np goes through the scheduler
     let inkling = sched_ink::is_inkling(path);
