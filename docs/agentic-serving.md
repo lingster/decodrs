@@ -231,8 +231,17 @@ the token prefix. The prefix tree is a radix tree over token ids whose nodes are
   that has no checkpoint, the scheduler makes one at the point they diverge.
 - **A finished request** leaves its state as a checkpoint at its end, so the same subagent's next
   turn continues from it. This replaces today's "live state".
-- **Eviction:** least recently used first among checkpoints with no live descendants; the system
-  prompt checkpoint is the last to go. Pages follow their reference counts.
+- **Eviction:** the checkpoint that saves the fewest prompt tokens goes first. A checkpoint
+  saves the tokens between the nearest checkpoint above it and itself (what a request resuming
+  from it would evaluate again), and its worth is that saving on top of the eviction floor at
+  its last use; each eviction raises the floor to the victim's worth (GreedyDual). So a prompt
+  end one token past another checkpoint goes before the trunk of a shared system prompt, and
+  what a finished session left behind is overtaken by the checkpoints made since, once the
+  pool has given up as many tokens as it saves. Pages follow their reference counts.
+  (First version: classes by checkpoint kind, then least recently used. Measured on a pool
+  one agentic run had filled, the next run evaluated 48% more prompt tokens than the first:
+  Chunk checkpoints with a deeper checkpoint, the trunk every request of the run resumes
+  from, went before the finished run's leaves.)
 - **Budget:** state slots and pages come from one pool. The allocator trades them: each
   checkpoint held costs 2,400 tokens of cache.
 

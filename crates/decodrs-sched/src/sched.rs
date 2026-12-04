@@ -28,7 +28,7 @@ use crate::alloc::{pages_for, Allocator, PageTable};
 use crate::clock::Clock;
 use crate::forward::{BatchCaps, BatchForward, RowKind, SeqId, SeqRows, SlotId};
 use crate::pass::{build_pass, PassLimits, RowPlan, SeqPhase, SeqState};
-use crate::tree::{normalize_plan, placement, Ckpt, CkptKind, LiveView, NodeId, PrefixTree};
+use crate::tree::{normalize_plan, placement, Ckpt, CkptKind, NodeId, PrefixTree};
 
 /// Scheduler tuning. Defaults follow `CacheConfig` of `decodrs-engine` where
 /// the knob exists there, and the design document otherwise.
@@ -57,10 +57,6 @@ pub struct SchedConfig {
     pub branch_min_gain: usize,
     /// Checkpoints at most (the memory budget limits them too).
     pub max_checkpoints: usize,
-    /// A checkpoint neither hit nor created during the last this many
-    /// admissions is stale: it goes first in eviction whatever its class,
-    /// and a System one loses its protection (0 = twice `max_live`).
-    pub stale_after: usize,
     /// Generated tokens reserved at admission (pages beyond are taken as
     /// needed, preempting the youngest request if memory runs out).
     pub decode_reserve: usize,
@@ -84,7 +80,6 @@ impl Default for SchedConfig {
             min_finish_save: 64,
             branch_min_gain: 256,
             max_checkpoints: 64,
-            stale_after: 0,
             decode_reserve: 256,
             boundary: Vec::new(),
             check_invariants: false,
@@ -235,8 +230,6 @@ pub struct Scheduler {
     next_req: u64,
     next_seq: u32,
     tick: u64,
-    /// Ticks of the last `stale_after` admissions, oldest first.
-    admissions: std::collections::VecDeque<u64>,
     /// Skipped checkpoints not reported in the log yet.
     skipped_unreported: usize,
     stats: SchedStats,
@@ -258,7 +251,7 @@ impl Scheduler {
         let mut cfg = cfg;
         cfg.boundary.sort_unstable();
         cfg.boundary.dedup();
-        Self { caps, cfg, lim, max_live, is_eog, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, admissions: Default::default(), skipped_unreported: 0, stats: SchedStats::default(), trace: crate::evict_trace::EvictTrace::from_env() }
+        Self { caps, cfg, lim, max_live, is_eog, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, skipped_unreported: 0, stats: SchedStats::default(), trace: crate::evict_trace::EvictTrace::from_env() }
     }
 
     pub fn caps(&self) -> &BatchCaps {
@@ -417,38 +410,13 @@ impl Scheduler {
         self.alloc.free_bytes().saturating_sub(self.outstanding_pages(None) as u64 * self.caps.page_bytes)
     }
 
-    fn live_views(&self) -> Vec<LiveView<'_>> {
-        self.reqs.values().filter_map(|r| r.live.as_ref().map(|l| LiveView { req: r.id, tokens: &l.tokens })).collect()
-    }
-
-    /// Checkpoints last used before this tick are stale (0: none yet).
-    fn stale_before(&self) -> u64 {
-        let k = if self.cfg.stale_after > 0 { self.cfg.stale_after } else { 2 * self.max_live };
-        if self.admissions.len() >= k {
-            self.admissions[self.admissions.len() - k]
-        } else {
-            0
-        }
-    }
-
-    /// Eviction order with the staleness cut; with `keep_system`, without
-    /// the System checkpoints that are not stale.
-    fn evict_order(&self, pinned: &[NodeId], keep_system: bool) -> Vec<NodeId> {
-        let stale = self.stale_before();
-        let mut order = self.tree.evict_order_stale(&self.live_views(), pinned, stale);
-        if keep_system {
-            order.retain(|&id| self.tree.get(id).kind != CkptKind::System || self.tree.get(id).last_used < stale);
-        }
-        order
-    }
-
     /// Evict checkpoints until `need` bytes are available, if that can work.
-    /// Never evicts `pinned`; with `keep_system`, never a System checkpoint.
-    fn make_room(&mut self, fwd: &mut dyn BatchForward, need: u64, pinned: &[NodeId], keep_system: bool) -> bool {
+    /// Never evicts `pinned`.
+    fn make_room(&mut self, fwd: &mut dyn BatchForward, need: u64, pinned: &[NodeId]) -> bool {
         if self.available() >= need {
             return true;
         }
-        let order = self.evict_order(pinned, keep_system);
+        let order = self.tree.evict_order(pinned);
         let tables: Vec<&PageTable> = order.iter().map(|&id| &self.tree.get(id).pages).collect();
         let slots = order.iter().filter(|&&id| self.tree.get(id).slot.is_some()).count();
         if self.available() + self.alloc.reclaimable(&tables, slots) < need {
@@ -468,8 +436,8 @@ impl Scheduler {
     fn evict(&mut self, id: NodeId) {
         if self.trace.on {
             let c = self.tree.get(id);
-            let (kind, req, used, stale) = (c.kind, c.req, c.last_used, self.stale_before());
-            self.trace.evict(self.tree.tokens(id), kind, req, used, self.tick, stale);
+            let (kind, req, used) = (c.kind, c.req, c.last_used);
+            self.trace.evict(self.tree.tokens(id), kind, req, used, self.tick, self.tree.saves(id));
         }
         let mut c = self.tree.remove(id);
         self.alloc.release_table(&mut c.pages);
@@ -485,8 +453,8 @@ impl Scheduler {
     }
 
     /// Evict the first checkpoint in eviction order; false if none.
-    fn evict_one(&mut self, keep_system: bool) -> bool {
-        match self.evict_order(&[], keep_system).into_iter().next() {
+    fn evict_one(&mut self) -> bool {
+        match self.tree.evict_order(&[]).into_iter().next() {
             Some(id) => {
                 self.evict(id);
                 true
@@ -517,22 +485,21 @@ impl Scheduler {
             return Ok(());
         }
         if let Some(n) = self.tree.find(&live.tokens) {
+            self.tree.touch(n, now);
             let c = self.tree.get_mut(n);
-            c.last_used = now;
             c.req = c.req.max(id);
             if matches!(kind, CkptKind::System | CkptKind::Branch) && c.kind != CkptKind::System {
                 c.kind = kind;
             }
             return Ok(());
         }
-        let keep_system = kind != CkptKind::System;
         self.trace.why = "a new checkpoint";
-        if self.tree.len() >= self.cfg.max_checkpoints && !self.evict_one(keep_system) {
+        if self.tree.len() >= self.cfg.max_checkpoints && !self.evict_one() {
             self.skipped();
             return Ok(());
         }
         let slot = if self.caps.has_state() {
-            if !self.make_room(fwd, self.caps.state_bytes, &[], keep_system) {
+            if !self.make_room(fwd, self.caps.state_bytes, &[]) {
                 self.skipped();
                 return Ok(());
             }
@@ -602,13 +569,13 @@ impl Scheduler {
                 Source::Ckpt(n) => vec![n],
                 _ => Vec::new(),
             };
-            if !self.make_room(fwd, need, &pinned, false) {
+            if !self.make_room(fwd, need, &pinned) {
                 if self.n_live() == 0 && src != Source::Empty {
                     // the checkpoint to fork from is itself what does not
                     // fit beside the request: start from scratch instead
                     (src, depth) = (Source::Empty, 0);
                     let need = self.admission_bytes(id, depth);
-                    if self.make_room(fwd, need, &[], false) {
+                    if self.make_room(fwd, need, &[]) {
                         self.start(fwd, id, src, depth)?;
                         continue;
                     }
@@ -720,10 +687,6 @@ impl Scheduler {
         self.sync(fwd);
         let now = self.now();
         let tick = self.tick();
-        self.admissions.push_back(tick);
-        if self.admissions.len() > 4 * self.max_live.max(self.cfg.stale_after) {
-            self.admissions.pop_front();
-        }
         let seq = SeqId(self.next_seq);
         self.next_seq = self.next_seq.wrapping_add(1);
         let slot = if self.caps.has_state() { Some(self.alloc.alloc_slot().expect("room made")) } else { None };
@@ -844,7 +807,7 @@ impl Scheduler {
                 let l = self.reqs[&row.req].live.as_ref().expect("live");
                 let new = pages_for(end, ps).saturating_sub(l.pages.len());
                 self.trace.why = "a sequence's growth";
-                self.make_room(fwd, new as u64 * self.caps.page_bytes, &[], false) && self.can_grow(row.req, end)
+                self.make_room(fwd, new as u64 * self.caps.page_bytes, &[]) && self.can_grow(row.req, end)
             };
             if !fits {
                 // else preempt the youngest
@@ -1097,7 +1060,7 @@ impl Scheduler {
         if keep && pos > 0 && self.tree.find(&l.tokens).is_none() {
             let covered = self.tree.path(&l.tokens).last().map_or(0, |&n| self.tree.depth(n));
             self.trace.why = "a finished request's checkpoint";
-            if pos >= covered + self.cfg.min_finish_save.max(1) && (self.tree.len() < self.cfg.max_checkpoints || self.evict_one(true)) {
+            if pos >= covered + self.cfg.min_finish_save.max(1) && (self.tree.len() < self.cfg.max_checkpoints || self.evict_one()) {
                 self.alloc.truncate(&mut l.pages, pos);
                 let now = self.tick();
                 let ck = Ckpt { slot: l.slot, pages: l.pages, kind: CkptKind::Finish, req: id, last_used: now };

@@ -38,7 +38,6 @@ fn sched_cfg() -> SchedConfig {
         min_finish_save: 4,
         branch_min_gain: 16,
         max_checkpoints: 32,
-        stale_after: 0,
         decode_reserve: 32,
         boundary: vec![EOG, BND],
         check_invariants: true,
@@ -124,7 +123,7 @@ fn a_late_sibling_checkpoints_the_divergence_for_the_next_one() {
 }
 
 #[test]
-fn system_checkpoint_survives_tight_memory() {
+fn the_system_prompt_survives_tight_memory() {
     // room for the live sequence plus about three more states
     let mut fc = fake_cfg(true);
     fc.budget_bytes = 4 * 1000 + 40 * 160;
@@ -143,9 +142,11 @@ fn system_checkpoint_survives_tight_memory() {
         s.submit(p.clone(), greedy(5), sk).unwrap();
         run_all(&mut s, &mut fake);
         assert_eq!(h.tokens(), reference(&fc, &p, &greedy(5), None).0);
-        assert!(s.checkpoints().contains(&(101, CkptKind::System)), "turn {i}: {:?}", s.checkpoints());
+        // every later conversation resumes in the system prompt, at worst
+        // from the Chunk checkpoint before its end
         if i > 0 {
-            assert_eq!(h.finished().counters.cached_tokens, 101);
+            let cached = h.finished().counters.cached_tokens;
+            assert!((96..=101).contains(&cached), "turn {i}: resumed at {cached}, {:?}", s.checkpoints());
         }
         s.check().unwrap();
     }

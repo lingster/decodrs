@@ -148,8 +148,6 @@ fn scenario(seed: u64) -> Scenario {
         decode_reserve: r.pick(&[0usize, 2, 8, 64]),
         boundary: vec![EOG, BND],
         check_invariants: true,
-        // last: the earlier fields draw from the stream as before
-        stale_after: r.pick(&[0usize, 1, 4]),
     };
     Scenario { fake, cfg, specs }
 }

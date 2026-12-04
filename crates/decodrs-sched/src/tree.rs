@@ -13,9 +13,11 @@
 //! * **Placement** ([`placement`]): `Session::plan` of `decodrs-engine`,
 //!   unchanged (System / Chunk / Tail / End), plus [`CkptKind::Branch`] points
 //!   the scheduler adds where two live requests diverge.
-//! * **Eviction** ([`PrefixTree::evict_order`]): `Session`'s classes, with a
-//!   new top class for System checkpoints, and checkpoints with live
-//!   descendants after those without within a class.
+//! * **Eviction** ([`PrefixTree::evict_order`], in `tree/evict.rs`): the
+//!   checkpoint that saves the fewest prompt tokens goes first, aged by the
+//!   evictions since its last use.
+
+mod evict;
 
 use crate::alloc::PageTable;
 use crate::forward::SlotId;
@@ -74,6 +76,8 @@ struct Node {
     depth: usize,
     children: Vec<NodeId>,
     ckpt: Option<Ckpt>,
+    /// The eviction floor when the checkpoint was last used (`tree/evict.rs`).
+    credit: u64,
 }
 
 #[derive(Debug)]
@@ -81,6 +85,8 @@ pub struct PrefixTree {
     nodes: Vec<Option<Node>>,
     free: Vec<NodeId>,
     n_ckpt: usize,
+    /// The highest worth evicted so far (`tree/evict.rs`).
+    floor: u64,
 }
 
 impl Default for PrefixTree {
@@ -103,20 +109,15 @@ pub struct Hit {
     pub pos: usize,
 }
 
-/// What [`PrefixTree::evict_order`] needs to know about a live sequence.
-pub struct LiveView<'a> {
-    pub req: u64,
-    pub tokens: &'a [u32],
-}
-
 const ROOT: NodeId = 0;
 
 impl PrefixTree {
     pub fn new() -> Self {
         Self {
-            nodes: vec![Some(Node { parent: None, edge: Vec::new(), depth: 0, children: Vec::new(), ckpt: None })],
+            nodes: vec![Some(Node { parent: None, edge: Vec::new(), depth: 0, children: Vec::new(), ckpt: None, credit: 0 })],
             free: Vec::new(),
             n_ckpt: 0,
+            floor: 0,
         }
     }
 
@@ -247,10 +248,16 @@ impl PrefixTree {
         best
     }
 
+    /// Mark a checkpoint as used at `now`.
+    pub fn touch(&mut self, id: NodeId, now: u64) {
+        self.get_mut(id).last_used = now;
+        self.nm(id).credit = self.floor;
+    }
+
     /// Mark the checkpoints on `prompt`'s path as used at `now`.
     pub fn touch_path(&mut self, prompt: &[u32], now: u64) {
         for n in self.path(prompt) {
-            self.get_mut(n).last_used = now;
+            self.touch(n, now);
         }
     }
 
@@ -266,7 +273,7 @@ impl PrefixTree {
             }
             let next = self.n(cur).children.iter().copied().find(|&c| self.n(c).edge[0] == tokens[pos]);
             let Some(c) = next else {
-                let leaf = self.new_node(Node { parent: Some(cur), edge: tokens[pos..].to_vec(), depth: tokens.len(), children: Vec::new(), ckpt: None });
+                let leaf = self.new_node(Node { parent: Some(cur), edge: tokens[pos..].to_vec(), depth: tokens.len(), children: Vec::new(), ckpt: None, credit: 0 });
                 self.nm(cur).children.push(leaf);
                 break leaf;
             };
@@ -278,7 +285,7 @@ impl PrefixTree {
             }
             // split c's edge at m
             let head = self.n(c).edge[..m].to_vec();
-            let mid = self.new_node(Node { parent: Some(cur), edge: head, depth: pos + m, children: vec![c], ckpt: None });
+            let mid = self.new_node(Node { parent: Some(cur), edge: head, depth: pos + m, children: vec![c], ckpt: None, credit: 0 });
             {
                 let cn = self.nm(c);
                 cn.edge.drain(..m);
@@ -291,7 +298,7 @@ impl PrefixTree {
             if pos == tokens.len() {
                 break mid;
             }
-            let leaf = self.new_node(Node { parent: Some(mid), edge: tokens[pos..].to_vec(), depth: tokens.len(), children: Vec::new(), ckpt: None });
+            let leaf = self.new_node(Node { parent: Some(mid), edge: tokens[pos..].to_vec(), depth: tokens.len(), children: Vec::new(), ckpt: None, credit: 0 });
             self.nm(mid).children.push(leaf);
             break leaf;
         };
@@ -301,11 +308,14 @@ impl PrefixTree {
         }
         n.ckpt = Some(ckpt);
         self.n_ckpt += 1;
+        self.nm(target).credit = self.floor;
         Ok(target)
     }
 
     /// Take a checkpoint out of the tree (the caller releases its memory).
+    /// The eviction floor rises to its worth.
     pub fn remove(&mut self, id: NodeId) -> Ckpt {
+        self.floor = self.floor.max(self.worth(id));
         let c = self.nm(id).ckpt.take().expect("node holds a checkpoint");
         self.n_ckpt -= 1;
         self.compact(id);
@@ -343,98 +353,6 @@ impl PrefixTree {
             }
             _ => {}
         }
-    }
-
-    /// Eviction class of every checkpoint (lower goes first), with
-    /// `Session`'s meaning:
-    ///
-    /// * 0: End / Tail / Finish checkpoints that a *later* request has moved
-    ///   past (a deeper checkpoint or a live sequence of a newer request
-    ///   extends them): the conversation has moved on;
-    /// * 1: Chunk checkpoints with a deeper checkpoint on the same branch;
-    /// * 2: everything else (branch leaves, Branch points);
-    /// * 3: System checkpoints (the design: "the system prompt checkpoint is
-    ///   the last to go").
-    ///
-    /// Returns `(id, class, has live descendant)`.
-    pub fn classes(&self, live: &[LiveView<'_>]) -> Vec<(NodeId, u8, bool)> {
-        // newest request among the strict descendants, and live sequences
-        let mut desc_req: Vec<Option<u64>> = vec![None; self.nodes.len()];
-        let mut has_desc: Vec<bool> = vec![false; self.nodes.len()];
-        let mut live_req: Vec<Option<u64>> = vec![None; self.nodes.len()];
-        // post-order over the tree
-        let mut order = Vec::new();
-        let mut stack = vec![ROOT];
-        while let Some(n) = stack.pop() {
-            order.push(n);
-            stack.extend_from_slice(&self.n(n).children);
-        }
-        for &n in order.iter().rev() {
-            for &c in &self.n(n).children {
-                let cr = self.n(c).ckpt.as_ref().map(|k| k.req);
-                desc_req[n] = desc_req[n].max(desc_req[c]).max(cr);
-                has_desc[n] |= has_desc[c] || cr.is_some();
-            }
-        }
-        // live sequences on (at or past) a checkpoint; the newest one strictly past it
-        let mut live_on: Vec<bool> = vec![false; self.nodes.len()];
-        for l in live {
-            for n in self.path(l.tokens) {
-                live_on[n] = true;
-                if self.n(n).depth < l.tokens.len() {
-                    live_req[n] = live_req[n].max(Some(l.req));
-                }
-            }
-        }
-        self.ids()
-            .into_iter()
-            .map(|id| {
-                let c = self.get(id);
-                let later = desc_req[id].is_some_and(|r| r > c.req) || live_req[id].is_some_and(|r| r > c.req);
-                let class = match c.kind {
-                    CkptKind::End | CkptKind::Tail | CkptKind::Finish => {
-                        if later {
-                            0
-                        } else {
-                            2
-                        }
-                    }
-                    CkptKind::Chunk => {
-                        if has_desc[id] {
-                            1
-                        } else {
-                            2
-                        }
-                    }
-                    CkptKind::Branch => 2,
-                    CkptKind::System => 3,
-                };
-                (id, class, live_on[id])
-            })
-            .collect()
-    }
-
-    /// Checkpoints in eviction order (first = first to go), leaving out
-    /// `pinned`: by class, then those without live descendants first, then
-    /// least recently used.
-    pub fn evict_order(&self, live: &[LiveView<'_>], pinned: &[NodeId]) -> Vec<NodeId> {
-        self.evict_order_stale(live, pinned, 0)
-    }
-
-    /// [`Self::evict_order`] with the checkpoints last used before tick
-    /// `stale_before` first, whatever their class (in their own order).
-    pub fn evict_order_stale(&self, live: &[LiveView<'_>], pinned: &[NodeId], stale_before: u64) -> Vec<NodeId> {
-        let mut v: Vec<(bool, u8, bool, u64, NodeId)> = self
-            .classes(live)
-            .into_iter()
-            .filter(|(id, _, _)| !pinned.contains(id))
-            .map(|(id, class, live)| {
-                let used = self.get(id).last_used;
-                (used >= stale_before, class, live, used, id)
-            })
-            .collect();
-        v.sort();
-        v.into_iter().map(|x| x.4).collect()
     }
 
     /// Structural self-check (tests): every non-root node without a
@@ -631,30 +549,5 @@ mod tests {
             ]
         );
         assert_eq!(placement(&p, 30, 8, 32, &[1]), vec![(32, CkptKind::Tail), (35, CkptKind::End)]);
-    }
-
-    #[test]
-    fn eviction_classes_and_order() {
-        let mut t = PrefixTree::new();
-        let sys = t.insert(&[1, 1], ck(1, CkptKind::System)).unwrap();
-        let chunk = t.insert(&[1, 1, 2, 2], ck(1, CkptKind::Chunk)).unwrap();
-        let end1 = t.insert(&[1, 1, 2, 2, 3], ck(1, CkptKind::End)).unwrap();
-        // request 2 continued the conversation of request 1
-        let end2 = t.insert(&[1, 1, 2, 2, 3, 4, 4], ck(2, CkptKind::End)).unwrap();
-        // request 3 branched off at the system prompt
-        let end3 = t.insert(&[1, 1, 7], ck(3, CkptKind::End)).unwrap();
-        let mut cl = t.classes(&[]);
-        cl.sort();
-        assert_eq!(cl, vec![(sys, 3, false), (chunk, 1, false), (end1, 0, false), (end2, 2, false), (end3, 2, false)]);
-        assert_eq!(t.evict_order(&[], &[]), vec![end1, chunk, end2, end3, sys]);
-        // a live sequence of a newer request passing end3 supersedes it, and
-        // marks it as having a live descendant
-        let live = [LiveView { req: 4, tokens: &[1, 1, 7, 8] }];
-        assert_eq!(t.evict_order(&live, &[]), vec![end1, end3, chunk, end2, sys]);
-        assert_eq!(t.evict_order(&live, &[end1, chunk]), vec![end3, end2, sys]);
-        // within a class, no live descendants first, then LRU
-        let live = [LiveView { req: 0, tokens: &[1, 1, 7, 8] }];
-        t.get_mut(end2).last_used = 100;
-        assert_eq!(t.evict_order(&live, &[]), vec![end1, chunk, end2, end3, sys]);
     }
 }

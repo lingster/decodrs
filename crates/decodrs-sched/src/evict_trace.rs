@@ -1,8 +1,9 @@
 //! `DECODRS_SCHED_TRACE=1`: a log line for every checkpoint evicted (what,
-//! why, how stale) and for every admission (where it resumed), and, when an
-//! admitted prompt would have resumed deeper from a checkpoint evicted
-//! earlier, which eviction cost it how many tokens. For finding why a
-//! second benchmark run evaluates more prompt tokens than the first.
+//! why, when last used, how many tokens it saved) and for every admission
+//! (where it resumed), and, when an admitted prompt would have resumed
+//! deeper from a checkpoint evicted earlier, which eviction cost it how many
+//! tokens. For finding why a second benchmark run evaluates more prompt
+//! tokens than the first.
 
 use crate::tree::CkptKind;
 
@@ -28,14 +29,13 @@ impl EvictTrace {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn evict(&mut self, tokens: Vec<u32>, kind: CkptKind, req: u64, last_used: u64, now: u64, stale_before: u64) {
+    pub fn evict(&mut self, tokens: Vec<u32>, kind: CkptKind, req: u64, last_used: u64, now: u64, saves: usize) {
         if !self.on {
             return;
         }
         eprintln!(
-            "sched trace: tick {now}: evict {kind:?} at depth {} (request {req}, last used tick {last_used}{}) for {}",
+            "sched trace: tick {now}: evict {kind:?} at depth {} (request {req}, last used tick {last_used}, saves {saves} tokens) for {}",
             tokens.len(),
-            if last_used < stale_before { ", stale" } else { "" },
             self.why
         );
         self.evicted.push(Evicted { tokens, kind, req, tick: now, why: self.why });
