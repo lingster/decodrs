@@ -117,19 +117,52 @@ not depend on the page size (one table read per key row).
 * Tiny random model (`tests/qwen3_batch.rs`, CPU backend or `DECODRS_Q3_BACKEND=nv`), scheduler
   (`decodrs-sched/tests/q3.rs`: requests equal alone, `ignore_eos`), ops (`decodrs-gpu/tests/q3_*.rs`).
 
-## 5. Performance (one RTX 3090, GPU 1 exclusive, 2026-12-04; log: `/data/cache/bonsai/q06-logs/timing.md`)
+## 5. Results (one RTX 3090 per window; per-change log: `/data/cache/bonsai/q06-logs/timing.md`)
 
-Server, `bench/throughput.py` (256 requests, prompts 16-512 tokens, 64-256 generated, greedy,
-`ignore_eos`), aggregate tok/s, decodrs (bf16, 6 GiB pool) / vLLM (bf16, `--gpu-memory-utilization
-0.35`, the PM's clean runs):
+Server workload: `bench/throughput.py`, 256 requests (32 at c1), prompts 16-512 tokens, 64-256
+generated, greedy, `ignore_eos`; aggregate tok/s and median time to first token. vLLM: bf16,
+`--gpu-memory-utilization 0.35` (about the same memory as decodrs' 6 GiB pool plus weights),
+the PM's clean runs, mean of 2.
+
+### Current: window w3 (GPU 1 exclusive, 2026-12-04 09:03-09:35, build 112bda7, bf16, 6 GiB pool)
 
 | concurrency | 1 | 8 | 32 | 64 | 128 | 256 |
 |---|---|---|---|---|---|---|
-| no prefix | 347 / 358 | 2,152 / 2,068 | 4,421 / 3,928 | 5,548 / 5,072 | 6,003 / 6,087 | 6,054 / 5,847 |
-| median TTFT, ms | 15 / 11 | 22 / 19 | 33 / 39 | 52 / 51 | 320 / 107 | 1,664 / 713 |
-| 1000-token shared prefix | 317 / 335 | 1,582 / 1,465 | 3,006 / 2,442 | 3,542 / 2,784 | 3,755 / 2,985 | 3,619 / 2,812 |
+| decodrs, tok/s | 347 | 2,152 | 4,421 | 5,548 | 6,003 | 6,054 |
+| vLLM, tok/s | 358 | 2,068 | 3,928 | 5,072 | 6,087 | 5,847 |
+| decodrs / vLLM median TTFT, ms | 15 / 11 | 22 / 19 | 33 / 39 | 52 / 51 | 320 / 107 | 1,664 / 713 |
+| 1000-token shared prefix, decodrs | 317 | 1,582 | 3,006 | 3,542 | 3,755 | 3,619 |
+| 1000-token shared prefix, vLLM | 335 | 1,465 | 2,442 | 2,784 | 2,985 | 2,812 |
+| Q8_0 file, decodrs | 447 | 2,318 | 4,558 | 5,595 | 5,740 | 5,592 |
 
-Q8_0 (same workload): 447 / 2,318 / 4,558 / 5,595 / 5,740 / 5,592.
+In process (`examples/q3_bench`, prompt 256, 64 decode steps, 16 GiB pool), decode tok/s at R
+rows per pass, bf16 / Q8_0: R=1 305 / 449, 8 2,536 / 2,795, 32 6,733 / 6,636, 64 9,275 / 9,196,
+128 10,005 / 11,111, 256 11,736 / 12,231; prefill 29-30k (bf16, 256-row passes), 36k (Q8_0),
+37k (bf16, 1024-row passes).
+
+### Window w4 (GPU 0, 11:18-11:36, build 26cdbf9: K split off, decode chunks of 512 keys, 32 positions reserved at admission), POSSIBLY CONTENDED
+
+A foreign process (~0.3 GB) was on the card during the timed part. Gates: all 5 real-file device
+gates pass (bf16, and Q8_0 at its measured-noise tolerance). Server, 6 GiB pool, tok/s (median
+TTFT ms): c1 313 (15), c64 5,404 (55), c128 5,722 (174), c256 5,915 (1,820); with the 1000-token
+prefix c1 270 (25), c64 3,521 (86), c128 3,800 (237), c256 3,727 (2,702). The smaller admission
+reservation halved TTFT at c128 (320 -> 174 ms; 646 -> 237 with the prefix). In process bf16:
+341 / 2,481 / 6,927 / 8,925 / 10,453 / 12,144 tok/s at R = 1..256.
+
+### History: window w1 (GPU 1 exclusive, 08:31-08:46, build b3c030e + c0e62a8: decode-attention kernel, CUDA-core prompt attention, bf16 tensor-core GEMMs)
+
+Server bf16, 6 GiB pool: c1 320, c8 1,773, c32 4,550, c64 5,435, c128 5,820, c256 5,800 tok/s;
+prefix 1000: 213, 1,244, 2,745, 3,311, 3,531, 3,533. In process bf16 (16 GiB): 338 / 2,260 /
+6,852 / 9,754 / 11,385 / 12,917 at R = 1..256. (Before the schedule existed, at d1dd6a2 with a
+20 GB pool and the first decode attention, in process at prompt 128 gave 380 / 2,840 / 8,694 /
+11,328 / 12,593 / 12,623; not comparable: shorter contexts.)
+
+### The account in the brief
+
+The hand-built engine reached 2,143 tok/s on an RTX 3060 (vLLM 2,176, SGLang 2,187 there). On one
+RTX 3090 with this workload vLLM reaches 5.8-6.1k and decodrs 5.9-6.1k at 128-256 streams; the
+two cards differ in bandwidth (360 vs 936 GB/s nominal) and tensor throughput, so only the
+same-card comparison is meaningful.
 
 Where the time goes (in process, `examples/q3_bench`): a 256-row decode pass is ~20 ms, of which
 attention ~12 ms (bandwidth: every sequence reads its own K/V), the linears ~7 ms, the head 1.5 ms;
