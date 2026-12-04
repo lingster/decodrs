@@ -99,6 +99,29 @@ impl Nv2Backend {
         self.nv[d].linear_q_glu_down(&gi, &ui, &di, x, gu, y, n_rows)
     }
 
+    /// A MoE layer's five matrices live on one card (one part).
+    pub(crate) fn linear_q_moe_impl(&mut self, m: &crate::QMoe) -> Result<()> {
+        let (d, glu) = self.qmat_on(&m.glu)?;
+        let mut on = [glu; 5];
+        for (i, w) in [m.down, m.sh_gate, m.sh_up, m.sh_down].iter().enumerate() {
+            let (dw, wi) = self.qmat_on(w)?;
+            if dw != d {
+                return Err(crate::Error::Shape("linear_q_moe: the routed and shared experts on different cards".into()));
+            }
+            on[i + 1] = wi;
+        }
+        let (n, np, nsh) = (m.n_rows, m.n_rows * m.k, m.sh_gate.rows);
+        let x = self.rd(d, m.x, n * m.glu.cols * 4)?;
+        let ids = self.rd(d, m.ids, np * 4)?;
+        let act = self.wr(d, m.act, np * (m.glu.rows / 2) * 4)?;
+        let y = self.wr(d, m.y, np * m.down.rows * 4)?;
+        let sh_gu = self.wr(d, m.sh_gu, 2 * n * nsh * 4)?;
+        let sh_y = self.wr(d, m.sh_y, n * m.sh_down.rows * 4)?;
+        self.cur = d;
+        let [glu, down, sh_gate, sh_up, sh_down] = on;
+        self.nv[d].linear_q_moe(&crate::QMoe { glu, down, sh_gate, sh_up, sh_down, x, ids, act, y, sh_gu, sh_y, ..*m })
+    }
+
     pub(crate) fn embed_q_impl(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
         let (d, wi) = self.qmat_on(w)?;
         let y = self.wr(d, y, ids.len() * w.cols * 4)?;

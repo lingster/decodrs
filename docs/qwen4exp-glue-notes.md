@@ -172,3 +172,55 @@ Not yet tried:
   Tolerance of the composed mixer against the CPU: 5e-2 (`assert_rel`), set by `linear_q`'s 8-bit
   activations (one product: 0.55% of output rms, 3.5% worst on random Q8_0 / Q6_K matrices).
 - Scripts for this agent: `/data/cache/bonsai/kloop-q-glue2/{env.sh,san.sh}`.
+
+## 11. q-glue2 kernel turns (window GPU 0, 2026-12-04 09:47; ledger rows of that time)
+
+- (a) KEPT: at `r >= tiled_min()` the pre is `q4g_mix_pre_h` (writes xn also as f16, rounded as the
+  staging would) and the down is `q4g_tc_down_h` (`BH = 1` in `q4g_tc_mma.inc`: B staged without
+  cvt). MoE 256 rows 308 -> 290 us. `DECODRS_Q4G_XH=0` restores the f32 path.
+- (d) KEPT: `q4g_tcv_up{1,2,4}x` (`XPF = 1`): the epilogue's xn loaded before the products.
+  1 row 35.7 -> 34.4, 32 rows 71.9 -> 67.9. `DECODRS_Q4G_UPX=0` restores the old kernels.
+- Both bit-identical: a hash of every output (rows 1..257) equal for all four switch settings.
+- Cut short (temporary variants): the 1-row up costs the same with its mma chain replaced by adds,
+  1.1 us less without its epilogue: it is bound by its 3 serial weight-load batches (20 chunks,
+  UC = 8). Next idea there: software-pipeline the batches (issue batch i+1 before consuming i).
+- 35B quantized mixer at 1 row: pre 7.2, down+inject 10.8, lo 2.2, up 5.2, post 2.3 (27.4 whole).
+- Mixer now (MoE, us): 1/2/8/32/64/128/256 rows = 34.4/35.6/38.2/67.8/87.2/155.0/288.0.
+- Candidates committed off (bit-identical, tests and sanitizers green with each on; hash check:
+  `/data/cache/bonsai/kloop-q-glue2/zz_hash.rs` copied into `tests/` and run under each switch):
+  - `DECODRS_Q4G_CPA=1`: `q4g_tc_down_hc`, the f16 xn staged by cp.async (`CPA` in `q4g_tc_mma.inc`);
+  - `DECODRS_Q4G_UC=10|5`: the 1-row up with 10 / 5 chunks per load batch;
+  - `DECODRS_Q4G_PRE4=1`: `q4g_mix_pre4` at <= 8 rows, a CTA per (row, stream) (`S4` in `MIX_PRE`:
+    same thread -> channel map, so the same sums; each CTA recomputes the MoE sum).
+  - Measure with `/data/cache/bonsai/kloop-q-glue2/window2.sh GPU` in a card window.
+
+## 12. The two-part activation definition ("P1", `DECODRS_Q4_MIX_P1=1`, prepared for the PM)
+
+- Definition: weights f16 as before; each activation operand (xn into down and inject, silu(lo/4)
+  into up) as hi = f16(x), lo = f16(x - hi). CPU: `mix_tc_round2` (`hi + lo`, exact in f32) and the
+  same f64 sums (`cpu_q4/mod.rs`, `mix_p1()`); one switch for the CPU definition and the device.
+- Device: `TC_MMA_X` / `LO2` in `q4g_common.inc` (few-row kernels: `q4g_tcv_down{1,2,4}_p1`,
+  `q4g_tcv_downp_p1`, `q4g_tcv_up{1,2,4}x_p1`): per chunk the high part's mma, then the low part's,
+  into the same accumulator. Tiled: `q4g_tc_down_p1.ptx`, `q4g_tc_up_p1.ptx` (separate modules
+  with dynamic shared memory, 61440 bytes: A | B | B-low double buffers; the bodies are
+  `q4g_tc_down.inc` / `q4g_tc_up.inc`, shared with the default modules, whose PTX is unchanged).
+- Under P1 the pre's f16 copy (candidate (a)) is not used (it is one part); UC / UPX switches ignored.
+- Tests: run `q4_glue_mix` with the switch: cur / inj held to 5e-6 against the CPU (measured worst
+  2e-6; P2: 3e-4), every row's bits equal across row counts (few-row and tiled kernels agree).
+- 2026-12-04 (PM decision): P1 is THE definition (default). `DECODRS_Q4_MIX_P1=0` = single f16 (P2),
+  `DECODRS_Q4_MIX_F32=1` = f32 (CPU). Prefill keeps candidate (a) in two-part form:
+  `q4g_mix_pre_h2` writes the high then the low f16 parts of xn ([R][4n] each), `q4g_tc_down_h_p1`
+  stages both (BH with P1 in `q4g_tc_mma.inc`); same bits as the f32-staged `q4g_tc_down_p1`.
+- Measured: device vs CPU (two-part, f64 sums) worst 2.4e-6 relative on cur / inj (tests hold 5e-6,
+  `q4_common::mix_tol`). Accuracy against exact f64 on the real dumps
+  (`/data/cache/bonsai/kloop-q-glue2/tools/mix_defs.py`, logs `kloop-q-glue2/mix_defs_p1_*.log`):
+  P1 worst cur 1.5e-6 / 2.3e-6, inj 1.1e-7, rms ~1e-8, against P2 3.7e-3 worst / 3.9e-5 rms (the
+  old f32 device's own lo error was 1.4e-6 worst).
+- Window 11:15 (GPU 0): the tiled two-part kernels are slow (MoE 256 rows 510 us against 308 for the
+  few-row two-part kernels), so under the two-part definition `tiled_min()` is "never" (the tiled
+  `_p1` kernels stay, tested with `DECODRS_Q4G_TILED=129`; same output hash either way). The
+  two-part XH copy is then unused (it was 8 us slower anyway). PRE4 is on by default (<= 8 rows).
+  MoE mixer now, rows 1/2/8/32/64/128/256: 32.4/33.8/36.4/68.5/92.6/164.5/307.8 us
+  (single f16 before: 34.25/35.7/38.0/67.8/87.3/154.1/287.9).
+- Open: why the tiled two-part kernels are slow (suspects: 60 KiB dynamic shared memory per CTA,
+  the LO2 conversions in the staging done by every thread before each barrier).

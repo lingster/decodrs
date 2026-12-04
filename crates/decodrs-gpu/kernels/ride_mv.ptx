@@ -1,0 +1,71 @@
+// A MoE layer's shared expert riding in its routed experts' two launches
+// (Backend::linear_q_moe at a few rows): one grid holds the routed call's
+// CTAs (rows ctaid.y < p_np: the *_mv_glu / *_mv kernel's CTAs, the same
+// body) and, in the rows after, the shared expert's products (the gate and
+// up products with the gate/up launch, the down product reading the pair
+// through silu_mul with the down launch: *_mv_many / *_mv_gin's bodies), each
+// product's tiles branching to the body of its format (ride_mv.inc). Every
+// output has the bits of the call it replaces; the launches drop from four
+// to two, and the shared products' small grids fill the routed calls' waves.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+#include "inkg_math.inc"
+#include "kq.inc"
+
+.extern .shared .align 16 .b8 qmv_sm[];
+
+#def MV_FAST 1
+#include "q_mv.inc"
+#include "q_mv_stage.inc"
+#include "q2_mv.inc"
+#include "kq_mv.inc"
+#include "q8_mv.inc"
+#include "ride_mv.inc"
+#def RIDE 1
+
+// gate/up: the routed *_mv_glu body + the shared gate and up products
+// down: the routed *_mv body (x per pair) + the shared down product (gin)
+#macro RIDE_ENTRIES name, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
+#RIDE_PARAMS ride_$(name)_glu
+{
+    #RIDE_HEAD
+    {
+    #KQ_MV_BODY 3, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
+    }
+    #RIDE_SHARED 0
+}
+
+#RIDE_PARAMS ride_$(name)_down
+{
+    #RIDE_HEAD
+    {
+    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
+    }
+    #RIDE_SHARED 1
+}
+#endmacro
+
+#RIDE_PARAMS ride_q2_glu
+{
+    #RIDE_HEAD
+    {
+    #Q2_MV_BODY 3, 0, 0
+    }
+    #RIDE_SHARED 0
+}
+
+#RIDE_PARAMS ride_q2_down
+{
+    #RIDE_HEAD
+    {
+    #Q2_MV_BODY 0, 0, 0
+    }
+    #RIDE_SHARED 1
+}
+
+#RIDE_ENTRIES iq4xs, 4, 0, 32, 0, 0, 1, 1
+#RIDE_ENTRIES q4k, 4, 0, 32, 1, 0, 0, 1

@@ -62,6 +62,9 @@ pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
 pub(crate) fn mv_entries() -> Vec<&'static str> {
     let mut v = vec!["qmix_mv_many_d"];
     for f in crate::qmat::ALL {
+        v.extend([ride_kernel(f, true), ride_kernel(f, false)].into_iter().flatten());
+    }
+    for f in crate::qmat::ALL {
         for k in [QVar::Mv, QVar::MvMany, QVar::MvManyD, QVar::MvSitu, QVar::MvGlu, QVar::MvGin] {
             if let Some(n) = kernel(f, k) {
                 if !v.contains(&n) {
@@ -95,8 +98,31 @@ fn gin_kernel(fmt: QFmt) -> Option<&'static str> {
         QFmt::Q4_0 => "q4_0_mv_gin",
         QFmt::Q5_0 => "q5_0_mv_gin",
         QFmt::Iq4Nl => "iq4nl_mv_gin",
+        QFmt::Q8_0 => "q8_mv_gin",
         _ => return None,
     })
+}
+
+/// The entry of `ride_mv.ptx` whose routed experts are in `fmt`: their
+/// gate/up GLU (`glu`) or down product, with a shared expert's products.
+pub(crate) fn ride_kernel(fmt: QFmt, glu: bool) -> Option<&'static str> {
+    Some(match (fmt, glu) {
+        (QFmt::Q2_0, true) => "ride_q2_glu",
+        (QFmt::Q2_0, false) => "ride_q2_down",
+        (QFmt::Iq4Xs, true) => "ride_iq4xs_glu",
+        (QFmt::Iq4Xs, false) => "ride_iq4xs_down",
+        (QFmt::Q4K, true) => "ride_q4k_glu",
+        (QFmt::Q4K, false) => "ride_q4k_down",
+        _ => return None,
+    })
+}
+
+/// Format code of a shared product in `ride_mv.ptx` (ride_mv.inc).
+pub(crate) fn ride_code(fmt: QFmt) -> Option<u8> {
+    match fmt {
+        QFmt::Q8_0 => Some(9),
+        f => super::qmany::mix_code(f),
+    }
 }
 
 /// The 64-pair tensor-core entries (wide dense calls).
