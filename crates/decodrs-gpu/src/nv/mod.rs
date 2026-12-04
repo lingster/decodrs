@@ -335,7 +335,7 @@ pub struct NvBackend {
     /// Decode rows of `q3_attention` on the tensor cores (`q3_attn_dm`):
     /// `None` = the default (on unless `DECODRS_Q3_ATTN_DEC=old`: the f32 kernel).
     pub(crate) q3_attn_dm: Option<bool>,
-    /// Few decode rows on `q3_attn_dmf` (`None` = `DECODRS_Q3_ATTN_FEW=1`, else off).
+    /// Few decode rows on `q3_attn_dmf` (`None` = launches of at most one CTA per SM unless `DECODRS_Q3_ATTN_FEW=0`).
     pub(crate) q3_attn_few: Option<bool>,
     pub(crate) q3_dmf_smem_set: bool,
     pub(crate) q3_dmf_calls: u64,

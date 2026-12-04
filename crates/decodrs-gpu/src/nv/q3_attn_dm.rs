@@ -26,12 +26,12 @@ const FEW_ROWS: usize = 16;
 /// Its shared memory per CTA: two K | V buffers, the chunk state, 512 key offsets.
 const FEW_SMEM: u32 = 2 * 33280 + 512 * 8;
 
-/// The process-wide default of the few-row variant: on iff `DECODRS_Q3_ATTN_FEW=1`.
+/// The process-wide default of the few-row variant: on unless `DECODRS_Q3_ATTN_FEW=0`.
 fn few_default() -> bool {
-    std::env::var("DECODRS_Q3_ATTN_FEW").is_ok_and(|v| v == "1")
+    !std::env::var("DECODRS_Q3_ATTN_FEW").is_ok_and(|v| v == "0")
 }
 
-/// By default (`DECODRS_Q3_ATTN_FEW=1`) the variant serves only launches of
+/// By default the variant serves only launches of
 /// at most one CTA per SM: its 70 KB of shared memory let one CTA run on an
 /// SM at a time, so a larger grid queues (measured: 16 rows, or 8 rows past
 /// a 1000-token prefix, were 2% slower on it; 1-8 rows 4-7% faster).
@@ -73,8 +73,8 @@ impl NvBackend {
 
     /// Calls of at most 16 decode rows on the variant kernel `q3_attn_dmf`
     /// whatever their grid (`Some(true)`: tests), never (`Some(false)`), or
-    /// the default (`None`: with `DECODRS_Q3_ATTN_FEW=1` the launches of at
-    /// most one CTA per SM, else off). The same bits either way: the
+    /// the default (`None`: the launches of at most one CTA per SM, unless
+    /// `DECODRS_Q3_ATTN_FEW=0`). The same bits either way: the
     /// variant reads the page table once per chunk and overlaps the next
     /// block's K | V copies with the current block's arithmetic.
     pub fn set_q3_attn_few(&mut self, on: Option<bool>) {

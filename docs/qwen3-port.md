@@ -81,7 +81,7 @@ x  += q3_linear(Wdown, a)
   `DECODRS_Q3_ATTN_DEC=old` selects the earlier f32 kernel `q3_attn_dec.ptx`: one CTA per (row,
   KV head, chunk), 4 warps over interleaved 8-key slices, queries in registers; near bandwidth at
   256 rows without a prefix (11.4 ms for 8.8 GB of K/V), but it reads a shared prefix once per row.
-  `DECODRS_Q3_ATTN_FEW=1` (off by default): launches of at most one CTA per SM (1-8 rows without
+  Launches of at most one CTA per SM (`DECODRS_Q3_ATTN_FEW=0` turns this off) (1-8 rows without
   a shared prefix, 1-3 rows past one) take the variant `q3_attn_dmf` (same body,
   `kernels/q3_attn_dm_body.inc`): the chunk's page-table entries read once in one batch and the
   next block's K | V copies in flight during the current block's arithmetic; loads only, so the
