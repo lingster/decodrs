@@ -8,7 +8,7 @@
 //! op) and the rest.
 //!
 //! ```text
-//! cargo run --release -p decodrs-model --example q3_bench -- <gguf> [rows=1,8,32,64,128,256] [prompt=128] [steps=64] [--profile] [--pool-mib=4096] [--prefill-rows=256]
+//! cargo run --release -p decodrs-model --example q3_bench -- <gguf> [rows=1,8,32,64,128,256] [prompt=128] [steps=64] [--profile] [--pool-mib=4096] [--prefill-rows=256] [--shared=0]
 //! ```
 
 use std::time::Instant;
@@ -77,8 +77,10 @@ fn main() {
     let pool_mib: usize = args.iter().find_map(|a| a.strip_prefix("--pool-mib=")).map_or(4096, |v| v.parse().unwrap());
     // rows per prefill pass
     let pre_rows: usize = args.iter().find_map(|a| a.strip_prefix("--prefill-rows=")).map_or(256, |v| v.parse().unwrap());
+    // a prefix every sequence shares (its pages by reference; the partly filled last page copied)
+    let shared: usize = args.iter().find_map(|a| a.strip_prefix("--shared=")).map_or(0, |v| v.parse().unwrap());
     let max_r = *rows.iter().max().unwrap();
-    let o = Q3BatchOptions { n_ctx: (prompt + steps + 16).next_multiple_of(16), page_rows: 16, max_rows: pre_rows.max(max_r), max_seqs: max_r, budget_bytes: pool_mib << 20, keep_free: 0 };
+    let o = Q3BatchOptions { n_ctx: (shared + prompt + steps + 16).next_multiple_of(16), page_rows: 16, max_rows: pre_rows.max(max_r), max_seqs: max_r, budget_bytes: pool_mib << 20, keep_free: 0 };
     let t0 = Instant::now();
     let b = Qwen3Batch::load(path, NvBackend::new().unwrap(), &o).unwrap();
     eprintln!("loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), b.memory_plan());
@@ -86,12 +88,29 @@ fn main() {
     println!("| R | prefill tok/s | decode tok/s (aggregate) | ms per decode pass | ms per pass, kernels (profiled) |");
     println!("|---|---|---|---|---|");
     let mut id = 0u32;
+    // the shared prefix, evaluated once
+    let mut base = Seq { id: u32::MAX, pos: 0, pages: Vec::new(), next: 0 };
+    if shared > 0 {
+        bench.b.seq_open(base.id, 0).unwrap();
+        let p = toks(shared, 999);
+        for ch in p.chunks(pre_rows) {
+            bench.pass(&mut [(&mut base, ch)], false);
+        }
+    }
+    let pr = bench.b.layout().page_rows;
+    let full = shared / pr;
     for &r in &rows {
         let mut seqs: Vec<Seq> = (0..r)
             .map(|_| {
                 id += 1;
-                bench.b.seq_open(id, 0).unwrap();
-                Seq { id, pos: 0, pages: Vec::new(), next: 0 }
+                let mut pages = base.pages[..full].to_vec();
+                if shared % pr != 0 {
+                    let pg = bench.page();
+                    bench.b.copy_page(base.pages[full], pg, shared % pr).unwrap();
+                    pages.push(pg);
+                }
+                bench.b.seq_open(id, shared).unwrap();
+                Seq { id, pos: shared, pages, next: 0 }
             })
             .collect();
         let prompts: Vec<Vec<u32>> = (0..r).map(|i| toks(prompt, i as u32)).collect();
@@ -153,9 +172,9 @@ fn main() {
         println!("| {r} | {:.0} | {:.0} | {:.3} | {kern} |", (r * prompt) as f64 / pre, r as f64 * n_dec / dec, dec / n_dec * 1e3);
         for s in &seqs {
             bench.b.seq_close(s.id);
-            bench.free.extend(&s.pages);
+            bench.free.extend(&s.pages[full..]);
         }
-        let all: Vec<u32> = seqs.iter().flat_map(|s| s.pages.iter().copied()).collect();
+        let all: Vec<u32> = seqs.iter().flat_map(|s| s.pages[full..].iter().copied()).collect();
         bench.b.release(&all);
     }
 }

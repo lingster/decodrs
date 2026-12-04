@@ -1,0 +1,127 @@
+//! Decode rows on the tensor cores (`q3_attn_dm`, `NvBackend::set_q3_attn_dec`)
+//! against the CPU definition, and the claim that grouping rows on shared key
+//! chunks is about loads only: a decode row's bits are the same alone, in a
+//! group of 8, in a group beside other rows and prompt rows, in another slot
+//! of its group, and with `shared_keys` 0 or > 0.
+//!
+//! Tolerance: the f32 kernels' bound, |d| <= 2e-5 + 2e-4 |cpu| (q and the
+//! probabilities are carried as two f16 parts each, ~2^-22 relative; the
+//! rest is f32 summation order and ex2.approx).
+
+mod common;
+#[path = "q3_common/mod.rs"]
+mod q3_common;
+
+use common::{assert_close, backends, worst};
+use decodrs_gpu::cpu::CpuBackend;
+use decodrs_gpu::nv::NvBackend;
+use decodrs_gpu::q3::{Q3Attn, Qwen3Ops};
+use decodrs_gpu::Backend;
+use q3_common::*;
+
+fn backends_dm() -> Option<(CpuBackend, NvBackend)> {
+    let (cpu, mut nv) = backends()?;
+    nv.set_q3_attn_dec(Some(true));
+    Some((cpu, nv))
+}
+
+fn attention<B: Qwen3Ops>(be: &mut B, h: &Host, shared_keys: usize, decode_rows: usize) -> Vec<f32> {
+    let d = upload(be, h);
+    let out = be.alloc(h.n_rows * QW * 4).unwrap();
+    let a = Q3Attn { rows: &d.rows, q: d.x, kv: d.kv, out: out.into(), n_head: NH, n_head_kv: NKV, hd: HD, scale: 1.0 / (HD as f32).sqrt(), shared_keys, decode_rows };
+    be.q3_attention(&a).unwrap();
+    be.download_f32(out.into(), h.n_rows * QW).unwrap()
+}
+
+/// The table row of sequence `i` of `h`.
+fn table(h: &Host, i: usize) -> Vec<u32> {
+    h.words[2 * h.n_rows + 2 * h.seqs.len()..][i * h.stride..(i + 1) * h.stride].to_vec()
+}
+
+/// The first row of sequence `i` of `h` in its x / outputs.
+fn first_row(h: &Host, i: usize) -> usize {
+    h.seqs[..i].iter().map(|s| s.1).sum()
+}
+
+/// A call of sequences `idx` of `h`, in that order, over the same pool.
+fn subset(h: &Host, idx: &[usize]) -> Host {
+    let seqs: Vec<(usize, usize)> = idx.iter().map(|&i| h.seqs[i]).collect();
+    let n_rows: usize = seqs.iter().map(|s| s.1).sum();
+    let mut words: Vec<u32> = seqs.iter().flat_map(|&(p, n)| (p..p + n).map(|x| x as u32)).collect();
+    for (k, &(_, n)) in seqs.iter().enumerate() {
+        words.extend(std::iter::repeat_n(k as u32, n));
+    }
+    let mut first = 0;
+    for &(_, n) in &seqs {
+        words.extend([first as u32, n as u32]);
+        first += n;
+    }
+    for &i in idx {
+        words.extend(table(h, i));
+    }
+    let x = idx.iter().flat_map(|&i| h.x[first_row(h, i) * QW..(first_row(h, i) + h.seqs[i].1) * QW].to_vec()).collect();
+    Host { seqs, page_rows: h.page_rows, stride: h.stride, n_blocks: h.n_blocks, n_rows, words, pool: h.pool.clone(), x }
+}
+
+/// Make the first `n` positions of every sequence the same pages (a shared prefix).
+fn share_prefix(h: &mut Host, n: usize) {
+    let t0 = 2 * h.n_rows + 2 * h.seqs.len();
+    for s in 1..h.seqs.len() {
+        for e in 0..n / h.page_rows {
+            h.words[t0 + s * h.stride + e] = h.words[t0 + e];
+        }
+    }
+}
+
+#[test]
+fn decode_rows_match_cpu_at_chunk_edges() {
+    let Some((mut cpu, mut nv)) = backends_dm() else { return };
+    let seqs = [(0, 1), (63, 1), (64, 1), (254, 1), (255, 1), (256, 1), (511, 1), (512, 1), (1023, 1), (1024, 1), (2000, 1), (300, 9)];
+    let h = Host::new(&seqs, 16, QW, 31);
+    let nd = seqs.len() - 1;
+    let want = attention(&mut cpu, &h, 0, nd);
+    let got = attention(&mut nv, &h, 0, nd);
+    let (w, i) = worst(&got[..nd * QW], &want[..nd * QW], 2e-4, 2e-5);
+    eprintln!("decode rows: worst {w:.3} of tolerance at {i}");
+    assert_close("q3_attn_dm decode rows", &got[..nd * QW], &want[..nd * QW], 2e-4, 2e-5);
+}
+
+#[test]
+fn decode_rows_do_not_depend_on_their_group() {
+    let Some((mut cpu, mut nv)) = backends_dm() else { return };
+    // 12 decode rows past a shared prefix of 1024 positions (2 chunks of 512),
+    // then two prompt sequences
+    let mut seqs: Vec<(usize, usize)> = (0..12).map(|i| (1100 + 77 * i, 1)).collect();
+    seqs.extend([(1500, 5), (1030, 3)]);
+    let mut h = Host::new(&seqs, 16, QW, 32);
+    share_prefix(&mut h, 1024);
+    let nd = 12;
+    let full = attention(&mut nv, &h, 1024, nd);
+    let want = attention(&mut cpu, &h, 1024, nd);
+    let (w, _) = worst(&full[..nd * QW], &want[..nd * QW], 2e-4, 2e-5);
+    eprintln!("decode rows with a shared prefix: worst {w:.3} of tolerance");
+    assert_close("q3_attn_dm shared prefix", &full[..nd * QW], &want[..nd * QW], 2e-4, 2e-5);
+    let row = |v: &[f32], k: usize| v[k * QW..(k + 1) * QW].to_vec();
+    // no grouping at all
+    let ungrouped = attention(&mut nv, &h, 0, nd);
+    assert!(ungrouped[..nd * QW] == full[..nd * QW], "shared_keys 0 vs 1024 changed decode rows");
+    // each row alone
+    for k in 0..nd {
+        let alone = attention(&mut nv, &subset(&h, &[k]), 1024, 1);
+        assert!(alone == row(&full, k), "decode row {k} alone differs from its row in the group");
+    }
+    // reversed order (other slots, other groups), with the prompt rows
+    let mut idx: Vec<usize> = (0..nd).rev().collect();
+    idx.extend([12, 13]);
+    let rev = attention(&mut nv, &subset(&h, &idx), 1024, nd);
+    for (slot, &k) in idx[..nd].iter().enumerate() {
+        assert!(row(&rev, slot) == row(&full, k), "decode row {k} in slot {slot} of the reversed call differs");
+    }
+    // a group of 8 exactly, and a call of 3
+    for sel in [vec![3usize, 1, 4, 0, 5, 9, 2, 6], vec![7, 11, 8]] {
+        let got = attention(&mut nv, &subset(&h, &sel), 1024, sel.len());
+        for (slot, &k) in sel.iter().enumerate() {
+            assert!(row(&got, slot) == row(&full, k), "decode row {k} in a call of {} differs", sel.len());
+        }
+    }
+}

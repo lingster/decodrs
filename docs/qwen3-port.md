@@ -157,6 +157,24 @@ prefix 1000: 213, 1,244, 2,745, 3,311, 3,531, 3,533. In process bf16 (16 GiB): 3
 20 GB pool and the first decode attention, in process at prompt 128 gave 380 / 2,840 / 8,694 /
 11,328 / 12,593 / 12,623; not comparable: shorter contexts.)
 
+### SGLang on the same card (the PM's run, SGLang 1.0.0, bf16, same script and arguments)
+
+| concurrency | 1 | 8 | 32 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|
+| no prefix, SGLang / decodrs (w3) | 399 / 347 | 2,177 / 2,152 | 4,246 / 4,421 | 3,352 / 5,548 | 5,114 / 6,003 | 5,870 / 6,054 |
+| 1000-token prefix, SGLang / decodrs (w3) | 388 / 317 | 1,995 / 1,582 | 3,505 / 3,006 | 3,179 / 3,542 | 4,364 / 3,755 | 4,360 / 3,619 |
+
+SGLang's median TTFT: 0.07 s at c128, 0.62 s at c256. With the shared prefix SGLang leads at every
+concurrency but 64 (by 14-21%), and at c1 without it (13%).
+
+Why the shared prefix costs decodrs more: every decode row reads its own K/V, the 1000 shared
+positions included (114,688 B each): at 256 rows of ~1,360 positions that is ~40 GB per pass
+against ~9 GB without the prefix, so decode attention, 12 of 20 ms of a pass without the prefix,
+becomes the whole pass. The decode kernel now launches all rows' CTAs of one 512-key chunk
+together (fb513e9) so the shared chunks are served from L2; reading the shared keys once per
+group of rows (with the per-row arithmetic unchanged) is the next step. Measured split: pending
+a window (`q3_bench --shared=1000`).
+
 ### The account in the brief
 
 The hand-built engine reached 2,143 tok/s on an RTX 3060 (vLLM 2,176, SGLang 2,187 there). On one

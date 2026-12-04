@@ -86,6 +86,11 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // thread: 2 CTAs per SM by registers (at 255 as at 176), K and V blocks
     // of 64 keys in 32 KiB of static shared memory
     ("q3_attn_pf", 255, 32768),
+    // decode attention on the tensor cores: 64 output and 8 score
+    // accumulators, 2 x 32 query fragments; 33 KiB static shared memory
+    // (K and V blocks, reused for the warps' states): 3 CTAs per SM by
+    // shared memory, and by registers while <= 168
+    ("q3_attn_dm", 168, 33280),
     ("q3_rms_rows", 32, 64),
     ("q3_embed_h", 24, 0),
     // Qwen3 16-bit tensor-core linears (q3_gemm.ptx; shared memory is

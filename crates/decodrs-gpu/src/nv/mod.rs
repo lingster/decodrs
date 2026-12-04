@@ -133,6 +133,7 @@ pub mod ink_attn;
 mod ink_prep;
 mod q3;
 mod q3_attn_pf;
+mod q3_attn_dm;
 mod q3_linear;
 
 use std::collections::HashMap;
@@ -327,6 +328,9 @@ pub struct NvBackend {
     /// Prompt rows of `q3_attention` on the tensor cores (`q3_attn_pf`):
     /// `None` = the default (`DECODRS_Q3_ATTN_PF`, on unless `0`).
     pub(crate) q3_attn_pf: Option<bool>,
+    /// Decode rows of `q3_attention` on the tensor cores (`q3_attn_dm`):
+    /// `None` = the default (on unless `DECODRS_Q3_ATTN_DEC=old`: the f32 kernel).
+    pub(crate) q3_attn_dm: Option<bool>,
     pub(crate) attn_mma_ck_smem_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
     pub(crate) stage: stage::Stage,
@@ -477,6 +481,7 @@ impl NvBackend {
                 gdn_rows_rec_smem_set: false,
                 attn_mma_pg_smem_set: false,
                 q3_attn_pf: None,
+                q3_attn_dm: None,
                 attn_mma_ck_smem_set: false,
                 stage: Default::default(),
             })
