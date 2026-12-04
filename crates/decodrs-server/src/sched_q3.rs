@@ -42,6 +42,13 @@ const KEEP_FREE: usize = 1024 * MIB;
 /// sized explicitly, never from what happens to be free.
 const DEFAULT_POOL_MIB: usize = 4096;
 
+/// Generated positions reserved at admission (`DECODRS_Q3_RESERVE`, default
+/// the scheduler's): pages past it are taken as needed, preempting the
+/// youngest request when the pool runs out.
+fn decode_reserve() -> usize {
+    std::env::var("DECODRS_Q3_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(SchedConfig::default().decode_reserve)
+}
+
 /// The pool budget in bytes (0 = what is free, less [`KEEP_FREE`]).
 fn pool_bytes() -> usize {
     std::env::var("DECODRS_Q3_POOL_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_POOL_MIB) * MIB
@@ -67,7 +74,7 @@ pub fn replica<B: Qwen3Ops + Send + 'static>(a: &SchedArgs, be: B, what: &str, b
     eprintln!("srv    load_model: {what}: {live} sequences at once, {rows} rows per pass ({mixed} while sequences decode), context up to {} positions per sequence", a.n_ctx);
     let v = vocab(a.path)?;
     let boundary = v.eog_ids();
-    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, ..SchedConfig::default() };
+    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, decode_reserve: decode_reserve(), ..SchedConfig::default() };
     Ok(Arc::new(SchedEngine::new(Box::new(Q3Batch::new(b)), v, cfg)))
 }
 
@@ -97,7 +104,7 @@ fn null_replica(a: &SchedArgs, ta: f64, tb: f64) -> Result<Arc<dyn Engine>, Stri
     let mixed = a.mixed_rows.max(live + PREFILL_ROOM).min(rows);
     let v = vocab(a.path)?;
     let boundary = v.eog_ids();
-    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, ..SchedConfig::default() };
+    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, decode_reserve: decode_reserve(), ..SchedConfig::default() };
     Ok(Arc::new(SchedEngine::new(Box::new(decodrs_sched::NullForward::new(caps, ta, tb)), v, cfg)))
 }
 
