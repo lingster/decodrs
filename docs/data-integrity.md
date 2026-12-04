@@ -29,8 +29,8 @@ every gate when the switch is on, which doubles the general run (285 s to 568 s)
   19:53 reproduced the 17:30 bits exactly. Same command line, environment and memory layout in
   all four logs. The process was gone before anything could be read back, so neither the card nor
   the tensor is known.
-* An earlier, separate observation of a single-bit change in resident data on the second card is
-  the reason verified uploads exist.
+* Earlier, separately: a rare single-bit change in resident data was seen on the second card
+  (noted in the project's working notes; not re-examined here).
 * After the resident check and the fingerprint record were added: 19 coder runs (95 re-reads),
   one general run (19) and one 35B run (17), about 3,700 GiB read back, no changed block and no
   fingerprint mismatch. An hour is too short to say anything about an event seen twice in a day.
