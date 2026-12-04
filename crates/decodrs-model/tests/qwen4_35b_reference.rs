@@ -109,3 +109,48 @@ fn next_p700_chat() {
 fn next_p700_prose() {
     gate_b("p700_prose");
 }
+
+/// Measurement, not a gate (`--ignored measure_all_prompts`): head / mean
+/// |d| of the CPU reference against the CUDA fixture on every next-token
+/// prompt, smallest first (about 9 tokens/s: the 14 prompts up to 5,000
+/// tokens take about an hour). `DECODRS_Q4_MEASURE_MAX` caps the prompt length,
+/// `DECODRS_Q4_MEASURE_ONLY` names one prompt (and lists its reference tokens),
+/// `DECODRS_Q4_MEASURE_F32_CACHE=1` keeps the cache unrounded.
+#[test]
+#[ignore]
+fn measure_all_prompts() {
+    let Some(m) = model() else { return };
+    let max = std::env::var("DECODRS_Q4_MEASURE_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    // one prompt only, with its 20 reference tokens; the cache kept in f32 instead of rounded to f16
+    let only = std::env::var("DECODRS_Q4_MEASURE_ONLY").ok();
+    let f32_cache = std::env::var("DECODRS_Q4_MEASURE_F32_CACHE").is_ok_and(|v| v == "1");
+    let mut cases: Vec<(&String, &Value)> = all_cases().iter().collect();
+    cases.sort_by_key(|(_, c)| c["prompt_ids"].as_array().unwrap().len());
+    for (name, c) in cases {
+        let toks = ids(&c["prompt_ids"]);
+        if toks.len() > max {
+            continue;
+        }
+        if only.as_ref().is_some_and(|o| o != name) {
+            continue;
+        }
+        let mut st = m.new_state();
+        st.f16_cache = !f32_cache;
+        let t0 = std::time::Instant::now();
+        let logits = m.eval(&mut st, &toks);
+        let top = top_of(&c["top20"]);
+        let lp = q4::log_softmax(&logits);
+        let (head, mean) = q4::distance(&lp, &top);
+        eprintln!("measure {name}: {} tokens in {:.0} s; top1 ref {} mine {}; head max |d| {head:.4}, mean |d| {mean:.4}", toks.len(), t0.elapsed().as_secs_f64(), top[0].0, q4::argmax(&logits));
+        if only.is_some() {
+            for (id, r) in &top {
+                eprintln!("measure {name}:   token {id}: reference {r:.4}, mine {:.4}", lp[*id as usize]);
+            }
+        }
+    }
+}
+
+fn all_cases() -> &'static serde_json::Map<String, Value> {
+    static F: OnceLock<Value> = OnceLock::new();
+    F.get_or_init(|| serde_json::from_str(include_str!("fixtures/qwen4_35b/next_token_top20.json")).unwrap())["cases"].as_object().unwrap()
+}

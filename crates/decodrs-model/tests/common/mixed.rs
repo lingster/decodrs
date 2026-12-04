@@ -3,7 +3,9 @@
 //! whole `qwen4exp` pass: [`Mixed`] runs everything on a device backend
 //! `D`, except a [`Qwen4Ops`] op that `D` does not have yet (it returns
 //! `Error::Unavailable`) or that `DECODRS_Q4_CPU_OPS` names (comma list of
-//! `mix,router,ple,gdn,attn_prep,select,attention`, or `all`): that one runs
+//! `mix,mix_q,router,ple,gdn,attn_prep,select,attention`, or `all`; `mix_q` is
+//! the whole quantized mixer with exact f32 projections, on host copies of
+//! its matrices kept at load): that one runs
 //! as its CPU definition on host copies of the buffers it touches (whole
 //! buffers, downloaded before the op; the ones it writes uploaded after).
 //! Slow for big pools: give the pass a small budget.
@@ -26,12 +28,17 @@ pub struct Mixed<D: Qwen4Ops> {
     force: Vec<String>,
     /// (op, ran on the device) of every call, for the report
     pub log: HashMap<&'static str, (usize, usize)>,
+    /// device matrix -> its CPU twin (the mixers' matrices, when `mix_q` is forced)
+    pub qhost: HashMap<Buf, QMat>,
 }
+
+/// The largest matrix (elements) kept as a CPU twin: a mixer's projection.
+const MIX_Q_MAX: usize = 264 * 8192;
 
 impl<D: Qwen4Ops> Mixed<D> {
     pub fn new(d: D) -> Self {
         let force = std::env::var("DECODRS_Q4_CPU_OPS").map(|s| s.split(',').map(|x| x.trim().to_string()).collect()).unwrap_or_default();
-        Mixed { d, cpu: CpuBackend::new(), shadow: HashMap::new(), written: Vec::new(), force, log: HashMap::new() }
+        Mixed { d, cpu: CpuBackend::new(), shadow: HashMap::new(), written: Vec::new(), force, log: HashMap::new(), qhost: HashMap::new() }
     }
 
     /// Force `ops` onto their CPU definitions from now on (replaces
@@ -84,8 +91,26 @@ impl<D: Qwen4Ops> Mixed<D> {
         Ok(())
     }
 
-    fn forced(&self, op: &str) -> bool {
+    /// `op` is forced by name (`all` does not count).
+    pub fn named(&self, op: &str) -> bool {
+        self.force.iter().any(|f| f == op)
+    }
+
+    pub fn forced(&self, op: &str) -> bool {
         self.force.iter().any(|f| f == op || f == "all")
+    }
+
+    /// `DECODRS_Q4_SEL_DUMP=file`: append the pool ids the device selected for
+    /// the call's last row (`n_top` u32, ascending; meaningless while the
+    /// row is dense), one line per `q4_select` call.
+    pub fn dump_sel(&mut self, n_rows: usize, n_top: usize, sel: View) -> Result<()> {
+        let Ok(path) = std::env::var("DECODRS_Q4_SEL_DUMP") else { return Ok(()) };
+        let mut b = vec![0u8; n_top * 4];
+        self.d.download(sel.add_f32((n_rows - 1) * n_top), &mut b)?;
+        let ids: Vec<String> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]).to_string()).collect();
+        let line = format!("rows {n_rows}: {}\n", ids.join(" "));
+        use std::io::Write;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| Error::Unavailable(e.to_string()))
     }
 
     /// The host copy of `v`, refreshed from the device.
@@ -183,7 +208,14 @@ impl<D: Qwen4Ops> Backend for Mixed<D> {
     fn set_verify_uploads(&mut self, on: bool) { self.d.set_verify_uploads(on) }
     fn set_upload_label(&mut self, l: &str) { self.d.set_upload_label(l) }
     fn upload_verified(&mut self, dst: View, data: &[u8], what: &str) -> Result<()> { self.d.upload_verified(dst, data, what) }
-    fn load_qmat(&mut self, f: QFmt, data: &[u8], rows: usize, cols: usize, n: usize, s: Option<&[f32]>) -> Result<QMat> { self.d.load_qmat(f, data, rows, cols, n, s) }
+    fn load_qmat(&mut self, f: QFmt, data: &[u8], rows: usize, cols: usize, n: usize, s: Option<&[f32]>) -> Result<QMat> {
+        let w = self.d.load_qmat(f, data, rows, cols, n, s)?;
+        if n == 1 && rows * cols <= MIX_Q_MAX && self.named("mix_q") {
+            let h = self.cpu.load_qmat(f, data, rows, cols, n, s)?;
+            assert!(self.qhost.insert(w.buf, h).is_none(), "one buffer per matrix");
+        }
+        Ok(w)
+    }
     fn linear_q(&mut self, w: &QMat, x: View, y: View, n: usize) -> Result<()> { self.d.linear_q(w, x, y, n) }
     fn linear_q_many(&mut self, ops: &[QLinear], n: usize) -> Result<()> { self.d.linear_q_many(ops, n) }
     fn linear_q_experts(&mut self, w: &QMat, x: View, ps: bool, ids: View, k: usize, y: View, n: usize) -> Result<()> { self.d.linear_q_experts(w, x, ps, ids, k, y, n) }
