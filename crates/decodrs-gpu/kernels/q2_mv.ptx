@@ -42,8 +42,3 @@
 {
     #Q2_MV_BODY 0, 0, 1
 }
-
-#MV_PARAMS_T q2_mv_t
-{
-    #Q2_MV_BODY 0, 3, 0
-}

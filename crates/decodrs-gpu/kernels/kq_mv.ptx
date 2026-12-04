@@ -34,11 +34,6 @@
     #KQ_MV_BODY 1, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 0
 }
 
-#MV_PARAMS_T $(name)_mv_t
-{
-    #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 3, 0
-}
-
 #MV_PARAMS $(name)_mv_gin
 {
     #KQ_MV_BODY 0, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC), 0, 1

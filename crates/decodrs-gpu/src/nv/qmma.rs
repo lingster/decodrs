@@ -14,10 +14,6 @@ use crate::{QMat, Result};
 /// cut into slices of rows.
 pub(crate) const SORT_MAX: usize = 2048;
 
-/// Light experts of a prompt chunk go through the few-row kernel (tile
-/// table mode) instead of an 8-pair tensor-core tile.
-const LIGHT_FEW_ROW: bool = true;
-
 /// A wide (64-pair) dense call needs at least this many CTAs (one per SM)
 /// to fill the card; smaller grids keep 32-pair tiles.
 const WIDE_MIN_CTAS: usize = 82;
@@ -84,12 +80,7 @@ impl NvBackend {
         let (pl, pt) = self.sort_buffers(n, light, heavy)?;
         let pth = pt + (4 + 12 * light) as u64;
         self.sort_launch("moe_sort2", w.n_mat, pairs.ids, n, &[Arg::U32(8), Arg::Ptr(pl), Arg::Ptr(pt), Arg::U32(32), Arg::Ptr(pth)])?;
-        // light experts: the few-row kernel's arithmetic over the table
-        // (same bits), or the 8-pair tensor-core tile
-        match kernel(w.fmt, QVar::MvTable) {
-            Some(name) if LIGHT_FEW_ROW => self.q_mv_table(name, w, pw, mb, psc, xq, xd, pairs, py, pl, pt, light)?,
-            _ => self.mma_launch(w, pw, mb, psc, xq, xd, pairs, py, 1, pl, pt, light)?,
-        }
+        self.mma_launch(w, pw, mb, psc, xq, xd, pairs, py, 1, pl, pt, light)?;
         self.mma_launch(w, pw, mb, psc, xq, xd, pairs, py, 4, pl, pth, heavy)
     }
 

@@ -21,7 +21,7 @@
 #include "q_mv_stage.inc"
 
 // (FMT, planes, meta, unit, table, table words)
-#macro KG_MV_BODY MANY, FMT, NP, META, UNIT, TBL, WORDS, DENSE
+#macro KG_MV_BODY MANY, FMT, NP, META, UNIT, TBL, WORDS
     .reg .b32 %w<32>, %c<12>, %m<2>, %dd, %x<4>, %I, %SQ, %one, %tbl, %g<2>, %sb, %kx, %ki, %kv;
     .reg .f32 %ws<8>, %wo<4>, %dx<4>, %kd;
     .reg .b16 %h<2>;
@@ -50,7 +50,7 @@
     #KG_FILL $(TBL), $(WORDS)
     }
     mov.b32 %one, 0x01010101;
-    #MV_PROLOGUE $(32 * (16 * NP + 8 * META + 4)), $(MANY), $(DENSE)
+    #MV_PROLOGUE $(32 * (16 * NP + 8 * META + 4)), $(MANY), 0
     #GROUP_BASE $(32 * (16 * NP + 8 * META + 4))
 #rep p 0 NP
     ld.global.nc.v4.u32 {%c$(4 * p), %c$(4 * p + 1), %c$(4 * p + 2), %c$(4 * p + 3)}, [%wp + $(p * 512)];
@@ -73,22 +73,17 @@
 #macro KG_ENTRIES name, FMT, NP, META, UNIT, TBL, WORDS
 #MV_PARAMS $(name)_mv
 {
-    #KG_MV_BODY 0, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS), 0
+    #KG_MV_BODY 0, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS)
 }
 
 #MV_MANY_PARAMS $(name)_mv_many
 {
-    #KG_MV_BODY 1, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS), 0
-}
-
-#MV_PARAMS_T $(name)_mv_t
-{
-    #KG_MV_BODY 0, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS), 3
+    #KG_MV_BODY 1, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS)
 }
 
 #MV_PARAMS $(name)_mv_glu
 {
-    #KG_MV_BODY 3, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS), 0
+    #KG_MV_BODY 3, $(FMT), $(NP), $(META), $(UNIT), $(TBL), $(WORDS)
 }
 #endmacro
 

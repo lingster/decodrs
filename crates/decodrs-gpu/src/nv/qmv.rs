@@ -80,41 +80,6 @@ impl NvBackend {
 
 }
 
-impl NvBackend {
-    /// The few-row kernel in tile-table mode (`*_mv_t`): CTA (tile, entry)
-    /// computes the entry's pairs (at most 8) of one expert, entries from
-    /// moe_sort2's light table; pre-rounded int8 activations.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn q_mv_table(&mut self, name: &'static str, w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, pairs: &Pairs, py: u64, plist: u64, ptiles: u64, entries: usize) -> Result<()> {
-        let ngl = w.cols / qmat::GROUP;
-        let warps = ngl.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
-        let nt = 8usize;
-        let tbl = table_bytes(w.fmt);
-        let smem = warps * (256 + nt * 144) + ngl * nt * 128 + tbl;
-        if smem > 48 * 1024 {
-            self.set_max_smem(name, 96 * 1024)?;
-        }
-        let args = [
-            Arg::Ptr(pw),
-            Arg::Ptr(mb as u64),
-            Arg::Ptr(pairs.ids),
-            Arg::U32(w.n_mat as u32),
-            Arg::Ptr(xq),
-            Arg::Ptr(xd),
-            Arg::U32(pairs.xdiv as u32),
-            Arg::Ptr(psc),
-            Arg::Ptr(py),
-            Arg::U32(w.rows as u32),
-            Arg::U32(w.cols as u32),
-            Arg::U32(pairs.n as u32),
-            Arg::U32(nt as u32),
-            Arg::Ptr(plist),
-            Arg::Ptr(ptiles),
-        ];
-        self.launch(name, (w.rows.div_ceil(qmat::TILE) as u32, entries as u32), (warps * 32) as u32, smem as u32, &args)
-    }
-}
-
 /// Groups per warp of the gate/up (SITU, GLU) few-row kernels: fewer warps
 /// per CTA let more CTAs share an SM, so that a one-row expert call (10
 /// experts x 20 tiles) runs in one wave.
