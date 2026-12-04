@@ -336,14 +336,11 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("reduce_gated_fold", 42, 4096),
     ("gdn_in", 42, 128),
     // qwen4exp gdn (src/nv/q4_gdn.rs): the conv one head of 128 channels per
-    // CTA, full occupancy; the recurrence 1024 threads holding a head's state
-    // in registers (16 per thread), so <= 64 regs; shared: 16 rows of
-    // k | q, v, gates and outputs
+    // CTA, full occupancy; the recurrence 256 threads holding 32 state rows
+    // in registers (16 per thread), 4 CTAs per SM need <= 64 regs; shared:
+    // 16 rows of k | q, v (32), gates, outputs (32)
     ("q4g_conv", 42, 32),
-    ("q4g_rec", 64, 16 * 1024 + 16 * 512 + 16 * 16 + 16 * 512),
-    // the split form: 32 state rows per 256-thread CTA, 4 CTAs per SM need
-    // <= 64 regs; shared: 16 rows of k | q, v (32), gates, outputs (32)
-    ("q4g_rec4", 64, 16 * 1024 + 16 * 128 + 16 * 16 + 16 * 128),
+    ("q4g_rec", 64, 16 * 1024 + 16 * 128 + 16 * 16 + 16 * 128),
     ("q4g_norm", 42, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),
