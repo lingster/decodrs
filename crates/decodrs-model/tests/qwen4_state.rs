@@ -14,7 +14,7 @@ use decodrs_model::qwen4::state::BlockState;
 use decodrs_model::qwen4::{Qwen4Forward, Qwen4Model};
 
 fn prompt() -> Vec<u32> {
-    let c = common::qwen4::case("next_token_top20", "p100_code");
+    let c = common::qwen4::case("next_token_top20", "p700_prose");
     let mut t = common::qwen4::ids(&c["prompt_ids"]);
     // an EOS of the n-gram window inside the prompt, and 3 positions past a pool boundary
     t.splice(50..50, [248044u32, 13257]);

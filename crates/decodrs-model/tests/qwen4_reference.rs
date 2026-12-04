@@ -24,7 +24,7 @@
 
 mod common;
 
-use common::qwen4::{argmax, case, check_top, ids, log_softmax, top_of, HEAD_TOL, MAX_TIE_FRACTION, TIE};
+use common::qwen4::{argmax, case, check_top, ids, log_softmax, tolerances, top_of, MAX_TIE_FRACTION, TIE};
 use decodrs_model::qwen4::Qwen4Model;
 
 /// Gate (b) for one fixture: the next-token distribution after the prompt.
@@ -52,14 +52,15 @@ fn gate_b(m: Option<&Qwen4Model>, kind: &str, name: &str) {
     if n_sel > 0 {
         eprintln!("{name}: indexer selected on {n_sel} (block, position) pairs; exact ties at the edge {n_tie}; smallest edge gap {min_gap:.3e}");
     }
-    let cpu = (kind == "next_token_top20").then(|| top_of(&case("ggml_cpu_next_token_top20", name)["top20"]));
-    check_top(name, &logits, &top_of(&c["top20"]), cpu);
+    let cpu_kind = kind.replace("next_token_top20", "ggml_cpu_next_token_top20");
+    let cpu = Some(top_of(&case(&cpu_kind, name)["top20"]));
+    check_top(name, &logits, &top_of(&c["top20"]), cpu, tolerances(kind));
 }
 
 /// Gate (c) for one fixture, over all of the reference's greedy tokens:
 /// teacher-forced on the reference's continuation, our argmax must equal the
 /// reference's token at every step except at near-ties (the reference's
-/// own top-2 gap below `TIE` and our gap between the two below `HEAD_TOL`).
+/// own top-2 gap below `TIE` and our gap between the two below the head tolerance).
 fn gate_c(m: Option<&Qwen4Model>, kind: &str, name: &str) {
     let Some(m) = m else { return };
     let c = case(kind, name);
@@ -79,14 +80,14 @@ fn gate_c(m: Option<&Qwen4Model>, kind: &str, name: &str) {
             let r: Vec<f64> = top2[i].as_array().unwrap().iter().map(|p| p[1].as_f64().unwrap()).collect();
             let (ref_gap, our_gap) = (r[0] - r[1], lp[got as usize] - lp[w as usize]);
             eprintln!("{name}: step {i}: mine {got}, ref {w}; reference top-2 gap {ref_gap:.4}, our gap {our_gap:.4}");
-            assert!(ref_gap < TIE && our_gap < HEAD_TOL, "{name}: step {i} differs without a near-tie");
+            assert!(ref_gap < TIE && our_gap < tolerances(kind).0, "{name}: step {i} differs without a near-tie");
             ties.push(i);
         }
         if i + 1 < want.len() {
             logits = m.eval(&mut st, &[w]);
         }
     }
-    assert!(ties.len() as f64 <= MAX_TIE_FRACTION * want.len() as f64, "{name}: {} of {} steps differ", ties.len(), want.len());
+    assert!(ties.len() as f64 <= (MAX_TIE_FRACTION * want.len() as f64).max(1.0), "{name}: {} of {} steps differ", ties.len(), want.len());
     eprintln!(
         "{name}: {} greedy steps, {} differ (near-ties, first at {:?}), {:.0} s",
         want.len(),

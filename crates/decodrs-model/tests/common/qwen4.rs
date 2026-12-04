@@ -7,10 +7,28 @@ use decodrs_model::qwen4::Qwen4Model;
 use serde_json::Value;
 
 /// Largest |logprob difference| allowed per top-20 token of the reference
-/// whose reference logprob is above `TAIL` (the confident head).
+/// whose reference logprob is above `TAIL` (the confident head). General
+/// build: llama.cpp's CPU backend vs its GPU oracle reaches 0.70.
 pub const HEAD_TOL: f64 = 0.8;
-/// Mean |difference| over the top-20 tokens with a reference logprob above `DEEP`.
+/// Mean |difference| over the top-20 tokens with a reference logprob above
+/// `DEEP`. General build: the reference's own CPU-vs-GPU mean reaches 0.46.
 pub const MEAN_TOL: f64 = 0.5;
+/// The coder build (2-3 bit i-quant experts) amplifies rounding more: on
+/// `p100_code` llama.cpp's CPU backend differs from its GPU oracle by 0.79 /
+/// 0.72 (head / mean) and this reference from the CPU backend by 0.90 / 0.43;
+/// a layer-by-layer `llama-eval-callback` comparison (examples/qwen4_trace)
+/// shows drift, no step.
+pub const CODER_HEAD_TOL: f64 = 1.3;
+pub const CODER_MEAN_TOL: f64 = 0.8;
+
+/// `(head, mean)` tolerances of a fixture kind.
+pub fn tolerances(kind: &str) -> (f64, f64) {
+    if kind.starts_with("coder_") {
+        (CODER_HEAD_TOL, CODER_MEAN_TOL)
+    } else {
+        (HEAD_TOL, MEAN_TOL)
+    }
+}
 /// Reference logprobs below this are "tail": checked only by the mean.
 pub const TAIL: f64 = -6.0;
 /// Below this the reference's own backends disagree by whole units: not compared.
@@ -18,7 +36,7 @@ pub const DEEP: f64 = -10.0;
 /// A greedy step (or an argmax) may differ only at a near-tie: the
 /// reference's own top-2 gap there is below `TIE`.
 pub const TIE: f64 = 0.5;
-/// At most this fraction of the greedy steps may differ (near-ties or not).
+/// At most this fraction of the greedy steps (and at least one) may differ (near-ties only).
 pub const MAX_TIE_FRACTION: f64 = 0.05;
 
 /// The general build (`DECODRS_QWEN4_MODEL`), loaded once per test binary.
@@ -45,7 +63,7 @@ fn load(cell: &'static OnceLock<Option<Qwen4Model>>, env: &str) -> Option<&'stat
 }
 
 fn fixture(kind: &str) -> &'static Value {
-    static F: OnceLock<[Value; 5]> = OnceLock::new();
+    static F: OnceLock<[Value; 6]> = OnceLock::new();
     let all = F.get_or_init(|| {
         [
             include_str!("../fixtures/qwen4exp/next_token_top20.json"),
@@ -53,10 +71,11 @@ fn fixture(kind: &str) -> &'static Value {
             include_str!("../fixtures/qwen4exp/coder_next_token_top20.json"),
             include_str!("../fixtures/qwen4exp/coder_greedy_300.json"),
             include_str!("../fixtures/qwen4exp/ggml_cpu_next_token_top20.json"),
+            include_str!("../fixtures/qwen4exp/coder_ggml_cpu_next_token_top20.json"),
         ]
         .map(|s| serde_json::from_str(s).unwrap())
     });
-    let i = ["next_token_top20", "greedy_300", "coder_next_token_top20", "coder_greedy_300", "ggml_cpu_next_token_top20"]
+    let i = ["next_token_top20", "greedy_300", "coder_next_token_top20", "coder_greedy_300", "ggml_cpu_next_token_top20", "coder_ggml_cpu_next_token_top20"]
         .iter()
         .position(|&k| k == kind)
         .unwrap_or_else(|| panic!("no fixture {kind}"));
@@ -64,7 +83,7 @@ fn fixture(kind: &str) -> &'static Value {
 }
 
 /// `kind` = `[coder_]next_token_top20`, `[coder_]greedy_300`, or
-/// `ggml_cpu_next_token_top20` (llama.cpp's own CPU backend on the general
+/// `[coder_]ggml_cpu_next_token_top20` (llama.cpp's own CPU backend on the general
 /// build's next-token prompts: the measure of the reference's noise).
 pub fn case(kind: &str, name: &str) -> &'static Value {
     let c = &fixture(kind)["cases"][name];
@@ -99,7 +118,7 @@ pub fn distance(lp: &[f64], top: &[(u32, f64)]) -> (f64, f64) {
 }
 
 /// Compare our next-token distribution with the reference top-20.
-pub fn check_top(name: &str, logits: &[f32], top: &[(u32, f64)], cpu: Option<Vec<(u32, f64)>>) {
+pub fn check_top(name: &str, logits: &[f32], top: &[(u32, f64)], cpu: Option<Vec<(u32, f64)>>, (head_tol, mean_tol): (f64, f64)) {
     let lp = log_softmax(logits);
     let (head_max, mean) = distance(&lp, top);
     if let Some(cpu) = cpu {
@@ -116,6 +135,6 @@ pub fn check_top(name: &str, logits: &[f32], top: &[(u32, f64)], cpu: Option<Vec
     }
     let near_tie = top.len() > 1 && top[0].1 - top[1].1 < TIE;
     assert!(mine == top[0].0 || near_tie, "{name}: argmax {mine} != reference {}", top[0].0);
-    assert!(head_max <= HEAD_TOL, "{name}: head |d| {head_max} > {HEAD_TOL}");
-    assert!(mean <= MEAN_TOL, "{name}: mean |d| {mean} > {MEAN_TOL}");
+    assert!(head_max <= head_tol, "{name}: head |d| {head_max} > {head_tol}");
+    assert!(mean <= mean_tol, "{name}: mean |d| {mean} > {mean_tol}");
 }
