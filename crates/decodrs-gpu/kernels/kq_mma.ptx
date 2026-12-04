@@ -104,7 +104,7 @@
 #macro KQ_MMA_BODY NJ, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
     .reg .b32 %c<4>, %e<4>, %a<4>, %b<2>, %m<2>, %dd, %ra<2>, %qoff, %slo, %shi, %R<2>;
     .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb;
-    .reg .f32 %tot<16>, %acc<16>, %ws<8>, %wo<4>, %rs<16>, %ro<8>, %dx<2>, %kd, %kdm;
+    .reg .f32 %tot<$(4 * NJ)>, %acc<$(4 * NJ)>, %ws<8>, %wo<4>, %rs<16>, %ro<8>, %dx<2>, %kd, %kdm;
     .reg .b16 %h<2>;
 #if TABLE
     #IQ4_TABLE
@@ -226,6 +226,12 @@
 }
 
 #endrep
+// 64 pairs per tile: wide dense calls (a prompt chunk's projections)
+#MMA_PARAMS $(name)_mma_j8
+{
+    #KQ_MMA_BODY 8, $(LO), $(HI), $(UNIT), $(MIN), $(BIAS), $(TABLE), $(DSEC)
+}
+
 #endmacro
 
 #KQ_MMA_ENTRIES q3k, 2, 1, 16, 0, 4, 0, 1

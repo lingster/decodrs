@@ -43,6 +43,10 @@ impl NvBackend {
             13..=18 => 3,
             _ => 4,
         };
+        // a wide dense call (a prompt chunk's projections) takes 64-pair
+        // tiles where the format has them: each weight tile decoded for
+        // twice the pairs
+        let nj = if pairs.ids == 0 && n >= 64 && kernel(w.fmt, QVar::Mma(8)).is_some() { 8 } else { nj };
         let tn = 8 * nj;
         let (plist, ptiles, grid_y) = if pairs.ids == 0 {
             (0, 0, n.div_ceil(tn))
@@ -70,7 +74,10 @@ impl NvBackend {
         // two stages of (two weight cells, tn x 144 activation bytes), the
         // pair ids and x offsets
         // (NVFP4: + the 256-entry ue4m3 table)
-        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256 + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 } + table_bytes(w.fmt);
+        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256.max(8 * tn) + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 } + table_bytes(w.fmt);
+        if smem > 48 * 1024 {
+            self.set_max_smem(name, 96 * 1024)?;
+        }
         self.launch(
             name,
             (w.rows.div_ceil(64) as u32, grid_y as u32),

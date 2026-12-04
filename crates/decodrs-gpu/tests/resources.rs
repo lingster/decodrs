@@ -321,6 +321,18 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q5_0_mv_gin", 80, 0),
     ("iq4nl_mv_gin", 80, 0),
     ("q8_act_glu", 42, 0),
+    // 64-pair tensor-core tiles (wide dense calls): 32 accumulators and
+    // 32 partial sums per thread plus the decode: one or two 128-thread
+    // CTAs per SM
+    ("q2_mma_j8", 255, 0),
+    ("q3k_mma_j8", 255, 0),
+    ("q4k_mma_j8", 255, 0),
+    ("q5k_mma_j8", 255, 0),
+    ("q6k_mma_j8", 255, 0),
+    ("iq4xs_mma_j8", 255, 0),
+    ("q4_0_mma_j8", 255, 0),
+    ("q5_0_mma_j8", 255, 0),
+    ("iq4nl_mma_j8", 255, 0),
     // the GLU of a stacked gate/up product (kernels/qglu.ptx): elementwise
     ("glu_split", 42, 0),
     // --- Inkling-2 glue (kernels/inkg_*.ptx) ---
