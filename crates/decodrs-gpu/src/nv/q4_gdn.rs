@@ -29,11 +29,17 @@ const CH: usize = 8;
 /// Static shared memory of `q4g_rec` is below 48 KiB; threads per CTA.
 const REC_THREADS: u32 = 1024;
 
-/// `DECODRS_Q4_GDN=split`: the recurrence as 4 CTAs per head and a norm
-/// launch (`q4g_rec4` + `q4g_norm`), else one CTA per head (`q4g_rec`).
-/// Both give the same bits.
-fn split() -> bool {
-    std::env::var("DECODRS_Q4_GDN").is_ok_and(|v| v == "split")
+/// Which form of the recurrence a call runs: `DECODRS_Q4_GDN=one|split`
+/// forces one; by default a call of one row takes one CTA per head
+/// (`q4g_rec`, two launches), any other the split form (`q4g_rec4` +
+/// `q4g_norm`: 4 CTAs per head fill the card). Both give the same bits, so
+/// the choice never changes a result (tests/q4_gdn_split.rs).
+fn split(n_rows: usize) -> bool {
+    match std::env::var("DECODRS_Q4_GDN").as_deref() {
+        Ok("split") => true,
+        Ok("one") => false,
+        _ => n_rows > 1,
+    }
 }
 
 fn shape(msg: String) -> Error {
@@ -59,7 +65,7 @@ impl NvBackend {
             self.ptr(b.into(), r * c * 4)?
         };
         self.q4_gdn_conv(a, ps, py, c)?;
-        if split() {
+        if split(r) {
             self.q4_gdn_rec4(a, ps, py)
         } else {
             self.q4_gdn_rec(a, ps, py)
