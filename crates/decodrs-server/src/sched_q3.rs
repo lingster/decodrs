@@ -42,11 +42,18 @@ const KEEP_FREE: usize = 1024 * MIB;
 /// sized explicitly, never from what happens to be free.
 const DEFAULT_POOL_MIB: usize = 4096;
 
-/// Generated positions reserved at admission (`DECODRS_Q3_RESERVE`, default
-/// the scheduler's): pages past it are taken as needed, preempting the
-/// youngest request when the pool runs out.
+/// Generated positions reserved at admission when `DECODRS_Q3_RESERVE` is
+/// not set: pages past it are taken as needed, preempting the youngest
+/// request when the pool runs out. The scheduler's default (256) admits a
+/// third fewer sequences into a 6 GiB pool; with the null model
+/// (1.5 ms + 30 us/row, c128, 6 GiB) 16-64 halved the median time to first
+/// token (0.19 -> 0.08-0.10 s) at the same throughput
+/// (`q06-logs/null_policy.txt`). A per-model setting: the scheduler and the
+/// other models are unchanged.
+const DEFAULT_RESERVE: usize = 32;
+
 fn decode_reserve() -> usize {
-    std::env::var("DECODRS_Q3_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(SchedConfig::default().decode_reserve)
+    std::env::var("DECODRS_Q3_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_RESERVE)
 }
 
 /// The pool budget in bytes (0 = what is free, less [`KEEP_FREE`]).
