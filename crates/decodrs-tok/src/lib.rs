@@ -615,9 +615,8 @@ impl Tokenizer {
         };
         lens.clear();
         match self.pre {
-            PreType::Qwen35 => pretok::split_qwen35(&cpts, lens),
-            PreType::Qwen2 => pretok::split_qwen2(&cpts, lens),
             PreType::Qwen35 | PreType::Qwen4 => pretok::split_qwen35(&cpts, lens),
+            PreType::Qwen2 => pretok::split_qwen2(&cpts, lens),
             PreType::Inkling2 => pretok_gpt4o::split_gpt4o(&cpts, lens),
         }
         let mut start = 0usize;
