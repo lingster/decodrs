@@ -40,8 +40,8 @@ Tests (`crates/decodrs-model/tests/`):
   next-token top-20 on all 17 prompts up to 10,049 tokens, every argmax equal; worst head
   |d| 0.69 (p10000_prose), worst mean 0.48 (p3000_repeat), limits 0.8 / 0.5 (the reference's
   own CPU-vs-GPU band). Greedy, teacher-forced, 300 steps: every difference at an oracle near-tie
-  (p100_code 9 of 41 near-ties, p700_chat 3 of 37, p100_prose 4 of 44, p700_repeat 0,
-  p10_english 0), except one measured knife edge (below). The fixtures together, one row each
+  (p100_code 9 of 41 near-ties, p700_chat 3 of 37, p100_prose 4 of 44, p3000_chat 6 of 77,
+  p700_repeat 0, p10_english 0), except one measured knife edge (below). The fixtures together, one row each
   per pass, give logits bit-identical to each alone at every step. Logit fingerprints are
   printed per prompt and are the acceptance test for kernel changes that claim unchanged bits.
 * `tests/common/mixed.rs` (test-only backend): runs an op on its CPU definition on host copies
@@ -73,13 +73,26 @@ only at oracle near-ties" and lists this step in `KNIFE_EDGES` with the evidence
 `knife_edge_p3000_chat` re-measures it (with the router on its CPU definition the step must agree
 with the oracle).
 
+## Host side
+
+`token_embd` rows and the n-gram table rows are read from the mapped shards for every row of
+every pass, so their page-cache state is part of the speed. Measured (`examples/q4_host_bench.rs`):
+a token's 16 table rows cost 4.8 us warm; cold, with the kernel's default readahead, 4.1 ms one
+token at a time (readahead pulled 6.7 GB for 4,000 tokens), 0.94 ms with `MADV_RANDOM`, and tens
+of ms under other processes' I/O. Both shards (35 + 27 GB) do not fit 62 GB of RAM: with shard 1
+still cached after the upload the table was evicted and a `-np 1` server decoded a 2,069-token
+prompt at 1.8 tok/s. So after the upload the pass unmaps shard 1 and drops it from the page cache,
+reads `token_embd` back, and reads the whole table in on a background thread (10-33 s);
+`DECODRS_Q4_WARM_TABLE=0` leaves the page cache alone.
+
 ## Performance
 
 See `/data/cache/bonsai/q-dev-logs/timing.md` for the measurements per change. At the time of
 writing: decode 92-95 tok/s for one sequence (llama.cpp 74-78), 387 tok/s summed for 8;
-prefill 1,481-1,563 tok/s in 256-row chunks (llama.cpp 1,751-1,983 on long prompts);
-agentbench on the reference trace 36.6 s against llama.cpp's 68.2 s, with no second-run penalty
-(the scheduler's staleness-before-class eviction).
+through the server with a warm table, a 2,070-token prompt prefills at 2,320-2,770 tok/s
+(llama.cpp 1,751) and decodes at 88-91 tok/s; agentbench on the reference trace 34.3-37.2 s
+against llama.cpp's 68.2 s, with no second-run penalty (the scheduler's staleness-before-class
+eviction). The 8K single-stream row is still to be measured on quiet cards.
 
 ## Not done here
 
