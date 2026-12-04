@@ -73,7 +73,19 @@ x  += q3_linear(Wdown, a)
 
 ### Attention
 
-The Inkling kernel (`ink_attn_body.inc`) gained two compile-time switches, `G` (query heads per KV
+* **Decode rows** (`RowKind::Decode`, one generated token per sequence): `q3_attn_dec.ptx`,
+  one CTA per (row, KV head, chunk of 512 absolute key positions), 4 warps over interleaved 8-key
+  slices, lanes = (key, 32-dim slice), queries in registers; chunks merged in order
+  (`q3_attn_dec_merge`). Near bandwidth at 256 rows (11.9 ms for 8.8 GB of K/V: 740 GB/s).
+* **Prompt rows**: `q3_attn_pf.ptx` on the tensor cores, tiles of 32 absolute positions, keys in
+  blocks of 64 absolute positions, q and P each carried as two f16 parts (high + low, ~2^-22),
+  f32 accumulation; a row's bits do not depend on how its prompt was cut (tested at cuts of
+  1/7/31/all rows). 2.5 ms against 6.3 ms on CUDA cores in a 1024-row prefill pass.
+  `DECODRS_Q3_ATTN_PF=0` selects the CUDA-core kernel below.
+* The arithmetic is chosen by the row's kind, never by the pass: the decode entries go first in
+  the row table and the two kernels split the rows.
+
+The CUDA-core prompt kernel is Inkling's (`ink_attn_body.inc`), which gained two compile-time switches, `G` (query heads per KV
 head) and `PLAIN` (no relative bias, no sink logit, no gate). `q3_attn.ptx` / `q3_attn_r1.ptx`
 instantiate it with G = 2, PLAIN = 1. The expanded PTX of `ink_attn` and `ink_attn_r1` is
 code-identical to before (only comment lines differ), so Inkling is untouched.
@@ -95,11 +107,41 @@ not depend on the page size (one table read per key row).
   rows bit-identical alone vs together and chunks of 31 vs 256; forks bit-identical to sequences
   alone. The Q8_0 file is checked against its own oracle (`fixtures/qwen3/q8_*.json`, upstream
   llama-server on the Q8_0 file): its 8-bit activations move e.g. the one-token logprobs by 1.2
-  against the bf16 oracle.
+  against the bf16 oracle. Its tolerances are 3.5x the bf16 ones, from a measured noise floor:
+  llama.cpp's own CPU vs GPU backends on the Q8_0 file differ by 0.44 (head) / 0.149 (mean),
+  against 0.115 / 0.029 on bf16 (`q06-logs/q8_cpu_ref.sh`).
+* The bf16 arithmetic of the linears: the input row rounded to bf16, exact products, f32
+  accumulation in 1024-column segments in a fixed order (`kernels/q3_gemm.ptx`); measured on the
+  real file within head 0.053 / mean 0.022 of the oracle (bf16 CPU reference in plain f32: 0.048 /
+  0.031).
 * Tiny random model (`tests/qwen3_batch.rs`, CPU backend or `DECODRS_Q3_BACKEND=nv`), scheduler
   (`decodrs-sched/tests/q3.rs`: requests equal alone, `ignore_eos`), ops (`decodrs-gpu/tests/q3_*.rs`).
 
-## 5. Performance
+## 5. Performance (one RTX 3090, GPU 1 exclusive, 2026-12-04; log: `/data/cache/bonsai/q06-logs/timing.md`)
 
-See `/data/cache/bonsai/q06-logs/timing.md` for the per-change log; the report table is in the
-final report.
+Server, `bench/throughput.py` (256 requests, prompts 16-512 tokens, 64-256 generated, greedy,
+`ignore_eos`), aggregate tok/s, decodrs (bf16, 6 GiB pool) / vLLM (bf16, `--gpu-memory-utilization
+0.35`, the PM's clean runs):
+
+| concurrency | 1 | 8 | 32 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|
+| no prefix | 347 / 358 | 2,152 / 2,068 | 4,421 / 3,928 | 5,548 / 5,072 | 6,003 / 6,087 | 6,054 / 5,847 |
+| median TTFT, ms | 15 / 11 | 22 / 19 | 33 / 39 | 52 / 51 | 320 / 107 | 1,664 / 713 |
+| 1000-token shared prefix | 317 / 335 | 1,582 / 1,465 | 3,006 / 2,442 | 3,542 / 2,784 | 3,755 / 2,985 | 3,619 / 2,812 |
+
+Q8_0 (same workload): 447 / 2,318 / 4,558 / 5,595 / 5,740 / 5,592.
+
+Where the time goes (in process, `examples/q3_bench`): a 256-row decode pass is ~20 ms, of which
+attention ~12 ms (bandwidth: every sequence reads its own K/V), the linears ~7 ms, the head 1.5 ms;
+a 1024-row prefill pass is ~27 ms (gate_up 7.2, down 5.7, qkv 5.2, attn_output 4.1, attention 2.5,
+prep 1.4). At 1-8 rows a pass is ~3 ms against a weight-read floor of 1.4 ms: launch- and
+latency-bound (~170 launches). The host path (scheduler, sampling, HTTP) is 2-4% of a step,
+measured with a null model (`DECODRS_Q3_NULL`, `examples/host_bench`, `DECODRS_SCHED_PROFILE`).
+
+Knobs: `DECODRS_Q3_POOL_MIB` (default 4096), `DECODRS_Q3_ROWS` (rows per pass, 512),
+`DECODRS_Q3_RESERVE`, `DECODRS_Q3_ATTN_PF`, `DECODRS_Q3_SPLIT` (K split, off: measured slower),
+`DECODRS_Q3_FUSE` (fused input prep, off: measured slower).
+
+Not done: CUDA graphs for small passes; a faster prefill (the GEMMs at 1024 rows run at 35-53
+TFLOPS); TTFT at 128-256 concurrent requests is 2-3x vLLM's (prefill throughput, not scheduling:
+larger row caps and smaller decode reservations changed nothing on a null model).
