@@ -18,7 +18,9 @@
 //! backends do (q8_1 / q8_K), so it sits in that band, not at rounding
 //! level from the f32 reference. Greedy: teacher-forced on the oracle's 300
 //! tokens, a step may differ only at an oracle near-tie (`common/qwen4.rs`).
-//! The CPU backend (a plain f64 oracle: slow, 35 GB of host copies) runs
+//! On a device every op it lacks (or `DECODRS_Q4_CPU_OPS` names) runs as
+//! its CPU definition (`common::mixed`; a small pool then:
+//! `DECODRS_Q4_BUDGET_MIB`, per part). The CPU backend (a plain f64 oracle: slow, 35 GB of host copies) runs
 //! only the prompts of at most 16 tokens.
 
 mod common;
@@ -27,6 +29,7 @@ mod q4;
 
 use std::sync::{Arc, Mutex};
 
+use common::mixed::Mixed;
 use common::q4_driver::Driver;
 use decodrs_gpu::q4::Qwen4Ops;
 use decodrs_model::qwen4::batch::{Q4BatchOptions, Qwen4Batch};
@@ -45,7 +48,8 @@ fn options() -> Q4BatchOptions {
     if on_cpu() {
         Q4BatchOptions { n_ctx: 1024, page_rows: 256, max_rows: 64, max_seq_rows: 64, max_seqs: 8, split: None, budget_bytes: 512 << 20, keep_free: 0 }
     } else {
-        Q4BatchOptions { n_ctx: 16384, page_rows: 256, max_rows: 256, max_seq_rows: 256, max_seqs: 8, split: None, budget_bytes: 0, keep_free: 3 << 29 }
+        let budget = std::env::var("DECODRS_Q4_BUDGET_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |m| m << 20);
+        Q4BatchOptions { n_ctx: 16384, page_rows: 256, max_rows: 256, max_seq_rows: 256, max_seqs: 8, split: None, budget_bytes: budget, keep_free: 3 << 29 }
     }
 }
 
@@ -71,16 +75,16 @@ fn with_driver<B: Qwen4Ops>(slot: &'static Slot<B>, env: &str, mk: fn() -> B, f:
     f(&mut g.as_mut().unwrap().1)
 }
 
-static NV2: Slot<decodrs_gpu::nv2::Nv2Backend> = Mutex::new(None);
-static NV: Slot<decodrs_gpu::nv::NvBackend> = Mutex::new(None);
+static NV2: Slot<Mixed<decodrs_gpu::nv2::Nv2Backend>> = Mutex::new(None);
+static NV: Slot<Mixed<decodrs_gpu::nv::NvBackend>> = Mutex::new(None);
 static CPU: Slot<decodrs_gpu::cpu::CpuBackend> = Mutex::new(None);
 
 /// Run `$f(&mut driver, args..)` on the selected backend's driver of `$env`.
 macro_rules! on_driver {
     ($env:expr, $f:ident $(, $a:expr)*) => {
         match backend().as_str() {
-            "nv2" => with_driver(&NV2, $env, || decodrs_gpu::nv2::Nv2Backend::new().unwrap(), |d| $f(d $(, $a)*)),
-            "nv" => with_driver(&NV, $env, || decodrs_gpu::nv::NvBackend::new().unwrap(), |d| $f(d $(, $a)*)),
+            "nv2" => with_driver(&NV2, $env, || Mixed::new(decodrs_gpu::nv2::Nv2Backend::new().unwrap()), |d| $f(d $(, $a)*)),
+            "nv" => with_driver(&NV, $env, || Mixed::new(decodrs_gpu::nv::NvBackend::new().unwrap()), |d| $f(d $(, $a)*)),
             _ => with_driver(&CPU, $env, decodrs_gpu::cpu::CpuBackend::new, |d| $f(d $(, $a)*)),
         }
     };

@@ -13,10 +13,13 @@
 //!   evaluated alone: bit for bit.
 //!
 //! `DECODRS_Q4_BACKEND=nv` runs on the NVIDIA backend (GPU 0), `nv2` on
-//! the two-card backend (blocks 0-3 on card 0, 4-7 on card 1).
+//! the two-card backend (blocks 0-3 on card 0, 4-7 on card 1), each through
+//! `common::mixed::Mixed`: an op the device does not have yet (or one named
+//! in `DECODRS_Q4_CPU_OPS`) runs as its CPU definition.
 
 mod common;
 
+use common::mixed::Mixed;
 use common::q4_driver::{tiny_options, Driver};
 use common::qwen4_tiny::{tiny_qwen4, EOS, VOCAB};
 use decodrs_gpu::cpu::CpuBackend;
@@ -45,8 +48,8 @@ fn backend() -> String {
 macro_rules! on_backend {
     ($body:ident) => {
         match backend().as_str() {
-            "nv" => $body(&|| decodrs_gpu::nv::NvBackend::new().unwrap()),
-            "nv2" => $body(&|| decodrs_gpu::nv2::Nv2Backend::new().unwrap()),
+            "nv" => $body(&|| Mixed::new(decodrs_gpu::nv::NvBackend::new().unwrap())),
+            "nv2" => $body(&|| Mixed::new(decodrs_gpu::nv2::Nv2Backend::new().unwrap())),
             _ => $body(&CpuBackend::new),
         }
     };

@@ -42,8 +42,10 @@ impl Backend for Nv2Backend {
         if data.is_empty() {
             return Ok(());
         }
-        // where this upload was read first the last time, else the first device
-        let d = self.affinity.get(&(dst.buf.0, dst.off)).copied().unwrap_or(0);
+        // a one-device buffer (weights, placed pools) on its device; else where
+        // this upload was read first the last time, else the first device
+        let home = self.entry(dst.buf)?.home;
+        let d = home.unwrap_or_else(|| self.affinity.get(&(dst.buf.0, dst.off)).copied().unwrap_or(0));
         let was_param = self.entry(dst.buf)?.param;
         self.taint = None;
         let v = self.wr(d, dst, data.len())?;

@@ -6,6 +6,8 @@
 pub mod fixtures;
 pub mod ink_driver;
 pub mod inkling;
+pub mod mixed;
+pub mod mixed_ops;
 pub mod q4_driver;
 pub mod qwen4_tiny;
 
