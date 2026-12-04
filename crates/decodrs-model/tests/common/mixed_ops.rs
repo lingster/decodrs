@@ -2,8 +2,8 @@
 //! [`Qwen4Ops`] of [`Mixed`]: each op on the device, or its CPU definition
 //! on host copies of every buffer it reads (`r`) and writes (`w`).
 
-use decodrs_gpu::q4::{ConvState, InkDense, InkRows, KvPages, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4IdxPrep, Q4Mix, Q4Out, Q4Pages, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
-use decodrs_gpu::{Buf, QLinear, Result, View};
+use decodrs_gpu::q4::{ConvState, InkDense, InkRows, KvPages, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4IdxPrep, Q4Mix, Q4MixQ, Q4Out, Q4Pages, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use decodrs_gpu::{Buf, Error, QLinear, QMat, Result, View};
 
 use super::mixed::Mixed;
 
@@ -29,6 +29,10 @@ impl<D: Qwen4Ops> Mixed<D> {
     fn opt(&mut self, v: Option<View>) -> Result<Option<View>> {
         v.map(|v| self.r(v)).transpose()
     }
+    /// The CPU twin of a mixer matrix (kept at load when `mix_q` is forced).
+    fn twin(&self, w: &QMat) -> Result<QMat> {
+        self.qhost.get(&w.buf).copied().ok_or_else(|| Error::Shape(format!("mix_q: no CPU twin of a {} x {} matrix", w.rows, w.cols)))
+    }
 }
 
 impl<D: Qwen4Ops> Qwen4Ops for Mixed<D> {
@@ -52,6 +56,22 @@ impl<D: Qwen4Ops> Qwen4Ops for Mixed<D> {
             let (norm, down, up, inject) = (m.r(a.norm)?, m.r(a.down)?, m.r(a.up)?, m.opt(a.inject)?);
             let (cur, inj) = (m.w(a.cur)?, if a.inject.is_some() { m.w(a.inj)? } else { m.r(a.inj)? });
             m.cpu.q4_mix(&Q4Mix { res, add, norm, down, up, inject, cur, inj, ..*a })
+        })
+    }
+
+    /// Forced (`mix_q`): the whole quantized mixer as the CPU definition
+    /// (exact f32 projections); otherwise the composition, op by op.
+    fn q4_mix_q(&mut self, a: &Q4MixQ) -> Result<()> {
+        if !self.named("mix_q") {
+            return decodrs_gpu::q4::mix_q_composed(self, a);
+        }
+        self.run("mix_q", a, |_, _| Err(Error::Unavailable("mix_q is forced".into())), |m, a| {
+            let add = m.add(&a.add)?;
+            let res = if a.add.is_some() { m.w(a.res)? } else { m.r(a.res)? };
+            let (down, up, inject) = (m.twin(&a.down)?, m.twin(&a.up)?, a.inject.map(|w| m.twin(&w)).transpose()?);
+            let (norm, xn, lo, g) = (m.r(a.norm)?, m.w(a.xn)?, m.w(a.lo)?, m.w(a.g)?);
+            let (cur, inj) = (m.w(a.cur)?, if a.inject.is_some() { m.w(a.inj)? } else { m.r(a.inj)? });
+            m.cpu.q4_mix_q(&Q4MixQ { res, add, norm, down, inject, up, cur, inj, xn, lo, g, ..*a })
         })
     }
 
