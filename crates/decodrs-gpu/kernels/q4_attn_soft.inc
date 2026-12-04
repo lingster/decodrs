@@ -1,11 +1,13 @@
 // q4_attn (kernels/q4_attn.ptx), inline: the online softmax step of a
-// sub-block. Warp w takes vectors w, w + 4, w + 8; lane L the entries 4L..4L+3.
+// sub-block. Warp w takes vectors w, w + 4, ... (< G); lane L the entries 4L..4L+3.
 //   m' = max(m, max_j s_j),  alpha = exp(m - m'),  p_j = exp(s_j - m'),
 //   l' = l alpha + sum_j p_j          (alpha = 1, p = 0 while m' = -inf)
     shl.b32 %w, %lane, 4;
     add.u32 %w, %w, %base;
-#rep z 0 G / 4
+#rep z 0 (G + 3) / 4
     add.u32 %u, %warp, $(4 * z);
+    setp.ge.u32 %p, %u, $(G);
+    @%p bra L_sm_$(z);
     shl.b32 %e, %u, 9;               // v * SUB * 4
     add.u32 %e, %e, %w;
     ld.shared.v4.f32 {%qf0, %qf1, %qf2, %qf3}, [%e + $(SC_OFF)];

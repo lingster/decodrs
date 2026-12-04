@@ -8,7 +8,7 @@
 //! and the tail); chunks are fixed blocks of [`Q4_CHUNK`] entries of that
 //! list, so a row's bits depend on its query, its list and the cache only.
 
-use super::q4_attn::{shape, Q4_GROUP, Q4_HD};
+use super::q4_attn::{shape, Q4_GROUPS, Q4_HD};
 use super::{Arg, NvBackend};
 use crate::q4::Q4Attn;
 use crate::Result;
@@ -22,9 +22,10 @@ impl NvBackend {
     pub(crate) fn q4_attention_nv(&mut self, a: &Q4Attn) -> Result<()> {
         const W: &str = "q4_attention";
         let (nr, nh, nkv) = (a.rows.n_rows, a.n_head, a.n_head_kv);
-        if a.hd != Q4_HD || nkv == 0 || nh != Q4_GROUP * nkv {
-            return Err(shape(W, format!("the kernels serve head dim {Q4_HD} and {Q4_GROUP} query heads per KV head (got {}, {nh} / {nkv})", a.hd)));
-        }
+        let entry = Q4_GROUPS.iter().find(|g| nkv > 0 && nh == g.0 * nkv).map(|g| g.1);
+        let Some(entry) = entry.filter(|_| a.hd == Q4_HD) else {
+            return Err(shape(W, format!("the kernels serve head dim {Q4_HD} and {:?} query heads per KV head (got {}, {nh} / {nkv})", Q4_GROUPS.map(|g| g.0), a.hd)));
+        };
         if a.sel.is_some() && (a.ratio == 0 || a.n_top == 0) {
             return Err(shape(W, "a selection needs ratio > 0 and n_top > 0".into()));
         }
@@ -57,7 +58,7 @@ impl NvBackend {
         let pp = self.ptr(part.into(), part_bytes)?;
         let [tbl, stride, prows, bb] = c.args();
         self.launch(
-            "q4_attn",
+            entry,
             (maxch as u32, (nr * nkv) as u32),
             128,
             0,
