@@ -66,6 +66,21 @@ the newer CPU-only one) agree to three decimals in every row.
 The difference is full size at step 1 and does not grow with the step. `-ctk f32 -ctv f32` changes
 no digit (whether this architecture's cache honours the flag was not checked).
 
+Flash-Next (general Q2_0, its own p100_prose fixture, same script, llama.cpp 8c447d5 CPU;
+`/data/cache/bonsai/qwen38-ref/fx_cpu_modes2.out`) shows the same dependence at about a third of
+the size and without an argmax change at these steps:
+
+| evaluation | step 1 | step 3 | step 5 |
+|---|---|---|---|
+| one batch | 11 -0.607, 220 -1.759 | 18 -1.180, 16 -1.545 | 18295 -0.212, 5213 -1.778 |
+| split after token 50 | 11 -0.571, 220 -1.733 | 18 -1.091, 16 -1.615 | 18295 -0.189, 5213 -1.956 |
+| last token alone | 11 -0.700, 220 -1.504 | 18 -1.071, 16 -1.607 | 18295 -0.199, 5213 -1.853 |
+| one token per step | 11 -0.700, 220 -1.504 | 18 -1.167, 16 -1.558 | 18295 -0.196, 5213 -1.877 |
+| CUDA fixture | 11 -0.673, 220 -1.468 | 18 -1.132, 16 -1.552 | 18295 -0.204, 5213 -1.836 |
+
+Its spread is 0.03-0.26 logprob over the partitions tried, against 0.3-1.0 on the 35B, which is
+why Flash-Next's greedy gates hold against incrementally generated fixtures and the 35B's do not.
+
 ## 3. Where it starts: below 1e-4, then roughly tenfold per block
 
 `llama-eval-callback` dumps of one 150-token prompt as one ubatch and as three ubatches of 50, last
@@ -178,7 +193,6 @@ the first failure.
   exact (attention, GDN and the expert products were not isolated), and how many routed experts
   flip per block.
 * `Qwen4Batch` on the CPU backend beyond a few hundred tokens (about 10 minutes per 100 tokens).
-* Whether Flash-Next's llama.cpp path shows the same partition dependence.
 
 ## 9. Proposals (not adopted)
 
