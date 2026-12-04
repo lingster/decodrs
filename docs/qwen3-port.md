@@ -238,7 +238,12 @@ kernels and shapes is seen (so one graph per pass shape: rows, key chunks, promp
 arguments that changed rewritten in place, 64 graphs kept (least recently replayed dropped). Same
 kernels, arguments and order as direct launches, so the same bits (`tests/qwen3_replay.rs`: tiny
 model, changing row counts, the real file; `decodrs-gpu/tests/pass_replay.rs`). A launch is
-counted once either way. Timing: pending a window.
+counted once either way. Measured (GPU 1, 2026-12-04 15:24-15:28, bf16, off -> on, same
+tokens): a one-row decode pass 2.81 -> 2.63 ms, an 8-row pass 3.09 -> 2.89 ms (287 launches, one
+graph, 2-3 nodes' arguments rewritten per pass); server c1 337 -> 361 tok/s (1000-token prefix 304
+-> 321), c8 1,979 -> 2,015 (1,765 -> 1,805). What a one-row pass still spends above the 1.43 ms
+weight-read floor is kernel latency, not launches: attention 0.75 ms for 28 launches reading
+almost nothing, and each of the four linears per layer 0.3 ms above its weight read.
 
 Not done: a faster prefill (the GEMMs at 1024 rows run at 35-53
 TFLOPS); TTFT at 128-256 concurrent requests is 2-3x vLLM's (prefill throughput, not scheduling:
