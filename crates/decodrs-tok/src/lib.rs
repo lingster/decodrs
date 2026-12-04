@@ -141,6 +141,8 @@ pub struct Tokenizer {
 pub enum PreType {
     /// Qwen3.5 (`qwen35`): hand-written matcher, merges always applied.
     Qwen35,
+    /// Qwen2 / Qwen3 (`qwen2`): the same matcher with marks as punctuation.
+    Qwen2,
     /// Inkling 2 (`inkling2`): llama.cpp's GPT4O regex, no BOS, and a word
     /// that is already a vocab entry is emitted whole (`ignore_merges`).
     Inkling2,
@@ -150,9 +152,10 @@ impl PreType {
     pub fn from_gguf(pre: &str) -> Result<Self, String> {
         match pre {
             "qwen35" => Ok(Self::Qwen35),
+            "qwen2" => Ok(Self::Qwen2),
             "inkling2" => Ok(Self::Inkling2),
             other => Err(format!(
-                "unsupported pre-tokenizer '{other}' (implemented: qwen35, inkling2)"
+                "unsupported pre-tokenizer '{other}' (implemented: qwen35, qwen2, inkling2)"
             )),
         }
     }
@@ -603,6 +606,7 @@ impl Tokenizer {
         lens.clear();
         match self.pre {
             PreType::Qwen35 => pretok::split_qwen35(&cpts, lens),
+            PreType::Qwen2 => pretok::split_qwen2(&cpts, lens),
             PreType::Inkling2 => pretok_gpt4o::split_gpt4o(&cpts, lens),
         }
         let mut start = 0usize;

@@ -944,7 +944,7 @@ impl Scheduler {
                     sampled = Some(next);
                 } else {
                     // the checks of the top of the loop, before committing
-                    let stop = if is_eog(next) {
+                    let stop = if is_eog(next) && !r.params.ignore_eos {
                         Some(StopReason::Eos)
                     } else {
                         r.n_gen += 1;
@@ -976,7 +976,7 @@ impl Scheduler {
                 Some(t) => t,
                 None => r.sampler.sample_logits(&logits, &r.sp, &mut r.rng),
             };
-            if is_eog(tok) {
+            if is_eog(tok) && !r.params.ignore_eos {
                 break 'top Some(StopReason::Eos);
             }
             r.n_gen += 1;

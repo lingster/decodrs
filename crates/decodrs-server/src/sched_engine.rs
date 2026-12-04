@@ -93,6 +93,9 @@ fn replica(a: &SchedArgs, device: i32) -> Result<Arc<dyn Engine>, String> {
     if crate::sched_ink::is_inkling(a.path) {
         return crate::sched_ink::nv_replica(a, device);
     }
+    if crate::sched_q3::is_qwen3(a.path) {
+        return crate::sched_q3::nv_replica(a, device);
+    }
     let be = NvBackend::with_options(NvOptions { device, ..NvOptions::default() }).map_err(|e| e.to_string())?;
     // the model keeps no context of its own: sequences live in the pool
     let model = GpuModel::load_with(a.path, be, GpuOptions { mtp: false, rope_ctx: a.n_ctx, ..GpuOptions::new(16) }).map_err(|e| e.to_string())?;

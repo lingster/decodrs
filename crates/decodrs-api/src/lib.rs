@@ -20,11 +20,15 @@ pub struct GenParams {
     /// Most tokens to draft per pass; the model's own limit
     /// ([`Forward::max_drafts`]) applies as well.
     pub draft_max: usize,
+    /// Keep generating after end-of-generation tokens (they are emitted as
+    /// ordinary tokens): benchmarks that ask for an exact token count.
+    /// Honoured by the multi-sequence scheduler.
+    pub ignore_eos: bool,
 }
 
 impl Default for GenParams {
     fn default() -> Self {
-        Self { max_tokens: 4096, temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, seed: None, cache_prompt: true, draft: true, draft_max: 8 }
+        Self { max_tokens: 4096, temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.05, seed: None, cache_prompt: true, draft: true, draft_max: 8, ignore_eos: false }
     }
 }
 
