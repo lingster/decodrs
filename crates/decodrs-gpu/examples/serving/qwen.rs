@@ -166,11 +166,16 @@ fn bench_gdn_proj(nv: &mut NvBackend, rep: &mut Report, rs: &[usize]) {
             let ys: Vec<_> = [10240usize, 6144, 48, 48].iter().map(|&m| nv.alloc(r * m * 4).unwrap()).collect();
             let ops = [decodrs_gpu::QLinear { w: mq, x: x.into(), y: ys[0].into() }, decodrs_gpu::QLinear { w: mg, x: x.into(), y: ys[1].into() }];
             let small: Vec<InkDense> = (0..2).map(|j| InkDense { w: dw[j].into(), dtype: decodrs_gpu::DType::BF16, rows: 48, cols, x: x.into(), y: ys[2 + j].into() }).collect();
-            for (kind, one) in [("separate", false), ("one call", true)] {
+            for (kind, one, synced) in [("separate", false, false), ("one call", true, false), ("one call, synced", true, true)] {
                 let name = format!("proj/gdn {fq:?}+{fg:?}+2bf16 {kind}");
+                // synced: a sync after every call, as the model's per-op
+                // profile does (launch latency no longer hidden)
                 let secs = rep.time(nv, 100, |nv| {
                     if one {
                         nv.q4_linear_q_many_small(&ops, &small, r).unwrap();
+                        if synced {
+                            nv.sync().unwrap();
+                        }
                     } else {
                         nv.linear_q(&mq, x.into(), ys[0].into(), r).unwrap();
                         nv.linear_q(&mg, x.into(), ys[1].into(), r).unwrap();
