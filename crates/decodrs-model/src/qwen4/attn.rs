@@ -72,6 +72,18 @@ pub fn attn_block(
                     })
                     .collect();
                 tr.emit("qsa_edge", &m);
+                // per token: the scores of pools 0, 1, 2 and of the chunk's last two
+                // pools (-inf where not visible), the columns upstream's `indexer_score`
+                // dump shows (for llama-eval-callback comparisons)
+                let n_pool = st.idx_pooled.len() / hp.idx_head_dim;
+                let cols = [0, 1, 2, n_pool.saturating_sub(2), n_pool.saturating_sub(1)];
+                let s5: Vec<f32> = (0..n_tok)
+                    .flat_map(|t| {
+                        let s = qsa::scores(hp, st, &iq[t * w..][..w], pos0 + t);
+                        cols.map(|j| s.get(j).copied().unwrap_or(f32::NEG_INFINITY))
+                    })
+                    .collect();
+                tr.emit("indexer_score5", &s5);
             }
             (0..n_tok).into_par_iter().map(|t| qsa::select(hp, st, &iq[t * w..][..w], pos0 + t)).collect()
         }
