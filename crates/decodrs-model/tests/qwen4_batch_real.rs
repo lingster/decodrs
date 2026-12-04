@@ -68,8 +68,9 @@ fn with_driver<B: Qwen4Ops>(slot: &'static Slot<B>, env: &str, mk: fn() -> B, f:
     if g.as_ref().is_none_or(|(e, _)| e != env) {
         *g = None;
         let m = Arc::new(Qwen4Model::load(&p).unwrap_or_else(|e| panic!("load {env}: {e}")));
-        let b = Qwen4Batch::new(mk(), m, &options()).unwrap();
+        let mut b = Qwen4Batch::new(mk(), m, &options()).unwrap();
         eprintln!("{}", b.memory_plan());
+        eprintln!("device memory free after weights, arena and pool (bytes, tighter card): {:?}", b.backend().mem_info());
         *g = Some((env.to_string(), Driver::new(b)));
     }
     f(&mut g.as_mut().unwrap().1)
