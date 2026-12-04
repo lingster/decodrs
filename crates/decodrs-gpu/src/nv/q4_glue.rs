@@ -1,13 +1,16 @@
-//! [`crate::q4::Qwen4Ops::q4_mix`] on the NVIDIA backend, host side
-//! (`kernels/q4g_mix.ptx`): three launches per call.
+//! [`crate::q4::Qwen4Ops::q4_mix`] on the NVIDIA backend, host side:
+//! three launches per call.
 //!
-//! 1. `q4g_mix_pre`: one CTA per row, the combine (written back to `res`)
-//!    and the grouped RMS norm into a scratch `xn [R][4][n]`;
-//! 2. `inkg_dense` (the Inkling small-linear kernel, [`InkDense`]): the
-//!    down projection `[R][rank]` and the inject logits `[R][4]` in one
-//!    launch, summed in `kernels/inkg_dot.inc`'s fixed order;
-//! 3. `q4g_mix_up`: silu(down / 4), the up projection, the sigmoid gates,
-//!    the stream mean into `cur`, and `inj = inject / 4`.
+//! 1. `q4g_mix_pre` (`kernels/q4g_mix.ptx`): one CTA per row, the combine
+//!    (written back to `res`) and the grouped RMS norm into a scratch
+//!    `xn [R][4][n]`;
+//! 2. `q4g_down*` (`kernels/q4g_down.ptx`, `q4g_down_w.ptx`): `lo =
+//!    silu(down xn / 4)` and `inj = (inject xn) / 4`, summed in
+//!    `kernels/inkg_dot.inc`'s order in every variant (1 row: a CTA of 8
+//!    slice warps per output; 2 .. 32 rows: the same with 4 outputs x 2 or 4
+//!    rows per warp; more: a warp per output, tiles of 8 rows);
+//! 3. `q4g_mix_up*` (`kernels/q4g_mix_up.ptx`): the up projection (the same
+//!    order over `rank`), the sigmoid gates and the stream mean into `cur`.
 //!
 //! No upload or allocation per call beyond scratch that grows on demand;
 //! nothing is device-global, so each card of a two-card backend runs it on
@@ -23,8 +26,8 @@
 //!   cpu accumulates in f64: |error| <~ 1e-6 relative to sum |w x|.
 //! * silu / sigmoid as above. Measured: see `tests/q4_glue_mix.rs`.
 
+use super::ink_glue::{variant, Variant, NSL};
 use super::{Arg, NvBackend};
-use crate::ink::InkDense;
 use crate::q4::{Q4Mix, Q4Out};
 use crate::{DType, Error, Result, View};
 
@@ -33,9 +36,9 @@ const UP_RT: usize = 8;
 const UP_WPC: usize = 8;
 /// Largest rank `q4g_mix_up` holds in shared memory (`RMAX`).
 const RANK_MAX: usize = 512;
-/// Widest stream of a one-CTA-per-row kernel (4 channels per thread): 768
+/// Widest stream of a one-CTA-per-row kernel (4 channels per thread): 640
 /// threads, which their register budgets (<= 80, tests/resources.rs) allow.
-pub(super) const N_MAX: usize = 3072;
+pub(super) const N_MAX: usize = 2560;
 
 fn shape(msg: String) -> Error {
     Error::Shape(msg)
@@ -58,6 +61,44 @@ pub(super) fn check_width(what: &str, n: usize, hc: usize) -> Result<()> {
 }
 
 impl NvBackend {
+    /// `lo = silu(down xn / hc)` and `inj = (inject xn) / hc` in one launch
+    /// (`kernels/q4g_down.ptx`, the dense kernels' order and row tiling).
+    fn mix_down(&mut self, a: &Q4Mix, pxn: u64, lo: View, pinj: u64) -> Result<()> {
+        let (r, w, rank, what) = (a.n_rows, a.hc * a.n, a.rank, "q4_mix");
+        let (sz, al) = if a.dtype == DType::BF16 { (2, 8) } else { (4, 16) };
+        let pd = self.ptr(a.down, rank * w * sz)?;
+        let pi = match a.inject {
+            Some(m) => self.ptr(m, a.hc * w * sz)?,
+            None => 0,
+        };
+        if pd % al != 0 || pi % al != 0 {
+            return Err(shape(format!("{what}: down / inject weights must be {al}-byte aligned")));
+        }
+        let nout = rank + if a.inject.is_some() { a.hc } else { 0 };
+        // measured (ledger): small up to 1 row, blocked 2 .. 32 (activation
+        // reuse), then the big variant
+        let v = match r {
+            1 => variant("q4g_down", "q4g_down_s", 1, NSL, 4),
+            2 => Variant { name: "q4g_down_w2", rt: 2, per_cta: 4, threads: (NSL * 32) as u32 },
+            3..=32 => Variant { name: "q4g_down_w4", rt: 4, per_cta: 4, threads: (NSL * 32) as u32 },
+            _ => variant("q4g_down", "q4g_down_s", usize::MAX, NSL, 4),
+        };
+        let args = [
+            Arg::U32(r as u32),
+            Arg::U32(w as u32),
+            Arg::U32(rank as u32),
+            Arg::U32(nout as u32),
+            Arg::Ptr(pd),
+            Arg::Ptr(pi),
+            Arg::U32((a.dtype == DType::BF16) as u32),
+            Arg::Ptr(pxn),
+            Arg::Ptr(self.ptr_f32(lo, r * rank)?),
+            Arg::Ptr(pinj),
+            Arg::F32(1.0 / a.hc as f32),
+        ];
+        self.launch(v.name, (nout.div_ceil(v.per_cta) as u32, r.div_ceil(v.rt) as u32), v.threads, 0, &args)
+    }
+
     /// The combine's arguments of `q4g_mix_pre`: out, wts, k, shared, sgate, inj.
     fn mix_add_args(&self, a: &Q4Mix) -> Result<[Arg; 6]> {
         let (r, n, what) = (a.n_rows, a.n, "q4_mix");
@@ -86,8 +127,8 @@ impl NvBackend {
     pub(crate) fn q4_mix_impl(&mut self, a: &Q4Mix) -> Result<()> {
         let (r, n, hc, rank, what) = (a.n_rows, a.n, a.hc, a.rank, "q4_mix");
         check_width(what, n, hc)?;
-        if rank == 0 || rank % 2 != 0 || rank > RANK_MAX {
-            return Err(shape(format!("{what}: rank {rank} (even, at most {RANK_MAX})")));
+        if rank == 0 || rank % 4 != 0 || rank > RANK_MAX {
+            return Err(shape(format!("{what}: rank {rank} (a multiple of 4, at most {RANK_MAX})")));
         }
         let bf = match a.dtype {
             DType::BF16 => true,
@@ -107,24 +148,18 @@ impl NvBackend {
             None => 0,
         };
         let pup = self.ptr(a.up, w * rank * if bf { 2 } else { 4 })?;
-        if pup % 8 != 0 {
-            return Err(shape(format!("{what}: up weights must be 8-byte aligned")));
+        if pup % 16 != 0 {
+            return Err(shape(format!("{what}: up weights must be 16-byte aligned")));
         }
         let xn: View = self.scratch("q4g_xn", r * w * 4)?.into();
         let lo: View = self.scratch("q4g_lo", r * rank * 4)?.into();
-        let ij: View = self.scratch("q4g_ij", r * hc * 4)?.into();
         let pxn = self.ptr_f32x4(xn, r * w, what)?;
         let mut args = vec![Arg::U32(n as u32), Arg::Ptr(pres)];
         args.extend(add);
         args.extend([Arg::Ptr(pnorm), Arg::Ptr(pxn), Arg::F32(a.eps)]);
         self.launch("q4g_mix_pre", (r as u32, 1), row_threads(n), 0, &args)?;
-        let mut dense = vec![InkDense { w: a.down, dtype: a.dtype, rows: rank, cols: w, x: xn, y: lo }];
-        if let Some(m) = a.inject {
-            dense.push(InkDense { w: m, dtype: a.dtype, rows: hc, cols: w, x: xn, y: ij });
-        }
-        self.ink_linear_small_impl(&dense, r)?;
+        self.mix_down(a, pxn, lo, pinj)?;
         let plo = self.ptr_f32(lo, r * rank)?;
-        let pij = self.ptr_f32(ij, r * hc)?;
         let inv = 1.0 / hc as f32;
         let args = [
             Arg::U32(n as u32),
@@ -132,13 +167,16 @@ impl NvBackend {
             Arg::U32(r as u32),
             Arg::Ptr(plo),
             Arg::Ptr(pup),
-            Arg::U32(bf as u32),
             Arg::Ptr(pxn),
             Arg::Ptr(pcur),
-            Arg::Ptr(pij),
-            Arg::Ptr(pinj),
             Arg::F32(inv),
         ];
-        self.launch("q4g_mix_up", (n.div_ceil(UP_WPC) as u32, r.div_ceil(UP_RT) as u32), (UP_WPC * 32) as u32, 0, &args)
+        let (name, rt) = match (r, bf) {
+            (1, true) => ("q4g_mix_up_1", 1),
+            (1, false) => ("q4g_mix_up_1f", 1),
+            (_, true) => ("q4g_mix_up", UP_RT),
+            (_, false) => ("q4g_mix_up_f", UP_RT),
+        };
+        self.launch(name, (n.div_ceil(UP_WPC) as u32, r.div_ceil(rt) as u32), (UP_WPC * 32) as u32, 0, &args)
     }
 }

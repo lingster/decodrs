@@ -331,13 +331,25 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // Shared: 40 partial slots x 32 warps, 48 scalars
     ("inkg_mix", 96, 40 * 128 + 192),
     // --- Qwen3.8-Flash-Next glue (kernels/q4g_*.ptx) ---
-    // one CTA per row of up to 768 threads (widths <= 3072, 16 values of
-    // 4 streams per thread; ple_gate holds key and query): <= 80 (65536 / 768)
-    ("q4g_mix_pre", 80, 512),
+    // one CTA per row of up to 640 threads (widths <= 2560, 16 values of
+    // 4 streams per thread; mix_pre also holds 10 MoE slots in flight,
+    // .maxntid 640): <= 96 (65536 / 640 rounded down to 8)
+    ("q4g_mix_pre", 96, 512),
     ("q4g_ple_gate", 80, 2048),
-    // 256 threads, 4 streams x 8 rows of accumulators; shared: silu(lo) of
-    // 8 rows x rank <= 512. <= 64 keeps 4 CTAs per SM (shared allows 6)
-    ("q4g_mix_up", 64, 8 * 512 * 4),
+    // up: 256 threads, 4 streams x 8 rows of sums and 4 steps x 4 streams
+    // of weight words in flight (F32: twice the words); shared: lo of 8
+    // rows x rank <= 512. <= 128 keeps 2 CTAs per SM. _1: one row.
+    ("q4g_mix_up", 128, 8 * 512 * 4),
+    ("q4g_mix_up_f", 128, 8 * 512 * 4),
+    ("q4g_mix_up_1", 64, 512 * 4),
+    ("q4g_mix_up_1f", 96, 512 * 4),
+    // down: the inkg_dense variants with the mixer's epilogue (same budgets),
+    // and the blocked few-row ones (4 outputs x 2 / 4 rows per warp, 8 slice
+    // warps; shared: the slices' lane partials): one or two CTAs per SM
+    ("q4g_down", 80, 0),
+    ("q4g_down_s", 64, 2048),
+    ("q4g_down_w2", 128, 4 * 2 * 8 * 32 * 4),
+    ("q4g_down_w4", 128, 4 * 4 * 8 * 32 * 4),
     // a warp per row holding 16 probabilities; a thread per channel and sequence
     ("q4g_topk", 42, 0),
     ("q4g_ple_conv", 42, 0),

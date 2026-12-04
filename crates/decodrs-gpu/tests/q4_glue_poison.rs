@@ -19,7 +19,7 @@ fn finite(what: &str, v: &[f32]) {
 fn q4_mix_poisoned() {
     let Some((mut cpu, mut nv)) = backends() else { return };
     let mut rng = Rng(401);
-    for (n, rank, dtype) in [(4usize, 2usize, DType::F32), (36, 6, DType::BF16), (100, 10, DType::F32), (516, 34, DType::BF16), (2560, 320, DType::BF16)] {
+    for (n, rank, dtype) in [(4usize, 4usize, DType::F32), (36, 4, DType::BF16), (100, 12, DType::F32), (516, 36, DType::BF16), (40, 508, DType::F32), (2560, 320, DType::BF16)] {
         let w = 4 * n;
         for r in [1usize, 3, 17] {
             for add in 0..3 {

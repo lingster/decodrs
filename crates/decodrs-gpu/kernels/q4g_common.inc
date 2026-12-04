@@ -64,3 +64,12 @@ Lbs_$(UID):
     shr.u32 %nwarp, %c, 5;
     setp.lt.u32 %ok, %i4, %n;
 #endmacro
+
+
+// bf16 pair word -> two f32 (low half first)
+#macro BF2 lo, hi, wd, tmp
+    shl.b32 $(tmp), $(wd), 16;
+    mov.b32 $(lo), $(tmp);
+    and.b32 $(tmp), $(wd), 0xffff0000;
+    mov.b32 $(hi), $(tmp);
+#endmacro

@@ -25,6 +25,8 @@
 #include "q4g_common.inc"
 
 .shared .align 16 .f32 mp_red[128];
+// MoE slots whose loads are in flight together
+#def KG 10
 
 // ---------------------------------------------------------------------
 // q4g_mix_pre(n, res, out, wts, k, sh, sg, inj, norm, xn, eps)
@@ -35,8 +37,10 @@
     .param .u32 p_n, .param .u64 p_res, .param .u64 p_out, .param .u64 p_wts,
     .param .u32 p_k, .param .u64 p_sh, .param .u64 p_sg, .param .u64 p_inj,
     .param .u64 p_norm, .param .u64 p_xn, .param .f32 p_eps)
+    .maxntid 640, 1, 1
 {
-    .reg .pred %p, %ok, %bp;
+    .reg .pred %p, %ok, %bp, %hadd, %hmoe, %hpl, %pk<$(KG)>;
+    .reg .f32 %kw<$(KG)>, %kv<$(4 * KG)>;
     .reg .b32 %c, %n, %lane, %warp, %nwarp, %bc, %ba, %bw, %t, %i4, %k, %j;
     .reg .b64 %a, %rp, %out, %wts, %off, %nb, %wa, %roff;
     .reg .f32 %r<16>, %ss<4>, %o<4>, %v<4>, %g<4>, %f, %e, %bft, %fn, %eps, %wt;
@@ -51,53 +55,46 @@
     mul.wide.u32 %roff, %c, 4;
     ld.param.u64 %rp, [p_res];
     add.u64 %rp, %rp, %roff;
+    // ---- every independent load first (one round trip), then the slots
+    ld.param.u64 %out, [p_out];
+    ld.param.u64 %wts, [p_wts];
+    setp.ne.u64 %hadd, %out, 0;
+    and.pred %hadd, %hadd, %ok;
+    setp.ne.u64 %hmoe, %wts, 0;
+    and.pred %hmoe, %hmoe, %hadd;
+    and.pred %hpl, %hadd, !%hmoe;
 #rep q 0 16
     mov.f32 %r$(q), 0f00000000;
 #endrep
-#rep q 0 4
-    mov.f32 %ss$(q), 0f00000000;
-#endrep
-    @!%ok bra L_sq;
     mov.u64 %a, %rp;
 #rep s 0 4
-    ld.global.v4.f32 {%r$(4*s), %r$(4*s+1), %r$(4*s+2), %r$(4*s+3)}, [%a];
+    @%ok ld.global.v4.f32 {%r$(4*s), %r$(4*s+1), %r$(4*s+2), %r$(4*s+3)}, [%a];
     add.u64 %a, %a, %nb;
 #endrep
-    ld.param.u64 %out, [p_out];
-    setp.eq.u64 %p, %out, 0;
-    @%p bra L_sq;
-    // ---- combine: g_s = 2 sigmoid(inj[t][s])
     ld.param.u64 %a, [p_inj];
     mul.wide.u32 %off, %t, 16;
     add.u64 %a, %a, %off;
-    ld.global.v4.f32 {%g0, %g1, %g2, %g3}, [%a];
+    @%hadd ld.global.v4.f32 {%g0, %g1, %g2, %g3}, [%a];
+    // out / shared rows: t n + i4
+    mul.lo.u32 %c, %t, %n;
+    add.u32 %c, %c, %i4;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %a, %out, %off;
+    @%hpl ld.global.v4.f32 {%o0, %o1, %o2, %o3}, [%a];
+    ld.param.u64 %a, [p_sh];
+    add.u64 %a, %a, %off;
+    @%hmoe ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    ld.param.u64 %a, [p_sg];
+    mul.wide.u32 %wa, %t, 4;
+    add.u64 %a, %a, %wa;
+    @%hmoe ld.global.f32 %wt, [%a];
+    @!%hadd bra L_sq;
 #rep s 0 4
     #SIGMOID %g$(s), %g$(s), %e
     add.f32 %g$(s), %g$(s), %g$(s);
 #endrep
-    // out row: t n + i4
-    mul.lo.u32 %c, %t, %n;
-    add.u32 %c, %c, %i4;
-    mul.wide.u32 %off, %c, 4;
-    ld.param.u64 %wts, [p_wts];
-    setp.ne.u64 %p, %wts, 0;
-    @%p bra L_moe;
-    add.u64 %a, %out, %off;
-    ld.global.v4.f32 {%o0, %o1, %o2, %o3}, [%a];
-    bra L_add;
-L_moe:
+    @%hpl bra L_add;
     // o = ((0 + src_0 w_0) + src_1 w_1) + ... + sh sg
-    ld.param.u64 %a, [p_sh];
-    add.u64 %a, %a, %off;
-    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
-    ld.param.u64 %a, [p_sg];
-    mul.wide.u32 %wa, %t, 4;
-    add.u64 %a, %a, %wa;
-    ld.global.f32 %wt, [%a];
-#rep q 0 4
-    mul.rn.f32 %v$(q), %v$(q), %wt;
-    mov.f32 %o$(q), 0f00000000;
-#endrep
     ld.param.u32 %k, [p_k];
     mul.lo.u32 %c, %t, %k;
     mul.wide.u32 %wa, %c, 4;
@@ -106,26 +103,34 @@ L_moe:
     add.u32 %c, %c, %i4;
     mul.wide.u32 %a, %c, 4;
     add.u64 %a, %out, %a;
+#rep q 0 4
+    mov.f32 %o$(q), 0f00000000;
+#endrep
+    // slots in groups of KG, a group's loads in flight together
     mov.u32 %j, 0;
 L_slot:
     setp.ge.u32 %p, %j, %k;
     @%p bra L_slots_done;
-    ld.global.f32 %wt, [%wts];
-    ld.global.v4.f32 {%e, %f, %bft, %fn}, [%a];
-    mul.rn.f32 %e, %e, %wt;
-    add.rn.f32 %o0, %o0, %e;
-    mul.rn.f32 %f, %f, %wt;
-    add.rn.f32 %o1, %o1, %f;
-    mul.rn.f32 %bft, %bft, %wt;
-    add.rn.f32 %o2, %o2, %bft;
-    mul.rn.f32 %fn, %fn, %wt;
-    add.rn.f32 %o3, %o3, %fn;
-    add.u64 %wts, %wts, 4;
+#rep z 0 KG
+    add.u32 %c, %j, $(z);
+    setp.lt.u32 %pk$(z), %c, %k;
+    @%pk$(z) ld.global.f32 %kw$(z), [%wts + $(4 * z)];
+    @%pk$(z) ld.global.v4.f32 {%kv$(4*z), %kv$(4*z+1), %kv$(4*z+2), %kv$(4*z+3)}, [%a];
     add.u64 %a, %a, %nb;
-    add.u32 %j, %j, 1;
+#endrep
+#rep z 0 KG
+    @!%pk$(z) bra L_slots_done;
+#rep q 0 4
+    mul.rn.f32 %e, %kv$(4*z+q), %kw$(z);
+    add.rn.f32 %o$(q), %o$(q), %e;
+#endrep
+#endrep
+    add.u64 %wts, %wts, $(4 * KG);
+    add.u32 %j, %j, $(KG);
     bra L_slot;
 L_slots_done:
 #rep q 0 4
+    mul.rn.f32 %v$(q), %v$(q), %wt;
     add.rn.f32 %o$(q), %o$(q), %v$(q);
 #endrep
 L_add:
@@ -141,28 +146,34 @@ L_add:
 #endrep
 L_sq:
 #rep s 0 4
+    mov.f32 %ss$(s), 0f00000000;
+#endrep
+#rep s 0 4
 #rep q 0 4
     fma.rn.f32 %ss$(s), %r$(4*s+q), %r$(4*s+q), %ss$(s);
 #endrep
+#endrep
+    // gamma loads in flight across the barrier
+    ld.param.u64 %a, [p_norm];
+    mul.wide.u32 %off, %i4, 4;
+    add.u64 %a, %a, %off;
+#rep s 0 4
+    @%ok ld.global.nc.v4.f32 {%kv$(4*s), %kv$(4*s+1), %kv$(4*s+2), %kv$(4*s+3)}, [%a];
+    add.u64 %a, %a, %nb;
 #endrep
     #BSUM 4, %ss, mp_red
     @!%ok bra L_done;
     cvt.rn.f32.u32 %fn, %n;
     ld.param.f32 %eps, [p_eps];
-    ld.param.u64 %a, [p_norm];
-    mul.wide.u32 %off, %i4, 4;
-    add.u64 %a, %a, %off;
     ld.param.u64 %wa, [p_xn];
     add.u64 %wa, %wa, %roff;
 #rep s 0 4
     #RMS_SCALE %ss$(s), %fn, %eps
-    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
 #rep q 0 4
     mul.rn.f32 %r$(4*s+q), %r$(4*s+q), %ss$(s);
-    mul.rn.f32 %r$(4*s+q), %r$(4*s+q), %v$(q);
+    mul.rn.f32 %r$(4*s+q), %r$(4*s+q), %kv$(4*s+q);
 #endrep
     st.global.v4.f32 [%wa], {%r$(4*s), %r$(4*s+1), %r$(4*s+2), %r$(4*s+3)};
-    add.u64 %a, %a, %nb;
     add.u64 %wa, %wa, %nb;
 #endrep
 L_done:

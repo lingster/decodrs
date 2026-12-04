@@ -12,7 +12,7 @@ use decodrs_gpu::DType;
 use q4::{assert_rel, backends, bf, bits, run_mix, MixCase, OutIn};
 
 /// Row counts run on the device; the cpu runs the largest once.
-const RS: &[usize] = &[1, 3, 8, 17, 257];
+const RS: &[usize] = &[1, 2, 3, 8, 17, 33, 257];
 
 #[derive(Clone, Copy)]
 enum Add {
@@ -101,11 +101,13 @@ fn q4_mix_output_mixer() {
 #[test]
 fn q4_mix_awkward_shapes() {
     for (i, &(n, rank, dtype, add)) in [
-        (36usize, 6usize, DType::F32, Add::Moe(3)),
-        (100, 10, DType::BF16, Add::Plain),
-        (516, 34, DType::F32, Add::None),
-        (2052, 66, DType::BF16, Add::Moe(1)),
-        (4, 2, DType::F32, Add::Plain),
+        (36usize, 4usize, DType::F32, Add::Moe(3)),
+        (100, 12, DType::BF16, Add::Plain),
+        (516, 36, DType::F32, Add::None),
+        (2052, 132, DType::BF16, Add::Moe(1)),
+        (4, 4, DType::F32, Add::Plain),
+        (260, 508, DType::BF16, Add::Plain),
+        (40, 512, DType::F32, Add::Moe(2)),
     ]
     .iter()
     .enumerate()

@@ -1,0 +1,186 @@
+// Qwen3.8-Flash-Next glue: the mixer's down projection and inject logits
+// for a few rows (2 .. ~32; q4_mix, second launch; host side
+// src/nv/q4_glue.rs). Same products, epilogue and inkg_dot.inc summation
+// order as q4g_down.ptx (so the same bits), blocked for activation reuse:
+//
+// q4g_down_w(nrows, K, rank, nout, down, inject, bf, xn, lo, inj, inv)
+// grid (ceil(nout / OW), ceil(R / RT)), NSL warps per CTA: warp s takes
+// slice s of OW outputs x RT rows (one load of an xn float4 serves OW
+// outputs, one weight load RT rows; U steps in flight), its lane partials
+// go to shared memory; then warp w sums the slices of pairs w, w + NSL, ...
+// in slice order from 0, the butterfly, and lane 0 stores
+//   o < rank: lo[t][o] = silu(dot * inv);  else inj[t][o - rank] = dot * inv.
+// Requires rank % OW == 0 (an output group is all down or all inject),
+// K % 4 == 0, weight rows 8-byte (BF16) / 16-byte (F32) aligned.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "inkg_dot.inc"
+#include "q4g_common.inc"
+
+
+#macro DOWN_W NAME
+.shared .align 16 .f32 $(NAME)_red[$(OW * RT * NSL * 32)];
+.visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
+    .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject, .param .u32 p_bf,
+    .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv)
+{
+    .reg .pred %p, %q, %isbf, %isd, %pr<$(RT)>, %po<$(OW)>, %pu<$(U)>;
+    .reg .b32 %lane, %warp, %l4, %c, %cu, %cols, %t0, %nr, %o0, %ns, %sl, %i, %iend, %s;
+    .reg .b32 %rank, %nout, %oo, %ostr, %red, %pair, %po_, %pr_, %bb<$(2 * OW * U)>;
+    .reg .b64 %wp, %wrow, %xp, %rowb, %wa, %xa, %x, %y;
+    .reg .f32 %acc<$(OW * RT)>, %xv<$(4 * RT * U)>, %w<$(4 * OW * U)>, %ft, %res, %inv, %e, %sv;
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    mov.u32 %s, %warp;
+    ld.param.u32 %cols, [p_k];
+    ld.param.u32 %rank, [p_rank];
+    ld.param.u32 %nout, [p_nout];
+    ld.param.u32 %nr, [p_nrows];
+    ld.param.u32 %c, [p_bf];
+    setp.ne.u32 %isbf, %c, 0;
+    mov.u32 %c, %ctaid.x;
+    mul.lo.u32 %o0, %c, $(OW);
+#rep o 0 OW
+    add.u32 %c, %o0, $(o);
+    setp.lt.u32 %po$(o), %c, %nout;
+#endrep
+    // weight rows: down o0 .. or inject o0 - rank ..
+    setp.lt.u32 %isd, %o0, %rank;
+    ld.param.u64 %wp, [p_inject];
+    sub.u32 %oo, %o0, %rank;
+    @%isd ld.param.u64 %wp, [p_down];
+    @%isd mov.u32 %oo, %o0;
+    mul.wide.u32 %wrow, %cols, 4;
+    @%isbf shr.b64 %wrow, %wrow, 1;
+    cvt.u64.u32 %wa, %oo;
+    mul.lo.u64 %wa, %wa, %wrow;
+    add.u64 %wp, %wp, %wa;
+    ld.param.u64 %y, [p_inj];
+    sub.u32 %ostr, %nout, %rank;
+    @%isd ld.param.u64 %y, [p_lo];
+    @%isd mov.u32 %ostr, %rank;
+    ld.param.u64 %x, [p_xn];
+    mov.u32 %c, %ctaid.y;
+    mul.lo.u32 %t0, %c, $(RT);
+    #ROW_PREDS %cols
+    #SLICE_GEOM
+    #SLICE_RANGE
+#rep e 0 OW * RT
+    mov.f32 %acc$(e), 0f00000000;
+#endrep
+L_loop:
+    setp.ge.u32 %p, %i, %iend;
+    @%p bra L_end;
+#rep u 0 U
+    add.u32 %cu, %i, $(u);
+    setp.lt.u32 %pu$(u), %cu, %iend;
+    shl.b32 %cu, %cu, 7;
+    add.u32 %cu, %cu, %l4;
+    setp.lt.and.u32 %pu$(u), %cu, %cols, %pu$(u);
+    mul.wide.u32 %xa, %cu, 4;
+    add.u64 %xa, %xp, %xa;
+    mul.wide.u32 %wa, %cu, 2;
+    @!%isbf shl.b64 %wa, %wa, 1;
+    add.u64 %wa, %wp, %wa;
+#rep o 0 OW
+    and.pred %q, %pu$(u), %po$(o);
+    and.pred %q, %q, %isbf;
+    @%q ld.global.nc.v2.u32 {%bb$(2*(o*U+u)), %bb$(2*(o*U+u)+1)}, [%wa];
+    and.pred %q, %pu$(u), %po$(o);
+    and.pred %q, %q, !%isbf;
+    @%q ld.global.nc.v4.f32 {%w$(4*(o*U+u)), %w$(4*(o*U+u)+1), %w$(4*(o*U+u)+2), %w$(4*(o*U+u)+3)}, [%wa];
+    add.u64 %wa, %wa, %wrow;
+#endrep
+#rep r 0 RT
+    and.pred %q, %pu$(u), %pr$(r);
+    @%q ld.global.nc.v4.f32 {%xv$(4*(r*U+u)), %xv$(4*(r*U+u)+1), %xv$(4*(r*U+u)+2), %xv$(4*(r*U+u)+3)}, [%xa];
+    add.u64 %xa, %xa, %rowb;
+#endrep
+#endrep
+    @!%isbf bra L_fma;
+#rep z 0 OW * U
+    #BF2 %w$(4*z), %w$(4*z+1), %bb$(2*z), %c
+    #BF2 %w$(4*z+2), %w$(4*z+3), %bb$(2*z+1), %c
+#endrep
+L_fma:
+#rep u 0 U
+#rep o 0 OW
+#rep r 0 RT
+#rep j 0 4
+    @%pu$(u) fma.rn.f32 %acc$(o * RT + r), %w$(4*(o*U+u)+j), %xv$(4*(r*U+u)+j), %acc$(o * RT + r);
+#endrep
+#endrep
+#endrep
+#endrep
+    add.u32 %i, %i, $(U);
+    bra L_loop;
+L_end:
+    // lane partials of slice s: RED[((o RT + r) NSL + s) 32 + lane]
+    mov.u32 %red, $(NAME)_red;
+    shl.b32 %c, %s, 7;
+    add.u32 %red, %red, %c;
+    shl.b32 %c, %lane, 2;
+    add.u32 %red, %red, %c;
+#rep e 0 OW * RT
+    st.shared.f32 [%red + $(e * NSL * 128)], %acc$(e);
+#endrep
+    bar.sync 0;
+    ld.param.f32 %inv, [p_inv];
+    mov.u32 %pair, %warp;
+L_pair:
+    setp.ge.u32 %p, %pair, $(OW * RT);
+    @%p bra L_done;
+    // pair = o RT + r: valid output and row?
+    shr.u32 %po_, %pair, $(LRT);
+    and.b32 %pr_, %pair, $(RT - 1);
+    add.u32 %c, %o0, %po_;
+    setp.ge.u32 %p, %c, %nout;
+    add.u32 %c, %t0, %pr_;
+    setp.ge.or.u32 %p, %c, %nr, %p;
+    @%p bra L_next;
+    mov.u32 %red, $(NAME)_red;
+    mul.lo.u32 %c, %pair, $(NSL * 128);
+    add.u32 %red, %red, %c;
+    shl.b32 %c, %lane, 2;
+    add.u32 %red, %red, %c;
+    mov.f32 %res, 0f00000000;
+#rep z 0 NSL
+    ld.shared.f32 %ft, [%red + $(z * 128)];
+    add.rn.f32 %res, %res, %ft;
+#endrep
+    #BFLY_SUM %res, %c, %ft
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_next;
+    mul.rn.f32 %res, %res, %inv;
+    @!%isd bra L_ns;
+    mov.f32 %sv, %res;
+    #SILU %res, %sv, %e
+L_ns:
+    add.u32 %c, %t0, %pr_;
+    mul.lo.u32 %c, %c, %ostr;
+    add.u32 %c, %c, %oo;
+    add.u32 %c, %c, %po_;
+    mul.wide.u32 %wa, %c, 4;
+    add.u64 %wa, %y, %wa;
+    st.global.f32 [%wa], %res;
+L_next:
+    add.u32 %pair, %pair, $(NSL);
+    bra L_pair;
+L_done:
+    ret;
+}
+#endmacro
+
+#def OW 4
+#def U 2
+#def RT 2
+#def LRT 1
+#DOWN_W q4g_down_w2
+#def RT 4
+#def LRT 2
+#DOWN_W q4g_down_w4
