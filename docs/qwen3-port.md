@@ -104,8 +104,9 @@ x  += q3_linear(Wdown, a)
   / c8 5% / 8% faster with 256-key chunks: 349 / 2,165 against 333 / 2,001 tok/s), and more
   records per row. Which CTA computes a chunk is about loads only: calls of few rows give every
   chunk its own CTA; beyond `DECODRS_Q3_DM_SPAN1` CTAs (default 16 per SM) a CTA walks 512 keys'
-  worth of consecutive chunks, writing a record for each (`q3_attn_dm_k256s`: the chunk loop costs
-  208 instead of 168 registers per thread, hence a separate entry). A position-dependent chunk
+  worth of consecutive chunks, writing a record for each (`q3_attn_dm_k256s`: the chunk's code
+  once per chunk walked, unrolled, since around a loop ptxas kept 208-234 registers per thread
+  live instead of 168, i.e. two CTAs per SM instead of three). A position-dependent chunk
   size (256 below some position, 512 beyond, or doubling) would also be pass-independent but is
   not needed for the CTA count once CTAs may span chunks; it would only save records and merge
   reads for long rows. `tests/q3_attn_dm.rs`: every load choice gives a row's bits alone.

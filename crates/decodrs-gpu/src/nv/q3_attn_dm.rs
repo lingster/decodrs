@@ -18,7 +18,7 @@ use crate::Result;
 /// (what a call of few rows waits for) and more records per row. Which CTA
 /// computes a chunk is about loads only: a CTA walks up to 512 keys' worth
 /// of consecutive chunks when the call has many rows ([`span1_max`]; a
-/// separate entry, the chunk loop costs 208 instead of 168 registers).
+/// separate entry with the chunk's code once per chunk walked).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmChunk {
     K512,
