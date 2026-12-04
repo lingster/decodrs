@@ -150,7 +150,8 @@ impl<D: Qwen4Ops> Qwen4Ops for Mixed<D> {
             let rows = m.rows(a.rows)?;
             let (q, cache, sel) = (m.r(a.q)?, m.pages(&a.cache, false)?, m.w(a.sel)?);
             m.cpu.q4_select(&Q4Select { rows: &rows, q, cache, sel, ..*a })
-        })
+        })?;
+        self.dump_sel(a.rows.n_rows, a.n_top, a.sel)
     }
 
     fn q4_attention(&mut self, a: &Q4Attn) -> Result<()> {

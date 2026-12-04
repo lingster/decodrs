@@ -100,6 +100,19 @@ impl<D: Qwen4Ops> Mixed<D> {
         self.force.iter().any(|f| f == op || f == "all")
     }
 
+    /// `DECODRS_Q4_SEL_DUMP=file`: append the pool ids the device selected for
+    /// the call's last row (`n_top` u32, ascending; meaningless while the
+    /// row is dense), one line per `q4_select` call.
+    pub fn dump_sel(&mut self, n_rows: usize, n_top: usize, sel: View) -> Result<()> {
+        let Ok(path) = std::env::var("DECODRS_Q4_SEL_DUMP") else { return Ok(()) };
+        let mut b = vec![0u8; n_top * 4];
+        self.d.download(sel.add_f32((n_rows - 1) * n_top), &mut b)?;
+        let ids: Vec<String> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]).to_string()).collect();
+        let line = format!("rows {n_rows}: {}\n", ids.join(" "));
+        use std::io::Write;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| Error::Unavailable(e.to_string()))
+    }
+
     /// The host copy of `v`, refreshed from the device.
     pub fn r(&mut self, v: View) -> Result<View> {
         let n = self.d.size_of(v.buf)?;

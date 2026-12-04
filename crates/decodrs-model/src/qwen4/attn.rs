@@ -84,6 +84,9 @@ pub fn attn_block(
                     })
                     .collect();
                 tr.emit("indexer_score5", &s5);
+                // the chunk's last token: the score of every pool it sees (one row of
+                // `n_visible` values, not `[n_tokens][width]`), for comparing selections
+                tr.emit("indexer_scores_last", &qsa::scores(hp, st, &iq[(n_tok - 1) * w..][..w], pos0 + n_tok - 1));
             }
             (0..n_tok).into_par_iter().map(|t| qsa::select(hp, st, &iq[t * w..][..w], pos0 + t)).collect()
         }
