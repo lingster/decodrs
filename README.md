@@ -13,7 +13,7 @@ Ported on branches, not yet on `main` (measured 2026-12-04; see the tables below
   cards) on `port/qwen4exp`
 - Qwen4-35B-A3B, UD-IQ4_XS (arch `qwen4exp`; one copy per card): CPU reference and loading done,
   device bring-up in progress on `port/qwen4exp`
-- Qwen3-0.6B, 16-bit and Q8_0 (arch `qwen3`) on `port/qwen3`
+- Qwen3-0.6B, 16-bit and Q8_0 (arch `qwen3`); see [`docs/qwen3-port.md`](docs/qwen3-port.md)
 
 Crates (`crates/*`):
 - `decodrs-api`    shared `Engine` trait
@@ -57,7 +57,7 @@ that trades about 3% of single-stream decode for about 15% of prefill; it will b
 
 ### Many short requests (Qwen3-0.6B)
 
-`bench/throughput.py` (branch `port/qwen3`): 256 requests, prompts of 16-512 tokens, 64-256
+`bench/throughput.py`: 256 requests, prompts of 16-512 tokens, 64-256
 generated tokens, greedy, over HTTP, on one RTX 3090. Aggregate generated tokens per second by
 number of concurrent requests. References: vLLM 0.34 (8.2 GB of VRAM) and SGLang 1.0.0 (about
 10 GB) with the same 16-bit weights, and llama.cpp with the same GGUF files, each the mean of two
