@@ -9,7 +9,11 @@
 // Handlers return `Response` as the error type on purpose (early returns).
 #![allow(clippy::result_large_err)]
 
+pub mod auth;
+pub mod config;
 pub mod mock;
+#[cfg(test)]
+mod config_tests;
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -42,6 +46,8 @@ pub struct ServerConfig {
     pub default_params: GenParams,
     /// Print llama-server style per-request timing lines to stderr.
     pub log_timings: bool,
+    /// API keys; when non-empty every route but `/health` needs `Authorization: Bearer <key>`.
+    pub api_keys: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -52,6 +58,7 @@ impl Default for ServerConfig {
             log_requests: false,
             default_params: GenParams::default(),
             log_timings: false,
+            api_keys: Vec::new(),
         }
     }
 }
@@ -80,12 +87,13 @@ pub fn router<E: Engine + ?Sized + 'static>(
         &engine.eos_token(),
         cfg.chat.clone(),
     )?;
+    let keys = cfg.api_keys.clone();
     let state = Arc::new(AppState {
         engine,
         formatter,
         cfg,
     });
-    Ok(Router::new()
+    let app = Router::new()
         .route("/health", get(health))
         .route("/v1/health", get(health))
         .route("/models", get(models::<E>))
@@ -96,7 +104,8 @@ pub fn router<E: Engine + ?Sized + 'static>(
         .route("/apply-template", post(apply_template::<E>))
         .route("/chat/completions", post(chat_completions::<E>))
         .route("/v1/chat/completions", post(chat_completions::<E>))
-        .with_state(state))
+        .with_state(state);
+    Ok(auth::protect(app, &keys))
 }
 
 // ---------------------------------------------------------------------------

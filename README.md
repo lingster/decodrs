@@ -209,6 +209,32 @@ See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
 For a learner's reference to every PTX kernel and the decode and prefill flows, open
 `docs/ptx-kernels/decodrs-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).
 
+## Run as a service
+
+`decodrs-server` takes its settings from flags (`--host`, `--port`, `-m/--model`, `-a/--alias`, `-c`,
+`--backend`, `--parallel`, an optional `--api-key`, and more) or from a `config.yaml` in which every
+option is a key of the same name; the command line, then the environment, win over the file. Minimal
+`~/.config/decodrs/config.yaml`:
+
+```yaml
+host: 127.0.0.1
+port: 8080
+model: /models/model.gguf
+alias: decodrs
+ctx: 65536
+backend: gpu2
+parallel: 8
+```
+
+```bash
+cargo build --release -p decodrs-server && install -Dm755 target/release/decodrs-server ~/.local/bin/decodrs-server
+install -Dm644 contrib/decodrs.service ~/.config/systemd/user/decodrs.service && systemctl --user enable --now decodrs
+```
+
+Clients (opencode, the OpenAI SDKs, curl) use `http://127.0.0.1:8080/v1`; `contrib/opencode.example.json`
+has the opencode entry. All options, the API key, a connection checklist and troubleshooting:
+[`docs/serving.md`](docs/serving.md).
+
 ## License
 
 Apache License 2.0; see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). Model files are not part of

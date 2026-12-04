@@ -1,0 +1,31 @@
+# systemd USER unit for decodrs-server.
+#
+#   install -Dm755 target/release/decodrs-server ~/.local/bin/decodrs-server
+#   install -Dm644 contrib/config.example.yaml ~/.config/decodrs/config.yaml   # then edit it
+#   install -Dm644 contrib/decodrs.service ~/.config/systemd/user/decodrs.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now decodrs
+#   journalctl --user -u decodrs -f
+#
+# A user service stops when you log out. To keep it running after logout and start it at boot:
+#   loginctl enable-linger $USER
+#
+# An API key can go in ~/.config/decodrs/env (chmod 600) as a line
+#   DECODRS_API_KEY=sk-change-me
+# instead of the config file.
+
+[Unit]
+Description=decodrs OpenAI-compatible inference server
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/decodrs/env
+ExecStart=%h/.local/bin/decodrs-server --config %h/.config/decodrs/config.yaml
+Restart=on-failure
+RestartSec=5
+# Loading a large model takes a while; do not treat a slow start as a failure.
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

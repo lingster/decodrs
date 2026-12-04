@@ -14,7 +14,7 @@ use decodrs_server::{router, ServerConfig};
 
 mod sched_engine;
 mod sched_ink;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -22,6 +22,18 @@ use clap::Parser;
     about = "OpenAI-compatible server (llama-server --jinja compatible subset)"
 )]
 struct Args {
+    /// YAML file with option defaults (keys are long option names). Without
+    /// this: ./config.yaml, then ~/.config/decodrs/config.yaml, if present.
+    #[arg(long, env = "DECODRS_CONFIG", value_name = "FILE")]
+    config: Option<String>,
+    /// Print the effective settings (command line, environment, config file,
+    /// defaults) as YAML and exit.
+    #[arg(long)]
+    print_config: bool,
+    /// API key clients must send as `Authorization: Bearer <key>` (repeat or
+    /// comma-separate for several). /health stays open. Unset: no check.
+    #[arg(long, env = "DECODRS_API_KEY", value_delimiter = ',', value_name = "KEY")]
+    api_key: Vec<String>,
     /// Address to listen on.
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -285,10 +297,31 @@ fn default_params(args: &Args) -> GenParams {
     p
 }
 
+/// Parse the command line with the config file's defaults merged in
+/// (see `decodrs_server::config`); handles `--print-config` and exits on errors.
+fn parse_args(argv: Vec<String>) -> (Args, Option<std::path::PathBuf>) {
+    let cmd = Args::command();
+    let loaded = decodrs_server::config::merge_argv(&cmd, argv).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    let matches = cmd.clone().get_matches_from(loaded.argv);
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if args.print_config {
+        print!("{}", decodrs_server::config::effective_yaml(&cmd, &matches, &["api_key"]));
+        std::process::exit(0);
+    }
+    (args, loaded.file)
+}
+
 #[tokio::main]
 async fn main() {
-    let args = Args::parse_from(normalize_args(std::env::args()));
+    let (args, config_file) = parse_args(normalize_args(std::env::args()));
 
+    match &config_file {
+        Some(p) => eprintln!("srv  llama_server: config file: {}", p.display()),
+        None => eprintln!("srv  llama_server: config file: none"),
+    }
     let inkling = args.model.as_deref().is_some_and(sched_ink::is_inkling);
     if args.parallel > 1 && (args.backend == "cpu" || args.mock) && !(inkling && !args.mock) {
         eprintln!("srv  llama_server: warning: -np {} requested but this backend has 1 slot; using 1", args.parallel);
@@ -357,6 +390,7 @@ async fn main() {
         log_requests: args.log_requests,
         default_params: default_params(&args),
         log_timings: true,
+        api_keys: args.api_key.clone(),
     };
     let app = match router(engine, cfg) {
         Ok(a) => a,
@@ -375,6 +409,11 @@ async fn main() {
     };
     eprintln!("srv  llama_server: model loaded");
     eprintln!("srv  llama_server: listening on http://{addr}");
+    if args.api_key.iter().any(|k| !k.is_empty()) {
+        eprintln!("srv  llama_server: API key required on every route except /health");
+    } else if !decodrs_server::auth::is_loopback(&args.host) {
+        eprintln!("srv  llama_server: warning: listening on {} without --api-key: anyone who can reach this address can use the model", args.host);
+    }
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
