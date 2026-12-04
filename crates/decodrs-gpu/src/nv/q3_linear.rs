@@ -53,7 +53,7 @@ pub(crate) const TILES: [GemmTile; 10] = [
     GemmTile { v: "s", mt: 16, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 6, names: [["q3_gemm_s_h", "q3_gemm_s_bf"], ["q3_gemm_s_h_glu", "q3_gemm_s_bf_glu"]] },
     GemmTile { v: "n", mt: 32, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 4, names: [["q3_gemm_n_h", "q3_gemm_n_bf"], ["q3_gemm_n_h_glu", "q3_gemm_n_bf_glu"]] },
     GemmTile { v: "w", mt: 64, nt: 32, nt_glu: 32, wk: 1, threads: 128, stages: 4, names: [["q3_gemm_w_h", "q3_gemm_w_bf"], ["q3_gemm_w_h_glu", "q3_gemm_w_bf_glu"]] },
-    GemmTile { v: "m", mt: 64, nt: 64, nt_glu: 64, wk: 1, threads: 128, stages: 3, names: [["q3_gemm_m_h", "q3_gemm_m_bf"], ["q3_gemm_m_h_glu", "q3_gemm_m_bf_glu"]] },
+    GemmTile { v: "m", mt: 64, nt: 64, nt_glu: 64, wk: 1, threads: 128, stages: 2, names: [["q3_gemm_m_h", "q3_gemm_m_bf"], ["q3_gemm_m_h_glu", "q3_gemm_m_bf_glu"]] },
     GemmTile { v: "l", mt: 128, nt: 128, nt_glu: 64, wk: 1, threads: 256, stages: 3, names: [["q3_gemm_l_h", "q3_gemm_l_bf"], ["q3_gemm_l_h_glu", "q3_gemm_l_bf_glu"]] },
     GemmTile { v: "t2", mt: 16, nt: 8, nt_glu: 8, wk: 2, threads: 64, stages: 6, names: [["q3_gemm_t2_h", "q3_gemm_t2_bf"], ["", ""]] },
     GemmTile { v: "t3", mt: 16, nt: 8, nt_glu: 8, wk: 3, threads: 96, stages: 5, names: [["q3_gemm_t3_h", "q3_gemm_t3_bf"], ["", ""]] },
