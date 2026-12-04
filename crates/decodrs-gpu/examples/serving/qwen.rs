@@ -44,6 +44,10 @@ const SHAPES: &[(&str, QFmt, usize, usize, usize, Op)] = &[
     ("q4k/attn_k 2560->512", QFmt::Q4K, 512, 2560, 1, Op::Dense),
     ("q4_0/shexp_down 640->2560", QFmt::Q4_0, 2560, 640, 1, Op::Dense),
     ("q5k/head 2560->248320", QFmt::Q5K, 248320, 2560, 1, Op::Dense),
+    // Qwen4-35B-A3B's experts (256, 8 per row; names "35b/": k = 8)
+    ("35b/iq4xs/exp_gate_up+glu 2048->2x512", QFmt::Iq4Xs, 1024, 2048, 256, Op::ExpGlu),
+    ("35b/q4k/exp_down 512->2048", QFmt::Q4K, 2048, 512, 256, Op::ExpDown),
+    ("35b/q8/shexp_gate_up+glu 2048->2x512", QFmt::Q8_0, 1024, 2048, 1, Op::DenseGlu),
     // the coder build's experts (256 per layer)
     ("iq3xxs/exp_gate_up+glu 2560->2x640", QFmt::Iq3Xxs, 1280, 2560, 256, Op::ExpGlu),
     ("iq2s/exp_gate_up+glu 2560->2x640", QFmt::Iq2S, 1280, 2560, 256, Op::ExpGlu),
@@ -54,11 +58,20 @@ const SHAPES: &[(&str, QFmt, usize, usize, usize, Op)] = &[
 const K: usize = 10;
 const CEILING: f64 = 828.0;
 
-fn route(rng: &mut Rng, n: usize, n_mat: usize) -> Vec<u32> {
+/// Experts per row of a shape (Qwen4-35B-A3B's: 8).
+fn k_of(name: &str) -> usize {
+    if name.starts_with("35b/") {
+        8
+    } else {
+        K
+    }
+}
+
+fn route(rng: &mut Rng, n: usize, n_mat: usize, k: usize) -> Vec<u32> {
     let mut ids = Vec::new();
     for _ in 0..n {
         let mut row: Vec<u32> = Vec::new();
-        while row.len() < K {
+        while row.len() < k {
             let e = (rng.next_u64() % n_mat as u64) as u32;
             if !row.contains(&e) {
                 row.push(e);
@@ -92,15 +105,16 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
             // inputs and routes depend on the shape and row count only
             let mut rng = Rng(rows as u64 * 7 + cols as u64 + n_mat as u64 + 1000 * r as u64);
             let experts = matches!(op, Op::ExpGlu | Op::ExpDown);
-            let pairs = if experts { r * K } else { r };
+            let k = k_of(name);
+            let pairs = if experts { r * k } else { r };
             let nx = if op == Op::ExpDown { pairs } else { r };
             let x = nv.alloc_f32(&rng.normals(nx * cols, 1.0)).unwrap();
             let y = nv.alloc(pairs * rows * 4).unwrap();
             // QW_IDS=file: the (row, slot) ids of a real block (q4_bench's
             // routing dump) for the row count it has
             let ids = match real_ids(r) {
-                Some(ids) if experts && n_mat >= 512 => ids,
-                _ => route(&mut rng, r, n_mat.max(K)),
+                Some(ids) if experts && n_mat >= 512 && k == K => ids,
+                _ => route(&mut rng, r, n_mat.max(k), k),
             };
             let mut d = ids.clone();
             d.sort();
@@ -111,8 +125,8 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
             let secs = rep.time(nv, reps, |nv| match op {
                 Op::Dense => nv.linear_q(&w, x.into(), y.into(), r).unwrap(),
                 Op::DenseGlu => nv.linear_q_glu(&w, x.into(), y.into(), r).unwrap(),
-                Op::ExpGlu => nv.linear_q_experts_glu(&w, x.into(), bi.into(), K, y.into(), r).unwrap(),
-                Op::ExpDown => nv.linear_q_experts(&w, x.into(), true, bi.into(), K, y.into(), r).unwrap(),
+                Op::ExpGlu => nv.linear_q_experts_glu(&w, x.into(), bi.into(), k, y.into(), r).unwrap(),
+                Op::ExpDown => nv.linear_q_experts(&w, x.into(), true, bi.into(), k, y.into(), r).unwrap(),
             });
             let mb = mat_bytes * if experts { d.len() as f64 } else { 1.0 } / 1e6;
             let gbs = mb * 1e6 / secs / 1e9;

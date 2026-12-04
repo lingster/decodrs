@@ -78,11 +78,39 @@ fn coder_build_on_the_device() {
     device_bits("DECODRS_QWEN4_CODER_MODEL");
 }
 
+/// Qwen4-35B-A3B (`DECODRS_QWEN4_35B_MODEL`: the first shard).
+#[test]
+fn qwen4_35b_on_the_device() {
+    device_bits("DECODRS_QWEN4_35B_MODEL");
+}
+
+/// Every quantized tensor of every file given takes a QFmt and meets its
+/// column rule (what load_qmat checks), so the whole file loads.
+#[test]
+fn every_quantized_tensor_is_loadable() {
+    for var in ["DECODRS_QWEN4_MODEL", "DECODRS_QWEN4_CODER_MODEL", "DECODRS_QWEN4_35B_MODEL"] {
+        let Some(f) = open(var) else { continue };
+        let (mut n, mut bad) = (0, Vec::new());
+        for t in f.tensors() {
+            // 1-D vectors and the dense types are not QMat material
+            if t.dims.len() < 2 || matches!(t.ggml_type, 0 | 1 | 30) {
+                continue;
+            }
+            match QFmt::from_ggml(t.ggml_type) {
+                Some(fmt) if t.dims[0] as usize % fmt.col_multiple() == 0 => n += 1,
+                _ => bad.push(format!("{} type {} dims {:?}", t.name, t.ggml_type, t.dims)),
+            }
+        }
+        eprintln!("{var}: {n} quantized matrices loadable");
+        assert!(bad.is_empty(), "{var}: not loadable: {bad:?}");
+    }
+}
+
 /// Relative L2 error of the device arithmetic (int8 activations) against
 /// the exact f32 product, per format, on the first 512 rows of each pick.
 #[test]
 fn activation_rounding_error_on_real_weights() {
-    for var in ["DECODRS_QWEN4_MODEL", "DECODRS_QWEN4_CODER_MODEL"] {
+    for var in ["DECODRS_QWEN4_MODEL", "DECODRS_QWEN4_CODER_MODEL", "DECODRS_QWEN4_35B_MODEL"] {
         let Some(f) = open(var) else { continue };
         let mut rng = Rng(72);
         for t in picks(&f) {
