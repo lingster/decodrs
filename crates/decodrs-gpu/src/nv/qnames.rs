@@ -56,7 +56,7 @@ pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
 
 /// Every few-row entry that needs the large dynamic shared memory limit.
 pub(crate) fn mv_entries() -> Vec<&'static str> {
-    let mut v = Vec::new();
+    let mut v = vec!["qmix_mv_many_d"];
     for f in crate::qmat::ALL {
         for k in [QVar::Mv, QVar::MvMany, QVar::MvManyD, QVar::MvSitu, QVar::MvGlu] {
             if let Some(n) = kernel(f, k) {

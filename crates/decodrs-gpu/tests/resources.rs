@@ -306,6 +306,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("iq3s_mma_j2", 96, 0),
     ("iq3s_mma_j3", 168, 0),
     ("iq3s_mma_j4", 168, 0),
+    // products of different formats in one launch (kernels/qmix_mv.ptx):
+    // the bodies' budget (and fp4_mv_many_d's for the dense part)
+    ("qmix_mv_many_d", 96, 0),
     // the GLU of a stacked gate/up product (kernels/qglu.ptx): elementwise
     ("glu_split", 42, 0),
     // --- Inkling-2 glue (kernels/inkg_*.ptx) ---

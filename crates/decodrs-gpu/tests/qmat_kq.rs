@@ -151,3 +151,50 @@ fn many_products_in_one_call() {
         }
     }
 }
+
+/// Products of different formats in one call (a block's projections: the
+/// mixed launch) and with dense BF16 products (q4_linear_q_many_small):
+/// every result is the bits of its own call.
+#[test]
+fn mixed_formats_in_one_call() {
+    use decodrs_gpu::ink::InkDense;
+    use decodrs_gpu::q4::Qwen4Ops;
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(48);
+    let cols = 2560;
+    let prods = [(QFmt::Q3K, 1024usize), (QFmt::Iq4Xs, 600), (QFmt::Q2_0, 333), (QFmt::Q4K, 512), (QFmt::Q6K, 96)];
+    let ws: Vec<Vec<u8>> = prods.iter().map(|&(f, r)| random_matrix(f, &mut rng, r, cols, 1)).collect();
+    let mats: Vec<_> = prods.iter().zip(&ws).map(|(&(f, r), w)| nv.load_qmat(f, w, r, cols, 1, None).unwrap()).collect();
+    let drows = [48usize, 48];
+    let dw: Vec<_> = drows.iter().map(|&r| { let b: Vec<u8> = rng.normals(r * cols, 0.05).iter().flat_map(|f| decodrs_gpu::host::f32_to_bf16(*f).to_le_bytes()).collect(); let buf = nv.alloc(b.len()).unwrap(); nv.upload(buf.into(), &b).unwrap(); buf }).collect();
+    for n in [1usize, 2, 3, 16] {
+        let x = x_for(&mut rng, n, cols);
+        let bx = nv.alloc_f32(&x).unwrap();
+        let ys: Vec<_> = prods.iter().map(|&(_, r)| nv.alloc(n * r * 4).unwrap()).collect();
+        let yd: Vec<_> = drows.iter().map(|&r| nv.alloc(n * r * 4).unwrap()).collect();
+        let ops: Vec<decodrs_gpu::QLinear> = (0..prods.len()).map(|j| decodrs_gpu::QLinear { w: mats[j], x: bx.into(), y: ys[j].into() }).collect();
+        let small: Vec<InkDense> = (0..2).map(|j| InkDense { w: dw[j].into(), dtype: decodrs_gpu::DType::BF16, rows: drows[j], cols, x: bx.into(), y: yd[j].into() }).collect();
+        for with_small in [false, true] {
+            if with_small {
+                nv.q4_linear_q_many_small(&ops, &small, n).unwrap();
+            } else {
+                nv.linear_q_many(&ops, n).unwrap();
+            }
+            let pairs: Vec<(usize, usize)> = (0..n).map(|t| (t, 0)).collect();
+            for (j, &(f, r)) in prods.iter().enumerate() {
+                let got = nv.download_f32(ys[j].into(), n * r).unwrap();
+                same_bits(&format!("mixed {f:?} n={n} small={with_small}"), &got, &decodrs_gpu::qmat::arith::reference(f, &ws[j], r, cols, None, &x, &pairs));
+            }
+            if with_small {
+                let fused: Vec<Vec<f32>> = (0..2).map(|j| nv.download_f32(yd[j].into(), n * drows[j]).unwrap()).collect();
+                nv.q4_linear_small(&small, n).unwrap();
+                for j in 0..2 {
+                    same_bits(&format!("mixed dense {j} n={n}"), &fused[j], &nv.download_f32(yd[j].into(), n * drows[j]).unwrap());
+                }
+            }
+        }
+        for b in ys.into_iter().chain(yd).chain([bx]) {
+            nv.free(b).unwrap();
+        }
+    }
+}

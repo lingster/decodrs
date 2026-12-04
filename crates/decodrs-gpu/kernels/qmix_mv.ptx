@@ -1,0 +1,99 @@
+// Several single-matrix products of DIFFERENT formats (the projections of
+// a qwen4exp block: attn_qkv / attn_gate, q / k / v, in whatever formats
+// the file mixes) and up to three dense F32 / BF16 products, in ONE launch
+// of the few-row kernel: the grid's first CTAs run the dense products
+// (q_mv.inc's MV_DENSE), then product j has tiles [end_{j-1}, end_j) and
+// its CTAs branch to the body of its format (byte j of p_fmt: 0 Q2_0,
+// 1 Q3_K, 2 Q4_K, 3 Q5_K, 4 Q6_K, 5 IQ4_XS, 6 Q4_0, 7 Q5_0, 8 IQ4_NL),
+// each in its own scope. A product's bits are its single-format kernel's
+// (the same body, MANY = 1); the products share cols and rows.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+#include "inkg_math.inc"
+#def SMALL 0
+#def RT 8
+#def U 1
+#include "inkg_dot.inc"
+#include "kq.inc"
+
+.extern .shared .align 16 .b8 qmv_sm[];
+
+#def MV_FAST 1
+#include "q_mv.inc"
+#include "q_mv_stage.inc"
+#include "q2_mv.inc"
+#include "kq_mv.inc"
+
+#MV_MIX_PARAMS qmix_mv_many_d
+{
+    .reg .pred %xp;
+    .reg .b32 %xt, %xe, %xc, %xf;
+    .reg .b64 %xa, %xfm;
+    ld.param.u64 %xa, [p_de2];
+    cvt.u32.u64 %xe, %xa;
+    mov.u32 %xt, %ctaid.x;
+    setp.lt.u32 %xp, %xt, %xe;
+    @%xp bra L_mix_dense;
+    sub.u32 %xt, %xt, %xe;
+    // the product of this CTA, then its format code
+    ld.param.u64 %xfm, [p_fmt];
+    mov.u32 %xc, 4;
+#rep j 0 5
+    ld.param.u64 %xa, [p_o$(4 - j)];
+    cvt.u32.u64 %xe, %xa;
+    setp.lt.u32 %xp, %xt, %xe;
+    @%xp mov.u32 %xc, $(4 - j);
+#endrep
+    shl.b32 %xc, %xc, 3;
+    cvt.u64.u32 %xa, %xc;
+    shr.b64 %xfm, %xfm, %xc;
+    cvt.u32.u64 %xf, %xfm;
+    and.b32 %xf, %xf, 255;
+#rep f 0 9
+    setp.eq.u32 %xp, %xf, $(f);
+    @%xp bra L_mix_f$(f);
+#endrep
+    ret;
+L_mix_f0:
+    {
+    #Q2_MV_BODY 1, 2
+    }
+L_mix_f1:
+    {
+    #KQ_MV_BODY 1, 2, 1, 16, 0, 4, 0, 1, 2
+    }
+L_mix_f2:
+    {
+    #KQ_MV_BODY 1, 4, 0, 32, 1, 0, 0, 1, 2
+    }
+L_mix_f3:
+    {
+    #KQ_MV_BODY 1, 4, 1, 32, 1, 0, 0, 1, 2
+    }
+L_mix_f4:
+    {
+    #KQ_MV_BODY 1, 4, 2, 16, 0, 32, 0, 1, 2
+    }
+L_mix_f5:
+    {
+    #KQ_MV_BODY 1, 4, 0, 32, 0, 0, 1, 1, 2
+    }
+L_mix_f6:
+    {
+    #KQ_MV_BODY 1, 4, 0, 32, 0, 8, 0, 0, 2
+    }
+L_mix_f7:
+    {
+    #KQ_MV_BODY 1, 4, 1, 32, 0, 16, 0, 0, 2
+    }
+L_mix_f8:
+    {
+    #KQ_MV_BODY 1, 4, 0, 32, 0, 0, 1, 0, 2
+    }
+L_mix_dense:
+    #MV_DENSE
+}
