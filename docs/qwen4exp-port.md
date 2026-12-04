@@ -38,12 +38,22 @@ Tests (`crates/decodrs-model/tests/`):
   GDN or glue ops forced back to their CPU definitions).
 * `qwen4_batch_real.rs`, the real file against the oracle fixtures (general build, nv2):
   next-token top-20 on all 17 prompts up to 10,049 tokens, every argmax equal; worst head
-  |d| 0.69 (p10000_prose), worst mean 0.48 (p3000_repeat), limits 0.8 / 0.5 (the reference's
+  |d| 0.79 (p5000_prose), worst mean 0.47 (p3000_repeat), limits 0.8 / 0.5 (the reference's
   own CPU-vs-GPU band). Greedy, teacher-forced, 300 steps: every difference at an oracle near-tie
-  (p100_code 9 of 41 near-ties, p700_chat 3 of 37, p100_prose 4 of 44, p3000_chat 6 of 77,
-  p700_repeat 0, p10_english 0), except one measured knife edge (below). The fixtures together, one row each
+  (p100_code 10 of 41 near-ties, p700_chat 4 of 37, p100_prose 5 of 44, p3000_chat 8 of 77,
+  p700_repeat 0, p10_english 0; largest oracle gap at a differing step 0.42), and the measured
+  knife edge (below) now agrees with the oracle. These are the figures of the two-part f16 mixer
+  definition (2026-12-04, with the shared-expert fusion); the f32 mixer gave 0.69 / 0.48 and
+  9 / 3 / 4 / 6. The fixtures together, one row each
   per pass, give logits bit-identical to each alone at every step. Logit fingerprints are
   printed per prompt and are the acceptance test for kernel changes that claim unchanged bits.
+  Fingerprints of that definition (general build, nv2, budget 2000 MiB, 2026-12-04): p1_one_token
+  `ebf9cd590d8fab8c`, p10_english `06c825a198d001c7`, p100_code `2ef5bfb3c568085b`, p100_prose
+  `5f30cbaf58f7ac70`, p700_chat_think_off `a81b8e129a773b31`, p700_prose `6c663c20dd525cce`,
+  p700_repeat `1f9d414927295ba0`, p700_chat `465b455975162f89`, p1500_code `d512214eb25647a0`,
+  p1500_prose `16a54b133a259ab7`, p3000_code `d59ad54f25cfb590`, p3000_prose `fc036114135318f8`,
+  p3000_repeat `12392c1f7867ae87`, p3000_chat `8c52ce998088f7c2`, p5000_prose `7c5763adc73de18a`,
+  p10000_prose `e200d7de19f71a7e`, p10000_chat `bac727c5df1d082d`.
 * `tests/common/mixed.rs` (test-only backend): runs an op on its CPU definition on host copies
   of its buffers (`DECODRS_Q4_CPU_OPS`), or checks a device op against the CPU definition on
   identical inputs (`DECODRS_Q4_CHECK_OPS`).
