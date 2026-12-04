@@ -125,6 +125,7 @@ mod qmany;
 mod qsitu;
 mod qglu;
 mod qride;
+mod resident;
 mod qmv;
 mod qnames;
 mod stage;
@@ -326,6 +327,8 @@ pub struct NvBackend {
     pub(crate) q_mv_smem_set: bool,
     pub(crate) verify_uploads: bool,
     pub(crate) upload_label: String,
+    /// weights noted for `verify_resident` (`DECODRS_VERIFY_RESIDENT=1`)
+    pub(crate) resident: Vec<crate::resident::Resident>,
     pub(crate) q_mv_many_smem_set: bool,
     /// `moe_sort` may use more than 48 KiB of dynamic shared memory (512
     /// experts)
@@ -488,6 +491,7 @@ impl NvBackend {
                 q_mv_smem_set: false,
                 verify_uploads: false,
                 upload_label: String::new(),
+                resident: Vec::new(),
                 q_mv_many_smem_set: false,
                 q_sort_smem_set: false,
                 attn_pair_off: std::env::var("DECODRS_ATTN_PAIR").is_ok_and(|v| v == "0"),

@@ -53,6 +53,7 @@ impl Backend for NvBackend {
         cu!(self, (self.cu.ctx_synchronize)());
         let d = self.bufs[buf.0 as usize].take().unwrap();
         self.ptq_layouts.remove(&buf.0);
+        self.resident.retain(|r| r.view.buf != buf);
         self.release(d)
     }
 
@@ -584,6 +585,16 @@ impl Backend for NvBackend {
 
     fn set_upload_label(&mut self, label: &str) {
         self.upload_label = label.to_string();
+    }
+
+    fn note_resident(&mut self, dst: View, data: &[u8], what: &str) {
+        if crate::resident::enabled() {
+            self.resident.push(crate::resident::Resident::new(dst, data, what));
+        }
+    }
+
+    fn verify_resident(&mut self) -> Result<(usize, Vec<String>)> {
+        self.verify_resident_impl()
     }
 
     fn load_qmat(&mut self, fmt: crate::qmat::QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat> {

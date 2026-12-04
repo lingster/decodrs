@@ -9,6 +9,7 @@ use crate::common::q4_driver::{Driver, Seq};
 use crate::on_cpu;
 use crate::q4 as common_q4;
 use crate::q4_a3b;
+use crate::q4_fingerprints;
 use decodrs_gpu::q4::Qwen4Ops;
 
 /// A fingerprint of a logit row (bit-reproducibility across runs and passes).
@@ -38,6 +39,7 @@ pub(crate) fn gate_b<B: Qwen4Ops>(d: &mut Driver<B>, kind: &str, name: &str) {
     let t0 = std::time::Instant::now();
     let (s, logits) = prefill(d, 1, &toks);
     eprintln!("{name}: {} prompt tokens in {:.2} s, fingerprint {:016x}", toks.len(), t0.elapsed().as_secs_f64(), fingerprint(&logits));
+    q4_fingerprints::check(kind, name, &crate::backend(), fingerprint(&logits));
     d.close(s);
     let cpu_kind = kind.replace("next_token_top20", "ggml_cpu_next_token_top20");
     let cpu = (!kind.starts_with("coder_")).then(|| case_opt(&cpu_kind, name)).flatten().map(|c| top_of(&c["top20"]));

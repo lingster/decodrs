@@ -28,6 +28,8 @@ mod common;
 mod q4;
 #[path = "common/q4_a3b.rs"]
 mod q4_a3b;
+#[path = "common/q4_fingerprints.rs"]
+mod q4_fingerprints;
 #[path = "common/q4_gates.rs"]
 mod gates;
 
@@ -82,7 +84,16 @@ fn with_driver<B: Qwen4Ops>(slot: &'static Slot<B>, env: &str, mk: fn() -> B, f:
         eprintln!("device memory free after weights, arena and pool (bytes, tighter card): {:?}", b.backend().mem_info());
         *g = Some((env.to_string(), Driver::new(b)));
     }
-    f(&mut g.as_mut().unwrap().1)
+    let d = &mut g.as_mut().unwrap().1;
+    f(d);
+    // DECODRS_VERIFY_RESIDENT=1: after every gate, re-read the device weights against their sums at upload
+    if decodrs_gpu::resident::enabled() {
+        let t0 = std::time::Instant::now();
+        let (bytes, bad) = d.b.backend().verify_resident().expect("verify_resident");
+        eprintln!("resident weights: {:.2} GiB re-read in {:.1} s, {} block(s) changed since upload", bytes as f64 / (1u64 << 30) as f64, t0.elapsed().as_secs_f64(), bad.len());
+        bad.iter().for_each(|b| eprintln!("RESIDENT MISMATCH {b}"));
+        assert!(bad.is_empty(), "{} block(s) of resident weights changed since upload", bad.len());
+    }
 }
 
 static NV2: Slot<Mixed<decodrs_gpu::nv2::Nv2Backend>> = Mutex::new(None);

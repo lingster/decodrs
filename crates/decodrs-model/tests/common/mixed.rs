@@ -208,6 +208,7 @@ impl<D: Qwen4Ops> Backend for Mixed<D> {
     fn set_verify_uploads(&mut self, on: bool) { self.d.set_verify_uploads(on) }
     fn set_upload_label(&mut self, l: &str) { self.d.set_upload_label(l) }
     fn upload_verified(&mut self, dst: View, data: &[u8], what: &str) -> Result<()> { self.d.upload_verified(dst, data, what) }
+    fn verify_resident(&mut self) -> Result<(usize, Vec<String>)> { self.d.verify_resident() }
     fn load_qmat(&mut self, f: QFmt, data: &[u8], rows: usize, cols: usize, n: usize, s: Option<&[f32]>) -> Result<QMat> {
         let w = self.d.load_qmat(f, data, rows, cols, n, s)?;
         if n == 1 && rows * cols <= MIX_Q_MAX && self.named("mix_q") {

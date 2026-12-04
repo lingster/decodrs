@@ -54,6 +54,23 @@ Tests (`crates/decodrs-model/tests/`):
   p1500_prose `16a54b133a259ab7`, p3000_code `d59ad54f25cfb590`, p3000_prose `fc036114135318f8`,
   p3000_repeat `12392c1f7867ae87`, p3000_chat `8c52ce998088f7c2`, p5000_prose `7c5763adc73de18a`,
   p10000_prose `e200d7de19f71a7e`, p10000_chat `bac727c5df1d082d`.
+  Coder build (IQ1_M, nv2, budget 2000 MiB, 2026-12-04, three agreeing runs): p100_code
+  `279b2e8ff57f5786`, p700_chat `18ca1f6dfa0d13c5`, p3000_prose `cf95a37dd39173d8`, p10000_prose
+  `201c805f589ee6e6`.
+  The gates compare each run's fingerprints with the recorded sets
+  (`tests/fixtures/qwen4exp/fingerprints_general.json`, `fingerprints_coder.json`,
+  `tests/fixtures/qwen4_35b/fingerprints.json`; `tests/common/q4_fingerprints.rs`): a difference
+  prints `FINGERPRINT MISMATCH` with both values and fails the test when
+  `DECODRS_Q4_STRICT_FINGERPRINTS=1` (set it in regression runs; a kernel change that moves bits
+  updates the fixture deliberately). This is what catches a silently corrupted run: on 2026-12-04
+  a coder run passed 5/5 with four wrong fingerprints (head |d| off by up to 0.07, two more greedy
+  differences), and two reruns of the same binary reproduced the recorded bits.
+* Resident-weight check, `DECODRS_VERIFY_RESIDENT=1` (`decodrs-gpu/src/resident.rs`): every weight
+  a verified upload put on a card is summed in 4 KiB blocks at upload, and
+  `Backend::verify_resident` downloads all of them again and reports each changed block (card,
+  weight name, offset; for a single flipped bit the byte at upload and now). The real-file gates
+  call it after every gate (about 12 s per 28 GiB). The cards have no ECC and the upload check
+  cannot see a change that happens afterwards.
 * `tests/common/mixed.rs` (test-only backend): runs an op on its CPU definition on host copies
   of its buffers (`DECODRS_Q4_CPU_OPS`), or checks a device op against the CPU definition on
   identical inputs (`DECODRS_Q4_CHECK_OPS`).

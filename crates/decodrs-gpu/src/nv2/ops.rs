@@ -133,6 +133,15 @@ impl Backend for Nv2Backend {
     fn set_upload_label(&mut self, label: &str) {
         self.nv.iter_mut().for_each(|n| n.set_upload_label(label));
     }
+    fn verify_resident(&mut self) -> Result<(usize, Vec<String>)> {
+        let (mut bytes, mut bad) = (0, Vec::new());
+        for n in self.nv.iter_mut() {
+            let (b, v) = n.verify_resident()?;
+            bytes += b;
+            bad.extend(v);
+        }
+        Ok((bytes, bad))
+    }
     fn load_qmat(&mut self, fmt: crate::qmat::QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<crate::QMat> {
         self.load_qmat_impl(fmt, data, rows, cols, n_mat, scale)
     }

@@ -1,0 +1,14 @@
+{
+ "provenance": {
+  "run": "Flash-Next coder IQ1_M, merge/qwen4 dcc54e9, 2026-12-04 19:51; equal in the runs of 17:30 (9f09579) and 19:53. A run at 19:46 printed four different values and was discarded (wrong resident data, docs/qwen4-35b-accuracy.md)",
+  "command": "DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 cargo test --release -p decodrs-model --test qwen4_batch_real -- --test-threads=1",
+  "note": "fingerprint = FNV-1a over the f32 bits of the logit row after the prompt (common/q4_gates.rs fingerprint()). Recorded from device runs that agree across repeated runs; update deliberately, in the commit of a kernel change that moves bits. Compared only when DECODRS_Q4_BACKEND equals `backend`."
+ },
+ "backend": "nv2",
+ "prompts": {
+  "p10000_prose": "201c805f589ee6e6",
+  "p100_code": "279b2e8ff57f5786",
+  "p3000_prose": "cf95a37dd39173d8",
+  "p700_chat": "18ca1f6dfa0d13c5"
+ }
+}

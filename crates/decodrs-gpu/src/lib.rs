@@ -39,6 +39,7 @@ pub mod q4;
 pub mod q6;
 pub mod qmat;
 pub mod require;
+pub mod resident;
 pub mod verify;
 
 use std::fmt;
@@ -810,6 +811,19 @@ pub trait Backend {
     /// [`verify::RETRIES`] times) and fail if it still differs.
     fn upload_verified(&mut self, dst: View, data: &[u8], what: &str) -> Result<()> {
         verify::upload_verified(self, dst, data, what)
+    }
+
+    /// A verified upload finished: remember `data`'s block sums for
+    /// [`Backend::verify_resident`] (device backends, when [`resident::enabled`]).
+    fn note_resident(&mut self, dst: View, data: &[u8], what: &str) {
+        let _ = (dst, data, what);
+    }
+
+    /// Download every weight noted at upload and compare it with its sums
+    /// ([`resident`]): `(bytes read, one line per block that changed)`.
+    /// Nothing to read unless `DECODRS_VERIFY_RESIDENT=1` was set at load.
+    fn verify_resident(&mut self) -> Result<(usize, Vec<String>)> {
+        Ok((0, Vec::new()))
     }
 
     /// Take a quantized matrix (any [`qmat::QFmt`]: `QFmt::from_ggml` of

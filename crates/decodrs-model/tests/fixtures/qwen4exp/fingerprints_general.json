@@ -1,0 +1,27 @@
+{
+ "provenance": {
+  "run": "Flash-Next general Q2_0, merge/qwen4 e70bc4e, 2026-12-04 19:46; equal to the session of 13:13 (0a33e60) and to docs/qwen4exp-port.md",
+  "command": "DECODRS_Q4_BUDGET_MIB=2000 DECODRS_Q4_BACKEND=nv2 cargo test --release -p decodrs-model --test qwen4_batch_real -- --test-threads=1",
+  "note": "fingerprint = FNV-1a over the f32 bits of the logit row after the prompt (common/q4_gates.rs fingerprint()). Recorded from device runs that agree across repeated runs; update deliberately, in the commit of a kernel change that moves bits. Compared only when DECODRS_Q4_BACKEND equals `backend`."
+ },
+ "backend": "nv2",
+ "prompts": {
+  "p10000_chat": "bac727c5df1d082d",
+  "p10000_prose": "e200d7de19f71a7e",
+  "p100_code": "2ef5bfb3c568085b",
+  "p100_prose": "5f30cbaf58f7ac70",
+  "p10_english": "06c825a198d001c7",
+  "p1500_code": "d512214eb25647a0",
+  "p1500_prose": "16a54b133a259ab7",
+  "p1_one_token": "ebf9cd590d8fab8c",
+  "p3000_chat": "8c52ce998088f7c2",
+  "p3000_code": "d59ad54f25cfb590",
+  "p3000_prose": "fc036114135318f8",
+  "p3000_repeat": "12392c1f7867ae87",
+  "p5000_prose": "7c5763adc73de18a",
+  "p700_chat": "465b455975162f89",
+  "p700_chat_think_off": "a81b8e129a773b31",
+  "p700_prose": "6c663c20dd525cce",
+  "p700_repeat": "1f9d414927295ba0"
+ }
+}

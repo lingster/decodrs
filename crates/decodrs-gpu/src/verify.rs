@@ -81,5 +81,6 @@ pub fn upload_verified<B: Backend + ?Sized>(be: &mut B, dst: View, data: &[u8], 
             fault(be, v, chunk)?;
         }
     }
+    be.note_resident(dst, data, what);
     Ok(())
 }
