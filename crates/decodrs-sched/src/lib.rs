@@ -110,5 +110,5 @@ pub use null::NullForward;
 pub use q3::Q3Batch;
 pub use forward::{BatchCaps, BatchForward, PageId, RowKind, SeqId, SeqOut, SeqRows, SlotId};
 pub use pass::{build_pass, PassLimits, RowPlan, SeqPhase, SeqState};
-pub use sched::{Finished, ReqCounters, SchedConfig, SchedStats, Scheduler, StepReport, TokenSink};
+pub use sched::{Finished, ReqCounters, SchedConfig, SchedStats, Scheduler, StepReport, StepTiming, TokenSink};
 pub use tree::{placement, CkptKind, PrefixTree};

@@ -41,7 +41,7 @@ impl SchedThread {
                     // block only when there is nothing to do
                     if s.is_idle() {
                         if let Some(c) = clock.as_mut() {
-                            c.idle(fwd);
+                            c.idle(fwd, &mut s.timing);
                         }
                     }
                     let first = if s.is_idle() { rx.recv().ok() } else { None };
@@ -59,7 +59,7 @@ impl SchedThread {
                     }
                     s.step(fwd);
                     if let Some(c) = clock.as_mut() {
-                        c.tick(fwd);
+                        c.tick(fwd, &mut s.timing);
                     }
                 }
             })

@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use crate::forward::{BatchCaps, BatchForward, PageId, SeqId, SeqOut, SeqRows, SlotId};
+use crate::sched::StepTiming;
 
 /// A [`BatchForward`] that adds up the time spent in the model.
 pub struct Timed {
@@ -72,26 +73,33 @@ impl StepClock {
         Some(StepClock { every, steps: 0, t0: Instant::now() })
     }
 
-    /// After a step that ran a pass (`busy`).
-    pub fn tick(&mut self, f: &mut Timed) {
+    /// After a step: every `every` steps, print the window's figures.
+    /// `t` is the scheduler's accumulated phase timing.
+    pub fn tick(&mut self, f: &mut Timed, t: &mut StepTiming) {
         self.steps += 1;
         if self.steps < self.every {
             return;
         }
-        let wall = self.t0.elapsed().as_secs_f64() * 1e3 / self.steps as f64;
-        let model = f.model.as_secs_f64() * 1e3 / self.steps as f64;
+        let n = self.steps as f64;
+        let us = |d: Duration| d.as_secs_f64() * 1e6 / n;
+        let wall = self.t0.elapsed().as_secs_f64() * 1e6 / n;
+        let model = us(f.model);
+        let (admit, plan, post) = (us(t.admit), us(t.plan), us(t.pass) - model);
+        let entries = f.entries as f64 / n;
         eprintln!(
-            "sched profile: {} steps, {wall:.3} ms/step = model {model:.3} + host {:.3}; {:.1} rows, {:.1} entries per step",
+            "sched profile: {} steps, us/step: wall {wall:.0} = model {model:.0} + host {:.0} [admit {admit:.0}, plan {plan:.0}, after the model (sampling, delivery, tree) {post:.0}, loop {:.0}]; {:.1} rows, {entries:.1} entries per step; host us per entry {:.2}",
             self.steps,
             wall - model,
-            f.rows as f64 / self.steps as f64,
-            f.entries as f64 / self.steps as f64
+            wall - model - admit - plan - post,
+            f.rows as f64 / n,
+            (wall - model) / entries.max(1.0)
         );
-        (self.steps, self.t0, f.model, f.rows, f.entries) = (0, Instant::now(), Duration::ZERO, 0, 0);
+        self.idle(f, t);
     }
 
     /// The scheduler went idle: restart the window.
-    pub fn idle(&mut self, f: &mut Timed) {
+    pub fn idle(&mut self, f: &mut Timed, t: &mut StepTiming) {
         (self.steps, self.t0, f.model, f.rows, f.entries) = (0, Instant::now(), Duration::ZERO, 0, 0);
+        *t = StepTiming::default();
     }
 }
