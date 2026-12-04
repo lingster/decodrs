@@ -86,6 +86,7 @@ Inkling's single stream above already goes through its scheduler path.
 | **Inkling** (2026-12-03), llama.cpp one card, `-np 8` (8 x 20,480) | 103.3 s, 100.6 s | 4.9 / 41.3 s, 3.9 / 42.0 s | 27.3 tok/s | 86,332 |
 | Inkling (2026-12-03), decodrs single-request (`-np 1`), one card | 69.8 s, 136.5 s | 6.87 / 14.05 s, 9.20 / 44.27 s | 106.8 tok/s | 63,374 then 186,335 |
 | Inkling, llama.cpp two cards (layers split), `-np 8` | 454.3 s, 453.9 s | 9.05 / 104.6 s | 1.6 tok/s | 86,362 |
+| Inkling, llama.cpp two cards, rerun with the shell's `LLAMA_ARG_*` variables cleared (2026-12-04) | 437 s, 445 s | not recorded here | | |
 | Inkling, decodrs one card, `-np 8 -c 65536` | 40.5 s, 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6, 39.6 tok/s | 34,775, 65,075 |
 | Inkling, decodrs two cards, `--backend gpu2` | 31.4 s, 36.4 s | 0.49 / 2.49 s, 0.48 / 6.83 s | 75.6, 74.3 tok/s | 34,020, 38,925 |
 
@@ -118,7 +119,7 @@ Measured:
 | Bonsai, a replica per card (agentbench) | 52.8 s, 53.0 s; decode p50 per stream 28.2 | 43.9 s, 44.2 s; 43.6 | wall time 0.83x, per-stream decode 1.5x |
 | Inkling, a replica per card (agentbench, first runs) | 40.5 s; 42.6 | 31.4 s; 75.6 | wall time 0.78x, per-stream decode 1.8x |
 | Inkling, a replica per card (opencode game) | 381 s | 238 s | one run each, different agent paths |
-| Inkling on llama.cpp, layers split across the cards (agentbench) | 103.3 s, 100.6 s | 454.3 s, 453.9 s | 4.4x slower; one untuned setting, not investigated |
+| Inkling on llama.cpp, layers split across the cards (agentbench) | 103.3 s, 100.6 s | 454.3 s, 453.9 s | 4.4x slower; a rerun with the login shell's `LLAMA_ARG_*` settings cleared gave 437 s and 445 s, so it is not an artefact of those settings; cause not investigated |
 
 Why, for this engine:
 

@@ -1,0 +1,55 @@
+# decodrs-server settings. Copy to ~/.config/decodrs/config.yaml (or ./config.yaml).
+#
+# Keys are the long command-line option names; dashes or underscores both work.
+# Precedence: command line > environment (DECODRS_*) > this file > built-in default.
+# `decodrs-server --print-config` prints the effective settings in this format.
+# Sensible values for a machine with two GPUs (2 x RTX 3090 24 GB).
+
+# --- network ---------------------------------------------------------------
+host: 127.0.0.1          # 0.0.0.0 to serve the LAN (then set api_key, and see docs/serving.md on TLS)
+port: 8080
+# api_key: sk-change-me  # clients send "Authorization: Bearer <key>"; a list or "k1,k2" for several.
+                         # Prefer the DECODRS_API_KEY environment variable on shared machines.
+
+# --- limits ----------------------------------------------------------------
+# max_tokens_cap: 16384  # most tokens one request may generate (unset: no cap)
+# request_timeout: 600   # seconds; the generation ends with finish_reason "length" (unset: none)
+
+# --- model -----------------------------------------------------------------
+model: /path/to/model.gguf   # required (unless mock: true)
+alias: decodrs               # name clients use in the "model" field; default is the file name
+
+# --- capacity --------------------------------------------------------------
+backend: gpu2            # cpu | gpu (one card) | gpu2 (two cards)
+ctx: 65536               # longest sequence, in tokens
+parallel: 8              # slots: 1 = one request at a time with drafting; N > 1 = scheduler,
+                         # N sequences per pass, prefix cache shared between requests
+# route: balance         # -np > 1 on two cards: affinity | balance
+# no_mirror: false       # -np > 1 on two cards: do not warm the idle card with a long prompt
+# no_shared_attention: false
+# mixed_rows: 128        # -np > 1: rows per pass while some sequence generates
+
+# --- sampling defaults (a request may override each) ------------------------
+# temp: 1.0
+# top_p: 0.95
+# top_k: 20              # 0 = off
+# min_p: 0.05            # 0 = off
+
+# --- reasoning -------------------------------------------------------------
+reasoning_effort: medium # low | medium | xhigh (what the chat template accepts), or "default"
+# reasoning: auto        # on | off | auto
+# reasoning_format: deepseek   # deepseek (reasoning_content field) | none (inline in content)
+
+# --- prompt cache and drafting (-np 1) ---------------------------------------
+# snapshots: 8           # recurrent-state snapshots, about 157 MB of VRAM each
+# snapshot_interval: 4096
+# prefill_chunk: 4096    # tokens per forward call while reading the prompt
+# spec_type: draft-mtp   # or none
+# spec_draft_n_max: 1
+# no_draft: false
+
+# --- diagnostics -----------------------------------------------------------
+# log_level: normal      # quiet | normal | debug
+# log_requests: false    # log request bodies and rendered prompts (they contain your code)
+# mock: false            # serve a scripted fake model; for testing clients
+# mock_delay_ms: 0

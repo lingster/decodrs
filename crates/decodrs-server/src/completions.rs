@@ -15,7 +15,7 @@ use decodrs_chat::{random_id, Delta, MessageParser, ParsedMessage};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::{blocking, build_info, error_json, error_response, json_response, now_secs, parse_body, request_options, run_generation, sse, timings_json, usage_json, AppState, GenEvent};
+use super::{blocking, build_info, error_json, error_response, json_response, now_secs, parse_body, request_options, run_generation, sse, timings_json, usage_json, AppState, GenControl, GenEvent};
 
 /// Generated text passed through as content.
 #[derive(Default)]
@@ -72,12 +72,13 @@ pub(crate) async fn completions<E: Engine + ?Sized + 'static>(State(st): State<A
     }
     let mut params = opts.params.clone();
     let room = n_ctx - tokens.len();
-    params.max_tokens = opts.max_tokens.unwrap_or(16).min(room);
+    params.max_tokens = st.cfg.limits.max_tokens(Some(opts.max_tokens.unwrap_or(16)), room);
     params.ignore_eos = body.get("ignore_eos").and_then(|v| v.as_bool()).unwrap_or(false);
     let (tx, mut rx) = mpsc::unbounded_channel::<GenEvent>();
     let engine = st.engine.clone();
     let (stop, log_timings) = (opts.stop.clone(), st.cfg.log_timings);
-    tokio::task::spawn_blocking(move || run_generation(&*engine, &tokens, &params, stop, Box::new(TextParser::default()), &tx, log_timings));
+    let ctl = GenControl { deadline: st.cfg.limits.deadline(std::time::Instant::now()), guard: st.metrics.begin(), metrics: st.metrics.clone() };
+    tokio::task::spawn_blocking(move || run_generation(&*engine, &tokens, &params, stop, Box::new(TextParser::default()), &tx, log_timings, ctl));
     let (id, model, created) = (format!("cmpl-{}", random_id()), st.cfg.model_alias.clone(), now_secs());
     let chunk = move |choices: Value| json!({"id": id, "object": "text_completion", "created": created, "model": model, "system_fingerprint": build_info(), "choices": choices});
     if !opts.stream {

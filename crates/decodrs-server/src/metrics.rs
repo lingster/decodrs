@@ -1,0 +1,142 @@
+//! `GET /metrics` in the Prometheus text format.
+//!
+//! Server-side numbers are atomics bumped on the request path (the one
+//! mutex, the per-endpoint/status table, is held for a map update and is
+//! never held across engine calls). Engine numbers come from
+//! [`decodrs_api::Engine::metrics`], which must not block on the engine.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use axum::extract::{Request, State};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::Router;
+use decodrs_api::{EngineMetric, GenStats};
+
+/// Paths that get their own label; anything else is `other` (bounded labels).
+const ENDPOINTS: &[&str] = &[
+    "/health", "/v1/health", "/models", "/v1/models", "/props", "/tokenize", "/detokenize", "/apply-template",
+    "/chat/completions", "/v1/chat/completions", "/metrics",
+];
+
+fn endpoint_label(path: &str) -> &'static str {
+    ENDPOINTS.iter().copied().find(|e| *e == path).unwrap_or("other")
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    requests: Mutex<BTreeMap<(&'static str, u16), u64>>,
+    in_flight: AtomicI64,
+    awaiting_first_token: AtomicI64,
+    prompt_evaluated: AtomicU64,
+    prompt_cached: AtomicU64,
+    generated: AtomicU64,
+    timeouts: AtomicU64,
+}
+
+impl Metrics {
+    fn record_request(&self, endpoint: &'static str, status: u16) {
+        *self.requests.lock().unwrap_or_else(|e| e.into_inner()).entry((endpoint, status)).or_insert(0) += 1;
+    }
+
+    /// A generation starts; the guard ends it on drop.
+    pub fn begin(self: &Arc<Self>) -> InFlight {
+        self.in_flight.fetch_add(1, Relaxed);
+        self.awaiting_first_token.fetch_add(1, Relaxed);
+        InFlight { m: self.clone(), awaiting: true }
+    }
+
+    /// Token totals of a finished generation.
+    pub fn add_stats(&self, s: &GenStats) {
+        self.prompt_evaluated.fetch_add(s.prompt_eval_tokens as u64, Relaxed);
+        self.prompt_cached.fetch_add(s.prompt_tokens.saturating_sub(s.prompt_eval_tokens) as u64, Relaxed);
+        self.generated.fetch_add(s.completion_tokens as u64, Relaxed);
+    }
+
+    pub fn add_timeout(&self) {
+        self.timeouts.fetch_add(1, Relaxed);
+    }
+
+    /// The scrape: server numbers, then the engine's.
+    pub fn render(&self, engine: &[EngineMetric]) -> String {
+        let mut o = String::new();
+        let mut block = |name: &str, help: &str, kind: &str, rows: &[(String, f64)]| {
+            let _ = writeln!(o, "# HELP {name} {help}\n# TYPE {name} {kind}");
+            for (labels, v) in rows {
+                let _ = writeln!(o, "{name}{labels} {v}");
+            }
+        };
+        let reqs: Vec<(String, f64)> = self
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|((e, s), n)| (format!("{{endpoint=\"{e}\",status=\"{s}\"}}"), *n as f64))
+            .collect();
+        block("decodrs_requests_total", "HTTP requests by endpoint and status.", "counter", &reqs);
+        let one = |v: f64| vec![(String::new(), v)];
+        block("decodrs_requests_in_flight", "Generations accepted and not yet finished.", "gauge", &one(self.in_flight.load(Relaxed) as f64));
+        block("decodrs_requests_awaiting_first_token", "Generations that have not produced a token yet (waiting or reading the prompt).", "gauge", &one(self.awaiting_first_token.load(Relaxed) as f64));
+        block("decodrs_prompt_tokens_evaluated_total", "Prompt tokens evaluated.", "counter", &one(self.prompt_evaluated.load(Relaxed) as f64));
+        block("decodrs_prompt_tokens_cached_total", "Prompt tokens served from the prompt cache.", "counter", &one(self.prompt_cached.load(Relaxed) as f64));
+        block("decodrs_generated_tokens_total", "Tokens generated.", "counter", &one(self.generated.load(Relaxed) as f64));
+        block("decodrs_request_timeouts_total", "Generations stopped by --request-timeout.", "counter", &one(self.timeouts.load(Relaxed) as f64));
+        // engine metrics, grouped by name in first-seen order
+        let mut names: Vec<&EngineMetric> = Vec::new();
+        for m in engine {
+            if !names.iter().any(|n| n.name == m.name) {
+                names.push(m);
+            }
+        }
+        for first in names {
+            let rows: Vec<(String, f64)> = engine
+                .iter()
+                .filter(|m| m.name == first.name)
+                .map(|m| (m.label.as_ref().map(|(k, v)| format!("{{{k}=\"{v}\"}}")).unwrap_or_default(), m.value))
+                .collect();
+            block(first.name, first.help, if first.counter { "counter" } else { "gauge" }, &rows);
+        }
+        o
+    }
+}
+
+/// Marks one generation in flight until dropped.
+pub struct InFlight {
+    m: Arc<Metrics>,
+    awaiting: bool,
+}
+
+impl InFlight {
+    /// The first token arrived (idempotent).
+    pub fn first_token(&mut self) {
+        if std::mem::take(&mut self.awaiting) {
+            self.m.awaiting_first_token.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.first_token();
+        self.m.in_flight.fetch_sub(1, Relaxed);
+    }
+}
+
+async fn count(State(m): State<Arc<Metrics>>, req: Request, next: Next) -> Response {
+    let endpoint = endpoint_label(req.uri().path());
+    let method = req.method().clone();
+    let start = Instant::now();
+    let res = next.run(req).await;
+    m.record_request(endpoint, res.status().as_u16());
+    crate::log_debug!("srv  request: {method} {endpoint} -> {} in {:.1} ms", res.status().as_u16(), start.elapsed().as_secs_f64() * 1e3);
+    res
+}
+
+/// Count every request that reaches `app` (wrap it outermost, so 401s count).
+pub fn count_layer(app: Router, m: Arc<Metrics>) -> Router {
+    app.layer(middleware::from_fn_with_state(m, count))
+}

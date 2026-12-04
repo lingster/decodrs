@@ -7,6 +7,14 @@ server path on an RTX 3080 and was first called bonsai-rs after that model. Mode
 - Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights)
 - Inkling-2-Mini (GGUF arch `inkling2_loop`, NVFP4 and Q8_0 weights)
 
+Ported on branches, not yet on `main` (measured 2026-12-04; see the tables below):
+
+- Qwen3.8-Flash-Next, GSQ-RCO Q2_0 and Coder builds (arch `qwen4exp`; one copy split across two
+  cards) on `port/qwen4exp`
+- Qwen4-35B-A3B, UD-IQ4_XS (arch `qwen4exp`; one copy per card): CPU reference and loading done,
+  device bring-up in progress on `port/qwen4exp`
+- Qwen3-0.6B, 16-bit and Q8_0 (arch `qwen3`) on `port/qwen3`
+
 Crates (`crates/*`):
 - `decodrs-api`    shared `Engine` trait
 - `decodrs-gguf`   GGUF reader, dequantisers, tokenizer
@@ -33,15 +41,53 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | reference: llama.cpp | 78.4 / 75.9 / 74.2 | | 373 / 1386 / 1558 | |
 | | | decodrs | 115.8 / 112.8 / 111.0 | +48% / +49% / +50% | 1260 / 2064 / 1900 | +238% / +49% / +22% |
 | Qwen3.8-Flash-Next (GSQ-RCO Q2_0) | 2x RTX 3090, layers split | reference: llama.cpp | 77.8 / 75.7 / 73.5 | | 531 / 1751 / 1983 | |
-| | | decodrs | port in progress | | port in progress | |
+| | | decodrs (branch `port/qwen4exp`) | 94.5 / 91.6 / 92.7 | +21% / +21% / +26% | 1362 / 2730 / 1875 | +157% / +56% / -5% |
 | Qwen3.8-Flash-Next Coder (256 experts) | 2x RTX 3090, layers split | reference: llama.cpp | 70.4 / 69.1 / 68.4 | | 368 / 1615 / 2029 | |
-| | | decodrs | port in progress | | port in progress | |
+| | | decodrs | not measured yet | | not measured yet | |
+| Qwen4-35B-A3B (UD-IQ4_XS) | RTX 3090 | reference: llama.cpp | 110.3 / 109.0 / 107.1 | | 586 / 2760 / 3358 | |
+| | | decodrs | device bring-up in progress | | | |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
 
 The chart shows the 2,000-token column. Where the RTX 3080 reference prefill was measured as a
 range, the change and the bar use the middle of the range. Bonsai decodes with one drafted token
-per pass in both servers; Inkling and Qwen have no drafting in either.
+per pass in both servers; Inkling and Qwen have no drafting in either. The Qwen3.8-Flash-Next
+decodrs row was taken with identical prompts (`--reasoning-effort default`) before a mixer change
+that trades about 3% of single-stream decode for about 15% of prefill; it will be re-measured.
+
+### Many short requests (Qwen3-0.6B)
+
+`bench/throughput.py` (branch `port/qwen3`): 256 requests, prompts of 16-512 tokens, 64-256
+generated tokens, greedy, over HTTP, on one RTX 3090. Aggregate generated tokens per second by
+number of concurrent requests. References: vLLM 0.34 (8.2 GB of VRAM) and SGLang 1.0.0 (about
+10 GB) with the same 16-bit weights, and llama.cpp with the same GGUF files, each the mean of two
+runs; decodrs used a 6 GiB cache pool. Measured 2026-12-04.
+
+| Server | 1 | 8 | 32 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|
+| reference: vLLM, 16-bit | 358 | 2,068 | 3,928 | 5,072 | 6,087 | 5,847 |
+| reference: SGLang, 16-bit | 399 | 2,177 | 4,246 | 3,352 | 5,114 | 5,870 |
+| reference: llama.cpp, 16-bit | 325 | 1,192 | 1,158 | 1,206 | | |
+| decodrs, 16-bit | 347 | 2,152 | 4,421 | 5,548 | 6,003 | 6,054 |
+| change against vLLM | -3% | +4% | +13% | +9% | -1% | +4% |
+| change against SGLang | -13% | -1% | +4% | +66% | +17% | +3% |
+| reference: llama.cpp, Q8_0 | 425 | 1,248 | 1,256 | 1,227 | | |
+| decodrs, Q8_0 | 447 | 2,318 | 4,558 | 5,595 | 5,740 | 5,592 |
+| reference: vLLM, 1,000-token shared prefix | 335 | 1,465 | 2,442 | 2,784 | 2,985 | 2,812 |
+| reference: SGLang, 1,000-token shared prefix | 388 | 1,995 | 3,505 | 3,179 | 4,364 | 4,360 |
+| reference: llama.cpp, 16-bit, shared prefix | 310 | 1,031 | 976 | 798 | | |
+| decodrs, 16-bit, shared prefix | 317 | 1,582 | 3,006 | 3,542 | 3,755 | 3,619 |
+| change against vLLM | -5% | +8% | +23% | +27% | +26% | +29% |
+| change against SGLang | -18% | -21% | -14% | +11% | -14% | -17% |
+
+SGLang is ahead of decodrs with the shared prefix at every concurrency but 64, where SGLang's
+own throughput dips below its 32-stream figure in both runs (not investigated). Median time to
+first token at 256 concurrent requests: SGLang 0.62 s, vLLM 0.71 s, decodrs 1.66 s (at 128:
+0.07 s, 0.11 s and 0.32 s). llama.cpp was run up to 64 slots, the most this workload fits on a 24 GB
+card; its two runs at 64 with the shared prefix were 936 and 660 tok/s. The Q8_0 file's
+accuracy gates pass at a later commit of the port, with limits set from llama.cpp's own CPU
+against GPU difference on that file; its speed row predates that commit.
+In process, decode only, decodrs reached 12,900 tok/s at 256 rows per pass in an earlier build.
 
 ### Agentic serving
 
@@ -63,9 +109,11 @@ against the reference server.
 | | decodrs agentic, one card | 40.5 s | -60% | 1.21 / 2.78 s | 42.6 tok/s |
 | | decodrs agentic, a replica per card | 31.4 s | -69% | 0.49 / 2.49 s | 75.6 tok/s |
 | Qwen3.8-Flash-Next | reference: llama.cpp `-np 8`, split over two cards | 68.2 s | | 2.10 / 21.35 s | 33.8 tok/s |
-| | decodrs agentic | port in progress | | | |
+| | decodrs agentic, split over two cards (branch `port/qwen4exp`) | 34.3 s | -50% | 0.69 / 1.89 s | 44.3 tok/s |
 | Qwen3.8-Flash-Next Coder | reference: llama.cpp `-np 8`, split over two cards | 71.7 s | | 2.30 / 21.88 s | 30.3 tok/s |
-| | decodrs agentic | port in progress | | | |
+| | decodrs agentic | not measured yet | | | |
+| Qwen4-35B-A3B | reference: llama.cpp `-np 8`, one card | 50.1 s | | 1.38 / 12.8 s | 39.8 tok/s |
+| | decodrs agentic | device bring-up in progress | | | |
 
 ![Wall time of the agent benchmark per model and server](docs/agentic.svg)
 
@@ -173,3 +221,34 @@ Every model's measurements side by side, and how to add one: `docs/model-benchma
 See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
 For a learner's reference to every PTX kernel and the decode and prefill flows, open
 `docs/ptx-kernels/decodrs-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).
+
+## Run as a service
+
+`decodrs-server` takes its settings from flags (`--host`, `--port`, `-m/--model`, `-a/--alias`, `-c`,
+`--backend`, `--parallel`, an optional `--api-key`, and more) or from a `config.yaml` in which every
+option is a key of the same name; the command line, then the environment, win over the file. Minimal
+`~/.config/decodrs/config.yaml`:
+
+```yaml
+host: 127.0.0.1
+port: 8080
+model: /models/model.gguf
+alias: decodrs
+ctx: 65536
+backend: gpu2
+parallel: 8
+```
+
+```bash
+cargo build --release -p decodrs-server && install -Dm755 target/release/decodrs-server ~/.local/bin/decodrs-server
+install -Dm644 contrib/decodrs.service ~/.config/systemd/user/decodrs.service && systemctl --user enable --now decodrs
+```
+
+Clients (opencode, the OpenAI SDKs, curl) use `http://127.0.0.1:8080/v1`; `contrib/opencode.example.json`
+has the opencode entry. All options, the API key, a connection checklist and troubleshooting:
+[`docs/serving.md`](docs/serving.md).
+
+## License
+
+Apache License 2.0; see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE). Model files are not part of
+this repository and carry their own licenses.

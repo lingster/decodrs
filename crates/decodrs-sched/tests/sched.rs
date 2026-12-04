@@ -400,3 +400,23 @@ fn engine_generate_from_many_threads() {
     }
     assert_eq!(e.n_ctx(), 4096);
 }
+
+#[test]
+fn engine_metrics_follow_the_scheduler() {
+    let (fake, _) = FakeBatchForward::new(fake_cfg(true));
+    let e = SchedEngine::new(Box::new(fake), FakeVocab, sched_cfg());
+    let value = |name: &str| e.metrics().iter().find(|m| m.name == name).unwrap_or_else(|| panic!("no {name}")).value;
+    assert_eq!(value("decodrs_sched_prompt_tokens_total"), 0.0);
+    let p = seq(9, 100);
+    let params = GenParams { max_tokens: 5, ..Default::default() };
+    e.generate(&p, &params, &mut |_| true).unwrap();
+    // the scheduler thread stores its numbers after the step that finishes the request
+    let t = std::time::Instant::now();
+    while value("decodrs_sched_prompt_tokens_total") == 0.0 && t.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(value("decodrs_sched_prompt_tokens_total"), 100.0);
+    assert_eq!(value("decodrs_sched_live_sequences"), 0.0);
+    assert!(value("decodrs_sched_passes_total") > 0.0);
+    assert!(value("decodrs_sched_pool_free_bytes") > 0.0);
+}
