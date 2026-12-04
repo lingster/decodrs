@@ -11,8 +11,13 @@
 //! ```
 //!
 //! K/V and indexer keys are rounded to f16 as cached (the reference's cache).
-//! Tolerances: the Flash-Next limits (head 0.8, mean 0.5: llama.cpp's own
-//! CPU-vs-GPU band there); this model's own band is in the port document.
+//!
+//! Tolerances from this model's own reference noise: llama.cpp's CPU backend
+//! (`-ngl 0 --device none`, `fixtures/qwen4_35b/ggml_cpu_next_token_top20.json`)
+//! against its GPU oracle on these prompts, over the tokens both top-20 lists
+//! hold: head max |d| up to 0.830 (p100_code), mean up to 0.461 (p700_chat),
+//! and its argmax differs on p700_prose (1436 vs 424, an oracle gap of 0.41).
+//! Limits: head 1.0, mean 0.5.
 
 #[path = "common/qwen4.rs"]
 mod q4;
@@ -20,7 +25,12 @@ mod q4;
 use std::sync::OnceLock;
 
 use decodrs_model::qwen4::Qwen4Model;
-use q4::{check_top, ids, top_of, HEAD_TOL, MEAN_TOL};
+use q4::{check_top, ids, top_of};
+
+/// Largest |logprob difference| of a confident (> -6) reference token.
+const HEAD_TOL: f64 = 1.0;
+/// Mean |difference| over the reference's top-20 above -10.
+const MEAN_TOL: f64 = 0.5;
 use serde_json::Value;
 
 fn model() -> Option<&'static Qwen4Model> {
@@ -41,6 +51,14 @@ fn case(name: &str) -> &'static Value {
     &f["cases"][name]
 }
 
+/// llama.cpp's CPU backend on the same prompt, when measured.
+fn cpu_case(name: &str) -> Option<Vec<(u32, f64)>> {
+    static F: OnceLock<Value> = OnceLock::new();
+    let f = F.get_or_init(|| serde_json::from_str(include_str!("fixtures/qwen4_35b/ggml_cpu_next_token_top20.json")).unwrap());
+    let c = &f["cases"][name];
+    (!c.is_null()).then(|| top_of(&c["top20"]))
+}
+
 fn gate_b(name: &str) {
     let Some(m) = model() else { return };
     let c = case(name);
@@ -50,7 +68,7 @@ fn gate_b(name: &str) {
     let t0 = std::time::Instant::now();
     let logits = m.eval(&mut st, &toks);
     eprintln!("{name}: {} prompt tokens in {:.1} s", toks.len(), t0.elapsed().as_secs_f64());
-    check_top(name, &logits, &top_of(&c["top20"]), None, (HEAD_TOL, MEAN_TOL));
+    check_top(name, &logits, &top_of(&c["top20"]), cpu_case(name), (HEAD_TOL, MEAN_TOL));
 }
 
 #[test]
