@@ -31,12 +31,10 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
         let ngram = match (&hp.ple, &w.ple_table) {
             (Some(p), Some(table)) => {
                 let hd = p.head_dim;
+                // one task per (row, head): a single decode row still has 16 reads in flight
+                let ids: Vec<u32> = rows.iter().flat_map(|(t, prev)| ngram_rows(p, *t, prev)).collect();
                 let mut out = vec![0.0f32; rows.len() * ne];
-                out.par_chunks_mut(ne).zip(&rows).for_each(|(o, (t, prev))| {
-                    for (h, &r) in ngram_rows(p, *t, prev).iter().enumerate() {
-                        table.decode_row(r as usize, &mut o[h * hd..(h + 1) * hd]);
-                    }
-                });
+                out.par_chunks_mut(hd).zip(&ids).for_each(|(o, &r)| table.decode_row(r as usize, o));
                 Some(out)
             }
             _ => None,

@@ -101,6 +101,12 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
     /// in `model`; every other weight is uploaded.
     pub fn new(mut be: B, model: std::sync::Arc<Qwen4Model>, o: &Q4BatchOptions) -> Result<Self, String> {
         let hp = model.hparams().clone();
+        // the n-gram table is read 16 scattered rows per token: no readahead;
+        // token_embd (0.27 GB) is read in now
+        if let Some(t) = &model.weights().ple_table {
+            t.advise(true);
+        }
+        model.weights().token_embd.advise(false);
         let split = o.split.unwrap_or(hp.n_layer / 2);
         let w = DevWeights::upload(&mut be, &hp, model.weights(), split, o.n_ctx)?;
         let arena = Arena::new(&mut be, &hp, o.max_rows, o.max_seqs.min(o.max_rows))?;

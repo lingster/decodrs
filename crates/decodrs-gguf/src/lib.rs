@@ -689,6 +689,18 @@ impl GgufFile {
         &self.mmap[start..start + t.nbytes as usize]
     }
 
+    /// Tell the kernel how tensor `t`'s pages will be read: `random` = small
+    /// scattered reads (no readahead: a lookup table far larger than RAM),
+    /// otherwise "will need soon" (start reading it in). A hint; errors are
+    /// ignored.
+    pub fn advise(&self, t: &TensorInfo, random: bool) {
+        let page = 4096;
+        let start = (self.data_start + t.offset) as usize;
+        let (lo, hi) = (start / page * page, start + t.nbytes as usize);
+        let advice = if random { memmap2::Advice::Random } else { memmap2::Advice::WillNeed };
+        let _ = self.mmap.advise_range(advice, lo, hi - lo);
+    }
+
     /// Dequantise a whole tensor to f32 (row-major in ggml order, i.e.
     /// `dims[0]` fastest). Supports every type of [`dequant::dequantize`].
     pub fn dequantize_f32(&self, t: &TensorInfo) -> Result<Vec<f32>, Error> {

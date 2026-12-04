@@ -113,6 +113,11 @@ impl Mat {
         &self.info.name
     }
 
+    /// Page-cache hint for the whole tensor ([`GgufFile::advise`]).
+    pub fn advise(&self, random: bool) {
+        self.gguf.advise(&self.info, random);
+    }
+
     pub fn tensor_bytes(&self) -> &[u8] {
         self.gguf.tensor_bytes(&self.info)
     }
