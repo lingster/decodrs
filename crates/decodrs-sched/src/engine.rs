@@ -27,7 +27,7 @@ pub struct SchedThread {
 }
 
 impl SchedThread {
-    pub fn spawn(mut fwd: Box<dyn BatchForward>, cfg: SchedConfig, is_eog: IsEog) -> Self {
+    pub fn spawn(fwd: Box<dyn BatchForward>, cfg: SchedConfig, is_eog: IsEog) -> Self {
         let (tx, rx): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
         let join = std::thread::Builder::new()
             .name("decodrs-sched".into())
