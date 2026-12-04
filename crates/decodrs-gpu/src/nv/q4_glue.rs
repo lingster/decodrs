@@ -8,9 +8,12 @@
 //!    silu(down xn / 4)` and `inj = (inject xn) / 4`, summed in
 //!    `kernels/inkg_dot.inc`'s order in every variant (1 row: a CTA of 8
 //!    slice warps per output; 2 .. 32 rows: the same with 4 outputs x 2 or 4
-//!    rows per warp; more: a warp per output, tiles of 8 rows);
-//! 3. `q4g_mix_up*` (`kernels/q4g_mix_up.ptx`): the up projection (the same
-//!    order over `rank`), the sigmoid gates and the stream mean into `cur`.
+//!    rows per warp; more: `q4g_down_t`, tiles of 16 rows x 32 outputs
+//!    through shared memory, lane l still lane l of the order);
+//! 3. `q4g_mix_up*` (`kernels/q4g_mix_up.ptx`, one row; `q4g_mix_upr.ptx`,
+//!    more: a warp per channel keeps its weights in registers and walks
+//!    every row tile): the up projection (the same order over `rank`), the
+//!    sigmoid gates and the stream mean into `cur`.
 //!
 //! No upload or allocation per call beyond scratch that grows on demand;
 //! nothing is device-global, so each card of a two-card backend runs it on
@@ -96,6 +99,13 @@ impl NvBackend {
             Arg::Ptr(pinj),
             Arg::F32(1.0 / a.hc as f32),
         ];
+        if r > 32 && w % 8 == 0 && pd % 16 == 0 && pi % 16 == 0 {
+            // tiled: 16 rows x 32 outputs per CTA (kernels/q4g_down_t.ptx)
+            let mut targs: Vec<Arg> = args.to_vec();
+            targs.remove(6);
+            let name = if a.dtype == DType::BF16 { "q4g_down_t" } else { "q4g_down_t_f" };
+            return self.launch(name, (nout.div_ceil(32) as u32, r.div_ceil(16) as u32), 512, 0, &targs);
+        }
         self.launch(v.name, (nout.div_ceil(v.per_cta) as u32, r.div_ceil(v.rt) as u32), v.threads, 0, &args)
     }
 
@@ -171,12 +181,14 @@ impl NvBackend {
             Arg::Ptr(pcur),
             Arg::F32(inv),
         ];
-        let (name, rt) = match (r, bf) {
+        let (name, tiles) = match (r, bf) {
             (1, true) => ("q4g_mix_up_1", 1),
             (1, false) => ("q4g_mix_up_1f", 1),
-            (_, true) => ("q4g_mix_up", UP_RT),
-            (_, false) => ("q4g_mix_up_f", UP_RT),
+            (_, true) if r >= 2 => ("q4g_mix_upr", 1),
+            (_, false) if r >= 2 => ("q4g_mix_upr_f", 1),
+            (_, true) => ("q4g_mix_up", r.div_ceil(UP_RT)),
+            (_, false) => ("q4g_mix_up_f", r.div_ceil(UP_RT)),
         };
-        self.launch(name, (n.div_ceil(UP_WPC) as u32, r.div_ceil(rt) as u32), (UP_WPC * 32) as u32, 0, &args)
+        self.launch(name, (n.div_ceil(UP_WPC) as u32, tiles as u32), (UP_WPC * 32) as u32, 0, &args)
     }
 }

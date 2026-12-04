@@ -343,6 +343,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4g_mix_up_f", 128, 8 * 512 * 4),
     ("q4g_mix_up_1", 64, 512 * 4),
     ("q4g_mix_up_1f", 96, 512 * 4),
+    // up for 2+ rows: weights of 4 streams x 4 steps resident, 32 sums
+    ("q4g_mix_upr", 128, 8 * 512 * 4),
+    ("q4g_mix_upr_f", 128, 8 * 512 * 4),
+    // tiled down: 512 threads, 32 (output, row) pairs x (chain + slice sum)
+    // per lane: <= 128 (one CTA per SM); shared: xn 16 x 128 + W 32 x 128
+    ("q4g_down_t", 128, (16 + 32) * 128 * 4),
+    ("q4g_down_t_f", 128, (16 + 32) * 128 * 4),
     // down: the inkg_dense variants with the mixer's epilogue (same budgets),
     // and the blocked few-row ones (4 outputs x 2 / 4 rows per warp, 8 slice
     // warps; shared: the slices' lane partials): one or two CTAs per SM

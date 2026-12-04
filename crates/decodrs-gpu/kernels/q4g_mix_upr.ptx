@@ -1,0 +1,209 @@
+// Qwen3.8-Flash-Next glue: the mixer's up projection for many rows
+// (q4_mix, third launch; host side src/nv/q4_glue.rs).
+//
+// q4g_mix_upr[_f](n, rank, nrows, lo, up, xn, cur, inv)
+// grid (ceil(n / WPC), 1): a warp per channel i holds its 4 up rows in
+// registers (loaded once) and walks every tile of RT rows of the call; per
+// tile the CTA copies lo of the tile's rows into shared memory. Per row:
+//   g_s = <up[s n + i], lo[t]>,  cur = (((0 + xn_0 sig(g_0)) + ...) + xn_3 sig(g_3)) * inv
+// The dots are q4g_mix_up.ptx's (inkg_dot.inc order over rank: per lane
+// and step an fma chain from 0, steps added in order with +0 for empty
+// ones, then the butterfly 16 .. 1); the 32 sums of a tile (4 streams x 8
+// rows) are reduced by recursive halving, which adds the same pairs in the
+// same order as the butterfly, and lane 8 s + r ends with stream s of row
+// r. Same bits as q4g_mix_up / q4g_mix_up_1.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+
+#def WPC 8
+#def RMAX 512
+#def NS 4
+#def RT 8
+
+// halving step: 2H values a0 .. a(2H-1) -> H, lanes with bit B of the
+// lane set keep the upper half. %hb: that bit (pred).
+#macro HALVE H, M
+    and.b32 %c, %lane, $(M);
+    setp.ne.u32 %hb, %c, 0;
+#rep j 0 H
+    selp.f32 %ft, %acc$(j), %acc$(j + H), %hb;
+    mov.b32 %c, %ft;
+    shfl.sync.bfly.b32 %c, %c, $(M), 31, 0xffffffff;
+    mov.b32 %ft, %c;
+    selp.f32 %f, %acc$(j + H), %acc$(j), %hb;
+    add.rn.f32 %acc$(j), %f, %ft;
+#endrep
+#endmacro
+
+#macro UPR_KERNEL NAME, F32
+.shared .align 16 .f32 $(NAME)_lo[$(RT * RMAX)];
+.visible .entry $(NAME)(
+    .param .u32 p_n, .param .u32 p_rank, .param .u32 p_nrows, .param .u64 p_lo,
+    .param .u64 p_up, .param .u64 p_xn, .param .u64 p_cur, .param .f32 p_inv)
+{
+    .reg .pred %p, %q, %ok, %hb, %pi<$(NS)>;
+    .reg .b32 %c, %n, %rank, %nr, %lane, %warp, %t0, %t, %i, %cc, %u, %lb, %l4, %idx, %lim, %sx, %rx;
+    .reg .b32 %wb<$(16 * NS)>;
+    .reg .b64 %a, %lo, %wp, %wa, %off, %rowb;
+    .reg .f32 %acc<$(4 * RT)>, %wf<16>, %lf<4>, %pp, %f, %e, %inv, %cur, %x, %g, %ft;
+    mov.u32 %c, %tid.x;
+    and.b32 %lane, %c, 31;
+    shr.u32 %warp, %c, 5;
+    shl.b32 %l4, %lane, 2;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %rank, [p_rank];
+    ld.param.u32 %nr, [p_nrows];
+    ld.param.f32 %inv, [p_inv];
+    ld.param.u64 %lo, [p_lo];
+    mov.u32 %c, %ctaid.x;
+    mad.lo.u32 %i, %c, $(WPC), %warp;
+    setp.lt.u32 %ok, %i, %n;
+    // ---- the channel's weights, once: up row s n + i, column 128 st + 4 lane
+    ld.param.u64 %wp, [p_up];
+    mul.wide.u32 %off, %i, %rank;
+    cvt.u64.u32 %a, %l4;
+    add.u64 %off, %off, %a;
+    mul.wide.u32 %rowb, %n, %rank;
+#if F32
+    shl.b64 %off, %off, 2;
+    shl.b64 %rowb, %rowb, 2;
+#else
+    shl.b64 %off, %off, 1;
+    shl.b64 %rowb, %rowb, 1;
+#endif
+    add.u64 %wp, %wp, %off;
+#rep st 0 NS
+    add.u32 %c, %l4, $(128 * st);
+    setp.lt.u32 %pi$(st), %c, %rank;
+    and.pred %pi$(st), %pi$(st), %ok;
+#endrep
+    mov.u64 %wa, %wp;
+#rep s 0 4
+#rep st 0 NS
+#if F32
+    @%pi$(st) ld.global.nc.v4.u32 {%wb$(16*st+4*s), %wb$(16*st+4*s+1), %wb$(16*st+4*s+2), %wb$(16*st+4*s+3)}, [%wa + $(512 * st)];
+#else
+    @%pi$(st) ld.global.nc.v2.u32 {%wb$(16*st+2*s), %wb$(16*st+2*s+1)}, [%wa + $(256 * st)];
+#endif
+#endrep
+    add.u64 %wa, %wa, %rowb;
+#endrep
+    // lane 8 s + r ends with (stream s, row r)
+    shr.u32 %sx, %lane, 3;
+    and.b32 %rx, %lane, 7;
+    mov.u32 %t0, 0;
+L_tile:
+    setp.ge.u32 %p, %t0, %nr;
+    @%p bra L_done;
+    // ---- lo of rows t0 .. t0 + RT (0 past R): columns tid, tid + 256
+    bar.sync 0;
+    mov.u32 %cc, %tid.x;
+L_fill:
+    setp.ge.u32 %p, %cc, %rank;
+    @%p bra L_filled;
+    mad.lo.u32 %c, %t0, %rank, %cc;
+    mul.wide.u32 %off, %c, 4;
+    add.u64 %a, %lo, %off;
+    mul.wide.u32 %off, %rank, 4;
+#rep r 0 RT
+    add.u32 %t, %t0, $(r);
+    setp.lt.u32 %q, %t, %nr;
+    mov.f32 %wf$(r), 0f00000000;
+    @%q ld.global.f32 %wf$(r), [%a];
+    add.u64 %a, %a, %off;
+#endrep
+    shl.b32 %c, %cc, 2;
+    mov.u32 %u, $(NAME)_lo;
+    add.u32 %c, %c, %u;
+#rep r 0 RT
+    st.shared.f32 [%c + $(r * RMAX * 4)], %wf$(r);
+#endrep
+    add.u32 %cc, %cc, $(WPC * 32);
+    bra L_fill;
+L_filled:
+    bar.sync 0;
+    @!%ok bra L_next;
+    // ---- 4 streams x RT rows of dots, steps outside
+#rep z 0 4 * RT
+    mov.f32 %acc$(z), 0f00000000;
+#endrep
+    shl.b32 %lb, %l4, 2;
+    mov.u32 %u, $(NAME)_lo;
+    add.u32 %lb, %lb, %u;
+#rep st 0 NS
+    @!%pi$(st) bra L_st$(st);
+#rep s 0 4
+#if F32
+#rep h 0 4
+    mov.b32 %wf$(4*s+h), %wb$(16*st+4*s+h);
+#endrep
+#else
+    #BF2 %wf$(4*s), %wf$(4*s+1), %wb$(16*st+2*s), %c
+    #BF2 %wf$(4*s+2), %wf$(4*s+3), %wb$(16*st+2*s+1), %c
+#endif
+#endrep
+#rep r 0 RT
+    ld.shared.v4.f32 {%lf0, %lf1, %lf2, %lf3}, [%lb + $(r * RMAX * 4 + 512 * st)];
+#rep s 0 4
+    mov.f32 %pp, 0f00000000;
+#rep h 0 4
+    fma.rn.f32 %pp, %wf$(4*s+h), %lf$(h), %pp;
+#endrep
+    add.rn.f32 %acc$(s * RT + r), %acc$(s * RT + r), %pp;
+#endrep
+#endrep
+L_st$(st):
+#endrep
+    // (the dense order adds +0 for each empty step; a sum that starts at
+    // +0 is never -0, so those adds are identities and are left out)
+    // ---- recursive halving: value s RT + r -> lane s RT + r
+    #HALVE 16, 16
+    #HALVE 8, 8
+    #HALVE 4, 4
+    #HALVE 2, 2
+    #HALVE 1, 1
+    // ---- term = xn_s sigmoid(g_s) on lane 8 s + r; lane r sums s in order
+    add.u32 %t, %t0, %rx;
+    setp.lt.u32 %q, %t, %nr;
+    mov.f32 %x, 0f00000000;
+    shl.b32 %c, %t, 2;
+    add.u32 %c, %c, %sx;
+    mad.lo.u32 %c, %c, %n, %i;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %a, [p_xn];
+    add.u64 %a, %a, %off;
+    @%q ld.global.f32 %x, [%a];
+    #SIGMOID %g, %acc0, %e
+    mul.rn.f32 %x, %x, %g;
+    mov.f32 %cur, 0f00000000;
+#rep s 0 4
+    mov.b32 %c, %x;
+    add.u32 %u, %rx, $(8 * s);
+    shfl.sync.idx.b32 %c, %c, %u, 31, 0xffffffff;
+    mov.b32 %ft, %c;
+    add.rn.f32 %cur, %cur, %ft;
+#endrep
+    setp.ge.u32 %p, %lane, $(RT);
+    setp.ge.or.u32 %p, %t, %nr, %p;
+    @%p bra L_next;
+    mul.rn.f32 %cur, %cur, %inv;
+    mad.lo.u32 %c, %t, %n, %i;
+    mul.wide.u32 %off, %c, 4;
+    ld.param.u64 %a, [p_cur];
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %cur;
+L_next:
+    add.u32 %t0, %t0, $(RT);
+    bra L_tile;
+L_done:
+    ret;
+}
+#endmacro
+
+#UPR_KERNEL q4g_mix_upr, 0
+#UPR_KERNEL q4g_mix_upr_f, 1
