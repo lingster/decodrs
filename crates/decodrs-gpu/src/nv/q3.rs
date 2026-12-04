@@ -12,8 +12,11 @@ use crate::{DType, Error, Result, View};
 pub(crate) const Q3_HD: usize = 128;
 pub(crate) const Q3_GROUP: usize = 2;
 /// Key steps (of 32 keys) per CTA of the decode attention: rows deeper than
-/// 256 positions are split over several CTAs and merged (`q3_attn_dec.ptx`).
-const DEC_CHUNK_STEPS: usize = 8;
+/// 512 positions are split over several CTAs and merged (`q3_attn_dec.ptx`).
+/// 256 (8 steps) cost 9% of a 256-row decode pass at depth ~300 (a second,
+/// mostly empty CTA and the merge per row: 12.9k -> 11.7k tok/s with the K
+/// split also on); 512 keeps short rows in one CTA.
+const DEC_CHUNK_STEPS: usize = 16;
 /// Counters kept zeroed between calls (one per row and KV head).
 const Q3_COUNTERS: usize = 1 << 16;
 

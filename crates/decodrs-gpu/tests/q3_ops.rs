@@ -210,8 +210,8 @@ fn decode_rows_match_cpu_and_do_not_depend_on_the_call() {
 #[test]
 fn decode_rows_at_chunk_edges_match_cpu() {
     let Some((mut cpu, mut nv)) = backends_pf(true) else { return };
-    // positions around the 256-key chunks of the decode kernel
-    let seqs = [(254, 1), (255, 1), (256, 1), (511, 1), (512, 1), (2000, 1)];
+    // positions around the 512-key chunks of the decode kernel
+    let seqs = [(254, 1), (511, 1), (512, 1), (1023, 1), (1024, 1), (2000, 1)];
     let h = Host::new(&seqs, 16, QW, 8);
     let want = attention_dec(&mut cpu, &h, 0, seqs.len());
     let got = attention_dec(&mut nv, &h, 0, seqs.len());
