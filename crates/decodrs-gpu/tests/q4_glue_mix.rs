@@ -32,6 +32,19 @@ enum Add {
 /// rms), one xn operand one inj / lo sum.
 const TOL: (f32, f32, f32) = (1e-6, 3e-4, 3e-4);
 
+/// `DECODRS_Q4_MIX_P1=1` (the two-part activation definition, on the CPU
+/// and the device alike): an operand that straddles an f16 boundary now
+/// moves its product by about 2^-22 instead of 2^-11, so cur and inj are
+/// held to 5e-6 (measured worst 2e-6 on these cases). Run this file with
+/// and without the switch.
+fn tol() -> (f32, f32, f32) {
+    if std::env::var("DECODRS_Q4_MIX_P1").is_ok_and(|v| v == "1") {
+        (1e-6, 5e-6, 5e-6)
+    } else {
+        TOL
+    }
+}
+
 fn case(n: usize, rank: usize, dtype: DType, add: Add, inject: bool, rmax: usize, seed: u64) {
     let Some((mut cpu, mut nv)) = backends() else { return };
     let mut rng = Rng(seed);
@@ -78,10 +91,10 @@ fn case(n: usize, rank: usize, dtype: DType, add: Add, inject: bool, rmax: usize
     let what = format!("mix n={n} rank={rank} {dtype:?} inject={inject}");
     for &r in RS.iter().filter(|&&r| r <= rmax) {
         let got = run_mix(&mut nv, &c(r), false);
-        assert_rel(&format!("{what} r={r} res"), &got.0, &want.0[..r * w], TOL.0);
-        assert_rel(&format!("{what} r={r} cur"), &got.1, &want.1[..r * n], TOL.1);
+        assert_rel(&format!("{what} r={r} res"), &got.0, &want.0[..r * w], tol().0);
+        assert_rel(&format!("{what} r={r} cur"), &got.1, &want.1[..r * n], tol().1);
         if inject {
-            assert_rel(&format!("{what} r={r} inj"), &got.2, &want.2[..r * 4], TOL.2);
+            assert_rel(&format!("{what} r={r} inj"), &got.2, &want.2[..r * 4], tol().2);
         }
         // the same bits as the rows of the full call
         assert_eq!(bits(&got.0), bits(&full.0[..r * w]), "{what} r={r}: res depends on the other rows");

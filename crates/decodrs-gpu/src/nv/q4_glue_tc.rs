@@ -15,6 +15,7 @@
 //! resets) adds them in order and runs the epilogue.
 
 use super::{Arg, NvBackend};
+use crate::cpu::mix_p1;
 use crate::Result;
 
 /// Fewest rows that take the tiled kernels (below: the few-row ones, in
@@ -67,6 +68,10 @@ pub(super) struct TcDown {
     pub xh: bool,
 }
 
+/// Dynamic shared memory of the P1 tiled kernels: A, B and B-low double
+/// buffers of 64 x 80 halves.
+const P1_SMEM: u32 = 3 * 2 * 64 * 80 * 2;
+
 /// 8-row column tiles of a few-row variant (1, 2 or 4).
 fn nt(r: usize) -> usize {
     match r {
@@ -81,11 +86,13 @@ impl NvBackend {
         let ng = d.k.div_ceil(2560);
         let (name, ot, rt, threads) = if d.r < tiled_min() {
             let t = nt(d.r);
-            (["q4g_tcv_down1", "q4g_tcv_down2", "", "q4g_tcv_down4"][t - 1], d.nout.div_ceil(16), d.r.div_ceil(8 * t), 320)
+            let names = if mix_p1() { ["q4g_tcv_down1_p1", "q4g_tcv_down2_p1", "", "q4g_tcv_down4_p1"] } else { ["q4g_tcv_down1", "q4g_tcv_down2", "", "q4g_tcv_down4"] };
+            (names[t - 1], d.nout.div_ceil(16), d.r.div_ceil(8 * t), 320)
         } else {
-            let name = match (d.xh, cpa()) {
-                (true, true) => "q4g_tc_down_hc",
-                (true, false) => "q4g_tc_down_h",
+            let name = match (d.xh, cpa(), mix_p1()) {
+                (_, _, true) => "q4g_tc_down_p1",
+                (true, true, _) => "q4g_tc_down_hc",
+                (true, false, _) => "q4g_tc_down_h",
                 _ => "q4g_tc_down",
             };
             (name, d.nout.div_ceil(64), d.r.div_ceil(64), 256)
@@ -108,7 +115,11 @@ impl NvBackend {
             Arg::F32(d.inv),
             Arg::U32(0),
         ];
-        self.launch(name, (ot as u32, (rt * ng) as u32), threads, 0, &args)
+        let smem = if name.ends_with("_p1") && threads == 256 { P1_SMEM } else { 0 };
+        if smem > 0 {
+            self.set_max_smem(name, smem)?;
+        }
+        self.launch(name, (ot as u32, (rt * ng) as u32), threads, smem, &args)
     }
 
     /// `ij`: (scratch, inj) the fused down's inject outputs to copy, or (0, 0).
@@ -117,11 +128,19 @@ impl NvBackend {
         let args = [Arg::U32(n as u32), Arg::U32(rank as u32), Arg::U32(r as u32), Arg::Ptr(plo), Arg::Ptr(pup), Arg::Ptr(pxn), Arg::Ptr(pcur), Arg::F32(inv), Arg::Ptr(ij.0), Arg::Ptr(ij.1)];
         if r < tiled_min() {
             let t = nt(r);
+            if mix_p1() {
+                let name = ["q4g_tcv_up1x_p1", "q4g_tcv_up2x_p1", "", "q4g_tcv_up4x_p1"][t - 1];
+                return self.launch(name, (n.div_ceil(16) as u32, r.div_ceil(8 * t) as u32), 128, 0, &args);
+            }
             if let (1, true, Some(name)) = (t, up_xpf(), up1_uc()) {
                 return self.launch(name, (n.div_ceil(16) as u32, r.div_ceil(8) as u32), 128, 0, &args);
             }
             let name = if up_xpf() { ["q4g_tcv_up1x", "q4g_tcv_up2x", "", "q4g_tcv_up4x"] } else { ["q4g_tcv_up1", "q4g_tcv_up2", "", "q4g_tcv_up4"] }[t - 1];
             return self.launch(name, (n.div_ceil(16) as u32, r.div_ceil(8 * t) as u32), 128, 0, &args);
+        }
+        if mix_p1() {
+            self.set_max_smem("q4g_tc_up_p1", P1_SMEM)?;
+            return self.launch("q4g_tc_up_p1", (n.div_ceil(16) as u32, r.div_ceil(64) as u32), 128, P1_SMEM, &args);
         }
         self.launch("q4g_tc_up", (n.div_ceil(16) as u32, r.div_ceil(64) as u32), 128, 0, &args)
     }
@@ -153,6 +172,6 @@ impl NvBackend {
         ];
         args.extend(pre);
         args.extend([Arg::F32(eps), Arg::Ptr(pcp)]);
-        self.launch("q4g_tcv_downp", (ot as u32, 4), 320, 0, &args)
+        self.launch(if mix_p1() { "q4g_tcv_downp_p1" } else { "q4g_tcv_downp" }, (ot as u32, 4), 320, 0, &args)
     }
 }

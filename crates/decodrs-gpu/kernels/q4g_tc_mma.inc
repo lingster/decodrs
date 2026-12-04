@@ -9,6 +9,9 @@
 // registers) while block kb is computed; one barrier per block.
 // k slots: in a 16-column chunk, thread tig's mma slots 2 tig, 2 tig + 1,
 // 2 tig + 8, 2 tig + 9 hold columns 4 tig .. 4 tig + 3 (both operands).
+// P1 (with BH = CPA = 0): B also as its low parts f16(x - f16(x)) in a
+// third pair of buffers 2 * 64 * SS halves after B's, each B fragment's
+// mma followed by its low part's (dynamic shared memory: 60 KiB).
 // CPA (with BH): B goes global -> shared by cp.async (register %nbuf).
 // The including file sets CPA, BH (1: the B rows are f16 already, %xrow
 // points at halves; 0: f32, rounded here), SPT (halves of A and of B a thread stages per
@@ -89,6 +92,15 @@
     st.shared.v4.b32 [%c + $(16 * h)], {%bw$(4*h), %bw$(4*h+1), %bw$(4*h+2), %bw$(4*h+3)};
 #endif
 #endrep
+#if P1
+    // P1: the low parts into the B-low buffers (2 * 64 * SS halves after B)
+#rep z 0 SPT / 2
+    #LO2 %bw$(z), %xv$(SPT/2+2*z), %xv$(SPT/2+2*z+1)
+#endrep
+#rep h 0 SPT / 8
+    st.shared.v4.b32 [%c + $(2 * 64 * SS * 2 + 16 * h)], {%bw$(4*h), %bw$(4*h+1), %bw$(4*h+2), %bw$(4*h+3)};
+#endrep
+#endif
 #endmacro
 
 #macro TC_BLOCKS SA, SB
@@ -126,6 +138,10 @@ L_blk:
 #rep j 0 NTW
     ld.shared.v2.b32 {%fb0, %fb1}, [%row + $(32 * ch + 8 * j * SS * 2)];
     mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%acc$(4*j), %acc$(4*j+1), %acc$(4*j+2), %acc$(4*j+3)}, {%fa0, %fa1, %fa2, %fa3}, {%fb0, %fb1}, {%acc$(4*j), %acc$(4*j+1), %acc$(4*j+2), %acc$(4*j+3)};
+#if P1
+    ld.shared.v2.b32 {%fb0, %fb1}, [%row + $(2 * 64 * SS * 2 + 32 * ch + 8 * j * SS * 2)];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%acc$(4*j), %acc$(4*j+1), %acc$(4*j+2), %acc$(4*j+3)}, {%fa0, %fa1, %fa2, %fa3}, {%fb0, %fb1}, {%acc$(4*j), %acc$(4*j+1), %acc$(4*j+2), %acc$(4*j+3)};
+#endif
 #endrep
 #endrep
     // block kb + 1 into the other buffer (its readers finished at the last barrier)

@@ -166,7 +166,8 @@ impl NvBackend {
             let mut args = vec![Arg::U32(n as u32), Arg::Ptr(pres)];
             args.extend(add);
             args.extend([Arg::Ptr(pnorm), Arg::Ptr(pxn), Arg::F32(a.eps)]);
-            if r >= tiled_min() && xn_f16() {
+            // (the f16 copy is one part: not under the two-part definition)
+            if r >= tiled_min() && xn_f16() && !crate::cpu::mix_p1() {
                 // the pre also writes xn as f16 for the tiled down's staging
                 let xh: View = self.scratch("q4g_xh", r * w * 2)?.into();
                 let pxh = self.ptr(xh, r * w * 2)?;

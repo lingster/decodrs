@@ -405,6 +405,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // the same with xn staged from f16 (q4g_mix_pre_h)
     ("q4g_tc_down_h", 128, 2 * 2 * 64 * 80 * 2 + 4),
     ("q4g_tc_down_hc", 128, 2 * 2 * 64 * 80 * 2 + 4),
+    // P1 (two-part activations): + the low parts' mma; A / B / B-low buffers
+    // in dynamic shared memory (not counted here), tc_last static
+    ("q4g_tc_down_p1", 128, 16),
+    ("q4g_tc_up_p1", 168, 0),
     ("q4g_tc_up", 168, 2 * 2 * 64 * 80 * 2),
     // few rows: 16 x 8 NT accumulators and 4 chunks of fragments in flight;
     // shared: the 10 segments' sums (down) or the g tile (up)
@@ -413,6 +417,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4g_tcv_down4", 168, 10 * 32 * 16 * 4 + 4),
     // 1 .. 2 rows with the pre fused: + xn and res of 2 rows of a stream
     ("q4g_tcv_downp", 200, 10 * 32 * 4 * 4 + 16 + 2 * 2 * 2560 * 4 + 24 * 4),
+    ("q4g_tcv_down1_p1", 96, 10 * 32 * 4 * 4 + 4),
+    ("q4g_tcv_down2_p1", 128, 10 * 32 * 8 * 4 + 4),
+    ("q4g_tcv_down4_p1", 168, 10 * 32 * 16 * 4 + 4),
+    ("q4g_tcv_downp_p1", 200, 10 * 32 * 4 * 4 + 16 + 2 * 2 * 2560 * 4 + 24 * 4),
     ("q4g_tcv_up1", 128, 8 * 68 * 4),
     ("q4g_tcv_up2", 128, 16 * 68 * 4),
     ("q4g_tcv_up4", 168, 32 * 68 * 4),
@@ -420,6 +428,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4g_tcv_up1x", 128, 8 * 68 * 4),
     ("q4g_tcv_up2x", 128, 16 * 68 * 4),
     ("q4g_tcv_up4x", 168, 32 * 68 * 4),
+    ("q4g_tcv_up1x_p1", 128, 8 * 68 * 4),
+    ("q4g_tcv_up2x_p1", 128, 16 * 68 * 4),
+    ("q4g_tcv_up4x_p1", 168, 32 * 68 * 4),
     ("q4g_tcv_up1x_uc10", 168, 8 * 68 * 4),
     ("q4g_tcv_up1x_uc5", 128, 8 * 68 * 4),
     ("q4g_down_w2", 128, 4 * 2 * 8 * 32 * 4),

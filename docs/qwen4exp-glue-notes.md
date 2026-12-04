@@ -193,3 +193,17 @@ Not yet tried:
   - `DECODRS_Q4G_PRE4=1`: `q4g_mix_pre4` at <= 8 rows, a CTA per (row, stream) (`S4` in `MIX_PRE`:
     same thread -> channel map, so the same sums; each CTA recomputes the MoE sum).
   - Measure with `/data/cache/bonsai/kloop-q-glue2/window2.sh GPU` in a card window.
+
+## 12. The two-part activation definition ("P1", `DECODRS_Q4_MIX_P1=1`, prepared for the PM)
+
+- Definition: weights f16 as before; each activation operand (xn into down and inject, silu(lo/4)
+  into up) as hi = f16(x), lo = f16(x - hi). CPU: `mix_tc_round2` (`hi + lo`, exact in f32) and the
+  same f64 sums (`cpu_q4/mod.rs`, `mix_p1()`); one switch for the CPU definition and the device.
+- Device: `TC_MMA_X` / `LO2` in `q4g_common.inc` (few-row kernels: `q4g_tcv_down{1,2,4}_p1`,
+  `q4g_tcv_downp_p1`, `q4g_tcv_up{1,2,4}x_p1`): per chunk the high part's mma, then the low part's,
+  into the same accumulator. Tiled: `q4g_tc_down_p1.ptx`, `q4g_tc_up_p1.ptx` (separate modules
+  with dynamic shared memory, 61440 bytes: A | B | B-low double buffers; the bodies are
+  `q4g_tc_down.inc` / `q4g_tc_up.inc`, shared with the default modules, whose PTX is unchanged).
+- Under P1 the pre's f16 copy (candidate (a)) is not used (it is one part); UC / UPX switches ignored.
+- Tests: run `q4_glue_mix` with the switch: cur / inj held to 5e-6 against the CPU (measured worst
+  2e-6; P2: 3e-4), every row's bits equal across row counts (few-row and tiled kernels agree).

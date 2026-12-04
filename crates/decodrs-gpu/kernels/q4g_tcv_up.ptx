@@ -32,6 +32,10 @@
     .reg .b32 %wq<$(4 * UC)>, %fa<4>, %fb<2>;
     .reg .b64 %a, %w0, %w1, %xp<$(NT)>, %wst, %b;
     .reg .f32 %acc<$(4 * NT)>, %grp<$(4 * NT)>, %xv<$(4 * NT * UC)>, %f, %e, %inv, %cur, %x, %lw, %hw;
+#if P1
+    .reg .b16 %lh<2>;
+    .reg .f32 %lp<2>;
+#endif
 #if XPF
     .reg .f32 %xq<$(4 * NT)>;
 #endif
@@ -157,9 +161,7 @@ L_ch:
     cvt.rn.f16x2.f32 %fa$(h), %hw, %lw;
 #endrep
 #rep j 0 NT
-    cvt.rn.f16x2.f32 %fb0, %xv$(4*(v*NT+j)+1), %xv$(4*(v*NT+j));
-    cvt.rn.f16x2.f32 %fb1, %xv$(4*(v*NT+j)+3), %xv$(4*(v*NT+j)+2);
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%acc$(4*j), %acc$(4*j+1), %acc$(4*j+2), %acc$(4*j+3)}, {%fa0, %fa1, %fa2, %fa3}, {%fb0, %fb1}, {%acc$(4*j), %acc$(4*j+1), %acc$(4*j+2), %acc$(4*j+3)};
+    #TC_MMA_X %acc, $(4*j), %xv$(4*(v*NT+j)), %xv$(4*(v*NT+j)+1), %xv$(4*(v*NT+j)+2), %xv$(4*(v*NT+j)+3)
 #endrep
     // segment end after chunk ch + v (every 16 chunks, or the last)
     add.u32 %c, %ch, $(v + 1);
@@ -237,6 +239,7 @@ L_c$(m):
 }
 #endmacro
 
+#def P1 0
 #def XPF 0
 #def NT 1
 #def UC 8
@@ -266,3 +269,16 @@ L_c$(m):
 #TCV_UP q4g_tcv_up1x_uc10
 #def UC 5
 #TCV_UP q4g_tcv_up1x_uc5
+// P1 (DECODRS_Q4_MIX_P1): silu(lo / 4) in two f16 parts (TC_MMA_X)
+#def P1 1
+#def XPF 1
+#def NT 1
+#def UC 8
+#TCV_UP q4g_tcv_up1x_p1
+#def NT 2
+#def UC 4
+#TCV_UP q4g_tcv_up2x_p1
+#def NT 4
+#def UC 2
+#TCV_UP q4g_tcv_up4x_p1
+#def P1 0
