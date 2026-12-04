@@ -394,6 +394,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // warps; shared: the slices' lane partials): one or two CTAs per SM
     ("q4g_down", 80, 0),
     ("q4g_down_s", 64, 2048),
+    // q4g_down_s + the router's selection by the last CTA (a warp per row
+    // holding 16 probabilities): one CTA of 8 warps per output
+    ("q4g_router1", 80, 2048 + 4),
     ("q4g_down_w2", 128, 4 * 2 * 8 * 32 * 4),
     ("q4g_down_w4", 128, 4 * 4 * 8 * 32 * 4),
     // a warp per row holding 16 probabilities; a thread per channel and sequence
