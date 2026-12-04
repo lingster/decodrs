@@ -146,10 +146,11 @@ impl ChatFormat for QwenFormat {
 }
 
 static INKLING: InklingFormat = InklingFormat;
+static QWEN3: crate::qwen3_format::Qwen3Format = crate::qwen3_format::Qwen3Format;
 static QWEN: QwenFormat = QwenFormat;
 
 /// Pick the format from the chat template source (Qwen when nothing else matches).
 pub fn detect_format(template: &str) -> &'static dyn ChatFormat {
-    let all: [&'static dyn ChatFormat; 2] = [&INKLING, &QWEN];
+    let all: [&'static dyn ChatFormat; 3] = [&INKLING, &QWEN3, &QWEN];
     all.into_iter().find(|f| f.matches(template)).unwrap_or(&QWEN)
 }

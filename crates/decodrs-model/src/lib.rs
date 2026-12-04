@@ -267,6 +267,7 @@ pub mod hparams;
 pub mod inkling;
 pub mod mtp;
 pub mod ops;
+pub mod qwen3;
 
 pub use cpu::{CpuModel, CpuState, LayerState, Numerics, TraceItem};
 pub use gpu::batch::{Batch, BatchEntry, BatchLayout, BatchOptions};

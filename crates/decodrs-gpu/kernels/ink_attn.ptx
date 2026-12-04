@@ -26,5 +26,7 @@
 // tiles of 4 rows (prompts); ink_attn_r1.ptx: one row (decode)
 #def RT 4
 #def ENTRY ink_attn
+#def G 3
+#def PLAIN 0
 #include "ink_attn_body.inc"
 

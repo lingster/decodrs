@@ -27,3 +27,19 @@ Replies: by default the trace's assistant messages are fixed, so every server ge
 ## Caveats
 
 Client-side time to first token includes server queueing. A warm server cache answers a repeated run from cache: pass a different `--salt` per run. Cached-token figures are only what the server reports.
+
+## throughput.py: aggregate tokens per second under concurrency
+
+Standard-library client for any OpenAI-compatible server (decodrs-server, llama-server, vLLM).
+Sends N streamed `/v1/completions` requests, either closed-loop (`--concurrency C` in flight)
+or open-loop (`--rate R` Poisson arrivals per second). Prompts are a seeded mix of 16-512
+tokens (common one-token words, so every server gets the same text), generation is greedy with a
+seeded 64-256 `max_tokens` and `ignore_eos`, so each server is asked for the same number of
+tokens. `--shared-prefix T` prepends one T-token common prefix to every request.
+
+    python3 bench/throughput.py http://127.0.0.1:8090 --label x --out x.json --n 256 --concurrency 64
+    python3 bench/throughput.py http://127.0.0.1:8090 --n 256 --concurrency 64 --shared-prefix 1000
+
+Reports aggregate generated tok/s (generated tokens / wall time), median per-request decode
+tok/s, median and p95 time to first token, wall time and errors. The prompt length is
+approximate (one word is about one token); the server's `usage.prompt_tokens` is recorded.

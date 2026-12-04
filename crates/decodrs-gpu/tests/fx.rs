@@ -87,7 +87,7 @@ fn activations(rng: &mut Rng, n: usize, cols: usize) -> Vec<f32> {
 fn fixed_point_matches_the_host_definition_bitwise() {
     for layout in [PtqLayout::BlockMajor, PtqLayout::RowMajor] {
         let o = NvOptions { ptq_layout: layout, ..NvOptions::default() };
-        let Ok(mut nv) = NvBackend::with_options(o) else { return };
+        let Some(mut nv) = NvBackend::try_with_options(o) else { return };
         for (i, (rows, cols)) in [(1usize, 128usize), (3, 128), (16, 256), (48, 256), (700, 384), (516, 1280), (2049, 640), (5000, 256)].iter().enumerate() {
             let mut rng = Rng(600 + i as u64);
             let wq = ptq::random_matrix(&mut rng, *rows, *cols, 0.35);

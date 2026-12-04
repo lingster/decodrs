@@ -72,6 +72,70 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // its one-row tiles (decode): 6 KiB of shared memory, 5 CTAs per SM at <= 96 regs
     ("ink_attn_r1", 96, 6 * 1024),
     ("ink_prep", 96, 256),
+    // Qwen3: the Inkling attention in its plain mode (G = 2: 8 query vectors
+    // per 4-row tile, fewer accumulators than ink_attn), the same residency
+    ("q3_attn", 136, 14 * 1024 + 64),
+    ("q3_attn_r1", 80, 4352),
+    // Qwen3 glue: one warp per head / one CTA per row, latency-bound
+    ("q3_prep", 40, 0),
+    // decode attention: 64 query and 64 accumulator registers per thread
+    ("q3_attn_dec", 176, 4224),
+    ("q3_attn_dec_merge", 40, 0),
+    // prompt attention on the tensor cores: 64 f32 output and 32 score
+    // accumulators, 2 x 32 query fragments (high and low f16 parts) per
+    // thread: 2 CTAs per SM by registers (at 255 as at 176), K and V blocks
+    // of 64 keys in 32 KiB of static shared memory
+    ("q3_attn_pf", 255, 32768),
+    // decode attention on the tensor cores: 64 output and 8 score
+    // accumulators, 2 x 32 query fragments; 33 KiB static shared memory
+    // (K and V blocks, reused for the warps' states): 3 CTAs per SM by
+    // shared memory, and by registers while <= 168
+    ("q3_attn_dm", 168, 33280),
+    ("q3_rms_rows", 32, 64),
+    ("q3_embed_h", 24, 0),
+    // Qwen3 16-bit tensor-core linears (q3_gemm.ptx; shared memory is
+    // dynamic, the stages set the residency; GLU variants hold two sets of
+    // accumulators and running totals; the small variants also carry the
+    // fused input path: 8 f32 inputs and weights per staged chunk in
+    // registers). Budgets keep the residency the stages allow: t/t2/t3 (1-3
+    // warps, 24-45 KiB: 2-4 per SM) <= 176; s (4 warps, 36 / 60 KiB) <= 128;
+    // n (4 warps, 32 / 48 KiB: 3 / 2 per SM) <= 168;
+    // n2 (8 warps, 48 KiB: 2 per SM) <= 128, n3 (12 warps, 72 KiB: 1 per SM)
+    // <= 168; w (4 warps, 48 / 80 KiB) <= 168; m (4 warps, 32 KiB: 3 per SM)
+    // <= 168, its GLU (48 KiB: 2 per SM) and l (8 warps, 96 KiB: 1 per SM) <= 255
+    ("q3_xprep", 32, 0),
+    ("q3_gemm_t_bf", 176, 0),
+    ("q3_gemm_t_bf_glu", 176, 0),
+    ("q3_gemm_t_h", 176, 0),
+    ("q3_gemm_t_h_glu", 176, 0),
+    ("q3_gemm_s_bf", 128, 0),
+    ("q3_gemm_s_bf_glu", 128, 0),
+    ("q3_gemm_s_h", 128, 0),
+    ("q3_gemm_s_h_glu", 128, 0),
+    ("q3_gemm_n_bf", 168, 0),
+    ("q3_gemm_n_bf_glu", 168, 0),
+    ("q3_gemm_n_h", 168, 0),
+    ("q3_gemm_n_h_glu", 168, 0),
+    ("q3_gemm_w_bf", 168, 0),
+    ("q3_gemm_w_bf_glu", 168, 0),
+    ("q3_gemm_w_h", 168, 0),
+    ("q3_gemm_w_h_glu", 168, 0),
+    ("q3_gemm_m_bf", 168, 0),
+    ("q3_gemm_m_bf_glu", 255, 0),
+    ("q3_gemm_m_h", 168, 0),
+    ("q3_gemm_m_h_glu", 255, 0),
+    ("q3_gemm_l_bf", 255, 0),
+    ("q3_gemm_l_bf_glu", 255, 0),
+    ("q3_gemm_l_h", 255, 0),
+    ("q3_gemm_l_h_glu", 255, 0),
+    ("q3_gemm_t2_bf", 176, 0),
+    ("q3_gemm_t2_h", 176, 0),
+    ("q3_gemm_t3_bf", 176, 0),
+    ("q3_gemm_t3_h", 176, 0),
+    ("q3_gemm_n2_bf", 128, 0),
+    ("q3_gemm_n2_h", 128, 0),
+    ("q3_gemm_n3_bf", 168, 0),
+    ("q3_gemm_n3_h", 168, 0),
     // two-query variant: 12 accumulators; its 28.6 KiB of shared memory
     // allow 3 CTAs x 256 threads per SM, which need <= 85 regs
     ("attention_g2", 85, 30 * 1024),

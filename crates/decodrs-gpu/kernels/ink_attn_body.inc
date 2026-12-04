@@ -1,6 +1,7 @@
 // The ink_attn kernel (see kernels/ink_attn.ptx), for an including file that
-// defines RT (rows per tile) and ENTRY (the entry name).
-#def G 3
+// defines RT (rows per tile), ENTRY (the entry name), G (query heads per KV
+// head) and PLAIN (1: no relative queries, no sink: a plain causal softmax,
+// kernels/q3_attn.ptx; p_r and p_sink are not read, p_extent must be 0).
 #def HD 128
 #def NREL 16
 #def SUB 128

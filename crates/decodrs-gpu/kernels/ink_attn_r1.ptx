@@ -9,4 +9,6 @@
 
 #def RT 1
 #def ENTRY ink_attn_r1
+#def G 3
+#def PLAIN 0
 #include "ink_attn_body.inc"

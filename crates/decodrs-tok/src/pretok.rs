@@ -13,6 +13,20 @@ const OUT_OF_RANGE: u32 = 0xFFFF_FFFF;
 
 /// Split `cpts` into word lengths (in codepoints), appended to `out`.
 pub fn split_qwen35(cpts: &[u32], out: &mut Vec<usize>) {
+    split_qwen(cpts, out, true)
+}
+
+/// The Qwen2 / Qwen3 regex (`tokenizer.ggml.pre = qwen2`): the same as
+/// Qwen3.5's except that marks (`\p{M}`) are not letters, so they fall in
+/// the punctuation class:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+pub fn split_qwen2(cpts: &[u32], out: &mut Vec<usize>) {
+    split_qwen(cpts, out, false)
+}
+
+/// The matcher of both; `marks`: marks count as letters (Qwen3.5).
+fn split_qwen(cpts: &[u32], out: &mut Vec<usize>, marks: bool) {
+    let mark = if marks { ACCENT_MARK } else { 0 };
     let end = cpts.len();
     let get_cpt = |pos: usize| if pos < end { cpts[pos] } else { OUT_OF_RANGE };
     let get_flags = |pos: usize| {
@@ -58,9 +72,9 @@ pub fn split_qwen35(cpts: &[u32], out: &mut Vec<usize>) {
             }
         }
 
-        // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+   (qwen2: \p{L}+)
         if !(cpt == '\r' as u32 || cpt == '\n' as u32 || flags & NUMBER != 0) {
-            let lm = LETTER | ACCENT_MARK;
+            let lm = LETTER | mark;
             if flags & lm != 0 || get_flags(pos + 1) & lm != 0 {
                 pos += 1;
                 while get_flags(pos) & lm != 0 {
@@ -79,7 +93,7 @@ pub fn split_qwen35(cpts: &[u32], out: &mut Vec<usize>) {
         }
 
         // <space>?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-        let cls = WHITESPACE_F | LETTER | ACCENT_MARK | NUMBER;
+        let cls = WHITESPACE_F | LETTER | mark | NUMBER;
         let mut flags2 = if cpt == ' ' as u32 {
             get_flags(pos + 1)
         } else {

@@ -38,7 +38,11 @@
     mul.lo.u32 %e, %e, %u;
     mul.wide.u32 %off, %e, $(REC * 4);
     add.u64 %a, %b, %off;            // the row's first record
+#if PLAIN
+    mov.f32 %mx, 0fFF800000;         // no sink logit: M = max_c m_c
+#else
     mov.f32 %mx, 0f00000000;
+#endif
     mov.u32 %slot, %lane;
 L_mgm_$(z):
     setp.ge.u32 %p, %slot, %nchr;
@@ -51,7 +55,11 @@ L_mgm_$(z):
     bra L_mgm_$(z);
 L_mgm_done_$(z):
     #WARPMAX %mx, %d, %f
+#if PLAIN
+    mov.f32 %den, 0f00000000;
+#else
     #EXPNEG %den, %mx
+#endif
 #rep x 0 4
     mov.f32 %acc$(x), 0f00000000;
 #endrep

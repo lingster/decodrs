@@ -1,0 +1,405 @@
+// Qwen3 prompt attention on the tensor cores (Qwen3Ops::q3_attention for the
+// rows after Q3Attn::decode_rows; crate::q3::Q3Attn). Head dim 128, G = 2
+// query heads per KV head, f16 keys and values through per-sequence page
+// tables (KvPages, no ring).
+//
+// Tiles are ABSOLUTE: a CTA (128 threads, 4 warps) takes the positions
+// [32 k, 32 k + 31] of one sequence and one KV head; warp w the positions
+// P = 32 k + 8 w .. P + 7, i.e. 16 query vectors v = 2 (p - P) + hh (hh the
+// head in the group): mma rows. Rows of positions the call does not hold are
+// zero and not stored. So a row's position alone fixes its warp, its mma row
+// and every instruction applied to it, whatever else is in the call and
+// however the prompt was cut.
+//
+// The arithmetic of a query vector at position p (head h, KV head g):
+// * q split into two f16 parts, qh = f16(q), ql = f16(q - qh) (rn), so
+//   qh + ql = q to about 2^-22 relative; keys in blocks of 64 absolute
+//   positions, b = 0 .. floor(p / 64), in order (all rows of a CTA share the
+//   last block);
+// * S = q K_b^T on mma.m16n8k16 (f16 in, exact products, f32 accumulate):
+//   per 16 dims in order, the qh step then the ql step; s = S * scale,
+//   -inf for keys past p;
+// * m' = max(m, max_j s_j) (the row's 16 values per lane in order, then the
+//   lane quad by butterfly xor 1, 2), a = exp(m - m'), P_j = exp(s_j - m')
+//   (ex2.approx of (x) * log2 e), l = l a + sum_j P_j (same order), O = O a;
+// * O += P V_b with P split the same way, Ph = f16(P), Pl = f16(P - Ph):
+//   per 16 keys in order, the Ph step then the Pl step;
+// * out = O / l (div.rn).
+// So the tensor-core products carry q and P to ~2^-22 (K and V are f16 in
+// the cache, exact): the result differs from an f32 softmax by f32
+// summation order and ex2.approx only.
+// Keys of a block past the CTA's last row are read from the last row's slot
+// (finite values) and get P = 0.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// shared: K [64 keys][256 B] | V [64][256 B]; 16-byte chunk c of key row r at
+// chunk c ^ (r & 7) (conflict-free ldmatrix)
+.shared .align 128 .b8 q3pf_sm[32768];
+
+
+.visible .entry q3_attn_pf(
+    .param .u64 p_q, .param .u64 p_out, .param .u64 p_pos, .param .u64 p_span, .param .u32 p_nseq,
+    .param .u64 p_kbase, .param .u64 p_vbase, .param .u64 p_table, .param .u32 p_tstride,
+    .param .u32 p_prows, .param .u64 p_bb, .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale)
+{
+    .reg .pred %p, %vlo, %vhi, %ok;
+    .reg .b32 %me, %lane, %warp, %g, %t, %kvh, %tile, %s, %ns, %f, %n, %p0, %plast, %c0, %c1, %u, %e, %d;
+    .reg .b32 %P32, %maxp, %lastb, %b, %P, %plo, %phi, %hh, %rlo, %rhi, %head, %nh, %nkv, %prows, %rr;
+    .reg .b32 %sm, %vsm, %rowoff, %rowoffv, %kl, %vl, %key, %j, %jl, %dc;
+    .reg .b64 %a, %off, %tbl, %bb, %kb, %vb, %src;
+    .reg .f32 %scale, %x, %y, %mlo, %mhi, %llo, %lhi, %nlo, %nhi, %alo, %ahi, %rs0, %rs1, %ft;
+    .reg .b32 %qf<32>, %ql<32>, %kf<4>, %pa<4>, %pl<4>, %r;
+    .reg .f32 %hx, %hy;
+    .reg .b16 %h0, %h1;
+    .reg .f32 %S<32>, %O<64>;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    shr.u32 %g, %lane, 2;
+    and.b32 %t, %lane, 3;
+    mov.u32 %kvh, %ctaid.y;
+    mov.u32 %tile, %ctaid.x;
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %prows, [p_prows];
+    ld.param.f32 %scale, [p_scale];
+
+    // the tile: the tile-th 32-position group of the spans, in span order
+    ld.param.u64 %a, [p_span];
+    ld.param.u32 %ns, [p_nseq];
+    mov.u32 %s, 0;
+L_find:
+    setp.ge.u32 %p, %s, %ns;
+    @%p bra L_exit;
+    ld.global.u32 %f, [%a];
+    ld.global.u32 %n, [%a + 4];
+    ld.param.u64 %src, [p_pos];
+    mul.wide.u32 %off, %f, 4;
+    add.u64 %src, %src, %off;
+    ld.global.u32 %p0, [%src];
+    add.u32 %plast, %p0, %n;
+    sub.u32 %plast, %plast, 1;
+    shr.u32 %c0, %p0, 5;
+    shr.u32 %c1, %plast, 5;
+    sub.u32 %u, %c1, %c0;
+    add.u32 %u, %u, 1;
+    setp.lt.u32 %p, %tile, %u;
+    @%p bra L_found;
+    sub.u32 %tile, %tile, %u;
+    add.u32 %s, %s, 1;
+    add.u64 %a, %a, 8;
+    bra L_find;
+L_found:
+    add.u32 %P32, %c0, %tile;
+    shl.b32 %P32, %P32, 5;
+    add.u32 %maxp, %P32, 31;
+    min.u32 %maxp, %maxp, %plast;    // the CTA's last row position
+    shr.u32 %lastb, %P32, 6;
+    // this lane's two query vectors: v = g (lo) and g + 8 (hi)
+    shl.b32 %P, %warp, 3;
+    add.u32 %P, %P, %P32;
+    and.b32 %hh, %g, 1;
+    shr.u32 %u, %g, 1;
+    add.u32 %plo, %P, %u;
+    add.u32 %phi, %plo, 4;
+    setp.ge.u32 %vlo, %plo, %p0;
+    setp.le.u32 %p, %plo, %plast;
+    and.pred %vlo, %vlo, %p;
+    setp.ge.u32 %vhi, %phi, %p0;
+    setp.le.u32 %p, %phi, %plast;
+    and.pred %vhi, %vhi, %p;
+    sub.u32 %u, %f, %p0;
+    add.u32 %rlo, %plo, %u;          // row index (valid only with vlo)
+    add.u32 %rhi, %phi, %u;
+    shl.b32 %head, %kvh, 1;
+    add.u32 %head, %head, %hh;
+    // q fragments: qf[4 ks + 0..3] = a0..a3 of dims 16 ks ..
+    ld.param.u64 %a, [p_q];
+    mad.lo.u32 %e, %rlo, %nh, %head;
+    shl.b32 %e, %e, 7;
+    shl.b32 %u, %t, 1;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %src, %a, %off;          // q[row lo][head][2 t]
+    mad.lo.u32 %e, %rhi, %nh, %head;
+    shl.b32 %e, %e, 7;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %kb, %a, %off;           // q[row hi][head][2 t]
+#rep ks 0 8
+    mov.f32 %x, 0f00000000;
+    mov.f32 %y, 0f00000000;
+    @%vlo ld.global.v2.f32 {%x, %y}, [%src + $(ks * 64)];
+    cvt.rn.f16x2.f32 %qf$(4 * ks), %y, %x;
+    mov.b32 {%h0, %h1}, %qf$(4 * ks);
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %x, %hx;
+    sub.f32 %hy, %y, %hy;
+    cvt.rn.f16x2.f32 %ql$(4 * ks), %hy, %hx;
+    mov.f32 %x, 0f00000000;
+    mov.f32 %y, 0f00000000;
+    @%vhi ld.global.v2.f32 {%x, %y}, [%kb + $(ks * 64)];
+    cvt.rn.f16x2.f32 %qf$(4 * ks + 1), %y, %x;
+    mov.b32 {%h0, %h1}, %qf$(4 * ks + 1);
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %x, %hx;
+    sub.f32 %hy, %y, %hy;
+    cvt.rn.f16x2.f32 %ql$(4 * ks + 1), %hy, %hx;
+    mov.f32 %x, 0f00000000;
+    mov.f32 %y, 0f00000000;
+    @%vlo ld.global.v2.f32 {%x, %y}, [%src + $(ks * 64 + 32)];
+    cvt.rn.f16x2.f32 %qf$(4 * ks + 2), %y, %x;
+    mov.b32 {%h0, %h1}, %qf$(4 * ks + 2);
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %x, %hx;
+    sub.f32 %hy, %y, %hy;
+    cvt.rn.f16x2.f32 %ql$(4 * ks + 2), %hy, %hx;
+    mov.f32 %x, 0f00000000;
+    mov.f32 %y, 0f00000000;
+    @%vhi ld.global.v2.f32 {%x, %y}, [%kb + $(ks * 64 + 32)];
+    cvt.rn.f16x2.f32 %qf$(4 * ks + 3), %y, %x;
+    mov.b32 {%h0, %h1}, %qf$(4 * ks + 3);
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %x, %hx;
+    sub.f32 %hy, %y, %hy;
+    cvt.rn.f16x2.f32 %ql$(4 * ks + 3), %hy, %hx;
+#endrep
+#rep i 0 64
+    mov.f32 %O$(i), 0f00000000;
+#endrep
+    mov.f32 %mlo, 0fFF800000;
+    mov.f32 %mhi, 0fFF800000;
+    mov.f32 %llo, 0f00000000;
+    mov.f32 %lhi, 0f00000000;
+
+    // ldmatrix lane addresses (see the header): K rows 8 nt + (L & 7),
+    // chunks 2 ks + (L >> 3); V rows 16 j + 8 ((L >> 3) & 1) + (L & 7),
+    // chunks nd + (L >> 4)
+    mov.u32 %sm, q3pf_sm;
+    add.u32 %vsm, %sm, 16384;
+    and.b32 %r, %lane, 7;
+    shl.b32 %rowoff, %r, 8;
+    shr.u32 %kl, %lane, 3;           // K chunk lane offset
+    and.b32 %e, %kl, 1;
+    shl.b32 %e, %e, 3;
+    add.u32 %e, %e, %r;
+    shl.b32 %rowoffv, %e, 8;
+    shr.u32 %vl, %lane, 4;           // V chunk lane offset
+    add.u32 %rowoff, %rowoff, %sm;
+    add.u32 %rowoffv, %rowoffv, %vsm;
+    // the sequence's page table, K / V of this KV head
+    ld.param.u64 %tbl, [p_table];
+    ld.param.u32 %u, [p_tstride];
+    mul.lo.u32 %u, %u, %s;
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %tbl, %tbl, %off;
+    ld.param.u64 %bb, [p_bb];
+    mul.lo.u32 %rr, %nkv, 256;       // bytes of a K row
+    shl.b32 %u, %kvh, 8;
+    cvt.u64.u32 %off, %u;
+    ld.param.u64 %kb, [p_kbase];
+    add.u64 %kb, %kb, %off;
+    ld.param.u64 %vb, [p_vbase];
+    add.u64 %vb, %vb, %off;
+
+    mov.u32 %b, 0;
+L_block:
+    bar.sync 0;                      // the previous block is consumed
+#rep i 0 8
+    add.u32 %d, %me, $(128 * i);
+    shr.u32 %key, %d, 4;
+    and.b32 %dc, %d, 15;
+    shl.b32 %j, %b, 6;
+    add.u32 %j, %j, %key;
+    min.u32 %jl, %j, %maxp;
+    div.u32 %e, %jl, %prows;
+    rem.u32 %u, %jl, %prows;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %tbl, %off;
+    ld.global.u32 %e, [%a];
+    cvt.u64.u32 %off, %e;
+    mul.lo.u64 %off, %off, %bb;
+    mul.wide.u32 %src, %u, %rr;
+    add.u64 %off, %off, %src;
+    shl.b32 %u, %dc, 4;
+    cvt.u64.u32 %src, %u;
+    add.u64 %off, %off, %src;        // byte offset of the chunk in the pool
+    and.b32 %u, %key, 7;
+    xor.b32 %u, %u, %dc;
+    shl.b32 %u, %u, 4;
+    shl.b32 %e, %key, 8;
+    add.u32 %u, %u, %e;
+    add.u32 %u, %u, %sm;
+    add.u64 %a, %kb, %off;
+    cp.async.cg.shared.global [%u], [%a], 16;
+    add.u64 %a, %vb, %off;
+    cp.async.cg.shared.global [%u + 16384], [%a], 16;
+#endrep
+    cp.async.commit_group;
+    cp.async.wait_group 0;
+    bar.sync 0;
+
+    // S = q K^T
+#rep i 0 32
+    mov.f32 %S$(i), 0f00000000;
+#endrep
+#rep nt 0 8
+#rep k 0 4
+    add.u32 %u, %kl, $(4 * k);
+    xor.b32 %u, %u, %r;
+    shl.b32 %u, %u, 4;
+    add.u32 %u, %u, %rowoff;
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%kf0, %kf1, %kf2, %kf3}, [%u + $(nt * 2048)];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)}, {%qf$(8 * k), %qf$(8 * k + 1), %qf$(8 * k + 2), %qf$(8 * k + 3)}, {%kf0, %kf1}, {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)}, {%ql$(8 * k), %ql$(8 * k + 1), %ql$(8 * k + 2), %ql$(8 * k + 3)}, {%kf0, %kf1}, {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)}, {%qf$(8 * k + 4), %qf$(8 * k + 5), %qf$(8 * k + 6), %qf$(8 * k + 7)}, {%kf2, %kf3}, {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)}, {%ql$(8 * k + 4), %ql$(8 * k + 5), %ql$(8 * k + 6), %ql$(8 * k + 7)}, {%kf2, %kf3}, {%S$(4 * nt), %S$(4 * nt + 1), %S$(4 * nt + 2), %S$(4 * nt + 3)};
+#endrep
+#endrep
+    // scale, mask keys past each row's position, row maxima
+    shl.b32 %j, %b, 6;
+    shl.b32 %u, %t, 1;
+    add.u32 %j, %j, %u;              // key of c0 in tile 0
+    mov.f32 %nlo, 0fFF800000;
+    mov.f32 %nhi, 0fFF800000;
+#rep nt 0 8
+#rep c 0 2
+    add.u32 %u, %j, $(8 * nt + c);
+    setp.le.u32 %ok, %u, %plo;
+    mul.f32 %S$(4 * nt + c), %S$(4 * nt + c), %scale;
+    selp.f32 %S$(4 * nt + c), %S$(4 * nt + c), 0fFF800000, %ok;
+    max.f32 %nlo, %nlo, %S$(4 * nt + c);
+    setp.le.u32 %ok, %u, %phi;
+    mul.f32 %S$(4 * nt + 2 + c), %S$(4 * nt + 2 + c), %scale;
+    selp.f32 %S$(4 * nt + 2 + c), %S$(4 * nt + 2 + c), 0fFF800000, %ok;
+    max.f32 %nhi, %nhi, %S$(4 * nt + 2 + c);
+#endrep
+#endrep
+#rep m 0 2
+    mov.b32 %u, %nlo;
+    shfl.sync.bfly.b32 %u, %u, $(1 << m), 31, 0xffffffff;
+    mov.b32 %x, %u;
+    max.f32 %nlo, %nlo, %x;
+    mov.b32 %u, %nhi;
+    shfl.sync.bfly.b32 %u, %u, $(1 << m), 31, 0xffffffff;
+    mov.b32 %x, %u;
+    max.f32 %nhi, %nhi, %x;
+#endrep
+    max.f32 %nlo, %nlo, %mlo;
+    max.f32 %nhi, %nhi, %mhi;
+    sub.f32 %alo, %mlo, %nlo;
+    #EXP %alo, %alo
+    sub.f32 %ahi, %mhi, %nhi;
+    #EXP %ahi, %ahi
+    mov.f32 %mlo, %nlo;
+    mov.f32 %mhi, %nhi;
+    // P = exp(s - m'), row sums in order
+    mov.f32 %rs0, 0f00000000;
+    mov.f32 %rs1, 0f00000000;
+#rep nt 0 8
+#rep c 0 2
+    sub.f32 %S$(4 * nt + c), %S$(4 * nt + c), %nlo;
+    #EXP %S$(4 * nt + c), %S$(4 * nt + c)
+    add.f32 %rs0, %rs0, %S$(4 * nt + c);
+    sub.f32 %S$(4 * nt + 2 + c), %S$(4 * nt + 2 + c), %nhi;
+    #EXP %S$(4 * nt + 2 + c), %S$(4 * nt + 2 + c)
+    add.f32 %rs1, %rs1, %S$(4 * nt + 2 + c);
+#endrep
+#endrep
+#rep m 0 2
+    mov.b32 %u, %rs0;
+    shfl.sync.bfly.b32 %u, %u, $(1 << m), 31, 0xffffffff;
+    mov.b32 %x, %u;
+    add.f32 %rs0, %rs0, %x;
+    mov.b32 %u, %rs1;
+    shfl.sync.bfly.b32 %u, %u, $(1 << m), 31, 0xffffffff;
+    mov.b32 %x, %u;
+    add.f32 %rs1, %rs1, %x;
+#endrep
+    fma.rn.f32 %llo, %llo, %alo, %rs0;
+    fma.rn.f32 %lhi, %lhi, %ahi, %rs1;
+#rep nd 0 16
+    mul.f32 %O$(4 * nd), %O$(4 * nd), %alo;
+    mul.f32 %O$(4 * nd + 1), %O$(4 * nd + 1), %alo;
+    mul.f32 %O$(4 * nd + 2), %O$(4 * nd + 2), %ahi;
+    mul.f32 %O$(4 * nd + 3), %O$(4 * nd + 3), %ahi;
+#endrep
+    // O += P V, keys in 4 steps of 16
+#rep jj 0 4
+    cvt.rn.f16x2.f32 %pa0, %S$(8 * jj + 1), %S$(8 * jj + 0);
+    mov.b32 {%h0, %h1}, %pa0;
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %S$(8 * jj + 0), %hx;
+    sub.f32 %hy, %S$(8 * jj + 1), %hy;
+    cvt.rn.f16x2.f32 %pl0, %hy, %hx;
+    cvt.rn.f16x2.f32 %pa1, %S$(8 * jj + 3), %S$(8 * jj + 2);
+    mov.b32 {%h0, %h1}, %pa1;
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %S$(8 * jj + 2), %hx;
+    sub.f32 %hy, %S$(8 * jj + 3), %hy;
+    cvt.rn.f16x2.f32 %pl1, %hy, %hx;
+    cvt.rn.f16x2.f32 %pa2, %S$(8 * jj + 5), %S$(8 * jj + 4);
+    mov.b32 {%h0, %h1}, %pa2;
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %S$(8 * jj + 4), %hx;
+    sub.f32 %hy, %S$(8 * jj + 5), %hy;
+    cvt.rn.f16x2.f32 %pl2, %hy, %hx;
+    cvt.rn.f16x2.f32 %pa3, %S$(8 * jj + 7), %S$(8 * jj + 6);
+    mov.b32 {%h0, %h1}, %pa3;
+    cvt.f32.f16 %hx, %h0;
+    cvt.f32.f16 %hy, %h1;
+    sub.f32 %hx, %S$(8 * jj + 6), %hx;
+    sub.f32 %hy, %S$(8 * jj + 7), %hy;
+    cvt.rn.f16x2.f32 %pl3, %hy, %hx;
+#rep k 0 8
+    add.u32 %u, %vl, $(2 * k);
+    xor.b32 %u, %u, %r;
+    shl.b32 %u, %u, 4;
+    add.u32 %u, %u, %rowoffv;
+    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%kf0, %kf1, %kf2, %kf3}, [%u + $(jj * 4096)];
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%O$(8 * k), %O$(8 * k + 1), %O$(8 * k + 2), %O$(8 * k + 3)}, {%pa0, %pa1, %pa2, %pa3}, {%kf0, %kf1}, {%O$(8 * k), %O$(8 * k + 1), %O$(8 * k + 2), %O$(8 * k + 3)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%O$(8 * k), %O$(8 * k + 1), %O$(8 * k + 2), %O$(8 * k + 3)}, {%pl0, %pl1, %pl2, %pl3}, {%kf0, %kf1}, {%O$(8 * k), %O$(8 * k + 1), %O$(8 * k + 2), %O$(8 * k + 3)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%O$(8 * k + 4), %O$(8 * k + 5), %O$(8 * k + 6), %O$(8 * k + 7)}, {%pa0, %pa1, %pa2, %pa3}, {%kf2, %kf3}, {%O$(8 * k + 4), %O$(8 * k + 5), %O$(8 * k + 6), %O$(8 * k + 7)};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%O$(8 * k + 4), %O$(8 * k + 5), %O$(8 * k + 6), %O$(8 * k + 7)}, {%pl0, %pl1, %pl2, %pl3}, {%kf2, %kf3}, {%O$(8 * k + 4), %O$(8 * k + 5), %O$(8 * k + 6), %O$(8 * k + 7)};
+#endrep
+#endrep
+    add.u32 %b, %b, 1;
+    setp.le.u32 %p, %b, %lastb;
+    @%p bra L_block;
+
+    // out = O / l for the rows the call holds
+    ld.param.u64 %a, [p_out];
+    shl.b32 %u, %t, 1;
+    mad.lo.u32 %e, %rlo, %nh, %head;
+    shl.b32 %e, %e, 7;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %src, %a, %off;
+    mad.lo.u32 %e, %rhi, %nh, %head;
+    shl.b32 %e, %e, 7;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %kb, %a, %off;
+#rep nd 0 16
+    div.rn.f32 %x, %O$(4 * nd), %llo;
+    div.rn.f32 %y, %O$(4 * nd + 1), %llo;
+    @%vlo st.global.v2.f32 [%src + $(32 * nd)], {%x, %y};
+    div.rn.f32 %x, %O$(4 * nd + 2), %lhi;
+    div.rn.f32 %y, %O$(4 * nd + 3), %lhi;
+    @%vhi st.global.v2.f32 [%kb + $(32 * nd)], {%x, %y};
+#endrep
+L_exit:
+    ret;
+}

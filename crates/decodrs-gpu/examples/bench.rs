@@ -36,6 +36,9 @@ mod serving_fx;
 // Inkling-2-Mini's Q8_0 / NVFP4 products (`bench -- q`)
 #[path = "serving/qmat.rs"]
 mod serving_qmat;
+// Qwen3-0.6B's 16-bit linears (`bench -- q3`)
+#[path = "serving/q3.rs"]
+mod serving_q3;
 // Inkling-2-Mini's glue ops (`bench -- ink`)
 #[path = "serving/ink_glue.rs"]
 mod serving_ink;
@@ -1055,6 +1058,16 @@ fn main() {
         let chunk = val("--chunk").and_then(|s| s.parse().ok()).unwrap_or(0);
         nv.set_fx_tune(decodrs_gpu::nv::batch::FxTune { warps, probe, ksplit, chunk, ..Default::default() });
         serving_fx::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, &val("--modes").unwrap_or_else(|| "exact,old,new".into()));
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
+    if has("q3") {
+        // bench -- q3 [--only SUBSTR] [--rs 1,8,32,64,128,256] [--peak TFLOPS] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,8,32,64,128,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        let peak = val("--peak").and_then(|s| s.parse().ok()).unwrap_or(71.0);
+        serving_q3::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, peak);
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
         }

@@ -52,12 +52,14 @@ pub fn architecture(g: &GgufFile) -> Result<&str, ModelError> {
 pub enum ModelHparams {
     Qwen35(Hparams),
     Inkling2Loop(crate::inkling::InklingHparams),
+    Qwen3(crate::qwen3::Qwen3Hparams),
 }
 
 impl ModelHparams {
     pub fn from_gguf(g: &GgufFile) -> Result<Self, ModelError> {
         match architecture(g)? {
             crate::inkling::hparams::ARCH => Ok(ModelHparams::Inkling2Loop(crate::inkling::InklingHparams::from_gguf(g)?)),
+            crate::qwen3::ARCH => Ok(ModelHparams::Qwen3(crate::qwen3::Qwen3Hparams::from_gguf(g)?)),
             _ => Ok(ModelHparams::Qwen35(Hparams::from_gguf(g)?)),
         }
     }

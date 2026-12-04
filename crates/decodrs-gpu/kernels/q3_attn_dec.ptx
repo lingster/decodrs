@@ -1,0 +1,411 @@
+// Qwen3 decode attention (Qwen3Ops::q3_attention for the leading
+// `Q3Attn::decode_rows` rows: one row per sequence, a generated token).
+// grid (row t, kv head g), 128 threads = 4 warps; G = 2 query heads per KV
+// head, head dim 128, keys and values f16 through the sequence's page table.
+//
+// The arithmetic of a row (fixed by its position p alone):
+// * keys are taken in steps of 32: step s covers keys 32 s .. 32 s + 31,
+//   warp w its keys 32 s + 8 w .. + 7; in a warp lane L holds key L / 4 of
+//   the eight and the 32 dims 32 (L % 4) .. + 31 (4 x 16-byte loads of K
+//   and of V).
+// * score: per lane a partial dot (dims in order, both heads), the four
+//   lanes of a key add by butterfly (xor 1, then 2); s = dot * scale, -inf
+//   past p.
+// * per warp an online softmax over its steps: m' = max(m, max of the 8
+//   keys) (butterfly xor 4, 8, 16), a = exp(m - m'), P = exp(s - m'),
+//   l = l a + sum of the 8 P (butterfly), acc = acc a + P V (each lane its
+//   key's slice; a lane's acc covers keys of its key slot only).
+// * the end: acc summed over the 8 key slots (butterfly xor 4, 8, 16), then
+//   the 4 warps in shared memory in warp order:
+//   M = max_w m_w, e_w = exp(m_w - M), o = (sum_w acc_w e_w) / (sum_w l_w e_w).
+// * keys are cut into chunks of p_ckst steps (absolute positions); a row
+//   with one chunk is finished in its CTA as above; with more, each chunk's
+//   CTA writes (M, L, A[128]) per head (M = max_w m_w, L = sum_w l_w e_w,
+//   A = sum_w acc_w e_w, warps in order) and q3_attn_dec_merge combines the
+//   chunks in order: o = sum_c A_c e'_c / sum_c L_c e'_c, e'_c = exp(M_c - max M).
+// grid (chunk * p_nrows + row, kv head). The number of chunks is a function of
+// the position: a row's bits depend only on its query, position and keys.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def HD 128
+// shared: per warp and head: m, l (2 x 4 x 2 floats), then acc [4 warps][2 heads][128]
+#def SM_ML 0
+#def SM_ACC 64
+#def SM_BYTES $(SM_ACC + 4 * 2 * HD * 4)
+
+.shared .align 16 .b8 q3ad_sm[$(SM_BYTES)];
+
+// f32 butterfly add of %v across lanes xor m
+#macro BFADD v, m, r, ft
+    mov.b32 $(r), $(v);
+    shfl.sync.bfly.b32 $(r), $(r), $(m), 31, 0xffffffff;
+    mov.b32 $(ft), $(r);
+    add.f32 $(v), $(v), $(ft);
+#endmacro
+#macro BFMAX v, m, r, ft
+    mov.b32 $(r), $(v);
+    shfl.sync.bfly.b32 $(r), $(r), $(m), 31, 0xffffffff;
+    mov.b32 $(ft), $(r);
+    max.f32 $(v), $(v), $(ft);
+#endmacro
+
+.visible .entry q3_attn_dec(
+    .param .u64 p_q, .param .u64 p_out, .param .u64 p_pos, .param .u64 p_seq,
+    .param .u64 p_kbase, .param .u64 p_vbase, .param .u64 p_table,
+    .param .u32 p_tstride, .param .u32 p_prows, .param .u64 p_bb,
+    .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale,
+    .param .u64 p_part, .param .u32 p_ckst, .param .u32 p_maxch, .param .u32 p_nrows)
+{
+    .reg .pred %p, %valid, %inf, %multi;
+    .reg .b32 %c, %nch, %ckst, %send;
+    .reg .b32 %me, %lane, %warp, %t, %g, %nh, %nkv, %pos, %s, %slot, %sl, %u, %e, %j, %step, %nstep, %r, %rr, %prows;
+    .reg .b64 %a, %off, %kb, %vb, %tbl, %bb, %row;
+    .reg .f32 %q<64>, %acc<64>, %d0, %d1, %m0, %m1, %l0, %l1, %x0, %x1, %al0, %al1, %p0, %p1, %ft, %f, %scale, %kf<2>;
+    .reg .b32 %kw<16>, %vw<16>;
+    .reg .b16 %hl, %hh;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    // chunk-major: the CTAs of one key chunk of all rows are launched
+    // together, so keys several rows share (a common prefix) come from L2
+    mov.u32 %t, %ctaid.x;
+    ld.param.u32 %u, [p_nrows];
+    div.u32 %c, %t, %u;
+    rem.u32 %t, %t, %u;
+    mov.u32 %g, %ctaid.y;
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.f32 %scale, [p_scale];
+    shr.u32 %slot, %lane, 2;         // key slot of the 8
+    and.b32 %sl, %lane, 3;           // dims 32 sl .. 32 sl + 31
+    ld.param.u64 %a, [p_pos];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %pos, [%a];
+    ld.param.u64 %a, [p_seq];
+    add.u64 %a, %a, %off;
+    ld.global.u32 %s, [%a];
+    // the query slices of heads 2g and 2g + 1
+    mad.lo.u32 %e, %t, %nh, 0;
+    shl.b32 %u, %g, 1;
+    add.u32 %e, %e, %u;              // row * nh + 2 g
+    shl.b32 %e, %e, 7;
+    shl.b32 %u, %sl, 5;
+    add.u32 %e, %e, %u;
+    ld.param.u64 %a, [p_q];
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %a, %off;
+#rep i 0 8
+    ld.global.v4.f32 {%q$(4 * i), %q$(4 * i + 1), %q$(4 * i + 2), %q$(4 * i + 3)}, [%a + $(16 * i)];
+    ld.global.v4.f32 {%q$(32 + 4 * i), %q$(33 + 4 * i), %q$(34 + 4 * i), %q$(35 + 4 * i)}, [%a + $(HD * 4 + 16 * i)];
+#endrep
+#rep i 0 64
+    mov.f32 %acc$(i), 0f00000000;
+#endrep
+    mov.f32 %m0, 0fFF800000;
+    mov.f32 %m1, 0fFF800000;
+    mov.f32 %l0, 0f00000000;
+    mov.f32 %l1, 0f00000000;
+    // page table row of the sequence; this lane's byte offset in a K row
+    ld.param.u64 %tbl, [p_table];
+    ld.param.u32 %u, [p_tstride];
+    mul.lo.u32 %u, %u, %s;
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %tbl, %tbl, %off;
+    ld.param.u64 %bb, [p_bb];
+    ld.param.u32 %prows, [p_prows];
+    mul.lo.u32 %rr, %nkv, $(HD * 2);  // bytes of a K row
+    shl.b32 %u, %g, 8;
+    shl.b32 %e, %sl, 6;
+    add.u32 %u, %u, %e;
+    cvt.u64.u32 %off, %u;
+    ld.param.u64 %kb, [p_kbase];
+    add.u64 %kb, %kb, %off;
+    ld.param.u64 %vb, [p_vbase];
+    add.u64 %vb, %vb, %off;
+    add.u32 %nstep, %pos, 32;
+    shr.u32 %nstep, %nstep, 5;       // ceil((pos + 1) / 32)
+    ld.param.u32 %ckst, [p_ckst];
+    add.u32 %nch, %nstep, %ckst;
+    sub.u32 %nch, %nch, 1;
+    div.u32 %nch, %nch, %ckst;       // chunks of this row
+    setp.ge.u32 %p, %c, %nch;
+    @%p bra L_exit;
+    setp.gt.u32 %multi, %nch, 1;
+    mul.lo.u32 %step, %c, %ckst;
+    add.u32 %send, %step, %ckst;
+    min.u32 %send, %send, %nstep;
+L_step:
+    shl.b32 %j, %step, 5;
+    shl.b32 %u, %warp, 3;
+    add.u32 %j, %j, %u;
+    add.u32 %j, %j, %slot;           // this lane's key
+    setp.le.u32 %valid, %j, %pos;
+    min.u32 %u, %j, %pos;            // a valid row to read for masked lanes
+    div.u32 %e, %u, %prows;
+    rem.u32 %r, %u, %prows;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %tbl, %off;
+    ld.global.u32 %e, [%a];
+    cvt.u64.u32 %off, %e;
+    mul.lo.u64 %off, %off, %bb;
+    mul.wide.u32 %row, %r, %rr;
+    add.u64 %row, %row, %off;
+    add.u64 %a, %kb, %row;
+#rep i 0 4
+    ld.global.v4.u32 {%kw$(4 * i), %kw$(4 * i + 1), %kw$(4 * i + 2), %kw$(4 * i + 3)}, [%a + $(16 * i)];
+#endrep
+    add.u64 %a, %vb, %row;
+#rep i 0 4
+    ld.global.v4.u32 {%vw$(4 * i), %vw$(4 * i + 1), %vw$(4 * i + 2), %vw$(4 * i + 3)}, [%a + $(16 * i)];
+#endrep
+    // partial dots, dims in order
+    mov.f32 %d0, 0f00000000;
+    mov.f32 %d1, 0f00000000;
+#rep i 0 16
+    mov.b32 {%hl, %hh}, %kw$(i);
+    cvt.f32.f16 %kf0, %hl;
+    cvt.f32.f16 %kf1, %hh;
+    fma.rn.f32 %d0, %q$(2 * i), %kf0, %d0;
+    fma.rn.f32 %d0, %q$(2 * i + 1), %kf1, %d0;
+    fma.rn.f32 %d1, %q$(32 + 2 * i), %kf0, %d1;
+    fma.rn.f32 %d1, %q$(33 + 2 * i), %kf1, %d1;
+#endrep
+    #BFADD %d0, 1, %u, %ft
+    #BFADD %d1, 1, %u, %ft
+    #BFADD %d0, 2, %u, %ft
+    #BFADD %d1, 2, %u, %ft
+    mul.f32 %d0, %d0, %scale;
+    mul.f32 %d1, %d1, %scale;
+    selp.f32 %d0, %d0, 0fFF800000, %valid;
+    selp.f32 %d1, %d1, 0fFF800000, %valid;
+    // the step's maximum over the 8 keys, the new running maximum
+    mov.f32 %x0, %d0;
+    mov.f32 %x1, %d1;
+    #BFMAX %x0, 4, %u, %ft
+    #BFMAX %x1, 4, %u, %ft
+    #BFMAX %x0, 8, %u, %ft
+    #BFMAX %x1, 8, %u, %ft
+    #BFMAX %x0, 16, %u, %ft
+    #BFMAX %x1, 16, %u, %ft
+    max.f32 %x0, %x0, %m0;
+    max.f32 %x1, %x1, %m1;
+    // alpha = exp(m - m') (1 while m' = -inf); P = exp(s - m') (0 while m' = -inf)
+    setp.eq.f32 %inf, %x0, 0fFF800000;
+    sub.f32 %al0, %m0, %x0;
+    #EXP %al0, %al0
+    selp.f32 %al0, 0f3F800000, %al0, %inf;
+    sub.f32 %p0, %d0, %x0;
+    #EXP %p0, %p0
+    selp.f32 %p0, 0f00000000, %p0, %inf;
+    setp.eq.f32 %inf, %x1, 0fFF800000;
+    sub.f32 %al1, %m1, %x1;
+    #EXP %al1, %al1
+    selp.f32 %al1, 0f3F800000, %al1, %inf;
+    sub.f32 %p1, %d1, %x1;
+    #EXP %p1, %p1
+    selp.f32 %p1, 0f00000000, %p1, %inf;
+    mov.f32 %m0, %x0;
+    mov.f32 %m1, %x1;
+    // l = l alpha + sum of the 8 keys' P (the 4 lanes of a key hold the same P)
+    mov.f32 %d0, %p0;
+    mov.f32 %d1, %p1;
+    #BFADD %d0, 4, %u, %ft
+    #BFADD %d1, 4, %u, %ft
+    #BFADD %d0, 8, %u, %ft
+    #BFADD %d1, 8, %u, %ft
+    #BFADD %d0, 16, %u, %ft
+    #BFADD %d1, 16, %u, %ft
+    mul.f32 %l0, %l0, %al0;
+    add.f32 %l0, %l0, %d0;
+    mul.f32 %l1, %l1, %al1;
+    add.f32 %l1, %l1, %d1;
+    // acc = acc alpha + P V
+#rep i 0 16
+    mov.b32 {%hl, %hh}, %vw$(i);
+    cvt.f32.f16 %kf0, %hl;
+    cvt.f32.f16 %kf1, %hh;
+    mul.f32 %acc$(2 * i), %acc$(2 * i), %al0;
+    fma.rn.f32 %acc$(2 * i), %p0, %kf0, %acc$(2 * i);
+    mul.f32 %acc$(2 * i + 1), %acc$(2 * i + 1), %al0;
+    fma.rn.f32 %acc$(2 * i + 1), %p0, %kf1, %acc$(2 * i + 1);
+    mul.f32 %acc$(32 + 2 * i), %acc$(32 + 2 * i), %al1;
+    fma.rn.f32 %acc$(32 + 2 * i), %p1, %kf0, %acc$(32 + 2 * i);
+    mul.f32 %acc$(33 + 2 * i), %acc$(33 + 2 * i), %al1;
+    fma.rn.f32 %acc$(33 + 2 * i), %p1, %kf1, %acc$(33 + 2 * i);
+#endrep
+    add.u32 %step, %step, 1;
+    setp.lt.u32 %p, %step, %send;
+    @%p bra L_step;
+
+    // the 8 key slots' accumulators, then this warp's record to shared
+#rep i 0 64
+    #BFADD %acc$(i), 4, %u, %ft
+    #BFADD %acc$(i), 8, %u, %ft
+    #BFADD %acc$(i), 16, %u, %ft
+#endrep
+    mov.u32 %r, q3ad_sm;
+    setp.ne.u32 %p, %lane, 0;
+    shl.b32 %u, %warp, 4;
+    add.u32 %u, %u, %r;
+    @!%p st.shared.v4.f32 [%u + $(SM_ML)], {%m0, %l0, %m1, %l1};
+    setp.ge.u32 %p, %lane, 4;
+    @%p bra L_acc_done;
+    // warp w, head hh, dims 32 sl ..: [w][hh][128]
+    shl.b32 %u, %warp, 10;           // w * 2 * 128 * 4
+    shl.b32 %e, %sl, 7;              // 32 sl * 4
+    add.u32 %u, %u, %e;
+    add.u32 %u, %u, %r;
+#rep i 0 8
+    st.shared.v4.f32 [%u + $(SM_ACC + 16 * i)], {%acc$(4 * i), %acc$(4 * i + 1), %acc$(4 * i + 2), %acc$(4 * i + 3)};
+    st.shared.v4.f32 [%u + $(SM_ACC + HD * 4 + 16 * i)], {%acc$(32 + 4 * i), %acc$(33 + 4 * i), %acc$(34 + 4 * i), %acc$(35 + 4 * i)};
+#endrep
+L_acc_done:
+    bar.sync 0;
+    // thread me: head hh = me / 64, dims 2 (me % 64), +1; warps in order
+    shr.u32 %e, %me, 6;              // hh
+    and.b32 %j, %me, 63;
+    mov.f32 %x0, 0fFF800000;
+#rep w 0 4
+    shl.b32 %u, %e, 3;
+    add.u32 %u, %u, %r;
+    ld.shared.f32 %f, [%u + $(SM_ML + 16 * w)];
+    max.f32 %x0, %x0, %f;
+#endrep
+    mov.f32 %d0, 0f00000000;         // denominator
+    mov.f32 %p0, 0f00000000;
+    mov.f32 %p1, 0f00000000;
+#rep w 0 4
+    shl.b32 %u, %e, 3;
+    add.u32 %u, %u, %r;
+    ld.shared.v2.f32 {%f, %ft}, [%u + $(SM_ML + 16 * w)];
+    sub.f32 %f, %f, %x0;
+    #EXP %f, %f
+    fma.rn.f32 %d0, %ft, %f, %d0;
+    shl.b32 %u, %e, 9;               // hh * 128 * 4
+    shl.b32 %s, %j, 3;               // 2 dims * 4
+    add.u32 %u, %u, %s;
+    add.u32 %u, %u, %r;
+    ld.shared.v2.f32 {%kf0, %kf1}, [%u + $(SM_ACC + w * 2 * HD * 4)];
+    fma.rn.f32 %p0, %kf0, %f, %p0;
+    fma.rn.f32 %p1, %kf1, %f, %p1;
+#endrep
+    @%multi bra L_record;
+    div.rn.f32 %p0, %p0, %d0;
+    div.rn.f32 %p1, %p1, %d0;
+    // out[t][2 g + hh][2 j ..]
+    mad.lo.u32 %u, %t, %nh, 0;
+    shl.b32 %s, %g, 1;
+    add.u32 %u, %u, %s;
+    add.u32 %u, %u, %e;
+    shl.b32 %u, %u, 7;
+    shl.b32 %s, %j, 1;
+    add.u32 %u, %u, %s;
+    ld.param.u64 %a, [p_out];
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %a, %off;
+    st.global.v2.f32 [%a], {%p0, %p1};
+L_exit:
+    ret;
+L_record:
+    // this chunk's (M, L, A) of head 2 g + hh: record ((t nh + head) maxch + c) x (HD + 4) floats
+    mad.lo.u32 %u, %t, %nh, 0;
+    shl.b32 %s, %g, 1;
+    add.u32 %u, %u, %s;
+    add.u32 %u, %u, %e;
+    ld.param.u32 %s, [p_maxch];
+    mad.lo.u32 %u, %u, %s, %c;
+    mul.lo.u32 %u, %u, $(HD + 4);
+    ld.param.u64 %a, [p_part];
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %a, %off;
+    setp.ne.u32 %p, %j, 0;
+    @!%p st.global.v2.f32 [%a], {%x0, %d0};
+    shl.b32 %u, %j, 3;
+    cvt.u64.u32 %off, %u;
+    add.u64 %a, %a, %off;
+    st.global.v2.f32 [%a + 16], {%p0, %p1};
+    ret;
+}
+
+// q3_attn_dec_merge(out, part, pos, nh, ckst, maxch): grid (row, head), 64
+// threads (2 dims each): rows with several chunks combine them in chunk order.
+.visible .entry q3_attn_dec_merge(
+    .param .u64 p_out, .param .u64 p_part, .param .u64 p_pos,
+    .param .u32 p_nh, .param .u32 p_ckst, .param .u32 p_maxch)
+{
+    .reg .pred %p;
+    .reg .b32 %me, %t, %h, %nh, %pos, %nch, %c, %u, %maxch;
+    .reg .b64 %a, %b, %off;
+    .reg .f32 %mx, %f, %l, %e, %den, %n0, %n1, %v0, %v1;
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %t, %ctaid.x;
+    mov.u32 %h, %ctaid.y;
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %maxch, [p_maxch];
+    ld.param.u64 %a, [p_pos];
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %pos, [%a];
+    add.u32 %u, %pos, 32;
+    shr.u32 %u, %u, 5;
+    ld.param.u32 %c, [p_ckst];
+    add.u32 %nch, %u, %c;
+    sub.u32 %nch, %nch, 1;
+    div.u32 %nch, %nch, %c;
+    setp.le.u32 %p, %nch, 1;
+    @%p bra L_done;
+    mad.lo.u32 %u, %t, %nh, %h;
+    mul.lo.u32 %u, %u, %maxch;
+    mul.lo.u32 %u, %u, $(HD + 4);
+    ld.param.u64 %b, [p_part];
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %b, %b, %off;            // the row and head's first record
+    mov.f32 %mx, 0fFF800000;
+    mov.u32 %c, 0;
+    mov.u64 %a, %b;
+L_max:
+    ld.global.f32 %f, [%a];
+    max.f32 %mx, %mx, %f;
+    add.u64 %a, %a, $((HD + 4) * 4);
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %nch;
+    @%p bra L_max;
+    mov.f32 %den, 0f00000000;
+    mov.f32 %n0, 0f00000000;
+    mov.f32 %n1, 0f00000000;
+    mov.u32 %c, 0;
+    mov.u64 %a, %b;
+    mul.wide.u32 %off, %me, 8;
+L_sum:
+    ld.global.v2.f32 {%f, %l}, [%a];
+    sub.f32 %e, %f, %mx;
+    #EXP %e, %e
+    fma.rn.f32 %den, %l, %e, %den;
+    add.u64 %b, %a, %off;
+    ld.global.v2.f32 {%v0, %v1}, [%b + 16];
+    fma.rn.f32 %n0, %v0, %e, %n0;
+    fma.rn.f32 %n1, %v1, %e, %n1;
+    add.u64 %a, %a, $((HD + 4) * 4);
+    add.u32 %c, %c, 1;
+    setp.lt.u32 %p, %c, %nch;
+    @%p bra L_sum;
+    div.rn.f32 %n0, %n0, %den;
+    div.rn.f32 %n1, %n1, %den;
+    mad.lo.u32 %u, %t, %nh, %h;
+    shl.b32 %u, %u, 7;
+    shl.b32 %c, %me, 1;
+    add.u32 %u, %u, %c;
+    ld.param.u64 %a, [p_out];
+    mul.wide.u32 %off, %u, 4;
+    add.u64 %a, %a, %off;
+    st.global.v2.f32 [%a], {%n0, %n1};
+L_done:
+    ret;
+}

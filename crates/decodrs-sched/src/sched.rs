@@ -145,6 +145,17 @@ pub struct SchedStats {
     pub peak_live: usize,
 }
 
+/// Wall time of a scheduler's steps by phase, accumulated (profiling):
+/// `admit` (releases, cancellations, admission), `plan` (the row list and
+/// its pages), `pass` (the model's calls and everything after them:
+/// sampling, token delivery, the prefix tree).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepTiming {
+    pub admit: std::time::Duration,
+    pub plan: std::time::Duration,
+    pub pass: std::time::Duration,
+}
+
 /// What one [`Scheduler::step`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StepReport {
@@ -229,6 +240,8 @@ pub struct Scheduler {
     next_seq: u32,
     tick: u64,
     stats: SchedStats,
+    /// Wall time by phase (`DECODRS_SCHED_PROFILE`).
+    pub timing: StepTiming,
 }
 
 impl Scheduler {
@@ -245,7 +258,7 @@ impl Scheduler {
         let mut cfg = cfg;
         cfg.boundary.sort_unstable();
         cfg.boundary.dedup();
-        Self { caps, cfg, lim, max_live, is_eog, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, stats: SchedStats::default() }
+        Self { caps, cfg, lim, max_live, is_eog, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, stats: SchedStats::default(), timing: StepTiming::default() }
     }
 
     pub fn caps(&self) -> &BatchCaps {
@@ -356,12 +369,15 @@ impl Scheduler {
     }
 
     fn step_inner(&mut self, fwd: &mut dyn BatchForward) -> Result<StepReport, String> {
+        let t0 = std::time::Instant::now();
         self.sync(fwd);
         let cancelled: Vec<u64> = self.reqs.values().filter(|r| r.sink.cancelled()).map(|r| r.id).collect();
         for id in cancelled {
             self.finish(fwd, id, Ok(StopReason::Cancelled));
         }
         self.admit(fwd)?;
+        let t1 = std::time::Instant::now();
+        self.timing.admit += t1 - t0;
         let plan = loop {
             let views = self.views();
             let mut plan = build_pass(&views, &self.lim);
@@ -372,7 +388,11 @@ impl Scheduler {
                 break plan;
             }
         };
-        self.run_pass(fwd, plan)
+        let t2 = std::time::Instant::now();
+        self.timing.plan += t2 - t1;
+        let r = self.run_pass(fwd, plan);
+        self.timing.pass += t2.elapsed();
+        r
     }
 
     // ------------------------------------------------------------ memory
@@ -944,7 +964,7 @@ impl Scheduler {
                     sampled = Some(next);
                 } else {
                     // the checks of the top of the loop, before committing
-                    let stop = if is_eog(next) {
+                    let stop = if is_eog(next) && !r.params.ignore_eos {
                         Some(StopReason::Eos)
                     } else {
                         r.n_gen += 1;
@@ -976,7 +996,7 @@ impl Scheduler {
                 Some(t) => t,
                 None => r.sampler.sample_logits(&logits, &r.sp, &mut r.rng),
             };
-            if is_eog(tok) {
+            if is_eog(tok) && !r.params.ignore_eos {
                 break 'top Some(StopReason::Eos);
             }
             r.n_gen += 1;

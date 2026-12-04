@@ -12,6 +12,7 @@ use decodrs_api::{Engine, GenParams, GenStats, StopReason};
 
 use crate::clock::WallClock;
 use crate::forward::BatchForward;
+use crate::profile::{StepClock, Timed};
 use crate::gauges::SchedGauges;
 use crate::sched::{Finished, IsEog, SchedConfig, Scheduler, TokenSink};
 
@@ -28,7 +29,7 @@ pub struct SchedThread {
 }
 
 impl SchedThread {
-    pub fn spawn(mut fwd: Box<dyn BatchForward>, cfg: SchedConfig, is_eog: IsEog) -> Self {
+    pub fn spawn(fwd: Box<dyn BatchForward>, cfg: SchedConfig, is_eog: IsEog) -> Self {
         let (tx, rx): (Sender<Msg>, Receiver<Msg>) = mpsc::channel();
         let gauges = Arc::new(SchedGauges::default());
         let g = gauges.clone();
@@ -36,9 +37,17 @@ impl SchedThread {
             .name("decodrs-sched".into())
             .spawn(move || {
                 let mut s = Scheduler::new(fwd.caps(), cfg, is_eog, Arc::new(WallClock::default()));
+                let mut clock = StepClock::from_env();
+                let mut timed = Timed::new(fwd);
+                let fwd = &mut timed;
                 let mut open = true;
                 while open || !s.is_idle() {
                     // block only when there is nothing to do
+                    if s.is_idle() {
+                        if let Some(c) = clock.as_mut() {
+                            c.idle(fwd, &mut s.timing);
+                        }
+                    }
                     let first = if s.is_idle() { rx.recv().ok() } else { None };
                     for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
                         match m {
@@ -49,10 +58,13 @@ impl SchedThread {
                         }
                     }
                     if !open {
-                        s.fail_all(fwd.as_mut(), "the scheduler is shutting down");
+                        s.fail_all(fwd, "the scheduler is shutting down");
                         break;
                     }
-                    s.step(fwd.as_mut());
+                    s.step(fwd);
+                    if let Some(c) = clock.as_mut() {
+                        c.tick(fwd, &mut s.timing);
+                    }
                     g.update(&s);
                 }
             })

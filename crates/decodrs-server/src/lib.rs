@@ -4,12 +4,13 @@
 //!
 //! Endpoints: `GET /health`, `GET /v1/models`, `GET /props`,
 //! `POST /v1/chat/completions` (stream + non-stream), `POST /tokenize`,
-//! `POST /detokenize`, `POST /apply-template`.
+//! `POST /detokenize`, `POST /apply-template`, `POST /v1/completions` (raw prompt).
 
 // Handlers return `Response` as the error type on purpose (early returns).
 #![allow(clippy::result_large_err)]
 
 pub mod auth;
+mod completions;
 pub mod config;
 pub mod limits;
 pub mod log;
@@ -113,6 +114,8 @@ pub fn router<E: Engine + ?Sized + 'static>(
         .route("/apply-template", post(apply_template::<E>))
         .route("/chat/completions", post(chat_completions::<E>))
         .route("/v1/chat/completions", post(chat_completions::<E>))
+        .route("/completions", post(completions::completions::<E>))
+        .route("/v1/completions", post(completions::completions::<E>))
         .route("/metrics", get(metrics_page::<E>))
         .with_state(state);
     Ok(metrics::count_layer(auth::protect(app, &keys), metrics))
