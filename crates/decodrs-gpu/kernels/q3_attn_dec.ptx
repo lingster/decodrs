@@ -23,7 +23,7 @@
 //   CTA writes (M, L, A[128]) per head (M = max_w m_w, L = sum_w l_w e_w,
 //   A = sum_w acc_w e_w, warps in order) and q3_attn_dec_merge combines the
 //   chunks in order: o = sum_c A_c e'_c / sum_c L_c e'_c, e'_c = exp(M_c - max M).
-// grid (row * p_maxch + chunk, kv head). The number of chunks is a function of
+// grid (chunk * p_nrows + row, kv head). The number of chunks is a function of
 // the position: a row's bits depend only on its query, position and keys.
 .version 8.0
 .target sm_86
@@ -58,7 +58,7 @@
     .param .u64 p_kbase, .param .u64 p_vbase, .param .u64 p_table,
     .param .u32 p_tstride, .param .u32 p_prows, .param .u64 p_bb,
     .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale,
-    .param .u64 p_part, .param .u32 p_ckst, .param .u32 p_maxch)
+    .param .u64 p_part, .param .u32 p_ckst, .param .u32 p_maxch, .param .u32 p_nrows)
 {
     .reg .pred %p, %valid, %inf, %multi;
     .reg .b32 %c, %nch, %ckst, %send;
@@ -71,10 +71,12 @@
     mov.u32 %me, %tid.x;
     and.b32 %lane, %me, 31;
     shr.u32 %warp, %me, 5;
+    // chunk-major: the CTAs of one key chunk of all rows are launched
+    // together, so keys several rows share (a common prefix) come from L2
     mov.u32 %t, %ctaid.x;
-    ld.param.u32 %u, [p_maxch];
-    rem.u32 %c, %t, %u;
-    div.u32 %t, %t, %u;
+    ld.param.u32 %u, [p_nrows];
+    div.u32 %c, %t, %u;
+    rem.u32 %t, %t, %u;
     mov.u32 %g, %ctaid.y;
     ld.param.u32 %nh, [p_nh];
     ld.param.u32 %nkv, [p_nkv];

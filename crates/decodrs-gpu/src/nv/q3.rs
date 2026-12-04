@@ -104,7 +104,7 @@ impl NvBackend {
             let part = self.scratch("q3_attn_dec_part", nd * nh * maxch * rec)?;
             let pp = self.ptr(part.into(), nd * nh * maxch * rec)?;
             let (ck, mc) = (Arg::U32(DEC_CHUNK_STEPS as u32), Arg::U32(maxch as u32));
-            self.launch("q3_attn_dec", ((nd * maxch) as u32, nkv as u32), 128, 0, &[Arg::Ptr(q), Arg::Ptr(out), Arg::Ptr(pos), Arg::Ptr(seq), Arg::Ptr(kd.kbase), Arg::Ptr(kd.vbase), tbl, stride, prows, bb, Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale), Arg::Ptr(pp), ck, mc])?;
+            self.launch("q3_attn_dec", ((nd * maxch) as u32, nkv as u32), 128, 0, &[Arg::Ptr(q), Arg::Ptr(out), Arg::Ptr(pos), Arg::Ptr(seq), Arg::Ptr(kd.kbase), Arg::Ptr(kd.vbase), tbl, stride, prows, bb, Arg::U32(nh as u32), Arg::U32(nkv as u32), Arg::F32(a.scale), Arg::Ptr(pp), ck, mc, Arg::U32(nd as u32)])?;
             if maxch > 1 {
                 self.launch("q3_attn_dec_merge", (nd as u32, nh as u32), 64, 0, &[Arg::Ptr(out), Arg::Ptr(pp), Arg::Ptr(pos), Arg::U32(nh as u32), ck, mc])?;
             }
