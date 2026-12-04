@@ -57,6 +57,10 @@ pub struct SchedConfig {
     pub branch_min_gain: usize,
     /// Checkpoints at most (the memory budget limits them too).
     pub max_checkpoints: usize,
+    /// A checkpoint neither hit nor created during the last this many
+    /// admissions is stale: it goes first in eviction whatever its class,
+    /// and a System one loses its protection (0 = twice `max_live`).
+    pub stale_after: usize,
     /// Generated tokens reserved at admission (pages beyond are taken as
     /// needed, preempting the youngest request if memory runs out).
     pub decode_reserve: usize,
@@ -80,6 +84,7 @@ impl Default for SchedConfig {
             min_finish_save: 64,
             branch_min_gain: 256,
             max_checkpoints: 64,
+            stale_after: 0,
             decode_reserve: 256,
             boundary: Vec::new(),
             check_invariants: false,
@@ -139,6 +144,8 @@ pub struct SchedStats {
     pub cached_tokens: usize,
     pub checkpoints_made: usize,
     pub evictions: usize,
+    /// Checkpoints not made because no room could be made for them.
+    pub checkpoints_skipped: usize,
     pub preemptions: usize,
     pub prefix_waits: usize,
     pub peak_checkpoints: usize,
@@ -228,6 +235,10 @@ pub struct Scheduler {
     next_req: u64,
     next_seq: u32,
     tick: u64,
+    /// Ticks of the last `stale_after` admissions, oldest first.
+    admissions: std::collections::VecDeque<u64>,
+    /// Skipped checkpoints not reported in the log yet.
+    skipped_unreported: usize,
     stats: SchedStats,
 }
 
@@ -245,7 +256,7 @@ impl Scheduler {
         let mut cfg = cfg;
         cfg.boundary.sort_unstable();
         cfg.boundary.dedup();
-        Self { caps, cfg, lim, max_live, is_eog, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, stats: SchedStats::default() }
+        Self { caps, cfg, lim, max_live, is_eog, clock, alloc, tree: PrefixTree::new(), reqs: BTreeMap::new(), next_req: 1, next_seq: 1, tick: 0, admissions: Default::default(), skipped_unreported: 0, stats: SchedStats::default() }
     }
 
     pub fn caps(&self) -> &BatchCaps {
@@ -346,6 +357,10 @@ impl Scheduler {
                 panic!("scheduler invariant: {e}");
             }
         }
+        if self.skipped_unreported > 0 && self.is_idle() {
+            eprintln!("sched: {} checkpoint(s) skipped since the last idle moment: no room could be made ({} in all)", self.skipped_unreported, self.stats.checkpoints_skipped);
+            self.skipped_unreported = 0;
+        }
         match r {
             Ok(rep) => rep,
             Err(e) => {
@@ -404,16 +419,34 @@ impl Scheduler {
         self.reqs.values().filter_map(|r| r.live.as_ref().map(|l| LiveView { req: r.id, tokens: &l.tokens })).collect()
     }
 
+    /// Checkpoints last used before this tick are stale (0: none yet).
+    fn stale_before(&self) -> u64 {
+        let k = if self.cfg.stale_after > 0 { self.cfg.stale_after } else { 2 * self.max_live };
+        if self.admissions.len() >= k {
+            self.admissions[self.admissions.len() - k]
+        } else {
+            0
+        }
+    }
+
+    /// Eviction order with the staleness cut; with `keep_system`, without
+    /// the System checkpoints that are not stale.
+    fn evict_order(&self, pinned: &[NodeId], keep_system: bool) -> Vec<NodeId> {
+        let stale = self.stale_before();
+        let mut order = self.tree.evict_order_stale(&self.live_views(), pinned, stale);
+        if keep_system {
+            order.retain(|&id| self.tree.get(id).kind != CkptKind::System || self.tree.get(id).last_used < stale);
+        }
+        order
+    }
+
     /// Evict checkpoints until `need` bytes are available, if that can work.
     /// Never evicts `pinned`; with `keep_system`, never a System checkpoint.
     fn make_room(&mut self, fwd: &mut dyn BatchForward, need: u64, pinned: &[NodeId], keep_system: bool) -> bool {
         if self.available() >= need {
             return true;
         }
-        let mut order = self.tree.evict_order(&self.live_views(), pinned);
-        if keep_system {
-            order.retain(|&id| self.tree.get(id).kind != CkptKind::System);
-        }
+        let order = self.evict_order(pinned, keep_system);
         let tables: Vec<&PageTable> = order.iter().map(|&id| &self.tree.get(id).pages).collect();
         let slots = order.iter().filter(|&&id| self.tree.get(id).slot.is_some()).count();
         if self.available() + self.alloc.reclaimable(&tables, slots) < need {
@@ -439,10 +472,14 @@ impl Scheduler {
         self.stats.evictions += 1;
     }
 
+    fn skipped(&mut self) {
+        self.stats.checkpoints_skipped += 1;
+        self.skipped_unreported += 1;
+    }
+
     /// Evict the first checkpoint in eviction order; false if none.
     fn evict_one(&mut self, keep_system: bool) -> bool {
-        let order = self.tree.evict_order(&self.live_views(), &[]);
-        match order.into_iter().find(|&id| !keep_system || self.tree.get(id).kind != CkptKind::System) {
+        match self.evict_order(&[], keep_system).into_iter().next() {
             Some(id) => {
                 self.evict(id);
                 true
@@ -483,10 +520,12 @@ impl Scheduler {
         }
         let keep_system = kind != CkptKind::System;
         if self.tree.len() >= self.cfg.max_checkpoints && !self.evict_one(keep_system) {
+            self.skipped();
             return Ok(());
         }
         let slot = if self.caps.has_state() {
             if !self.make_room(fwd, self.caps.state_bytes, &[], keep_system) {
+                self.skipped();
                 return Ok(());
             }
             self.sync(fwd);
@@ -668,6 +707,10 @@ impl Scheduler {
         self.sync(fwd);
         let now = self.now();
         let tick = self.tick();
+        self.admissions.push_back(tick);
+        if self.admissions.len() > 4 * self.max_live.max(self.cfg.stale_after) {
+            self.admissions.pop_front();
+        }
         let seq = SeqId(self.next_seq);
         self.next_seq = self.next_seq.wrapping_add(1);
         let slot = if self.caps.has_state() { Some(self.alloc.alloc_slot().expect("room made")) } else { None };

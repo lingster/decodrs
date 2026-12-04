@@ -16,19 +16,31 @@
 #include "inkg_math.inc"
 #include "inkg_dot.inc"
 #include "q4g_common.inc"
+#include "q4g_topk.inc"
 
 // q4g_down(nrows, K, rank, nout, down, inject, bf, xn, lo, inj, inv, raw)
 // raw != 0: no silu (with inv = 1 the plain products: the router).
-#macro DOWN_KERNEL NAME
+#macro DOWN_KERNEL NAME, POST
 #if SMALL
 .shared .align 16 .f32 $(NAME)_red[$(RT * NSL * 32)];
+#endif
+#if POST
+.shared .u32 $(NAME)_last;
 #endif
 .visible .entry $(NAME)(.param .u32 p_nrows, .param .u32 p_k, .param .u32 p_rank,
     .param .u32 p_nout, .param .u64 p_down, .param .u64 p_inject, .param .u32 p_bf,
     .param .u64 p_xn, .param .u64 p_lo, .param .u64 p_inj, .param .f32 p_inv,
-    .param .u32 p_raw)
+    .param .u32 p_raw
+#if POST
+    , .param .u32 p_kk, .param .u64 p_ids, .param .u64 p_wts, .param .u64 p_sg, .param .u64 p_cnt
+#endif
+    )
 {
     #DOT_REGS
+#if POST
+    #TOPK_REGS
+    .reg .b32 %t;
+#endif
     .reg .b32 %rank, %nout, %red, %ostr, %oo;
     .reg .b64 %y;
     .reg .f32 %res, %inv, %e, %sv;
@@ -117,6 +129,40 @@ L_ns$(r):
 #endrep
 #endif
 L_done:
+#if POST
+    // the last CTA of the row tile to finish (an arrival count it resets)
+    // runs the router's selection, a warp per row
+    membar.gl;
+    bar.sync 0;
+    mov.u32 %c, %tid.x;
+    setp.ne.u32 %p, %c, 0;
+    @%p bra L_pw;
+    ld.param.u64 %wa, [p_cnt];
+    mov.u32 %c, %ctaid.y;
+    mul.wide.u32 %xa, %c, 4;
+    add.u64 %wa, %wa, %xa;
+    atom.global.add.u32 %c, [%wa], 1;
+    mov.u32 %oo, %nctaid.x;
+    sub.u32 %oo, %oo, 1;
+    setp.eq.u32 %p, %c, %oo;
+    selp.u32 %c, 1, 0, %p;
+    st.shared.u32 [$(NAME)_last], %c;
+    @%p st.global.u32 [%wa], 0;
+L_pw:
+    bar.sync 0;
+    ld.shared.u32 %c, [$(NAME)_last];
+    setp.eq.u32 %p, %c, 0;
+    @%p bra L_ret;
+    membar.gl;
+    setp.ge.u32 %p, %warp, $(RT);
+    @%p bra L_ret;
+    mov.u32 %c, %ctaid.y;
+    mad.lo.u32 %t, %c, $(RT), %warp;
+    setp.ge.u32 %p, %t, %nr;
+    @%p bra L_ret;
+    #TOPK_ROW L_k, p_rank, p_kk, p_lo, p_inj, p_ids, p_wts, p_sg
+L_ret:
+#endif
     ret;
 }
 #endmacro
@@ -124,10 +170,15 @@ L_done:
 #def SMALL 0
 #def RT 8
 #def U 1
-#DOWN_KERNEL q4g_down
+#DOWN_KERNEL q4g_down, 0
 
 #def SMALL 1
 #def RT 2
 #def U 3
-#DOWN_KERNEL q4g_down_s
+#DOWN_KERNEL q4g_down_s, 0
 
+// q4g_router1 (the router at 1 or 2 rows, one launch): q4g_down_s's
+// products with the raw epilogue (rank = n_exp logits, then the shared
+// logit), then the selection by the last CTA (q4g_topk.inc).
+// (.., raw, k, ids, wts, sgate, cnt)
+#DOWN_KERNEL q4g_router1, 1

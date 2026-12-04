@@ -93,3 +93,29 @@ fn glu_poisoned() {
         }
     }
 }
+
+/// Wide dense calls (64-pair tensor-core tiles) poisoned: the bits of the
+/// host definition.
+#[test]
+fn wide_dense_poisoned() {
+    let Some(mut nv) = NvBackend::try_new() else { return };
+    let mut rng = Rng(34);
+    for fmt in FMTS {
+        let (rows, cols) = (200usize, 512usize);
+        let w = random_matrix(fmt, &mut rng, rows, cols, 1);
+        let m = nv.load_qmat(fmt, &w, rows, cols, 1, None).unwrap();
+        for n in [64usize, 100] {
+            let x = x_for(&mut rng, n, cols);
+            let bx = nv.alloc_f32(&x).unwrap();
+            let pairs: Vec<(usize, usize)> = (0..n).map(|t| (t, 0)).collect();
+            let want = arith::reference(fmt, &w, rows, cols, None, &x, &pairs);
+            let by = nan_buf(&mut nv, n * rows);
+            nv.poison_registers_for_tests().unwrap();
+            nv.linear_q(&m, bx.into(), by.into(), n).unwrap();
+            same_bits(&format!("{fmt:?} wide {rows}x{cols} n={n}"), &nv.download_f32(by.into(), n * rows).unwrap(), &want);
+            nv.free(bx).unwrap();
+            nv.free(by).unwrap();
+        }
+        nv.free(m.buf).unwrap();
+    }
+}

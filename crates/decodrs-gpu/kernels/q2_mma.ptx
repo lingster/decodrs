@@ -19,7 +19,7 @@
 
 #macro Q2_MMA_BODY NJ
     .reg .b32 %c<4>, %a<4>, %b<2>, %T, %s1, %s2, %wd;
-    .reg .f32 %tot<16>, %acc<16>, %dw<4>, %dx<2>;
+    .reg .f32 %tot<$(4 * NJ)>, %acc<$(4 * NJ)>, %dw<4>, %dx<2>;
     .reg .b16 %h<2>;
 #rep j 0 NJ
 #rep i 0 4
@@ -108,4 +108,10 @@
 #MMA_PARAMS q2_mma_j4
 {
     #Q2_MMA_BODY 4
+}
+
+// 64 pairs per tile: wide dense calls (a prompt chunk's projections)
+#MMA_PARAMS q2_mma_j8
+{
+    #Q2_MMA_BODY 8
 }

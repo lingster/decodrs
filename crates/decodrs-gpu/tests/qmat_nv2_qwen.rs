@@ -54,4 +54,18 @@ fn qwen_ops_follow_their_matrices_across_devices() {
     let pairs: Vec<(usize, usize)> = ids.iter().enumerate().map(|(p, &e)| (p, e as usize)).collect();
     let want_d = arith::reference(QFmt::Q2_0, &wd, cols, nff, None, &act, &pairs);
     same_bits("Q2_0 down on device 1", &nv.download_f32(yd.into(), np * cols).unwrap(), &want_d);
+
+    // card 0: a shared expert of mixed formats in one call, against the
+    // unfused calls on the same card
+    nv.place_hint(0, 2).unwrap();
+    let (sg, su, sd) = (random_matrix(QFmt::Q3K, &mut rng, nff, cols, 1), random_matrix(QFmt::Q2_0, &mut rng, nff, cols, 1), random_matrix(QFmt::Q4_0, &mut rng, cols, nff, 1));
+    let (mg, mu, md) = (nv.load_qmat(QFmt::Q3K, &sg, nff, cols, 1, None).unwrap(), nv.load_qmat(QFmt::Q2_0, &su, nff, cols, 1, None).unwrap(), nv.load_qmat(QFmt::Q4_0, &sd, cols, nff, 1, None).unwrap());
+    let (sgu, s0, s1) = (nv.alloc(2 * n * nff * 4).unwrap(), nv.alloc(n * cols * 4).unwrap(), nv.alloc(n * cols * 4).unwrap());
+    nv.linear_q_glu_down(&mg, &mu, &md, bx.into(), sgu.into(), s0.into(), n).unwrap();
+    let (g, u) = (decodrs_gpu::View::from(sgu), decodrs_gpu::View::from(sgu).add_f32(n * nff));
+    nv.linear_q(&mg, bx.into(), g, n).unwrap();
+    nv.linear_q(&mu, bx.into(), u, n).unwrap();
+    nv.silu_mul(g, u, g, n * nff).unwrap();
+    nv.linear_q(&md, g, s1.into(), n).unwrap();
+    same_bits("shared expert on device 0", &nv.download_f32(s0.into(), n * cols).unwrap(), &nv.download_f32(s1.into(), n * cols).unwrap());
 }

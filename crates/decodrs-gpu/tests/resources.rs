@@ -210,6 +210,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("fp4_mma_j4", 136, 0),
     // the expert sort: one 1024-thread CTA, dynamic shared memory
     ("moe_sort", 32, 0),
+    // the two-table sort of the qwen4exp formats' expert prefill
+    ("moe_sort2", 32, 0),
     // --- qwen4exp weight formats ---
     // the few-row kernels with the SiLU GLU epilogue (gate and up tile per
     // CTA, as the SITU ones): <= 80
@@ -309,6 +311,33 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("iq3s_mma_j2", 96, 0),
     ("iq3s_mma_j3", 168, 0),
     ("iq3s_mma_j4", 168, 0),
+    // products of different formats in one launch (kernels/qmix_mv.ptx):
+    // the bodies' budget (and fp4_mv_many_d's for the dense part)
+    ("qmix_mv_many_d", 96, 0),
+    // few-row kernels reading a gate/up pair through silu_mul (the shared
+    // expert's down product): the few-row budget
+    ("q2_mv_gin", 80, 0),
+    ("q3k_mv_gin", 80, 0),
+    ("q4k_mv_gin", 80, 0),
+    ("q5k_mv_gin", 80, 0),
+    ("q6k_mv_gin", 80, 0),
+    ("iq4xs_mv_gin", 80, 0),
+    ("q4_0_mv_gin", 80, 0),
+    ("q5_0_mv_gin", 80, 0),
+    ("iq4nl_mv_gin", 80, 0),
+    ("q8_act_glu", 42, 0),
+    // 64-pair tensor-core tiles (wide dense calls): 32 accumulators and
+    // 32 partial sums per thread plus the decode: one or two 128-thread
+    // CTAs per SM
+    ("q2_mma_j8", 255, 0),
+    ("q3k_mma_j8", 255, 0),
+    ("q4k_mma_j8", 255, 0),
+    ("q5k_mma_j8", 255, 0),
+    ("q6k_mma_j8", 255, 0),
+    ("iq4xs_mma_j8", 255, 0),
+    ("q4_0_mma_j8", 255, 0),
+    ("q5_0_mma_j8", 255, 0),
+    ("iq4nl_mma_j8", 255, 0),
     // the GLU of a stacked gate/up product (kernels/qglu.ptx): elementwise
     ("glu_split", 42, 0),
     // --- Inkling-2 glue (kernels/inkg_*.ptx) ---
@@ -370,6 +399,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // warps; shared: the slices' lane partials): one or two CTAs per SM
     ("q4g_down", 80, 0),
     ("q4g_down_s", 64, 2048),
+    // q4g_down_s + the router's selection by the last CTA (a warp per row
+    // holding 16 probabilities): one CTA of 8 warps per output
+    ("q4g_router1", 80, 2048 + 4),
     ("q4g_down_w2", 128, 4 * 2 * 8 * 32 * 4),
     ("q4g_down_w4", 128, 4 * 4 * 8 * 32 * 4),
     // a warp per row holding 16 probabilities; a thread per channel and sequence

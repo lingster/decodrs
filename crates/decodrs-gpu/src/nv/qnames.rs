@@ -17,6 +17,8 @@ pub(crate) enum QVar {
     MvSitu,
     /// few rows, gate/up with the SiLU GLU epilogue (`*_mv_glu`)
     MvGlu,
+    /// few rows, input `silu_mul` of a `[gate ; up]` pair (`*_mv_gin`)
+    MvGin,
     /// tensor cores, `NJ` 8-pair sub-tiles (`*_mma_j1..4`)
     Mma(usize),
     /// one thread per output (`*_plain`)
@@ -48,17 +50,19 @@ pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
         MvManyD => names[2],
         MvSitu => names[3],
         MvGlu => names[4],
+        Mma(8) => return wide_mma(fmt),
         Mma(nj) => names[4 + nj.clamp(1, 4)],
         Plain => names[9],
+        MvGin => return gin_kernel(fmt),
     };
     (!n.is_empty()).then_some(n)
 }
 
 /// Every few-row entry that needs the large dynamic shared memory limit.
 pub(crate) fn mv_entries() -> Vec<&'static str> {
-    let mut v = Vec::new();
+    let mut v = vec!["qmix_mv_many_d"];
     for f in crate::qmat::ALL {
-        for k in [QVar::Mv, QVar::MvMany, QVar::MvManyD, QVar::MvSitu, QVar::MvGlu] {
+        for k in [QVar::Mv, QVar::MvMany, QVar::MvManyD, QVar::MvSitu, QVar::MvGlu, QVar::MvGin] {
             if let Some(n) = kernel(f, k) {
                 if !v.contains(&n) {
                     v.push(n);
@@ -77,4 +81,36 @@ pub(crate) fn table_bytes(fmt: QFmt) -> usize {
         QFmt::Iq3S => 2048,
         _ => 0,
     }
+}
+
+/// The few-row entries whose input is a gate/up pair (`linear_q_glu_down`).
+fn gin_kernel(fmt: QFmt) -> Option<&'static str> {
+    Some(match fmt {
+        QFmt::Q2_0 => "q2_mv_gin",
+        QFmt::Q3K => "q3k_mv_gin",
+        QFmt::Q4K => "q4k_mv_gin",
+        QFmt::Q5K => "q5k_mv_gin",
+        QFmt::Q6K => "q6k_mv_gin",
+        QFmt::Iq4Xs => "iq4xs_mv_gin",
+        QFmt::Q4_0 => "q4_0_mv_gin",
+        QFmt::Q5_0 => "q5_0_mv_gin",
+        QFmt::Iq4Nl => "iq4nl_mv_gin",
+        _ => return None,
+    })
+}
+
+/// The 64-pair tensor-core entries (wide dense calls).
+fn wide_mma(fmt: QFmt) -> Option<&'static str> {
+    Some(match fmt {
+        QFmt::Q2_0 => "q2_mma_j8",
+        QFmt::Q3K => "q3k_mma_j8",
+        QFmt::Q4K => "q4k_mma_j8",
+        QFmt::Q5K => "q5k_mma_j8",
+        QFmt::Q6K => "q6k_mma_j8",
+        QFmt::Iq4Xs => "iq4xs_mma_j8",
+        QFmt::Q4_0 => "q4_0_mma_j8",
+        QFmt::Q5_0 => "q5_0_mma_j8",
+        QFmt::Iq4Nl => "iq4nl_mma_j8",
+        _ => return None,
+    })
 }

@@ -5,7 +5,9 @@
 //! position 19), the n-gram block at layer 1 with its table in the same
 //! file, MoE with a shared expert, gate/up pairs of one format (stacked)
 //! and of two formats (split), and most weight formats of both builds.
-//! Head geometry as the real model (256 / 128 / 128), fewer heads.
+//! Head and indexer geometry as the real model (head 256 with 12 query heads
+//! per KV head, 4 indexer heads of 128, GDN heads of 128), the device
+//! kernels' shapes; fewer heads.
 
 use std::path::PathBuf;
 
@@ -17,10 +19,10 @@ use super::{Builder, Kv, Tensor};
 pub const NE: usize = 256;
 pub const HC: usize = 4;
 pub const RANK: usize = 32;
-pub const NH: usize = 4;
-pub const NKV: usize = 2;
+pub const NH: usize = 12;
+pub const NKV: usize = 1;
 pub const HD: usize = 256;
-pub const IH: usize = 2;
+pub const IH: usize = 4;
 pub const ID: usize = 128;
 pub const TOP_K: usize = 16;
 pub const RATIO: usize = 4;

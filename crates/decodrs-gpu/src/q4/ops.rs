@@ -23,6 +23,15 @@ pub trait Qwen4Ops: Backend {
         Ok(b)
     }
 
+    /// `bytes` of device memory for the part announced by the last
+    /// [`Backend::place_hint`] (a part's cache and state pool): a two-card
+    /// backend allocates it on that part's card only, and copies and zeros
+    /// of it run there. Contents undefined until written. Free with
+    /// [`Backend::free`].
+    fn q4_alloc_placed(&mut self, bytes: usize) -> Result<Buf> {
+        self.alloc(bytes)
+    }
+
     /// Several small F32 / BF16 products of the same `n_rows` rows
     /// ([`InkDense`]), possibly in one launch. Each equals `linear_dense`
     /// up to rounding.

@@ -25,15 +25,28 @@ impl NvBackend {
             return Ok(());
         }
         if !self.many_fits(ops, n_rows) {
+            if ops.len() > 1 && self.mix_fits(ops, n_rows) {
+                return self.q_many_launch(ops, &[], n_rows, true);
+            }
             for o in ops {
                 self.linear_q_impl(&o.w, o.x, o.y, n_rows)?;
             }
             return Ok(());
         }
         for chunk in ops.chunks(MANY_MAX) {
-            self.q_many_launch(chunk, &[], n_rows)?;
+            self.q_many_launch(chunk, &[], n_rows, false)?;
         }
         Ok(())
+    }
+
+    /// Products of different formats that can share one mixed launch
+    /// (`qmix_mv_many_d`): the formats it holds, one matrix each, same cols,
+    /// few-row kernels.
+    fn mix_fits(&self, ops: &[QLinear], n_rows: usize) -> bool {
+        let cols = ops[0].w.cols;
+        ops.len() <= MANY_MAX
+            && ops.iter().all(|o| o.w.n_mat == 1 && o.w.scale.is_none() && o.w.cols == cols && mix_code(o.w.fmt).is_some())
+            && ops.iter().all(|o| self.q_kind(o.w.fmt, o.w.rows, false, n_rows) == QKernels::Mv)
     }
 
     /// The products can share one few-row launch.
@@ -52,14 +65,19 @@ impl NvBackend {
         if n_rows == 0 {
             return Ok(());
         }
-        if ops.is_empty() || small.is_empty() || kernel(ops[0].w.fmt, QVar::MvManyD).is_none() || ops.len() > MANY_MAX || small.len() > DENSE_MAX || !small.iter().all(dense_ok) || !self.many_fits(ops, n_rows) {
-            self.linear_q_many_impl(ops, n_rows)?;
-            return self.ink_linear_small_impl(small, n_rows);
+        let small_ok = !small.is_empty() && small.len() <= DENSE_MAX && small.iter().all(dense_ok);
+        if !ops.is_empty() && small_ok && ops.len() <= MANY_MAX && kernel(ops[0].w.fmt, QVar::MvManyD).is_some() && self.many_fits(ops, n_rows) {
+            return self.q_many_launch(ops, small, n_rows, false);
         }
-        self.q_many_launch(ops, small, n_rows)
+        // the new formats: one mixed launch for the products and the dense ones
+        if !ops.is_empty() && small_ok && self.mix_fits(ops, n_rows) {
+            return self.q_many_launch(ops, small, n_rows, true);
+        }
+        self.linear_q_many_impl(ops, n_rows)?;
+        self.ink_linear_small_impl(small, n_rows)
     }
 
-    fn q_many_launch(&mut self, ops: &[QLinear], small: &[InkDense], n_rows: usize) -> Result<()> {
+    fn q_many_launch(&mut self, ops: &[QLinear], small: &[InkDense], n_rows: usize, mix: bool) -> Result<()> {
         let (fmt, cols) = (ops[0].w.fmt, ops[0].w.cols);
         // activations: f32 rows (rounded in the kernel) or int8 per distinct input
         let fused = n_rows <= MV_FUSED_MAX;
@@ -84,7 +102,7 @@ impl NvBackend {
                 Some(o) => {
                     end += o.w.rows.div_ceil(TILE);
                     let (xq, xd) = xp[xs.iter().position(|x| *x == o.x).unwrap()];
-                    let pw = self.ptr(o.w.buf.into(), fmt.device_mat_bytes(o.w.rows, cols))?;
+                    let pw = self.ptr(o.w.buf.into(), o.w.fmt.device_mat_bytes(o.w.rows, cols))?;
                     let py = self.ptr_f32(o.y, n_rows * o.w.rows)?;
                     args.extend([Arg::Ptr(end as u64 | (o.w.rows as u64) << 32), Arg::Ptr(pw), Arg::Ptr(xq), Arg::Ptr(xd), Arg::Ptr(py)]);
                 }
@@ -93,7 +111,7 @@ impl NvBackend {
         }
         let mut dend = 0usize;
         // dense products: one warp per output, the grid's first CTAs
-        for j in 0..if small.is_empty() { 0 } else { DENSE_MAX } {
+        for j in 0..if small.is_empty() && !mix { 0 } else { DENSE_MAX } {
             match small.get(j) {
                 Some(o) => {
                     let (pw, bf) = match o.dtype {
@@ -113,7 +131,11 @@ impl NvBackend {
         }
         let smem = warps * (256 + nt * 144) + ng * nt * 128 + tbl;
         let var = if small.is_empty() { QVar::MvMany } else { QVar::MvManyD };
-        let name = kernel(fmt, var).expect("checked by the callers");
+        let name = if mix { "qmix_mv_many_d" } else { kernel(fmt, var).expect("checked by the callers") };
+        if mix {
+            let codes = ops.iter().enumerate().fold(0u64, |a, (j, o)| a | (mix_code(o.w.fmt).unwrap() as u64) << (8 * j));
+            args.push(Arg::Ptr(codes));
+        }
         if !self.q_mv_many_smem_set {
             for n in mv_entries() {
                 self.set_max_smem(n, 96 * 1024)?;
@@ -122,4 +144,21 @@ impl NvBackend {
         }
         self.launch(name, ((dend + end) as u32, 1), (warps * 32) as u32, smem as u32, &args)
     }
+}
+
+/// Format code of a product in the mixed launch (kernels/qmix_mv.ptx).
+fn mix_code(fmt: crate::qmat::QFmt) -> Option<u8> {
+    use crate::qmat::QFmt::*;
+    Some(match fmt {
+        Q2_0 => 0,
+        Q3K => 1,
+        Q4K => 2,
+        Q5K => 3,
+        Q6K => 4,
+        Iq4Xs => 5,
+        Q4_0 => 6,
+        Q5_0 => 7,
+        Iq4Nl => 8,
+        _ => return None,
+    })
 }

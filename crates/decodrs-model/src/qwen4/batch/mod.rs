@@ -103,6 +103,7 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
         let hp = model.hparams().clone();
         let split = o.split.unwrap_or(hp.n_layer / 2);
         let w = DevWeights::upload(&mut be, &hp, model.weights(), split, o.n_ctx)?;
+        host::settle_page_cache(&model);
         let arena = Arena::new(&mut be, &hp, o.max_rows, o.max_seqs.min(o.max_rows))?;
         let budget = match o.budget_bytes {
             0 => be.mem_info().map_err(dev)?.0.checked_sub(o.keep_free).ok_or("qwen4 batch: no device memory left for a sequence pool")?,
@@ -127,26 +128,44 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
         self.w.bytes
     }
 
-    /// The memory plan in words.
+    /// The memory plan in words, with what it means for the scheduler:
+    /// how many sequences of the full context fit, and how many checkpoints
+    /// (a state slot each) are left beside them.
     pub fn memory_plan(&self) -> String {
         let (l, mib) = (&self.lay, |b: usize| b >> 20);
-        let per_seq = |n: usize| n.div_ceil(l.page_rows) + l.units_per_slot;
+        let ups = l.units_per_slot;
+        let seq_units = |n: usize| n.div_ceil(l.page_rows) + ups;
+        let full = l.n_units / seq_units(l.n_ctx);
+        let live = full.min(l.max_seqs);
+        let ckpts = (l.n_units - live * seq_units(l.n_ctx)) / ups;
+        let (agent, agent_live) = (16384usize, l.max_seqs);
+        let agent_ckpts = l.n_units.saturating_sub(agent_live * seq_units(agent)) / ups;
         format!(
-            "weights {} MiB (device; token_embd and the n-gram table on the host); blocks 0-{} on part 0, {}-{} and the head on part 1; each part's pool {} MiB = {} units of {} MiB; a page = {} positions of the attention blocks of both parts (1 unit each, shared between sequences with a common prefix); a live sequence or checkpoint holds a state slot of {} units per part ({} MiB in all: GDN states, conv histories, n-gram conv history); a sequence of {} positions takes {} MiB: {} fit with nothing shared; {} of 4096 positions",
+            "weights {} MiB (token_embd and the n-gram table on the host); blocks 0-{} on part 0, {}-{} and the head on part 1; \
+             per part a pool of {} MiB = {} units of {:.2} MiB; a page = {} positions of the part's attention blocks (one unit per part, shared by prefix); \
+             a state slot (live sequence or checkpoint) = {} units per part, {} MiB in all; \
+             a sequence of {} positions = {} units per part ({} MiB in all): {} fit alone; with {} live at full length, {} checkpoints fit beside them; \
+             with {} live sequences of 16,384 positions (no sharing), {} checkpoints; \
+             a state slot costs as much as the pages of {} positions, so chunk checkpoints every 8,192 positions (the server's default for this model)",
             mib(self.w.bytes),
             l.split.saturating_sub(1),
             l.split,
             self.hparams().n_layer - 1,
             mib(l.n_units * l.unit_bytes),
             l.n_units,
-            mib(l.unit_bytes),
+            l.unit_bytes as f64 / (1 << 20) as f64,
             l.page_rows,
-            l.units_per_slot,
+            ups,
             mib(l.state_bytes()),
             l.n_ctx,
-            mib(per_seq(l.n_ctx) * l.page_bytes()),
-            l.n_units / per_seq(l.n_ctx),
-            l.n_units / per_seq(4096),
+            seq_units(l.n_ctx),
+            mib(seq_units(l.n_ctx) * l.page_bytes()),
+            full,
+            live,
+            ckpts,
+            agent_live,
+            agent_ckpts,
+            ups * l.page_rows,
         )
     }
 

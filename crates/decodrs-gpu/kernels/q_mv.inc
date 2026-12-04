@@ -34,6 +34,22 @@
     .param .f32 p_ilbeta)
 #endmacro
 
+// MV_MANY_D_PARAMS plus the products' formats (qmix_mv.ptx: byte j of p_fmt
+// is product j's format code)
+#macro MV_MIX_PARAMS name
+.visible .entry $(name)(
+    .param .u32 p_cols, .param .u32 p_np, .param .u32 p_nt,
+    .param .u64 p_o0, .param .u64 p_w0, .param .u64 p_q0, .param .u64 p_d0, .param .u64 p_y0,
+    .param .u64 p_o1, .param .u64 p_w1, .param .u64 p_q1, .param .u64 p_d1, .param .u64 p_y1,
+    .param .u64 p_o2, .param .u64 p_w2, .param .u64 p_q2, .param .u64 p_d2, .param .u64 p_y2,
+    .param .u64 p_o3, .param .u64 p_w3, .param .u64 p_q3, .param .u64 p_d3, .param .u64 p_y3,
+    .param .u64 p_o4, .param .u64 p_w4, .param .u64 p_q4, .param .u64 p_d4, .param .u64 p_y4,
+    .param .u64 p_de0, .param .u64 p_dw0, .param .u64 p_dx0, .param .u64 p_dy0, .param .u64 p_dc0,
+    .param .u64 p_de1, .param .u64 p_dw1, .param .u64 p_dx1, .param .u64 p_dy1, .param .u64 p_dc1,
+    .param .u64 p_de2, .param .u64 p_dw2, .param .u64 p_dx2, .param .u64 p_dy2, .param .u64 p_dc2,
+    .param .u64 p_fmt)
+#endmacro
+
 #macro MV_PARAMS name
 .visible .entry $(name)(
     .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
@@ -94,7 +110,7 @@ L_u$(UID)_done:
     .reg .pred %pf, %psel;
     .reg .f32 %acc, %tot, %fi, %pr, %fs;
 
-#if DENSE
+#if DENSE == 1
     // the first CTAs run the dense products (they then share the first
     // wave instead of trailing it); the quantized tiles come after
     ld.param.u64 %a, [p_de2];

@@ -1,0 +1,236 @@
+// moe_sort.ptx with TWO tile tables (the qwen4exp formats' prefill): the
+// pairs of an expert with at most p_tn pairs form one tile of the light
+// table (walked by an 8-pair kernel), a heavier expert's pairs form tiles
+// of p_tnh pairs in the heavy table (walked by a 32-pair kernel), so that
+// an expert most rows route to is not read once per 8 of its pairs. Same
+// stable list; tiles_h follows the layout of tiles.
+//
+//   ids   [n] u32         expert of pair p (clamped to n_mat - 1)
+//   list  [n] u32         out: pair indices, expert-major, pair order within
+//   tiles [1 + 3 * max]   out: tiles[0] = count; tile i = (expert, start in
+//                         list, length <= tn) at 1 + 3i, experts ascending
+//
+// One CTA of 1024 threads; n <= 32 * 64 (64 chunks of 32 pairs), n_mat <=
+// 1024. Shared: hist[64][n_mat] u16 (per chunk and expert: count, then
+// position), cnt[n_mat] u32, off[n_mat] u32, toff[n_mat] u32.
+.version 8.0
+.target sm_86
+.address_size 64
+
+.extern .shared .align 16 .b8 sort_sm[];
+
+.visible .entry moe_sort2(.param .u64 p_ids, .param .u32 p_n, .param .u32 p_nmat, .param .u32 p_tn,
+    .param .u64 p_list, .param .u64 p_tiles, .param .u32 p_tnh, .param .u64 p_tilesh)
+{
+    .reg .pred %p, %q;
+    .reg .b32 %th, %warp, %lane, %n, %nmat, %nm1, %tn, %nch, %c, %i, %id, %m, %lt, %rank, %t, %u, %v;
+    .reg .b32 %hist, %cnt, %off, %toff, %run, %e, %k, %len;
+    .reg .b64 %a, %o, %ids, %list, %tiles, %tilesh, %tt;
+    .reg .b32 %tnh, %kh, %tsz;
+
+    mov.u32 %th, %tid.x;
+    shr.u32 %warp, %th, 5;
+    and.b32 %lane, %th, 31;
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %nmat, [p_nmat];
+    sub.u32 %nm1, %nmat, 1;
+    ld.param.u32 %tn, [p_tn];
+    ld.param.u64 %ids, [p_ids];
+    ld.param.u64 %list, [p_list];
+    ld.param.u64 %tiles, [p_tiles];
+    ld.param.u32 %tnh, [p_tnh];
+    ld.param.u64 %tilesh, [p_tilesh];
+    add.u32 %nch, %n, 31;
+    shr.u32 %nch, %nch, 5;
+    // layout
+    mov.u32 %hist, sort_sm;
+    mul.lo.u32 %t, %nch, %nmat;
+    shl.b32 %t, %t, 1;
+    add.u32 %t, %t, 15;
+    and.b32 %t, %t, 0xFFFFFFF0;
+    add.u32 %cnt, %hist, %t;
+    shl.b32 %t, %nmat, 2;
+    add.u32 %off, %cnt, %t;
+    add.u32 %toff, %off, %t;
+    // zero the histogram
+    mul.lo.u32 %t, %nch, %nmat;
+    mov.u32 %i, %th;
+L_zero:
+    setp.ge.u32 %p, %i, %t;
+    @%p bra L_zeroed;
+    shl.b32 %u, %i, 1;
+    add.u32 %u, %u, %hist;
+    st.shared.u16 [%u], 0;
+    add.u32 %i, %i, 1024;
+    bra.uni L_zero;
+L_zeroed:
+    bar.sync 0;
+    // per chunk and expert: count
+    mov.u32 %c, %warp;
+L_count:
+    setp.ge.u32 %p, %c, %nch;
+    @%p bra L_counted;
+    shl.b32 %i, %c, 5;
+    add.u32 %i, %i, %lane;
+    setp.lt.u32 %q, %i, %n;
+    mov.u32 %id, 0xFFFFFFFF;
+    @!%q bra L_c1;
+    mul.wide.u32 %o, %i, 4;
+    add.u64 %a, %ids, %o;
+    ld.global.u32 %id, [%a];
+    min.u32 %id, %id, %nm1;
+L_c1:
+    match.any.sync.b32 %m, %id, 0xffffffff;
+    // the highest lane of each expert's group writes the group's count
+    mov.u32 %lt, %lanemask_gt;
+    and.b32 %t, %m, %lt;
+    setp.eq.and.u32 %p, %t, 0, %q;
+    @!%p bra L_c2;
+    popc.b32 %t, %m;
+    mad.lo.u32 %u, %c, %nmat, %id;
+    shl.b32 %u, %u, 1;
+    add.u32 %u, %u, %hist;
+    st.shared.u16 [%u], %t;
+L_c2:
+    add.u32 %c, %c, 32;
+    bra.uni L_count;
+L_counted:
+    bar.sync 0;
+    // per expert (thread e): chunk counts -> positions within the expert, total
+    mov.u32 %e, %th;
+L_exp:
+    setp.ge.u32 %p, %e, %nmat;
+    @%p bra L_exp_done;
+    mov.u32 %run, 0;
+    mov.u32 %c, 0;
+L_exp_c:
+    setp.ge.u32 %p, %c, %nch;
+    @%p bra L_exp_c_done;
+    mad.lo.u32 %u, %c, %nmat, %e;
+    shl.b32 %u, %u, 1;
+    add.u32 %u, %u, %hist;
+    ld.shared.u16 %t, [%u];
+    st.shared.u16 [%u], %run;
+    add.u32 %run, %run, %t;
+    add.u32 %c, %c, 1;
+    bra.uni L_exp_c;
+L_exp_c_done:
+    shl.b32 %u, %e, 2;
+    add.u32 %u, %u, %cnt;
+    st.shared.u32 [%u], %run;
+    add.u32 %e, %e, 1024;
+    bra.uni L_exp;
+L_exp_done:
+    bar.sync 0;
+    // offsets of the experts in the list and in the tile table (thread 0)
+    setp.ne.u32 %p, %th, 0;
+    @%p bra L_scanned;
+    mov.u32 %run, 0;
+    mov.u32 %k, 0;
+    mov.u32 %kh, 0;
+    mov.u32 %e, 0;
+L_scan:
+    setp.ge.u32 %p, %e, %nmat;
+    @%p bra L_scan_done;
+    shl.b32 %u, %e, 2;
+    add.u32 %v, %u, %off;
+    st.shared.u32 [%v], %run;
+    add.u32 %v, %u, %cnt;
+    ld.shared.u32 %t, [%v];
+    add.u32 %run, %run, %t;
+    // light: one tile (count <= tn, 0 tiles for 0); heavy: count / tnh
+    add.u32 %v, %u, %toff;
+    setp.gt.u32 %p, %t, %tn;
+    @%p bra L_scan_h;
+    st.shared.u32 [%v], %k;
+    setp.ne.u32 %q, %t, 0;
+    @%q add.u32 %k, %k, 1;
+    add.u32 %e, %e, 1;
+    bra.uni L_scan;
+L_scan_h:
+    st.shared.u32 [%v], %kh;
+    add.u32 %t, %t, %tnh;
+    sub.u32 %t, %t, 1;
+    div.u32 %t, %t, %tnh;
+    add.u32 %kh, %kh, %t;
+    add.u32 %e, %e, 1;
+    bra.uni L_scan;
+L_scan_done:
+    st.global.u32 [%tiles], %k;
+    st.global.u32 [%tilesh], %kh;
+L_scanned:
+    bar.sync 0;
+    // place every pair: list[off[e] + pos[chunk][e] + rank in chunk]
+    mov.u32 %c, %warp;
+L_place:
+    setp.ge.u32 %p, %c, %nch;
+    @%p bra L_placed;
+    shl.b32 %i, %c, 5;
+    add.u32 %i, %i, %lane;
+    setp.lt.u32 %q, %i, %n;
+    mov.u32 %id, 0xFFFFFFFF;
+    @!%q bra L_p1;
+    mul.wide.u32 %o, %i, 4;
+    add.u64 %a, %ids, %o;
+    ld.global.u32 %id, [%a];
+    min.u32 %id, %id, %nm1;
+L_p1:
+    match.any.sync.b32 %m, %id, 0xffffffff;
+    @!%q bra L_p2;
+    mov.u32 %lt, %lanemask_lt;
+    and.b32 %t, %m, %lt;
+    popc.b32 %rank, %t;
+    mad.lo.u32 %u, %c, %nmat, %id;
+    shl.b32 %u, %u, 1;
+    add.u32 %u, %u, %hist;
+    ld.shared.u16 %t, [%u];
+    add.u32 %rank, %rank, %t;
+    shl.b32 %u, %id, 2;
+    add.u32 %u, %u, %off;
+    ld.shared.u32 %t, [%u];
+    add.u32 %rank, %rank, %t;
+    mul.wide.u32 %o, %rank, 4;
+    add.u64 %a, %list, %o;
+    st.global.u32 [%a], %i;
+L_p2:
+    add.u32 %c, %c, 32;
+    bra.uni L_place;
+L_placed:
+    // tile table: expert e (thread e) writes its tiles
+    mov.u32 %e, %th;
+L_tiles:
+    setp.ge.u32 %p, %e, %nmat;
+    @%p bra L_done;
+    shl.b32 %u, %e, 2;
+    add.u32 %v, %u, %cnt;
+    ld.shared.u32 %len, [%v];
+    add.u32 %v, %u, %off;
+    ld.shared.u32 %run, [%v];
+    add.u32 %v, %u, %toff;
+    ld.shared.u32 %k, [%v];
+    // the expert's table and tile size
+    mov.u64 %tt, %tiles;
+    mov.u32 %tsz, %tn;
+    setp.gt.u32 %p, %len, %tn;
+    @%p mov.u64 %tt, %tilesh;
+    @%p mov.u32 %tsz, %tnh;
+L_tile:
+    setp.eq.u32 %p, %len, 0;
+    @%p bra L_tile_done;
+    min.u32 %t, %len, %tsz;
+    mad.lo.u32 %v, %k, 3, 1;
+    mul.wide.u32 %o, %v, 4;
+    add.u64 %a, %tt, %o;
+    st.global.u32 [%a], %e;
+    st.global.u32 [%a + 4], %run;
+    st.global.u32 [%a + 8], %t;
+    add.u32 %run, %run, %t;
+    sub.u32 %len, %len, %t;
+    add.u32 %k, %k, 1;
+    bra.uni L_tile;
+L_tile_done:
+    add.u32 %e, %e, 1024;
+    bra.uni L_tiles;
+L_done:
+    ret;
+}

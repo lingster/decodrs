@@ -18,17 +18,16 @@
 
 #include "common.inc"
 #include "inkg_math.inc"
+#include "q4g_topk.inc"
 
-#def NM 16
 
 .visible .entry q4g_topk(
     .param .u32 p_nrows, .param .u32 p_ne, .param .u32 p_k, .param .u64 p_lg,
     .param .u64 p_sl, .param .u64 p_ids, .param .u64 p_wts, .param .u64 p_sg)
 {
-    .reg .pred %p, %q, %take;
-    .reg .b32 %c, %lane, %warp, %t, %ne, %k, %kk, %e, %taken, %bi, %oi, %myid, %u;
-    .reg .b64 %a, %off;
-    .reg .f32 %l<$(NM)>, %mx, %sum, %inv, %bs, %os, %ssel, %myp, %ft, %f;
+    .reg .pred %p;
+    .reg .b32 %c, %lane, %warp, %t;
+    #TOPK_REGS
     mov.u32 %c, %tid.x;
     and.b32 %lane, %c, 31;
     shr.u32 %warp, %c, 5;
@@ -37,106 +36,7 @@
     ld.param.u32 %c, [p_nrows];
     setp.ge.u32 %p, %t, %c;
     @%p bra L_done;
-    ld.param.u32 %ne, [p_ne];
-    ld.param.u32 %k, [p_k];
-    ld.param.u64 %a, [p_lg];
-    mul.lo.u32 %c, %t, %ne;
-    add.u32 %c, %c, %lane;
-    mul.wide.u32 %off, %c, 4;
-    add.u64 %a, %a, %off;
-    // ---- logits; experts past ne are taken from the start
-    mov.u32 %taken, 0;
-    mov.f32 %mx, 0fFF800000;
-#rep m 0 NM
-    add.u32 %e, %lane, $(32 * m);
-    setp.lt.u32 %q, %e, %ne;
-    mov.f32 %l$(m), 0fFF800000;
-    @%q ld.global.f32 %l$(m), [%a + $(128 * m)];
-    @!%q or.b32 %taken, %taken, $(1 << m);
-    max.f32 %mx, %mx, %l$(m);
-#endrep
-    #WARPMAX %mx, %c, %ft
-    // ---- e = exp(l - mx), the sum, p = e / sum
-    mov.f32 %sum, 0f00000000;
-#rep m 0 NM
-    sub.rn.f32 %f, %l$(m), %mx;
-    mul.f32 %f, %f, $(f32 1.4426950408889634);
-    ex2.approx.f32 %l$(m), %f;
-    add.rn.f32 %sum, %sum, %l$(m);
-#endrep
-    #BFLY_SUM %sum, %c, %ft
-    rcp.rn.f32 %inv, %sum;
-#rep m 0 NM
-    mul.rn.f32 %l$(m), %l$(m), %inv;
-#endrep
-    // ---- k picks
-    mov.f32 %ssel, 0f80000000;
-    mov.u32 %kk, 0;
-    mov.u32 %myid, 0;
-    mov.f32 %myp, 0f00000000;
-L_pick:
-    mov.u32 %bi, 0xffffffff;
-    mov.f32 %bs, 0f00000000;
-#rep m 0 NM
-    and.b32 %c, %taken, $(1 << m);
-    setp.eq.u32 %take, %c, 0;
-    setp.gt.f32 %q, %l$(m), %bs;
-    setp.eq.or.u32 %q, %bi, 0xffffffff, %q;
-    and.pred %take, %take, %q;
-    @%take mov.f32 %bs, %l$(m);
-    @%take add.u32 %bi, %lane, $(32 * m);
-#endrep
-    // warp arg-max: higher p, then lower id; none loses
-#rep st 0 5
-    mov.b32 %c, %bs;
-    shfl.sync.bfly.b32 %c, %c, $(16 >> st), 31, 0xffffffff;
-    mov.b32 %os, %c;
-    shfl.sync.bfly.b32 %oi, %bi, $(16 >> st), 31, 0xffffffff;
-    setp.gt.f32 %q, %os, %bs;
-    setp.eq.f32 %take, %os, %bs;
-    setp.lt.and.u32 %take, %oi, %bi, %take;
-    or.pred %q, %q, %take;
-    setp.eq.or.u32 %q, %bi, 0xffffffff, %q;
-    setp.ne.and.u32 %q, %oi, 0xffffffff, %q;
-    @%q mov.f32 %bs, %os;
-    @%q mov.u32 %bi, %oi;
-#endrep
-    // the winner's lane marks it taken; bs is its p on every lane
-    and.b32 %u, %bi, 31;
-    setp.eq.u32 %q, %u, %lane;
-    shr.u32 %c, %bi, 5;
-    shl.b32 %c, 1, %c;
-    @%q or.b32 %taken, %taken, %c;
-    add.rn.f32 %ssel, %ssel, %bs;
-    setp.eq.u32 %q, %kk, %lane;
-    @%q mov.u32 %myid, %bi;
-    @%q mov.f32 %myp, %bs;
-    add.u32 %kk, %kk, 1;
-    setp.lt.u32 %q, %kk, %k;
-    @%q bra L_pick;
-    max.f32 %ssel, %ssel, $(f32 6.103515625e-5);
-    setp.ge.u32 %p, %lane, %k;
-    @%p bra L_sg;
-    div.rn.f32 %myp, %myp, %ssel;
-    mad.lo.u32 %c, %t, %k, %lane;
-    mul.wide.u32 %off, %c, 4;
-    ld.param.u64 %a, [p_ids];
-    add.u64 %a, %a, %off;
-    st.global.u32 [%a], %myid;
-    ld.param.u64 %a, [p_wts];
-    add.u64 %a, %a, %off;
-    st.global.f32 [%a], %myp;
-L_sg:
-    setp.ne.u32 %p, %lane, 0;
-    @%p bra L_done;
-    mul.wide.u32 %off, %t, 4;
-    ld.param.u64 %a, [p_sl];
-    add.u64 %a, %a, %off;
-    ld.global.f32 %f, [%a];
-    #SIGMOID %f, %f, %ft
-    ld.param.u64 %a, [p_sg];
-    add.u64 %a, %a, %off;
-    st.global.f32 [%a], %f;
+    #TOPK_ROW L_k, p_ne, p_k, p_lg, p_sl, p_ids, p_wts, p_sg
 L_done:
     ret;
 }

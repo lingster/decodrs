@@ -21,7 +21,8 @@ pub struct Prof {
 }
 
 /// A trace hook: `(block, name, [R][width])`, names as the CPU reference's
-/// trace (`hc_mixed_attn`, `attn_out`, `hc_mixed_ffn`, `ple_out`) plus
+/// trace (`hc_mixed_attn`, `attn_out`, `hc_mixed_ffn`, `ple_out`), `moe_ids`
+/// (`[R][k]` u32 expert ids as f32 bit patterns), and
 /// `streams_in`: the streams entering block `il`'s mixer (the reference's
 /// `l_last` of block `il - 1`, or `ple_out` on the n-gram block).
 pub type Tracer = dyn FnMut(usize, &'static str, &[f32]) + Send;
@@ -46,7 +47,7 @@ impl<B: Qwen4Ops> Pass<'_, B> {
     /// previous tick to `name`.
     pub fn tick(&mut self, name: &'static str) -> Result<(), String> {
         if let Some(p) = self.prof.as_mut() {
-            self.be.sync().map_err(dev)?;
+            self.be.sync().map_err(|e| format!("profiling: the device failed in or before {name}: {e}"))?;
             let now = std::time::Instant::now();
             let e = p.ops.entry(name).or_default();
             e.0 += p.last.map_or(0.0, |t| (now - t).as_secs_f64());
@@ -123,7 +124,7 @@ impl<B: Qwen4Ops> Pass<'_, B> {
             turn ^= 1;
             self.mix(&b.hc_ffn, add, a.inj[turn])?;
             self.emit(il, "hc_mixed_ffn", a.cur, ne)?;
-            add = Some(self.moe(&b.moe, a.inj[turn])?);
+            add = Some(self.moe(il, &b.moe, a.inj[turn])?);
             turn ^= 1;
         }
         self.mix(&w.hc_head, add, a.inj[turn])

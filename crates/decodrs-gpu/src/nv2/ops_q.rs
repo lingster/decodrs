@@ -83,6 +83,22 @@ impl Nv2Backend {
         self.nv[d].linear_q_glu(&wi, x, act, n_rows)
     }
 
+    /// All three matrices of a shared expert live on one card (one part).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_q_glu_down_impl(&mut self, gate: &QMat, up: &QMat, down: &QMat, x: View, gu: View, y: View, n_rows: usize) -> Result<()> {
+        let (d, gi) = self.qmat_on(gate)?;
+        let (du, ui) = self.qmat_on(up)?;
+        let (dd, di) = self.qmat_on(down)?;
+        if du != d || dd != d {
+            return Err(crate::Error::Shape("linear_q_glu_down: gate, up and down on different cards".into()));
+        }
+        let x = self.rd(d, x, n_rows * gate.cols * 4)?;
+        let gu = self.wr(d, gu, 2 * n_rows * gate.rows * 4)?;
+        let y = self.wr(d, y, n_rows * down.rows * 4)?;
+        self.cur = d;
+        self.nv[d].linear_q_glu_down(&gi, &ui, &di, x, gu, y, n_rows)
+    }
+
     pub(crate) fn embed_q_impl(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
         let (d, wi) = self.qmat_on(w)?;
         let y = self.wr(d, y, ids.len() * w.cols * 4)?;

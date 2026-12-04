@@ -1,16 +1,22 @@
 //! [`Qwen4Ops`] on [`Nv2Backend`]: each op runs on the card holding its
 //! parameters (loaded with `q4_load_dense` on the card of their block), its
 //! activations are made current there first, and the single-card op runs.
-//! Attention and selection run where their queries are (the prep wrote
-//! them on the block's card). Caches and states are per-card pools.
+//! Attention and selection run where their cache pool is (the block's
+//! card). Caches and states are per-card pools (`q4_alloc_placed`).
 
 use super::Nv2Backend;
 use crate::q4::{InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4IdxPrep, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
-use crate::{Buf, Result};
+use crate::{Backend, Buf, Result};
 
 impl Qwen4Ops for Nv2Backend {
     fn q4_load_dense(&mut self, data: &[u8]) -> Result<Buf> {
         self.q4_load_dense_impl(data)
+    }
+
+    fn q4_alloc_placed(&mut self, bytes: usize) -> Result<Buf> {
+        let d = self.place;
+        let inner = self.nv[d].alloc(bytes.max(4))?;
+        self.register_weights(d, inner)
     }
 
     fn q4_linear_small(&mut self, ops: &[InkDense], n_rows: usize) -> Result<()> {
@@ -133,7 +139,7 @@ impl Qwen4Ops for Nv2Backend {
     }
 
     fn q4_select(&mut self, a: &Q4Select) -> Result<()> {
-        let d = self.q4_dev(a.q)?;
+        let d = self.q4_dev(a.cache.kv.pool)?;
         let nr = a.rows.n_rows;
         let rows = self.q4_rows(d, a.rows)?;
         let q = self.rd(d, a.q, nr * a.idx_heads * a.idx_hd * 4)?;
@@ -144,7 +150,7 @@ impl Qwen4Ops for Nv2Backend {
     }
 
     fn q4_attention(&mut self, a: &Q4Attn) -> Result<()> {
-        let d = self.q4_dev(a.q)?;
+        let d = self.q4_dev(a.cache.kv.pool)?;
         let (nr, nh, hd) = (a.rows.n_rows, a.n_head, a.hd);
         let rows = self.q4_rows(d, a.rows)?;
         let q = self.rd(d, a.q, nr * nh * hd * 4)?;
