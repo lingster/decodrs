@@ -11,6 +11,10 @@ port: 8080
 # api_key: sk-change-me  # clients send "Authorization: Bearer <key>"; a list or "k1,k2" for several.
                          # Prefer the DECODRS_API_KEY environment variable on shared machines.
 
+# --- limits ----------------------------------------------------------------
+# max_tokens_cap: 16384  # most tokens one request may generate (unset: no cap)
+# request_timeout: 600   # seconds; the generation ends with finish_reason "length" (unset: none)
+
 # --- model -----------------------------------------------------------------
 model: /path/to/model.gguf   # required (unless mock: true)
 alias: decodrs               # name clients use in the "model" field; default is the file name
@@ -45,6 +49,7 @@ reasoning_effort: medium # low | medium | xhigh (what the chat template accepts)
 # no_draft: false
 
 # --- diagnostics -----------------------------------------------------------
+# log_level: normal      # quiet | normal | debug
 # log_requests: false    # log request bodies and rendered prompts (they contain your code)
 # mock: false            # serve a scripted fake model; for testing clients
 # mock_delay_ms: 0

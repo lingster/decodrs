@@ -52,6 +52,19 @@ pub struct GenStats {
     pub draft_accepted: usize,
 }
 
+/// One engine-side measurement for the server's `/metrics` page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineMetric {
+    /// Prometheus name (the server prefixes nothing).
+    pub name: &'static str,
+    pub help: &'static str,
+    /// True for a total that only grows, false for a gauge.
+    pub counter: bool,
+    /// An optional single label, e.g. `("card", "0")`.
+    pub label: Option<(&'static str, String)>,
+    pub value: f64,
+}
+
 /// A loaded model that can tokenize and generate. Implementations serialise
 /// access internally; callers may invoke from any thread.
 pub trait Engine: Send + Sync {
@@ -77,6 +90,11 @@ pub trait Engine: Send + Sync {
         params: &GenParams,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(GenStats, StopReason), String>;
+    /// Measurements for `/metrics`; nothing by default. Must not block on
+    /// the engine's request path.
+    fn metrics(&self) -> Vec<EngineMetric> {
+        Vec::new()
+    }
 }
 
 /// The logits of one position, as a [`Forward`] hands them to a sampler.

@@ -34,6 +34,19 @@ struct Args {
     /// comma-separate for several). /health stays open. Unset: no check.
     #[arg(long, env = "DECODRS_API_KEY", value_delimiter = ',', value_name = "KEY")]
     api_key: Vec<String>,
+    /// Most tokens any request may generate; a larger max_tokens is clamped,
+    /// and a request without one gets the context left, up to this. Unset: no cap.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    max_tokens_cap: Option<u64>,
+    /// Stop a generation after this many seconds (fractions allowed): it ends
+    /// like a length limit (finish_reason "length"). Checked at each generated
+    /// token, so reading a very long prompt is not interrupted. Unset: none.
+    #[arg(long, value_name = "SECONDS", value_parser = decodrs_server::limits::parse_seconds)]
+    request_timeout: Option<f64>,
+    /// Log detail: quiet (start-up and errors), normal, debug (adds an access
+    /// line per request and a note per generation).
+    #[arg(long, default_value = "normal", value_parser = ["quiet", "normal", "debug"])]
+    log_level: String,
     /// Address to listen on.
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -318,6 +331,7 @@ fn parse_args(argv: Vec<String>) -> (Args, Option<std::path::PathBuf>) {
 async fn main() {
     let (args, config_file) = parse_args(normalize_args(std::env::args()));
 
+    decodrs_server::log::set_level(args.log_level.parse().expect("validated by clap"));
     match &config_file {
         Some(p) => eprintln!("srv  llama_server: config file: {}", p.display()),
         None => eprintln!("srv  llama_server: config file: none"),
@@ -391,6 +405,10 @@ async fn main() {
         default_params: default_params(&args),
         log_timings: true,
         api_keys: args.api_key.clone(),
+        limits: decodrs_server::limits::Limits {
+            max_tokens_cap: args.max_tokens_cap.map(|n| n as usize),
+            request_timeout: args.request_timeout.map(std::time::Duration::from_secs_f64),
+        },
     };
     let app = match router(engine, cfg) {
         Ok(a) => a,

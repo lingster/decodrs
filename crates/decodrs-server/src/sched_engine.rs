@@ -225,6 +225,10 @@ impl Engine for Router {
     fn eos_token(&self) -> String {
         self.cards[0].engine.eos_token()
     }
+    fn metrics(&self) -> Vec<decodrs_api::EngineMetric> {
+        let per_card = |(i, c): (usize, &Card)| c.engine.metrics().into_iter().map(move |m| decodrs_api::EngineMetric { label: Some(("card", i.to_string())), ..m });
+        self.cards.iter().enumerate().flat_map(per_card).collect()
+    }
     fn generate(&self, prompt: &[u32], params: &GenParams, on_token: &mut dyn FnMut(u32) -> bool) -> Result<(GenStats, StopReason), String> {
         let i = self.pick(prompt);
         let c = &self.cards[i];
