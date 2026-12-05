@@ -99,6 +99,10 @@ impl<B: Qwen4Ops> Pass<'_, B> {
             self.be.upload_f32(a.emb, e).map_err(dev)?;
         }
         self.tick("upload")?;
+        // Pause pass replay for large prompt passes; resume for decode/small passes.
+        // When profiling or tracing, disable replay so every op syncs individually.
+        let replay_n = if self.prof.is_some() || self.trace.is_some() { usize::MAX } else { self.n };
+        self.be.q4_begin_pass(replay_n).map_err(dev)?;
         let mut add: Option<Q4Add> = None;
         let mut turn = 0;
         for (il, b) in w.blocks.iter().enumerate() {
@@ -137,10 +141,15 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         if l > a.logit_rows {
             return Err(format!("qwen4 batch: {l} rows want logits, at most {}", a.logit_rows));
         }
-        for (i, &(r, _)) in rows.iter().enumerate() {
-            self.be.copy(a.cur.add_f32(r * ne), a.head_in.add_f32(i * ne), ne * 4).map_err(dev)?;
-        }
-        self.be.linear_q(&w.output, a.head_in, a.logits, l).map_err(dev)?;
+        let head_src = if l == 1 && rows[0].0 == 0 {
+            a.cur
+        } else {
+            for (i, &(r, _)) in rows.iter().enumerate() {
+                self.be.copy(a.cur.add_f32(r * ne), a.head_in.add_f32(i * ne), ne * 4).map_err(dev)?;
+            }
+            a.head_in
+        };
+        self.be.linear_q(&w.output, head_src, a.logits, l).map_err(dev)?;
         self.tick("head: output linear")?;
         let out = rows
             .iter()

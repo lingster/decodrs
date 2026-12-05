@@ -536,6 +536,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // 16 rows of k | q, v (32), gates, outputs (32)
     ("q4g_conv", 42, 32),
     ("q4g_rec", 64, 16 * 1024 + 16 * 128 + 16 * 16 + 16 * 128),
+    ("q4g_fused", 64, 16 * 1024 + 16 * 128 + 16 * 16 + 16 * 128 + 64),
     ("q4g_norm", 42, 0),
     ("bench_read", 42, 0),
     ("bench_mma_f16", 64, 0),

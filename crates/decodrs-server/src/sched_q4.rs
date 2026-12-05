@@ -118,9 +118,13 @@ pub fn load(a: &SchedArgs, placement: &str) -> Result<Arc<dyn Engine>, String> {
     let devices: Vec<i32> = if a.devices.is_empty() { vec![decodrs_gpu::nv::NvOptions::default().device] } else { a.devices.to_vec() };
     match choose(&model, &devices, placement)? {
         Placement::Replica => {
+            let replay = !std::env::var("DECODRS_Q4_REPLAY").is_ok_and(|v| v == "0");
             let mut batches = Vec::new();
             for &d in &devices {
-                let be = decodrs_gpu::nv::NvBackend::with_options(decodrs_gpu::nv::NvOptions { device: d, ..Default::default() }).map_err(|e| e.to_string())?;
+                let mut be = decodrs_gpu::nv::NvBackend::with_options(decodrs_gpu::nv::NvOptions { device: d, ..Default::default() }).map_err(|e| e.to_string())?;
+                if replay {
+                    be.set_pass_replay(true).map_err(|e| e.to_string())?;
+                }
                 batches.push((d, Qwen4Batch::new(be, model.clone(), &options(a, Placement::Replica, 0))?));
             }
             // every replica uploaded: now the host keeps only what it reads
@@ -136,7 +140,11 @@ pub fn load(a: &SchedArgs, placement: &str) -> Result<Arc<dyn Engine>, String> {
                 o.devices = [devices[0], devices[1]];
             }
             let what = format!("devices {} + {}", o.devices[0], o.devices[1]);
-            let b = Qwen4Batch::new(Nv2Backend::with_options(o).map_err(|e| e.to_string())?, model, &options(a, Placement::Split, 0))?;
+            let mut be = Nv2Backend::with_options(o).map_err(|e| e.to_string())?;
+            if !std::env::var("DECODRS_Q4_REPLAY").is_ok_and(|v| v == "0") {
+                be.set_pass_replay(true).map_err(|e| e.to_string())?;
+            }
+            let b = Qwen4Batch::new(be, model, &options(a, Placement::Split, 0))?;
             b.settle_host_cache();
             engine(a, b, &what)
         }

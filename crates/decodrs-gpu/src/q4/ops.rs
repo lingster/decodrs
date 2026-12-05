@@ -83,6 +83,13 @@ pub trait Qwen4Ops: Backend {
     /// the call when no row has more than `n_top` complete pools.
     fn q4_select(&mut self, a: &Q4Select) -> Result<()>;
 
+    /// Hint that a pass of `rows` rows is starting: a backend with pass
+    /// replay may pause it for large prompt passes and resume it for small
+    /// decode passes (`DECODRS_Q4_REPLAY_ROWS`, default 16).
+    fn q4_begin_pass(&mut self, _rows: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Gated attention over the selected (or all causal) positions ([`Q4Attn`]).
     fn q4_attention(&mut self, a: &Q4Attn) -> Result<()>;
 }

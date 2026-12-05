@@ -133,7 +133,7 @@ pub mod replay;
 mod stage;
 mod tuned;
 mod ink_stub;
-mod q4_stub;
+pub(crate) mod q4_stub;
 mod q4_glue;
 mod q4_glue_dense;
 mod q4_glue_dump;

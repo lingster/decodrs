@@ -9,6 +9,14 @@ use crate::q4::{Q4HcLo, Q4HcPost, Q4HcPre, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, 
 use crate::{Backend, Buf, Result};
 
 impl Qwen4Ops for Nv2Backend {
+    fn q4_begin_pass(&mut self, rows: usize) -> Result<()> {
+        let pause = rows > crate::nv::q4_stub::q4_replay_rows();
+        for nv in self.nv.iter_mut() {
+            nv.set_pass_replay_paused(pause)?;
+        }
+        Ok(())
+    }
+
     fn q4_load_dense(&mut self, data: &[u8]) -> Result<Buf> {
         self.q4_load_dense_impl(data)
     }

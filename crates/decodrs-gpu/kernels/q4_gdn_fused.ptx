@@ -1,0 +1,421 @@
+// qwen4exp gated delta net, fused 3-into-1 launch for short spans (n <= 16):
+// conv (width 4 + silu + L2 norm on q/k) + recurrence + gated RMS norm in
+// one launch, bit-identical to q4g_conv + q4g_rec + q4g_norm.
+//
+// Grid (4 * hv, n_seqs), 256 threads: CTA x is quarter (x & 3) of value head
+// h = x >> 2 of sequence s = ctaid.y. Key head hq = h % hk.
+//
+// Stage 1 (conv): threads 0..127 compute k^[0..n] of head hq, threads
+// 128..255 compute q^[0..n] of head hq (into shared memory), threads 0..31
+// compute this quarter's 32 v channels. Every CTA reads the old q/k conv
+// history into registers before bar.sync 0 + membar.gl + atom.inc(cnt_qk,
+// 4*(hv/hk)-1); only the last reader writes the new q/k history. Each
+// quarter owns its 32 v history channels exclusively.
+//
+// Stage 2 (rec): exact q4g_rec recurrence over 0..n rows, state read once
+// and written once, raw outputs written to global out (st.global.cg).
+//
+// Stage 3 (norm): bar.sync 0 + membar.gl + atom.inc(cnt_norm, 3); only the
+// last of the 4 quarters of value head h runs q4g_norm in place on out
+// (reading via ld.global.cg to bypass stale L1). Both atomic counters wrap
+// back to 0 automatically, so the launch is CUDA-graph replay safe.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def TB 16
+#def V_OFF $(TB * 1024)
+#def SC_OFF $(V_OFF + TB * 128)
+#def O_OFF $(SC_OFF + TB * 16)
+#def AUX_OFF $(O_OFF + TB * 128)
+
+.shared .align 16 .b8 q4f_sm[$(AUX_OFF + 64)];
+
+#include "q4_gdn.inc"
+
+.visible .entry q4g_fused(
+    .param .u64 p_span, .param .u64 p_qkv, .param .u64 p_taps,
+    .param .u64 p_alpha, .param .u64 p_beta, .param .u64 p_dt, .param .u64 p_a,
+    .param .u64 p_z, .param .u64 p_norm,
+    .param .u64 p_cpool, .param .u64 p_cblocks, .param .u64 p_cbb, .param .u64 p_csoff,
+    .param .u64 p_spool, .param .u64 p_sblocks, .param .u64 p_sbb, .param .u64 p_ssoff,
+    .param .u64 p_out, .param .u64 p_cnt,
+    .param .u32 p_hk, .param .u32 p_hv,
+    .param .f32 p_l2eps, .param .f32 p_eps, .param .f32 p_oscale)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p, %lead, %p8;
+    .reg .b32 %me, %lane, %l16, %pair, %h, %hq, %hk, %hv, %row0, %fr, %n, %s;
+    .reg .b32 %x, %e, %z, %r, %base, %ch;
+    .reg .b64 %a, %off;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    and.b32 %l16, %lane, 15;
+    and.b32 %x, %lane, 8;
+    setp.ne.u32 %p8, %x, 0;
+    shr.u32 %pair, %me, 4;
+    mov.u32 %x, %ctaid.x;
+    shr.u32 %h, %x, 2;
+    and.b32 %x, %x, 3;
+    shl.b32 %row0, %x, 5;
+    mov.u32 %s, %ctaid.y;
+    ld.param.u64 %a, [p_span];
+    mul.wide.u32 %off, %s, 8;
+    add.u64 %a, %a, %off;
+    ld.global.nc.v2.u32 {%fr, %n}, [%a];
+    setp.eq.u32 %p, %n, 0;
+    @%p bra L_exit;
+    ld.param.u32 %hk, [p_hk];
+    ld.param.u32 %hv, [p_hv];
+    rem.u32 %hq, %h, %hk;
+    shl.b32 %ch, %hk, 1;
+    add.u32 %ch, %ch, %hv;
+    shl.b32 %ch, %ch, 7;
+    mov.u32 %base, q4f_sm;
+
+    // ================================================================ Stage 1: conv (q/k, v) + gates
+    {
+        .reg .pred %isq, %wl, %pv, %pg;
+        .reg .b32 %c, %t, %rw, %warp, %ij, %qoff;
+        .reg .b64 %st, %chb, %qkvp, %tapsp;
+        .reg .f32 %w0, %w1, %w2, %t0, %t1, %t2, %t3, %xt, %sm, %pr, %o, %ee, %ss, %ft, %l2eps;
+        .reg .f32 %eg, %beta, %f, %g;
+
+        mul.wide.u32 %chb, %ch, 4;
+        ld.param.u64 %qkvp, [p_qkv];
+        ld.param.u64 %tapsp, [p_taps];
+        ld.param.f32 %l2eps, [p_l2eps];
+        // base of this sequence's conv history
+        ld.param.u64 %a, [p_cblocks];
+        mul.wide.u32 %off, %s, 4;
+        add.u64 %a, %a, %off;
+        ld.global.nc.u32 %e, [%a];
+        ld.param.u64 %st, [p_cbb];
+        cvt.u64.u32 %off, %e;
+        mul.lo.u64 %st, %st, %off;
+        ld.param.u64 %off, [p_cpool];
+        add.u64 %st, %st, %off;
+        ld.param.u64 %off, [p_csoff];
+        add.u64 %st, %st, %off;
+
+        // ---- q (threads 128..255) and k (threads 0..127)
+        setp.ge.u32 %isq, %me, 128;
+        and.b32 %e, %me, 127;
+        add.u32 %x, %hq, %hk;
+        selp.u32 %x, %hq, %x, %isq;      // head index in qkv: hq for q, hk+hq for k
+        shl.b32 %x, %x, 7;
+        add.u32 %c, %x, %e;
+        mul.wide.u32 %off, %c, 16;
+        add.u64 %a, %tapsp, %off;
+        ld.global.nc.v4.f32 {%t0, %t1, %t2, %t3}, [%a];
+        mul.wide.u32 %off, %c, 4;
+        add.u64 %a, %st, %off;
+        ld.global.cg.f32 %w0, [%a];
+        add.u64 %a, %a, %chb;
+        ld.global.cg.f32 %w1, [%a];
+        add.u64 %a, %a, %chb;
+        ld.global.cg.f32 %w2, [%a];
+
+        setp.eq.u32 %wl, %lane, 0;
+        shr.u32 %warp, %me, 5;
+        selp.u32 %qoff, 16, 0, %isq;
+        add.u32 %qoff, %qoff, %base;
+        add.u32 %qoff, %qoff, $(AUX_OFF);
+
+        mov.u32 %t, 0;
+    L_qk_row:
+        add.u32 %rw, %fr, %t;
+        mad.lo.u32 %ij, %rw, %ch, %c;
+        mul.wide.u32 %off, %ij, 4;
+        add.u64 %a, %qkvp, %off;
+        ld.global.nc.f32 %xt, [%a];
+        mov.f32 %sm, 0f00000000;
+        mul.rn.f32 %pr, %w0, %t0;
+        add.rn.f32 %sm, %sm, %pr;
+        mul.rn.f32 %pr, %w1, %t1;
+        add.rn.f32 %sm, %sm, %pr;
+        mul.rn.f32 %pr, %w2, %t2;
+        add.rn.f32 %sm, %sm, %pr;
+        mul.rn.f32 %pr, %xt, %t3;
+        add.rn.f32 %sm, %sm, %pr;
+        #EXPNEG %ee, %sm
+        add.f32 %ee, %ee, $(f32 1.0);
+        div.rn.f32 %o, %sm, %ee;
+        // L2 norm over the 128-thread half
+        mul.f32 %ss, %o, %o;
+        #WARPSUM %ss, %r, %ft
+        shl.b32 %ij, %warp, 2;
+        add.u32 %ij, %ij, %base;
+        @%wl st.shared.f32 [%ij + $(AUX_OFF)], %ss;
+        bar.sync 0;
+        ld.shared.v4.f32 {%ss, %ft, %pr, %ee}, [%qoff];
+        add.f32 %ss, %ss, %ft;
+        add.f32 %ss, %ss, %pr;
+        add.f32 %ss, %ss, %ee;
+        add.f32 %ss, %ss, %l2eps;
+        sqrt.rn.f32 %ss, %ss;
+        rcp.rn.f32 %ss, %ss;
+        mul.f32 %o, %o, %ss;
+        // store into shared k^ | q^: row t * 1024 + me * 4
+        shl.b32 %ij, %t, 10;
+        shl.b32 %e, %me, 2;
+        add.u32 %ij, %ij, %e;
+        add.u32 %ij, %ij, %base;
+        st.shared.f32 [%ij], %o;
+        mov.f32 %w0, %w1;
+        mov.f32 %w1, %w2;
+        mov.f32 %w2, %xt;
+        bar.sync 0;
+        add.u32 %t, %t, 1;
+        setp.lt.u32 %p, %t, %n;
+        @%p bra L_qk_row;
+
+        // last reader of (s, hq) updates q/k conv history
+        setp.eq.u32 %p, %me, 0;
+        @!%p bra L_qk_sync;
+        membar.gl;
+        div.u32 %e, %hv, %hk;
+        shl.b32 %e, %e, 2;
+        add.u32 %e, %e, -1;              // M - 1 = 4 * (hv / hk) - 1
+        mad.lo.u32 %ij, %s, %hk, %hq;
+        mul.wide.u32 %off, %ij, 4;
+        ld.param.u64 %a, [p_cnt];
+        add.u64 %a, %a, %off;
+        atom.global.inc.u32 %r, [%a], %e;
+        setp.eq.u32 %p, %r, %e;
+        selp.u32 %r, 1, 0, %p;
+        st.shared.u32 [%base + $(AUX_OFF + 32)], %r;
+    L_qk_sync:
+        bar.sync 0;
+        ld.shared.u32 %r, [%base + $(AUX_OFF + 32)];
+        setp.eq.u32 %p, %r, 0;
+        @%p bra L_v_start;
+        mul.wide.u32 %off, %c, 4;
+        add.u64 %a, %st, %off;
+        st.global.cg.f32 [%a], %w0;
+        add.u64 %a, %a, %chb;
+        st.global.cg.f32 [%a], %w1;
+        add.u64 %a, %a, %chb;
+        st.global.cg.f32 [%a], %w2;
+
+    L_v_start:
+        // ---- v (threads 0..31: this quarter's 32 channels, exclusively owned)
+        setp.lt.u32 %pv, %me, 32;
+        @!%pv bra L_g_start;
+        shl.b32 %c, %hk, 1;
+        add.u32 %c, %c, %h;
+        shl.b32 %c, %c, 7;
+        add.u32 %c, %c, %row0;
+        add.u32 %c, %c, %me;
+        mul.wide.u32 %off, %c, 16;
+        add.u64 %a, %tapsp, %off;
+        ld.global.nc.v4.f32 {%t0, %t1, %t2, %t3}, [%a];
+        mul.wide.u32 %off, %c, 4;
+        add.u64 %st, %st, %off;
+        ld.global.f32 %w0, [%st];
+        add.u64 %a, %st, %chb;
+        ld.global.f32 %w1, [%a];
+        add.u64 %a, %a, %chb;
+        ld.global.f32 %w2, [%a];
+        mov.u32 %t, 0;
+    L_v_row:
+        add.u32 %rw, %fr, %t;
+        mad.lo.u32 %ij, %rw, %ch, %c;
+        mul.wide.u32 %off, %ij, 4;
+        add.u64 %a, %qkvp, %off;
+        ld.global.nc.f32 %xt, [%a];
+        mov.f32 %sm, 0f00000000;
+        mul.rn.f32 %pr, %w0, %t0;
+        add.rn.f32 %sm, %sm, %pr;
+        mul.rn.f32 %pr, %w1, %t1;
+        add.rn.f32 %sm, %sm, %pr;
+        mul.rn.f32 %pr, %w2, %t2;
+        add.rn.f32 %sm, %sm, %pr;
+        mul.rn.f32 %pr, %xt, %t3;
+        add.rn.f32 %sm, %sm, %pr;
+        #EXPNEG %ee, %sm
+        add.f32 %ee, %ee, $(f32 1.0);
+        div.rn.f32 %o, %sm, %ee;
+        shl.b32 %ij, %t, 7;
+        shl.b32 %e, %me, 2;
+        add.u32 %ij, %ij, %e;
+        add.u32 %ij, %ij, %base;
+        st.shared.f32 [%ij + $(V_OFF)], %o;
+        mov.f32 %w0, %w1;
+        mov.f32 %w1, %w2;
+        mov.f32 %w2, %xt;
+        add.u32 %t, %t, 1;
+        setp.lt.u32 %p, %t, %n;
+        @%p bra L_v_row;
+        st.global.f32 [%st], %w0;
+        add.u64 %a, %st, %chb;
+        st.global.f32 [%a], %w1;
+        add.u64 %a, %a, %chb;
+        st.global.f32 [%a], %w2;
+        bra L_stage1_done;
+
+    L_g_start:
+        // ---- gates (threads 32..32+n-1)
+        sub.u32 %t, %me, 32;
+        setp.lt.u32 %pg, %t, %n;
+        @!%pg bra L_stage1_done;
+        add.u32 %e, %fr, %t;
+        #GATES %eg, %beta, %e
+        shl.b32 %ij, %t, 4;
+        add.u32 %ij, %ij, %base;
+        st.shared.v2.f32 [%ij + $(SC_OFF)], {%eg, %beta};
+
+    L_stage1_done:
+        bar.sync 0;
+    }
+
+    // ================================================================ Stage 2: recurrence
+    {
+        .reg .b32 %l8, %row, %t, %pk, %pv, %psc, %po;
+        .reg .b64 %sa;
+        .reg .f32 %m<16>, %k<4>, %q<4>, %c<4>, %s<4>, %dn, %ft, %eg, %beta, %v, %d, %o, %os;
+
+        and.b32 %l8, %lane, 7;
+        setp.eq.u32 %lead, %l8, 0;
+        shl.b32 %row, %pair, 1;
+        add.u32 %row, %row, %row0;
+        ld.param.f32 %os, [p_oscale];
+
+        ld.param.u64 %a, [p_sblocks];
+        mul.wide.u32 %off, %s, 4;
+        add.u64 %a, %a, %off;
+        ld.global.nc.u32 %e, [%a];
+        ld.param.u64 %sa, [p_sbb];
+        cvt.u64.u32 %off, %e;
+        mul.lo.u64 %sa, %sa, %off;
+        ld.param.u64 %off, [p_spool];
+        add.u64 %sa, %sa, %off;
+        ld.param.u64 %off, [p_ssoff];
+        add.u64 %sa, %sa, %off;
+        shl.b32 %e, %h, 7;
+        add.u32 %e, %e, %row;
+        shl.b32 %e, %e, 7;
+        shl.b32 %z, %l16, 2;
+        add.u32 %e, %e, %z;
+        mul.wide.u32 %off, %e, 4;
+        add.u64 %sa, %sa, %off;
+    #rep j 0 4
+        ld.global.v4.f32 {%m$(4*j), %m$(4*j+1), %m$(4*j+2), %m$(4*j+3)}, [%sa + $(512 * (j / 2) + 256 * (j % 2))];
+    #endrep
+
+        shl.b32 %pk, %l16, 4;
+        add.u32 %pk, %pk, %base;
+        shl.b32 %x, %pair, 1;
+        selp.u32 %z, 1, 0, %p8;
+        add.u32 %x, %x, %z;
+        shl.b32 %x, %x, 2;
+        add.u32 %pv, %x, %base;
+        add.u32 %po, %pv, $(O_OFF);
+        add.u32 %pv, %pv, $(V_OFF);
+        add.u32 %psc, %base, $(SC_OFF);
+        mov.u32 %t, 0;
+    L_tok:
+        #ROW_STEP2
+        add.u32 %pk, %pk, 1024;
+        add.u32 %pv, %pv, 128;
+        add.u32 %po, %po, 128;
+        add.u32 %psc, %psc, 16;
+        add.u32 %t, %t, 1;
+        setp.lt.u32 %p, %t, %n;
+        @%p bra L_tok;
+
+    #rep j 0 4
+        st.global.v4.f32 [%sa + $(512 * (j / 2) + 256 * (j % 2))], {%m$(4*j), %m$(4*j+1), %m$(4*j+2), %m$(4*j+3)};
+    #endrep
+        bar.sync 0;
+
+        // flush raw outputs to global out (st.global.cg so sibling CTA's norm sees L2)
+        shl.b32 %e, %n, 3;
+        setp.lt.u32 %p, %me, %e;
+        @!%p bra L_flush_done;
+        shr.u32 %t, %me, 3;
+        shl.b32 %z, %t, 7;
+        add.u32 %x, %base, %z;
+        and.b32 %z, %me, 7;
+        shl.b32 %z, %z, 4;
+        add.u32 %x, %x, %z;
+        ld.shared.v4.f32 {%c0, %c1, %c2, %c3}, [%x + $(O_OFF)];
+        add.u32 %t, %t, %fr;
+        mad.lo.u32 %e, %t, %hv, %h;
+        shl.b32 %e, %e, 7;
+        add.u32 %e, %e, %row0;
+        and.b32 %z, %me, 7;
+        shl.b32 %z, %z, 2;
+        add.u32 %e, %e, %z;
+        mul.wide.u32 %off, %e, 4;
+        ld.param.u64 %a, [p_out];
+        add.u64 %a, %a, %off;
+        st.global.cg.v4.f32 [%a], {%c0, %c1, %c2, %c3};
+    L_flush_done:
+        bar.sync 0;
+    }
+
+    // ================================================================ Stage 3: gated RMS norm
+    {
+        .reg .b32 %t, %i, %l4, %warp, %nseqs;
+        .reg .f32 %c<4>, %k<4>, %q<4>, %w<4>, %g, %ft, %eps;
+
+        setp.eq.u32 %p, %me, 0;
+        @!%p bra L_norm_sync;
+        membar.gl;
+        mov.u32 %nseqs, %nctaid.y;
+        mul.lo.u32 %e, %nseqs, %hk;
+        mad.lo.u32 %e, %s, %hv, %e;
+        add.u32 %e, %e, %h;
+        mul.wide.u32 %off, %e, 4;
+        ld.param.u64 %a, [p_cnt];
+        add.u64 %a, %a, %off;
+        atom.global.inc.u32 %r, [%a], 3;
+        setp.eq.u32 %p, %r, 3;
+        selp.u32 %r, 1, 0, %p;
+        st.shared.u32 [%base + $(AUX_OFF + 36)], %r;
+    L_norm_sync:
+        bar.sync 0;
+        ld.shared.u32 %r, [%base + $(AUX_OFF + 36)];
+        setp.eq.u32 %p, %r, 0;
+        @%p bra L_exit;
+        membar.gl;
+
+        ld.param.f32 %eps, [p_eps];
+        shl.b32 %l4, %lane, 2;
+        ld.param.u64 %a, [p_norm];
+        mul.wide.u32 %off, %l4, 4;
+        add.u64 %a, %a, %off;
+        ld.global.nc.v4.f32 {%w0, %w1, %w2, %w3}, [%a];
+
+        shr.u32 %warp, %me, 5;
+        mov.u32 %t, %warp;
+    L_norm_row:
+        setp.ge.u32 %p, %t, %n;
+        @%p bra L_exit;
+        add.u32 %e, %fr, %t;
+        mad.lo.u32 %i, %e, %hv, %h;
+        shl.b32 %i, %i, 7;
+        add.u32 %i, %i, %l4;
+        mul.wide.u32 %off, %i, 4;
+        ld.param.u64 %a, [p_out];
+        add.u64 %a, %a, %off;
+        ld.global.cg.v4.f32 {%c0, %c1, %c2, %c3}, [%a];
+        #GNORM_SCALE
+        ld.param.u64 %a, [p_z];
+        add.u64 %a, %a, %off;
+        ld.global.nc.v4.f32 {%k0, %k1, %k2, %k3}, [%a];
+        #GNORM_APPLY
+        ld.param.u64 %a, [p_out];
+        add.u64 %a, %a, %off;
+        st.global.v4.f32 [%a], {%c0, %c1, %c2, %c3};
+        add.u32 %t, %t, 8;
+        bra L_norm_row;
+    }
+
+L_exit:
+    ret;
+}

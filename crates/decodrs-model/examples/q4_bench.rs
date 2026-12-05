@@ -71,12 +71,21 @@ fn main() {
     let (page_rows, split) = if one_card { (128, Some(usize::MAX)) } else { (256, None) };
     let o = Q4BatchOptions { n_ctx: (depth + 512).next_multiple_of(256), page_rows, max_rows: 256, max_seq_rows: 256, max_seqs, split, budget_bytes: std::env::var("DECODRS_Q4_BUDGET_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |m| m << 20), keep_free: 768 << 20 };
     let t0 = Instant::now();
+    let replay = !std::env::var("DECODRS_Q4_REPLAY").is_ok_and(|v| v == "0");
     if one_card {
-        let b = Qwen4Batch::load(path, NvBackend::try_new().expect("NVIDIA backend"), &o).unwrap();
+        let mut be = NvBackend::try_new().expect("NVIDIA backend");
+        if replay {
+            be.set_pass_replay(true).unwrap();
+        }
+        let b = Qwen4Batch::load(path, be, &o).unwrap();
         eprintln!("loaded in {:.1} s on one card: {}", t0.elapsed().as_secs_f64(), b.memory_plan());
         run(Bench { b, next_page: 0, launches: |be| be.launch_count() }, depth, &rows, max_seqs);
     } else {
-        let b = Qwen4Batch::load(path, Nv2Backend::try_new().expect("two-device NVIDIA backend"), &o).unwrap();
+        let mut be = Nv2Backend::try_new().expect("two-device NVIDIA backend");
+        if replay {
+            be.set_pass_replay(true).unwrap();
+        }
+        let b = Qwen4Batch::load(path, be, &o).unwrap();
         eprintln!("loaded in {:.1} s: {}", t0.elapsed().as_secs_f64(), b.memory_plan());
         run(Bench { b, next_page: 0, launches: |be| be.launch_count() }, depth, &rows, max_seqs);
     }

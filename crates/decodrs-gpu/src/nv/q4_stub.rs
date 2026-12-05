@@ -9,7 +9,16 @@ use super::NvBackend;
 use crate::q4::{Q4HcLo, Q4HcPost, Q4HcPre, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
 use crate::{QLinear, Result};
 
+/// Row limit up to which `q4_begin_pass` keeps pass replay active.
+pub(crate) fn q4_replay_rows() -> usize {
+    static LIM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIM.get_or_init(|| std::env::var("DECODRS_Q4_REPLAY_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(16))
+}
+
 impl Qwen4Ops for NvBackend {
+    fn q4_begin_pass(&mut self, rows: usize) -> Result<()> {
+        self.set_pass_replay_paused(rows > q4_replay_rows())
+    }
     fn q4_linear_small(&mut self, ops: &[InkDense], n_rows: usize) -> Result<()> {
         self.enter()?;
         self.ink_linear_small_impl(ops, n_rows)
