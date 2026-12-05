@@ -223,6 +223,95 @@ impl Sampler {
         self.draw(p.temperature, rng)
     }
 
+    /// Exact speculative verification of a deterministic draft token `draft`
+    /// against target `logits` under `p` (`top_k -> top_p -> min_p -> temperature`).
+    ///
+    /// For a deterministic draft (`q(x) = 1[x == draft]`):
+    /// - Greedy (`p.temperature <= 0`): accepts iff `argmax(logits) == draft`.
+    /// - Stochastic (`p.temperature > 0`): computes target probabilities `P` over
+    ///   the filtered candidates and draws `u ~ U[0, 1)`. Accepts `draft` with
+    ///   probability `P(draft)`; on rejection, draws from the exact residual
+    ///   distribution `P'(x) = P(x) / (1 - P(draft))` for `x != draft` using the
+    ///   same uniform draw, so the emitted token has exact marginal distribution `P`.
+    ///
+    /// Returns `(accepted, emitted_token)`.
+    pub fn verify_draft_logits(&mut self, logits: &decodrs_api::Logits, draft: u32, p: &SamplingParams, rng: &mut Rng) -> (bool, u32) {
+        if p.temperature <= 0.0 {
+            let tok = self.sample_logits(logits, p, rng);
+            return (tok == draft, tok);
+        }
+        match logits {
+            decodrs_api::Logits::Dense(l) => {
+                assert!(!l.is_empty(), "empty logits");
+                let n = l.len();
+                let k = if p.top_k == 0 || p.top_k >= n { n } else { p.top_k };
+                if k < n {
+                    self.select_top_k(l, k);
+                    self.apply_top_p_min_p(p, None);
+                } else {
+                    self.full_vocab_candidates(l, p);
+                }
+            }
+            decodrs_api::Logits::Sparse(cands) => {
+                assert!(!cands.is_empty(), "empty logits");
+                self.cands.clear();
+                self.cands.extend(cands.iter().map(|&(id, l)| Cand { logit: clean(l), id }));
+                self.cands.sort_unstable_by(|a, b| {
+                    if better(*a, *b) {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                });
+                if p.top_k > 0 {
+                    self.cands.truncate(p.top_k);
+                }
+                self.apply_top_p_min_p(p, None);
+            }
+        }
+        let c = &self.cands;
+        if c.len() == 1 {
+            let _ = rng.next_f64();
+            let only = c[0].id;
+            return (only == draft, only);
+        }
+        let inv_t = 1.0 / p.temperature;
+        let max_l = c.iter().fold(f32::NEG_INFINITY, |m, x| m.max(x.logit)) * inv_t;
+        self.probs.clear();
+        let mut sum = 0.0f64;
+        let mut draft_idx = None;
+        for (i, x) in c.iter().enumerate() {
+            let e = (x.logit * inv_t - max_l).exp();
+            self.probs.push(e);
+            sum += e as f64;
+            if x.id == draft {
+                draft_idx = Some(i);
+            }
+        }
+        let p_draft = draft_idx.map_or(0.0f64, |i| self.probs[i] as f64);
+        let u = sum * rng.next_f64();
+        if u < p_draft {
+            return (true, draft);
+        }
+        // Rejected: sample from residual mass sum - p_draft over all candidates != draft.
+        let target = u - p_draft;
+        let mut run = 0.0f64;
+        for (i, &e) in self.probs.iter().enumerate() {
+            if Some(i) == draft_idx || e <= 0.0 {
+                continue;
+            }
+            run += e as f64;
+            if run >= target {
+                return (false, c[i].id);
+            }
+        }
+        if let Some(last) = self.probs.iter().enumerate().rev().find(|&(i, &e)| Some(i) != draft_idx && e > 0.0).map(|(i, _)| i) {
+            (false, c[last].id)
+        } else {
+            (true, draft)
+        }
+    }
+
     /// Fill `self.cands` with the k best candidates, sorted best first.
     fn select_top_k(&mut self, logits: &[f32], k: usize) {
         let h = &mut self.cands;
@@ -611,5 +700,36 @@ mod tests {
         let nz = emp.iter().filter(|&&e| e > 0.0).count();
         assert!((480..=510).contains(&nz), "{nz}");
         assert!(emp[600..].iter().all(|&e| e == 0.0));
+    }
+
+    #[test]
+    fn verify_draft_matches_exact_target_distribution() {
+        let logits = [2.4f32, 1.9, 1.5, 0.8, -0.5];
+        let p = sp(0.85, 4, 0.95, 0.0);
+        let want = reference_probs(&logits, &p);
+        let dense = decodrs_api::Logits::Dense(logits.to_vec());
+        let mut s = Sampler::new();
+        for &draft in &[0u32, 2, 4] {
+            let mut rng = Rng::new(12345 + draft as u64);
+            let n = 40_000usize;
+            let mut counts = [0usize; 5];
+            let mut accepted = 0usize;
+            for _ in 0..n {
+                let (acc, tok) = s.verify_draft_logits(&dense, draft, &p, &mut rng);
+                if acc {
+                    assert_eq!(tok, draft);
+                    accepted += 1;
+                }
+                counts[tok as usize] += 1;
+            }
+            let want_draft = want.iter().find(|&&(id, _)| id == draft).map_or(0.0, |&(_, pr)| pr);
+            let got_acc = accepted as f64 / n as f64;
+            assert!((got_acc - want_draft).abs() < 0.012, "draft={draft}: accept={got_acc} want={want_draft}");
+            for &(id, wp) in &want {
+                let gp = counts[id as usize] as f64 / n as f64;
+                assert!((gp - wp).abs() < 0.012, "draft={draft} id={id}: got={gp} want={wp}");
+            }
+            assert_eq!(counts[4], 0, "draft={draft}: filtered-out token 4 must never be emitted");
+        }
     }
 }

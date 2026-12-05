@@ -5,7 +5,7 @@ use std::time::Instant;
 use decodrs_api::Logits;
 use decodrs_gpu::q4::Qwen4Ops;
 
-use super::{DFlashDevice, DFlashModel};
+use super::{DFlashDevice, DFlashModel, DraftKvSnap};
 use crate::qwen4::batch::memory::dev;
 use crate::qwen4::batch::spec::{PassCapture, PassRollback};
 use crate::qwen4::batch::{Q4Entry, Qwen4Batch};
@@ -13,10 +13,12 @@ use crate::qwen4::batch::{Q4Entry, Qwen4Batch};
 const SEQ_ID: u32 = 0;
 const LIVE_SLOT: u32 = 0;
 const BACKUP_SLOT: u32 = 1;
+const CACHE_SLOT: u32 = 2;
 
 #[derive(Clone, Debug, Default)]
 pub struct SpecStats {
     pub prompt_tokens: usize,
+    pub prompt_eval_tokens: usize,
     pub prompt_ms: f64,
     pub generated_tokens: usize,
     pub decode_ms: f64,
@@ -67,7 +69,15 @@ fn argmax_logits(l: &Logits) -> u32 {
     }
 }
 
-/// Complete single-stream DFlash2 speculative decoding engine on a [`Qwen4Batch`].
+struct CachedPrefix {
+    tokens: Vec<u32>,
+    pages: Vec<u32>,
+    draft_snap: DraftKvSnap,
+}
+
+/// Complete single-stream DFlash2 speculative decoding engine on a [`Qwen4Batch`],
+/// supporting both exact greedy and stochastic rejection sampling as well as
+/// O(1) multi-turn prompt prefix caching.
 pub struct DFlashSession<B: Qwen4Ops> {
     pub target: Qwen4Batch<B>,
     pub draft_model: DFlashModel,
@@ -75,7 +85,11 @@ pub struct DFlashSession<B: Qwen4Ops> {
     cap: PassCapture,
     rb: PassRollback,
     pages: Vec<u32>,
+    next_page_id: u32,
     open: bool,
+    cache: Option<CachedPrefix>,
+    /// Pre-allocated draft KV snapshot buffer (allocated lazily on first cache save).
+    snap_buf: Option<DraftKvSnap>,
 }
 
 impl<B: Qwen4Ops> DFlashSession<B> {
@@ -92,16 +106,36 @@ impl<B: Qwen4Ops> DFlashSession<B> {
             (draft, cap_buf, rb)
         };
         let cap = PassCapture { layers: draft_model.hp.capture_layers.clone(), buf: cap_buf };
-        Ok(Self { target, draft_model, draft, cap, rb, pages: Vec::new(), open: false })
+        Ok(Self { target, draft_model, draft, cap, rb, pages: Vec::new(), next_page_id: 0, open: false, cache: None, snap_buf: None })
     }
 
+    /// Release the live sequence's unshared pages and live/backup slots (preserving any cached prefix).
     pub fn close(&mut self) {
         if self.open {
             self.target.seq_close(SEQ_ID);
-            self.target.release(&self.pages, &[LIVE_SLOT, BACKUP_SLOT]);
+            let unshared: Vec<u32> = match &self.cache {
+                Some(c) => self.pages.iter().copied().filter(|p| !c.pages.contains(p)).collect(),
+                None => self.pages.clone(),
+            };
+            self.target.release(&unshared, &[LIVE_SLOT, BACKUP_SLOT]);
             self.pages.clear();
             self.open = false;
         }
+    }
+
+    /// Drop any saved multi-turn prefix cache and release its pages and state slot.
+    pub fn clear_cache(&mut self) {
+        if let Some(c) = self.cache.take() {
+            let unshared: Vec<u32> = c.pages.into_iter().filter(|p| !self.pages.contains(p)).collect();
+            self.target.release(&unshared, &[CACHE_SLOT]);
+            self.snap_buf = Some(c.draft_snap);
+        }
+    }
+
+    fn alloc_page_id(&mut self) -> u32 {
+        let id = self.next_page_id;
+        self.next_page_id = self.next_page_id.wrapping_add(1);
+        id
     }
 
     fn reset_seq(&mut self) -> Result<(), String> {
@@ -115,7 +149,8 @@ impl<B: Qwen4Ops> DFlashSession<B> {
     fn ensure_pages(&mut self, end_pos: usize) {
         let need = end_pos.div_ceil(self.target.layout().page_rows);
         while self.pages.len() < need {
-            self.pages.push(self.pages.len() as u32);
+            let pid = self.alloc_page_id();
+            self.pages.push(pid);
         }
     }
 
@@ -125,6 +160,35 @@ impl<B: Qwen4Ops> DFlashSession<B> {
         &mut self,
         prompt: &[u32],
         max_tokens: usize,
+        is_stop: impl FnMut(u32) -> bool,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<(Vec<u32>, SpecStats), String> {
+        self.generate_with_sampler(
+            prompt,
+            max_tokens,
+            1,
+            false,
+            argmax_logits,
+            |l, d| {
+                let p = argmax_logits(l);
+                (p == d, p)
+            },
+            is_stop,
+            on_token,
+        )
+    }
+
+    /// Speculative generation with pluggable sampler/verifier and optional O(1)
+    /// multi-turn prompt prefix caching (`cache_prompt`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_sampler(
+        &mut self,
+        prompt: &[u32],
+        max_tokens: usize,
+        top_k: usize,
+        cache_prompt: bool,
+        mut sample_fn: impl FnMut(&Logits) -> u32,
+        mut verify_fn: impl FnMut(&Logits, u32) -> (bool, u32),
         mut is_stop: impl FnMut(u32) -> bool,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, SpecStats), String> {
@@ -135,15 +199,50 @@ impl<B: Qwen4Ops> DFlashSession<B> {
         if prompt.len() >= n_ctx {
             return Err(format!("dflash2: prompt {} >= n_ctx {}", prompt.len(), n_ctx));
         }
-        self.reset_seq()?;
-        let mut stats = SpecStats { prompt_tokens: prompt.len(), ..Default::default() };
 
-        // 1. Prompt prefill in max_rows chunks, ingesting last `sliding_window` rows into draft KV
+        // Check if the cached prefix strictly prefixes `prompt` (leaving >= 1 token to evaluate for first_tok)
+        let prefix_hit = cache_prompt
+            && self
+                .cache
+                .as_ref()
+                .is_some_and(|c| !c.tokens.is_empty() && c.tokens.len() < prompt.len() && prompt.starts_with(&c.tokens));
+
+        let mut pos = 0usize;
+        if prefix_hit {
+            self.close();
+            let c = self.cache.as_ref().unwrap();
+            let cached_len = c.tokens.len();
+            let page_rows = self.target.layout().page_rows;
+            let full_pages = cached_len / page_rows;
+            let cached_pages = c.pages.clone();
+            self.target.seq_open(SEQ_ID, LIVE_SLOT, Some(CACHE_SLOT), cached_len)?;
+            self.pages.clear();
+            self.pages.extend_from_slice(&cached_pages[..full_pages]);
+            if cached_len % page_rows != 0 {
+                // Copy the partially filled last page so we never mutate the cached checkpoint's page
+                let fresh = self.alloc_page_id();
+                self.target.copy_page(cached_pages[full_pages], fresh)?;
+                self.pages.push(fresh);
+            }
+            let c = self.cache.as_ref().unwrap();
+            self.draft.restore_kv_snap(self.target.backend(), &c.draft_snap)?;
+            self.open = true;
+            pos = cached_len;
+        } else {
+            // Drop any non-matching cache before opening fresh so its pool units are available
+            self.clear_cache();
+            self.reset_seq()?;
+        }
+
+        let prompt_eval_tokens = prompt.len() - pos;
+        let mut stats = SpecStats { prompt_tokens: prompt.len(), prompt_eval_tokens, ..Default::default() };
+
+        // 1. Prompt prefill (from `pos` to `prompt.len()`) in max_rows chunks,
+        //    ingesting the last `sliding_window` rows into draft KV.
         let t_prefill = Instant::now();
         let max_rows = self.target.layout().max_rows;
         let win = self.draft.hp.sliding_window;
-        let keep_from = prompt.len().saturating_sub(win);
-        let mut pos = 0usize;
+        let keep_from = prompt.len().saturating_sub(win).max(pos);
         let mut first_tok = 0u32;
         while pos < prompt.len() {
             let chunk = (prompt.len() - pos).min(max_rows);
@@ -154,7 +253,7 @@ impl<B: Qwen4Ops> DFlashSession<B> {
                 pos,
                 tokens: &prompt[pos..pos + chunk],
                 pages: &self.pages,
-                logits: is_last.then_some(1),
+                logits: is_last.then_some(top_k),
             };
             let logits = self.target.eval_capture(entry, &mut self.cap)?;
             if pos + chunk > keep_from {
@@ -165,19 +264,26 @@ impl<B: Qwen4Ops> DFlashSession<B> {
                 self.draft.ingest_ctx(self.target.backend(), aux_view, n_ing, pos + skip)?;
             }
             if let Some(l) = logits {
-                first_tok = argmax_logits(&l);
+                first_tok = sample_fn(&l);
             }
             pos += chunk;
         }
         stats.prompt_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
 
+        let mut committed_tokens = prompt.to_vec();
         let mut out_tokens = Vec::with_capacity(max_tokens);
         if max_tokens == 0 || is_stop(first_tok) {
+            if cache_prompt {
+                self.save_prefix_cache(&committed_tokens);
+            }
             return Ok((out_tokens, stats));
         }
         out_tokens.push(first_tok);
         if !on_token(first_tok) || out_tokens.len() >= max_tokens {
             stats.generated_tokens = out_tokens.len();
+            if cache_prompt {
+                self.save_prefix_cache(&committed_tokens);
+            }
             return Ok((out_tokens, stats));
         }
 
@@ -201,33 +307,39 @@ impl<B: Qwen4Ops> DFlashSession<B> {
 
             self.ensure_pages(pos + bs);
             let tv = Instant::now();
-            let (logits, handle) = self.target.eval_verify(SEQ_ID, BACKUP_SLOT, pos, &verify_toks, &self.pages, 1, &mut self.cap, &mut self.rb)?;
+            let (logits, handle) = self.target.eval_verify(SEQ_ID, BACKUP_SLOT, pos, &verify_toks, &self.pages, top_k, &mut self.cap, &mut self.rb)?;
             stats.verify_ms += tv.elapsed().as_secs_f64() * 1e3;
             stats.verify_steps += 1;
 
-            // Check greedy prefix agreement
+            // Verify drafted prefix (exact greedy or exact speculative rejection sampling)
             let mut m = 1usize; // anchor at row 0 is always committed
-            let mut next_anchor = argmax_logits(&logits[0]);
+            let mut next_anchor = 0u32;
             let mut stopped = false;
+            let mut all_accepted = true;
             for i in 0..n_draft {
-                let pred = argmax_logits(&logits[i]);
-                if pred == drafts[i] {
-                    if is_stop(pred) {
+                let (acc, tok) = verify_fn(&logits[i], drafts[i]);
+                if acc {
+                    if is_stop(tok) {
                         stopped = true;
+                        all_accepted = false;
                         break;
                     }
-                    out_tokens.push(pred);
+                    out_tokens.push(tok);
                     m += 1;
                     stats.draft_accepted += 1;
-                    if !on_token(pred) || out_tokens.len() >= max_tokens {
+                    if !on_token(tok) || out_tokens.len() >= max_tokens {
                         stopped = true;
+                        all_accepted = false;
                         break;
                     }
-                    next_anchor = argmax_logits(&logits[i + 1]);
                 } else {
-                    next_anchor = pred;
+                    next_anchor = tok;
+                    all_accepted = false;
                     break;
                 }
+            }
+            if all_accepted {
+                next_anchor = sample_fn(&logits[n_draft]);
             }
 
             // Commit m rows (O(1) no-op if m == bs, else fast PLE+GDN replay)
@@ -236,6 +348,7 @@ impl<B: Qwen4Ops> DFlashSession<B> {
             stats.rollback_ms += tr.elapsed().as_secs_f64() * 1e3;
             // Ingest committed m rows into DFlash2 KV cache
             self.draft.ingest_ctx(self.target.backend(), self.cap.buf.into(), m, pos)?;
+            committed_tokens.extend_from_slice(&verify_toks[..m]);
             pos += m;
 
             if stopped || out_tokens.len() >= max_tokens {
@@ -253,10 +366,11 @@ impl<B: Qwen4Ops> DFlashSession<B> {
         // Handle tail tokens if pos + bs > n_ctx
         while out_tokens.len() < max_tokens && pos < n_ctx {
             self.ensure_pages(pos + 1);
-            let entry = Q4Entry { seq: SEQ_ID, pos, tokens: &[anchor], pages: &self.pages, logits: Some(1) };
+            let entry = Q4Entry { seq: SEQ_ID, pos, tokens: &[anchor], pages: &self.pages, logits: Some(top_k) };
             let logits = self.target.eval(&[entry])?[0].clone().unwrap();
+            committed_tokens.push(anchor);
             pos += 1;
-            let next = argmax_logits(&logits);
+            let next = sample_fn(&logits);
             if is_stop(next) {
                 break;
             }
@@ -269,6 +383,53 @@ impl<B: Qwen4Ops> DFlashSession<B> {
 
         stats.decode_ms = t_dec.elapsed().as_secs_f64() * 1e3;
         stats.generated_tokens = out_tokens.len();
+        if cache_prompt {
+            self.save_prefix_cache(&committed_tokens);
+        }
         Ok((out_tokens, stats))
+    }
+
+    /// Best-effort save of the current sequence state + pages + DFlash2 KV ring into `CACHE_SLOT`.
+    /// Silently skips if the pool lacks room for another state slot or snapshot allocation fails.
+    fn save_prefix_cache(&mut self, committed_tokens: &[u32]) {
+        if !self.open || committed_tokens.is_empty() {
+            return;
+        }
+        let state_units = self.target.layout().units_per_slot;
+        // Drop previous cache first (releasing pages not shared with the new live sequence)
+        // so `CACHE_SLOT` is free and its unshared pages return to the pool.
+        let old_snap = if let Some(old) = self.cache.take() {
+            let unshared: Vec<u32> = old.pages.into_iter().filter(|p| !self.pages.contains(p)).collect();
+            self.target.release(&unshared, &[CACHE_SLOT]);
+            Some(old.draft_snap)
+        } else {
+            self.snap_buf.take()
+        };
+        if self.target.free_units() < state_units + 2 {
+            self.snap_buf = old_snap;
+            return;
+        }
+        let mut snap = match old_snap {
+            Some(s) => s,
+            None => match self.draft.alloc_kv_snap(self.target.backend()) {
+                Ok(s) => s,
+                Err(_) => return,
+            },
+        };
+        if self.target.save_state(SEQ_ID, CACHE_SLOT).is_err() {
+            self.snap_buf = Some(snap);
+            return;
+        }
+        if self.draft.save_kv_snap(self.target.backend(), &mut snap).is_err() {
+            self.target.release(&[], &[CACHE_SLOT]);
+            self.snap_buf = Some(snap);
+            return;
+        }
+        let need_pages = committed_tokens.len().div_ceil(self.target.layout().page_rows);
+        self.cache = Some(CachedPrefix {
+            tokens: committed_tokens.to_vec(),
+            pages: self.pages[..need_pages.min(self.pages.len())].to_vec(),
+            draft_snap: snap,
+        });
     }
 }

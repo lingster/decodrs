@@ -606,6 +606,10 @@ impl Backend for NvBackend {
         self.load_qmat_impl(fmt, data, rows, cols, n_mat, scale)
     }
 
+    fn pack_qmat_mat(&self, fmt: crate::qmat::QFmt, raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+        crate::qmat::to_device(fmt, raw, rows, cols, 1)
+    }
+
     fn linear_q(&mut self, w: &QMat, x: View, y: View, n_rows: usize) -> Result<()> {
         self.enter()?;
         self.linear_q_impl(w, x, y, n_rows)

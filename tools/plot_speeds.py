@@ -25,9 +25,9 @@ SINGLE = [
     ("Qwen3.8-Flash-Next Coder (256 experts)", "2x RTX 3090, split · vs llama.cpp", "",
      {ONE: (85.3, 2908), REF: (69.1, 1615)}),
     ("Qwen4-35B-A3B (UD-IQ4_XS)", "RTX 3090 · vs llama.cpp · provisional", "",
-     {ONE: (144.5, 3094), REF: (109.0, 2760)}),
+     {ONE: (145.4, 3105), REF: (109.0, 2760)}),
     ("Qwen4-35B-A3B + DFlash2 (UD-IQ4_XS)", "RTX 3090 · vs llama.cpp · provisional", "",
-     {ONE: (182.9, 3084), REF: (109.0, 2760)}),
+     {ONE: (183.4, 3082), REF: (109.0, 2760)}),
 ]
 # (model, sub-label, note, {series: wall seconds}); best of two runs where two were made
 AGENTIC = [

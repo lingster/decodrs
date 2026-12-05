@@ -6,6 +6,10 @@
 // pairs' rows of the grid; MVP: the name prefix of their cols / np / nt.
 #def RIDE 0
 #def MVP p_
+// HCLO (qhc_mv.ptx): the several-products kernels end with q4g_hc_lo's
+// arithmetic per product (byte j of p_hcm: 0 none, 1 silu(y * p_inv), 2
+// y * p_inv)
+#def HCLO 0
 
 #macro MV_MANY_PARAMS name
 .visible .entry $(name)(
@@ -66,6 +70,16 @@
 // %wp = this lane's weights of group %g (MANY >= 2: groups ng.. are the up
 // tile's), %ga = the activation group
 #macro GROUP_BASE CELL
+#if MANY == 4
+    // the four stream tiles: group g of stream s = g / ng, %hstr bytes apart
+    div.u32 %hsi, %g, %ng;
+    mul.lo.u32 %ga, %hsi, %ng;
+    sub.u32 %ga, %g, %ga;
+    mul.wide.u32 %off, %hsi, %hstr;
+    add.u64 %wp, %wbase, %off;
+    mul.wide.u32 %off, %ga, $(CELL);
+    add.u64 %wp, %wp, %off;
+#else
     mov.u32 %ga, %g;
     mov.u64 %wp, %wbase;
     setp.lt.u32 %p, %g, %ng;
@@ -75,6 +89,7 @@
 L_gb$(UID):
     mul.wide.u32 %off, %ga, $(CELL);
     add.u64 %wp, %wp, %off;
+#endif
 #endmacro
 
 // %m = this lane's pair q matches the CTA's matrix (dense: always)
@@ -170,6 +185,10 @@ L_u$(UID)_done:
     mov.u64 %scl, 0;
     mov.u32 %u, 0;
     setp.ne.u32 %pf, 0, 0;
+#if HCLO
+    .reg .b32 %hcj;
+    mov.u32 %hcj, 0;
+#endif
 #rep j 0 5
     ld.param.u64 %a, [p_o$(j)];
     cvt.u32.u64 %v, %a;
@@ -183,6 +202,9 @@ L_u$(UID)_done:
     @%psel ld.param.u64 %xd, [p_d$(j)];
     @%psel ld.param.u64 %ysel, [p_y$(j)];
     @%psel sub.u32 %tile, %tile, %u;
+#if HCLO
+    @%psel mov.u32 %hcj, $(j);
+#endif
     @%psel setp.eq.u32 %pf, 0, 0;
     mov.u32 %u, %v;
 #endrep
@@ -233,6 +255,14 @@ L_owner:
     cvt.u64.u32 %a, %e;
     mul.lo.u64 %off, %off, %a;
     add.u64 %wbase, %wbase, %off;
+#if MANY == 4
+    // HC post (qhc_mv.ptx): stream s's tile is s * rows / 128 tiles further
+    .reg .b32 %hsi, %hstr;
+    shl.b32 %ngl, %ng, 2;
+    shr.u32 %t, %rows, 7;
+    mul.lo.u32 %t, %t, %ng;
+    mul.lo.u32 %hstr, %t, $(CELL);
+#else
 #if MANY >= 2
     // up tile: T = rows / 64 tiles further
     shl.b32 %ngl, %ng, 1;
@@ -243,6 +273,7 @@ L_owner:
     add.u64 %wbase2, %wbase, %off;
     mul.wide.u32 %off, %lane, 16;
     add.u64 %wbase2, %wbase2, %off;
+#endif
 #endif
     mul.lo.u32 %t, %tile, %ng;
     mul.wide.u32 %off, %t, $(CELL);
@@ -334,6 +365,9 @@ L_sum_g:
     add.u32 %g, %g, 1;
     setp.lt.u32 %p, %g, %ng;
     @%p bra L_sum_g;
+#if MANY == 4
+    #MV_HCPOST
+#else
 #if MANY >= 2
     // the up half: groups ng .. 2 ng - 1, in order
     mov.f32 %totu, 0f00000000;
@@ -374,7 +408,11 @@ L_noscale:
     mov.u64 %a, %ysel;
     mul.wide.u32 %off, %t, 4;
     add.u64 %a, %a, %off;
+#if HCLO
+    #MV_HCLO
+#endif
     st.global.f32 [%a], %tot;
+#endif
 #endif
 #endif
 L_sum_next:

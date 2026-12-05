@@ -95,3 +95,63 @@ fn verify_and_rollback_match_plain_gpu() {
     };
     check_rollback(be);
 }
+
+fn check_paged_experts<B: Qwen4Ops, F: Fn() -> B>(make: F) {
+    let f = tiny_qwen4_a3b(77);
+    let model = std::sync::Arc::new(decodrs_model::qwen4::Qwen4Model::load(&f).unwrap());
+    let n_exp = model.hparams().n_expert;
+    let k = model.hparams().n_expert_used;
+    let cache_slots = k.max(n_exp / 2);
+    assert!(cache_slots < n_exp, "test needs cache_slots < n_exp");
+
+    let mut o = tiny_options();
+    o.split = Some(usize::MAX);
+    o.page_rows = 4;
+    o.max_rows = 32;
+    o.max_seq_rows = 32;
+    o.max_seqs = 4;
+
+    let mut resident = Qwen4Batch::new_with_expert_cache(make(), model.clone(), &o, None).unwrap();
+    let mut paged = Qwen4Batch::new_with_expert_cache(make(), model, &o, Some(cache_slots)).unwrap();
+    assert!(paged.weight_bytes() < resident.weight_bytes(), "paged experts must use fewer device bytes");
+
+    let pages: Vec<u32> = (0..8).collect();
+    let prompt = [3u32, 7, 1, 9, 4, 2, 5, 8, 6, 0, 11, 2];
+    let dec_toks = [10u32, 1, 12, 4, 9];
+
+    resident.seq_open(0, 0, None, 0).unwrap();
+    paged.seq_open(0, 0, None, 0).unwrap();
+
+    // Prompt pass (multiple rows -> exercises sub-chunking & LRU eviction)
+    let r0 = dense(resident.eval(&[Q4Entry { seq: 0, pos: 0, tokens: &prompt, pages: &pages, logits: Some(0) }]).unwrap()[0].clone().unwrap());
+    let p0 = dense(paged.eval(&[Q4Entry { seq: 0, pos: 0, tokens: &prompt, pages: &pages, logits: Some(0) }]).unwrap()[0].clone().unwrap());
+    let d0 = r0.iter().zip(&p0).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+    assert!(d0 < 1e-5, "paged prompt max_diff={d0}");
+
+    // Decode steps
+    for (step, &tok) in dec_toks.iter().enumerate() {
+        let pos = prompt.len() + step;
+        let rl = dense(resident.eval(&[Q4Entry { seq: 0, pos, tokens: &[tok], pages: &pages, logits: Some(0) }]).unwrap()[0].clone().unwrap());
+        let pl = dense(paged.eval(&[Q4Entry { seq: 0, pos, tokens: &[tok], pages: &pages, logits: Some(0) }]).unwrap()[0].clone().unwrap());
+        let d = rl.iter().zip(&pl).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(d < 1e-5, "paged decode step {step} max_diff={d}");
+    }
+    let (hits, misses) = paged.paged_expert_stats().expect("paged stats");
+    assert!(hits + misses > 0);
+}
+
+#[test]
+fn paged_experts_match_resident_cpu() {
+    check_paged_experts(CpuBackend::new);
+}
+
+#[test]
+fn paged_experts_match_resident_gpu() {
+    if decodrs_gpu::nv::NvBackend::try_new().is_none() {
+        if std::env::var("DECODRS_REQUIRE_GPU").is_ok_and(|v| v != "0") {
+            panic!("GPU required");
+        }
+        return;
+    }
+    check_paged_experts(|| decodrs_gpu::nv::NvBackend::try_new().unwrap());
+}

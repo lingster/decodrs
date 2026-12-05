@@ -66,6 +66,9 @@ impl Qwen4Ops for Nv2Backend {
         self.nv[d].q4_mix(&Q4Mix { res, add, norm, down, up, inject, cur, inj, ..*a })
     }
 
+    fn q4_mix_q(&mut self, a: &crate::q4::Q4MixQ) -> Result<()> {
+        self.q4_mix_q_fw(a)
+    }
     fn q4_hc_pre(&mut self, a: &Q4HcPre) -> Result<()> {
         self.q4_hc_pre_fw(a)
     }

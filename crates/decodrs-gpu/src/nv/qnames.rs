@@ -62,7 +62,7 @@ pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
 pub(crate) fn mv_entries() -> Vec<&'static str> {
     let mut v = vec!["qmix_mv_many_d"];
     for f in crate::qmat::ALL {
-        v.extend([ride_kernel(f, true), ride_kernel(f, false)].into_iter().flatten());
+        v.extend([ride_kernel(f, true), ride_kernel(f, false), hc_kernel(f, true), hc_kernel(f, false)].into_iter().flatten());
     }
     for f in crate::qmat::ALL {
         for k in [QVar::Mv, QVar::MvMany, QVar::MvManyD, QVar::MvSitu, QVar::MvGlu, QVar::MvGin] {
@@ -139,6 +139,19 @@ fn wide_mma(fmt: QFmt) -> Option<&'static str> {
         QFmt::Q4_0 => "q4_0_mma_j8",
         QFmt::Q5_0 => "q5_0_mma_j8",
         QFmt::Iq4Nl => "iq4nl_mma_j8",
+        _ => return None,
+    })
+}
+
+/// The entries of `qhc_mv.ptx` for `fmt`: the down / inject products with
+/// q4_hc_lo in the epilogue (`lo`), or the up product with q4_hc_post.
+pub(crate) fn hc_kernel(fmt: QFmt, lo: bool) -> Option<&'static str> {
+    Some(match (fmt, lo) {
+        (QFmt::Q8_0, true) => "q8_mv_many_hclo",
+        (QFmt::Q5K, true) => "q5k_mv_many_hclo",
+        (QFmt::Q8_0, false) => "q8_mv_hcpost",
+        (QFmt::Q6K, false) => "q6k_mv_hcpost",
+        (QFmt::Q5K, false) => "q5k_mv_hcpost",
         _ => return None,
     })
 }

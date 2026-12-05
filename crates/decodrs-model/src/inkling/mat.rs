@@ -140,11 +140,24 @@ impl Mat {
         self.gguf.tensor_bytes(&self.info)
     }
 
+    /// Verify `slice` (borrowed from this matrix's shard mmap) against `<shard>.sums` when
+    /// `DECODRS_VERIFY_HOST=1` is enabled and a sidecar is present.
+    #[inline]
+    pub fn verify_host_bytes(&self, slice: &[u8]) -> Result<(), String> {
+        self.gguf.verify_slice(slice, &self.info.name)
+    }
+
     /// Raw bytes of row `r`.
     pub fn row_bytes_of(&self, r: usize) -> &[u8] {
         let all = self.gguf.tensor_bytes(&self.info);
         let start = (self.row0 + r) * self.row_bytes;
-        &all[start..start + self.row_bytes]
+        let slice = &all[start..start + self.row_bytes];
+        if self.gguf.has_sidecar() {
+            if let Err(e) = self.gguf.verify_slice(slice, &self.info.name) {
+                panic!("{e}");
+            }
+        }
+        slice
     }
 
     /// Decode row `r` to f32 (without `scale`).

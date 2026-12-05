@@ -20,7 +20,7 @@ impl Nv2Backend {
     }
 
     /// Device and single-device handle of a Q8_0 / NVFP4 matrix.
-    fn qmat_on(&self, w: &QMat) -> Result<(usize, QMat)> {
+    pub(crate) fn qmat_on(&self, w: &QMat) -> Result<(usize, QMat)> {
         let (d, buf) = self.home(w.buf)?;
         let scale = match w.scale {
             Some(s) => Some(self.home(s)?.1),

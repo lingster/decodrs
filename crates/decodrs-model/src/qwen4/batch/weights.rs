@@ -13,6 +13,7 @@ use decodrs_gpu::{Buf, DType, QMat};
 use super::super::hparams::Qwen4Hparams;
 use super::super::weights::{Mixer, Qwen4Weights};
 use super::memory::dev;
+use super::paged_exp::PagedExperts;
 use super::upload::Up;
 
 /// A small dense matrix `[rows][cols]` of `dtype`.
@@ -98,6 +99,8 @@ pub struct DevMoe {
     pub dtype: DType,
     pub experts: Glu,
     pub down: QMat,
+    /// Optional host-backed LRU expert cache (`DECODRS_Q4_EXPERT_CACHE=<slots>`).
+    pub paged: Option<PagedExperts>,
     /// Shared expert gate, up (always two matrices: `linear_q_glu_down`) and down.
     pub sh_gate: QMat,
     pub sh_up: QMat,
@@ -120,24 +123,44 @@ pub struct DevWeights {
     pub rope: Vec<Buf>,
     /// Bytes uploaded.
     pub bytes: usize,
+    /// True if any MoE layer uses host-backed LRU paged experts.
+    pub has_paged_experts: bool,
 }
 
 impl DevWeights {
     /// Upload every weight, block `il` to part `il >= split`. Uploads are
     /// verified unless `DECODRS_VERIFY_UPLOAD=0`.
     pub fn upload<B: Qwen4Ops>(be: &mut B, hp: &Qwen4Hparams, w: &Qwen4Weights, split: usize, n_ctx: usize) -> Result<DevWeights, String> {
+        Self::upload_with_cache(be, hp, w, split, n_ctx, None)
+    }
+
+    /// Like [`Self::upload`], with optional per-layer GPU LRU expert cache `expert_cache_slots`
+    /// (`Some(slots)` where `k <= slots < n_expert` keeps only `slots` experts/layer on GPU).
+    pub fn upload_with_cache<B: Qwen4Ops>(
+        be: &mut B,
+        hp: &Qwen4Hparams,
+        w: &Qwen4Weights,
+        split: usize,
+        n_ctx: usize,
+        expert_cache_slots: Option<usize>,
+    ) -> Result<DevWeights, String> {
         let verify = std::env::var("DECODRS_VERIFY_UPLOAD").map_or(true, |v| v != "0");
         be.set_verify_uploads(verify);
         let before = decodrs_gpu::verify::mismatches();
         let t = std::time::Instant::now();
         let mut up = Up { be, bytes: 0, verify };
-        let r = Self::upload_all(&mut up, hp, w, split, n_ctx);
+        let cache = expert_cache_slots.filter(|&s| s >= hp.n_expert_used && s < hp.n_expert);
+        let r = Self::upload_all(&mut up, hp, w, split, n_ctx, cache);
         let bytes = up.bytes;
         be.set_verify_uploads(false);
         let found = decodrs_gpu::verify::mismatches() - before;
         if r.is_ok() {
+            let paged_msg = match cache {
+                Some(s) => format!(", paged experts: {s}/{} slots per layer", hp.n_expert),
+                None => String::new(),
+            };
             eprintln!(
-                "qwen4: weights uploaded, {:.2} GiB in {:.1} s ({}; {found} chunk(s) arrived wrong and were re-uploaded)",
+                "qwen4: weights uploaded, {:.2} GiB in {:.1} s ({}; {found} chunk(s) arrived wrong and were re-uploaded{paged_msg})",
                 bytes as f64 / (1u64 << 30) as f64,
                 t.elapsed().as_secs_f64(),
                 if verify { "verified" } else { "not verified: DECODRS_VERIFY_UPLOAD=0" }
@@ -149,7 +172,14 @@ impl DevWeights {
         })
     }
 
-    fn upload_all<B: Qwen4Ops>(up: &mut Up<'_, B>, hp: &Qwen4Hparams, w: &Qwen4Weights, split: usize, n_ctx: usize) -> Result<DevWeights, String> {
+    fn upload_all<B: Qwen4Ops>(
+        up: &mut Up<'_, B>,
+        hp: &Qwen4Hparams,
+        w: &Qwen4Weights,
+        split: usize,
+        n_ctx: usize,
+        expert_cache_slots: Option<usize>,
+    ) -> Result<DevWeights, String> {
         let table = decodrs_gpu::q4::rope_table(n_ctx, hp.n_rot, hp.rope_freq_base);
         let parts = if split >= hp.n_layer { 1 } else { 2 };
         let mut rope = Vec::with_capacity(parts);
@@ -198,12 +228,40 @@ impl DevWeights {
             };
             let m = &b.moe;
             let (router, shared_gate, dtype) = up.router(&m.gate_inp, &m.gate_inp_sh)?;
+            let can_page = m.gate.ggml_type() == m.up.ggml_type()
+                && match (&m.gate_scale, &m.up_scale) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    _ => false,
+                };
+            let (experts, down, paged) = if let (Some(slots), true) = (expert_cache_slots, can_page) {
+                let pe = PagedExperts::build(
+                    up.be,
+                    &m.gate,
+                    &m.up,
+                    &m.down,
+                    hp.n_ff_exp,
+                    hp.n_expert,
+                    slots,
+                    m.gate_scale.as_deref(),
+                    m.up_scale.as_deref(),
+                    m.down_scale.as_deref(),
+                )?;
+                up.bytes += pe.dev_bytes;
+                let (glu, down) = (Glu::Fused(pe.glu), pe.down);
+                (glu, down, Some(pe))
+            } else {
+                let experts = up.glu(&m.gate, &m.up, hp.n_ff_exp, hp.n_expert, m.gate_scale.as_deref(), m.up_scale.as_deref())?;
+                let down = up.qmat_scaled(&m.down, hp.n_expert, m.down_scale.as_deref())?;
+                (experts, down, None)
+            };
             let moe = DevMoe {
                 router,
                 shared_gate,
                 dtype,
-                experts: up.glu(&m.gate, &m.up, hp.n_ff_exp, hp.n_expert, m.gate_scale.as_deref(), m.up_scale.as_deref())?,
-                down: up.qmat_scaled(&m.down, hp.n_expert, m.down_scale.as_deref())?,
+                experts,
+                down,
+                paged,
                 sh_gate: up.qmat(&m.gate_sh, 1)?,
                 sh_up: up.qmat(&m.up_sh, 1)?,
                 shared_down: up.qmat(&m.down_sh, 1)?,
@@ -213,7 +271,8 @@ impl DevWeights {
         up.be.place_hint(parts - 1, 2).map_err(dev)?;
         let hc_head = up.hc(&w.hc_head)?;
         let output = up.qmat(&w.output, 1)?;
-        Ok(DevWeights { blocks, hc_head, output, rope, bytes: 0 })
+        let has_paged_experts = blocks.iter().any(|b| b.moe.paged.is_some());
+        Ok(DevWeights { blocks, hc_head, output, rope, bytes: 0, has_paged_experts })
     }
 }
 

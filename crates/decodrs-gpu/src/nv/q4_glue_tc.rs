@@ -89,6 +89,18 @@ fn nt(r: usize) -> usize {
 }
 
 impl NvBackend {
+    /// The two-part tiled kernels' dynamic shared memory limit, set once per
+    /// device (setting it before every launch stalls the stream).
+    fn p1_smem_once(&mut self) -> Result<()> {
+        if !self.q4g_p1_smem_set {
+            for name in ["q4g_tc_down_p1", "q4g_tc_down_h_p1", "q4g_tc_up_p1"] {
+                self.set_max_smem(name, P1_SMEM)?;
+            }
+            self.q4g_p1_smem_set = true;
+        }
+        Ok(())
+    }
+
     pub(super) fn tc_down(&mut self, d: &TcDown) -> Result<()> {
         let ng = d.k.div_ceil(2560);
         let (name, ot, rt, threads) = if d.r < tiled_min() {
@@ -125,7 +137,7 @@ impl NvBackend {
         ];
         let smem = if name.ends_with("_p1") && threads == 256 { P1_SMEM } else { 0 };
         if smem > 0 {
-            self.set_max_smem(name, smem)?;
+            self.p1_smem_once()?;
         }
         self.launch(name, (ot as u32, (rt * ng) as u32), threads, smem, &args)
     }
@@ -147,7 +159,7 @@ impl NvBackend {
             return self.launch(name, (n.div_ceil(16) as u32, r.div_ceil(8 * t) as u32), 128, 0, &args);
         }
         if mix_p1() {
-            self.set_max_smem("q4g_tc_up_p1", P1_SMEM)?;
+            self.p1_smem_once()?;
             return self.launch("q4g_tc_up_p1", (n.div_ceil(16) as u32, r.div_ceil(64) as u32), 128, P1_SMEM, &args);
         }
         self.launch("q4g_tc_up", (n.div_ceil(16) as u32, r.div_ceil(64) as u32), 128, 0, &args)

@@ -885,6 +885,25 @@ pub trait Backend {
         self.load_qmat_glu_scaled(fmt, gate, up, nff, cols, n_mat, None)
     }
 
+    /// Convert one matrix (`n_mat = 1`) from raw ggml row bytes into this backend's
+    /// device-packed byte layout (identity on CPU; `qmat::to_device` on NVIDIA).
+    fn pack_qmat_mat(&self, _fmt: qmat::QFmt, raw: &[u8], _rows: usize, _cols: usize) -> Vec<u8> {
+        raw.to_vec()
+    }
+
+    /// Overwrite matrix `slot` (`0..dst.n_mat`) inside a resident [`QMat`] with
+    /// pre-packed bytes from [`Self::pack_qmat_mat`] and optional per-matrix `scale`.
+    fn upload_qmat_slot(&mut self, dst: &QMat, slot: usize, packed: &[u8], scale: Option<f32>) -> Result<()> {
+        if slot >= dst.n_mat {
+            return Err(Error::Shape(format!("upload_qmat_slot: slot {slot} >= n_mat {}", dst.n_mat)));
+        }
+        self.upload(View { buf: dst.buf, off: slot * packed.len() }, packed)?;
+        if let (Some(sb), Some(sc)) = (dst.scale, scale) {
+            self.upload(View { buf: sb, off: slot * 4 }, &sc.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Like [`Backend::load_qmat_glu`], with an optional per-expert output scale
     /// (shared by `gate_e` and `up_e`, e.g. NVFP4 `weight_scale_2`).
     #[allow(clippy::too_many_arguments)]

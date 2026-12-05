@@ -107,4 +107,37 @@ impl Nv2Backend {
         self.cur = d;
         self.nv[d].q4_hc_post(&Q4HcPost { xn, g, cur, ..*a })
     }
+
+    /// The quantized mixer on the card of its matrices (all on one card).
+    pub(crate) fn q4_mix_q_fw(&mut self, a: &crate::q4::Q4MixQ) -> Result<()> {
+        let (d, down) = self.qmat_on(&a.down)?;
+        let (du, up) = self.qmat_on(&a.up)?;
+        let inject = match &a.inject {
+            Some(w) => {
+                let (di, wi) = self.qmat_on(w)?;
+                if di != d {
+                    return Err(crate::Error::Shape("q4_mix_q: matrices on different cards".into()));
+                }
+                Some(wi)
+            }
+            None => None,
+        };
+        if du != d {
+            return Err(crate::Error::Shape("q4_mix_q: matrices on different cards".into()));
+        }
+        let (nr, w) = (a.n_rows, a.hc * a.n);
+        let add = match &a.add {
+            Some(x) => Some(self.q4_add(d, x, nr, a.n, a.hc)?),
+            None => None,
+        };
+        let res = if add.is_some() { self.rw(d, a.res, nr * w * 4)? } else { self.rd(d, a.res, nr * w * 4)? };
+        let norm = self.rd(d, a.norm, w * 4)?;
+        let cur = self.wr(d, a.cur, nr * a.n * 4)?;
+        let inj = if inject.is_some() { self.wr(d, a.inj, nr * a.hc * 4)? } else { a.inj };
+        let xn = self.wr(d, a.xn, nr * w * 4)?;
+        let lo = self.wr(d, a.lo, nr * a.down.rows * 4)?;
+        let g = self.wr(d, a.g, nr * w * 4)?;
+        self.cur = d;
+        self.nv[d].q4_mix_q(&crate::q4::Q4MixQ { res, add, norm, down, inject, up, cur, inj, xn, lo, g, ..*a })
+    }
 }

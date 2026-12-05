@@ -37,6 +37,7 @@
 pub mod quant;
 pub mod nvfp4;
 pub mod dequant;
+pub mod integrity;
 pub mod iq_tables;
 pub mod quant_iq;
 pub mod quant_k_more;
@@ -370,6 +371,7 @@ pub struct GgufFile {
     meta_index: HashMap<String, usize>,
     tensors: Vec<TensorInfo>,
     tensor_index: HashMap<String, usize>,
+    sidecar: Option<integrity::Sidecar>,
 }
 
 /// Bounds-checked little-endian cursor over the mapped file.
@@ -499,7 +501,18 @@ impl GgufFile {
         // SAFETY: the mapping is read-only; we rely on the file not being
         // truncated while mapped (same assumption every mmap loader makes).
         let mmap = unsafe { Mmap::map(&file)? };
-        Self::parse(mmap)
+        let mut g = Self::parse(mmap)?;
+        if integrity::enabled() {
+            match integrity::Sidecar::open(path, g.mmap.len() as u64) {
+                Some(Ok(sc)) => {
+                    eprintln!("gguf   verify_host: loaded {}.sums ({} blocks)", path.display(), sc.n_blocks());
+                    g.sidecar = Some(sc);
+                }
+                Some(Err(e)) => return Err(Error::Format(format!("host integrity sidecar invalid: {e}"))),
+                None => eprintln!("gguf   verify_host: {}.sums not found; running unchecked", path.display()),
+            }
+        }
+        Ok(g)
     }
 
     fn parse(mmap: Mmap) -> Result<Self, Error> {
@@ -604,7 +617,32 @@ impl GgufFile {
             meta_index,
             tensors,
             tensor_index,
+            sidecar: None,
         })
+    }
+
+    /// True if a `<shard>.sums` host-integrity sidecar is attached (`DECODRS_VERIFY_HOST=1`).
+    #[inline]
+    pub fn has_sidecar(&self) -> bool {
+        self.sidecar.is_some()
+    }
+
+    /// Verify the 4 KiB file blocks covering `slice` (which must borrow from this file's mmap)
+    /// against the attached sidecar. No-op if no sidecar is attached.
+    #[inline]
+    pub fn verify_slice(&self, slice: &[u8], label: &str) -> Result<(), String> {
+        let Some(sc) = self.sidecar.as_ref() else {
+            return Ok(());
+        };
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let base = self.mmap.as_ptr() as usize;
+        let ptr = slice.as_ptr() as usize;
+        if ptr < base || ptr.saturating_add(slice.len()) > base + self.mmap.len() {
+            return Ok(());
+        }
+        sc.verify_range(&self.mmap, ptr - base, slice.len(), label)
     }
 
     pub fn version(&self) -> u32 {

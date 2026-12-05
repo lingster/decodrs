@@ -22,6 +22,7 @@ pub mod block;
 pub mod host;
 pub mod layout;
 pub mod memory;
+pub mod paged_exp;
 pub mod pass;
 pub mod seqs;
 pub mod spec;
@@ -102,10 +103,16 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
 
     /// The host side (hyper-parameters, `token_embd`, the n-gram table) stays
     /// in `model`; every other weight is uploaded.
-    pub fn new(mut be: B, model: std::sync::Arc<Qwen4Model>, o: &Q4BatchOptions) -> Result<Self, String> {
+    pub fn new(be: B, model: std::sync::Arc<Qwen4Model>, o: &Q4BatchOptions) -> Result<Self, String> {
+        Self::new_with_expert_cache(be, model, o, paged_exp::env_expert_cache_slots())
+    }
+
+    /// Like [`Self::new`], with an explicit per-layer LRU expert cache slot count
+    /// (`Some(slots)` where `k <= slots < n_expert` enables host-backed Paged Experts).
+    pub fn new_with_expert_cache(mut be: B, model: std::sync::Arc<Qwen4Model>, o: &Q4BatchOptions, expert_cache_slots: Option<usize>) -> Result<Self, String> {
         let hp = model.hparams().clone();
         let split = o.split.unwrap_or(hp.n_layer / 2).min(hp.n_layer);
-        let w = DevWeights::upload(&mut be, &hp, model.weights(), split, o.n_ctx)?;
+        let w = DevWeights::upload_with_cache(&mut be, &hp, model.weights(), split, o.n_ctx, expert_cache_slots)?;
         let arena = Arena::new(&mut be, &hp, o.max_rows, o.max_seqs.min(o.max_rows))?;
         let budget = match o.budget_bytes {
             0 => be.mem_info().map_err(dev)?.0.checked_sub(o.keep_free).ok_or("qwen4 batch: no device memory left for a sequence pool")?,
@@ -140,6 +147,22 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
     }
     pub fn weight_bytes(&self) -> usize {
         self.w.bytes
+    }
+
+    /// Aggregate `(hits, misses)` across all layers if paged experts are active (`None` otherwise).
+    pub fn paged_expert_stats(&self) -> Option<(u64, u64)> {
+        if !self.w.has_paged_experts {
+            return None;
+        }
+        let (mut h, mut m) = (0u64, 0u64);
+        for b in &self.w.blocks {
+            if let Some(p) = &b.moe.paged {
+                let (lh, lm) = p.stats();
+                h += lh;
+                m += lm;
+            }
+        }
+        Some((h, m))
     }
 
     /// The memory plan in words, with what it means for the scheduler:

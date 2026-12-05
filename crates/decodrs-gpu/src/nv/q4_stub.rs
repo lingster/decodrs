@@ -7,8 +7,8 @@
 
 use super::NvBackend;
 use crate::q4::{
-    DFlashAttn, DFlashCapFeat, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4Ple, Q4Router,
-    Q4Select, Qwen4Ops,
+    DFlashAttn, DFlashCapFeat, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4MixQ, Q4Ple,
+    Q4Router, Q4Select, Qwen4Ops,
 };
 use crate::{QLinear, Result};
 
@@ -34,7 +34,12 @@ impl Qwen4Ops for NvBackend {
         self.enter()?;
         self.q4_mix_impl(a)
     }
-    // the quantized mixer's glue (q4_hc.rs); q4_mix_q is the default composition
+    // the quantized mixer (q4_hc_epi.rs: its glue in the products'
+    // epilogues where it can) and its glue ops (q4_hc.rs)
+    fn q4_mix_q(&mut self, a: &Q4MixQ) -> Result<()> {
+        self.enter()?;
+        self.q4_mix_q_nv(a)
+    }
     fn q4_hc_pre(&mut self, a: &Q4HcPre) -> Result<()> {
         self.enter()?;
         self.q4_hc_pre_nv(a)

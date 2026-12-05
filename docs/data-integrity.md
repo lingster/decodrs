@@ -46,7 +46,12 @@ weight wrong at load looks like. Two places can produce it and only one is cover
 
 Which of the two it was is not known.
 
-## Proposal: check host bytes as they are read (not built)
+## Host-side verification (implemented 2026-12-05)
+
+Built in `crates/decodrs-gguf/src/integrity.rs` (sidecar builder/verifier + `O_DIRECT` mismatch
+diagnosis) and CLI `crates/decodrs-gguf/examples/gguf_sums.rs` (`gguf_sums build|verify <shard>`),
+wired into `GgufFile`, `Mat::row_bytes_of`, and `qwen4/batch/upload.rs` under `DECODRS_VERIFY_HOST=1`.
+Original design notes below:
 
 Check file bytes against a sidecar of block sums at the moment they are used.
 

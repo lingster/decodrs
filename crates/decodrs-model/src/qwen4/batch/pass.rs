@@ -104,7 +104,7 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         self.tick("upload")?;
         // Pause pass replay for large prompt passes; resume for decode/small passes.
         // When profiling, tracing, or capturing/verifying, pause replay unless explicitly enabled.
-        let replay_n = if self.prof.is_some() || self.trace.is_some() || (self.capture.is_some() && !spec_replay_enabled()) {
+        let replay_n = if self.prof.is_some() || self.trace.is_some() || self.w.has_paged_experts || (self.capture.is_some() && !spec_replay_enabled()) {
             usize::MAX
         } else {
             self.n

@@ -74,9 +74,10 @@ Inkling's and Qwen4's single stream above already go through the scheduler path.
 | Qwen3.8-Flash-Next Coder (2x 3090 split), llama.cpp | 128 / 2,111 / 8,255 | 368 / 1,615 / 2,029 | 70.4 / 69.1 / 68.4 | reference |
 | Qwen3.8-Flash-Next Coder (2x 3090 split), decodrs | same | 1,583 / 2,908 / 2,073 | 87.7 / 85.3 / 86.3 | quiet host |
 | Qwen4-35B-A3B UD-IQ4_XS (1x 3090), llama.cpp | 98 / 2,081 / 8,225 | 586 / 2,760 / 3,358 | 110.3 / 109.0 / 107.1 | reference |
-| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs | same | 2,048 / 3,094 / 2,935 | 147.5 / 144.5 / 144.8 | fused GDN + pass replay + k=1 argmax |
-| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs + DFlash2 | same | 2,034 / 3,084 / 2,930 | 241.9 / 182.9 / 161.6 | exact match vs plain; unbroken CUDA graph |
-| Qwen4-35B-A3B NVFP4 (1x 3090), decodrs + DFlash2 | same | 2,026 / 3,060 / 2,902 | 226.3 / 157.3 / 159.8 | `RadixArk/Qwen4-35B-A3B-NVFP4`; in-proc 208.6 tok/s |
+| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs | same | 2,048 / 3,105 / 2,942 | 148.4 / 145.4 / 144.8 | fused GDN + pass replay + q4_hc_epi + k=1 argmax |
+| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs + DFlash2 | same | 2,040 / 3,082 / 2,929 | 245.6 / 183.4 / 164.1 | exact match vs plain; unbroken CUDA graph + q4_hc_epi |
+| Qwen4-35B-A3B NVFP4 (1x 3090), decodrs + DFlash2 | same | 2,062 / 3,063 / 2,904 | 230.5 / 158.1 / 159.3 | `RadixArk/Qwen4-35B-A3B-NVFP4`; in-proc 214.4 tok/s (math 251.6) |
+| Qwen4-35B-A3B NVFP4 + DFlash2 (16 GB paged mode, 160/256) | in-proc | — | 122.1 avg (142.9 math) | `DECODRS_Q4_EXPERT_CACHE=160` (12.90 GiB GPU weights + 287 MiB draft) |
 
 ### Rows per pass, one card (summed tok/s)
 

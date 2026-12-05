@@ -184,7 +184,10 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         self.tick("moe: router")?;
         // u32 expert ids, handed over as their f32 bit patterns
         self.emit(il, "moe_ids", a.ids, k)?;
-        if let Glu::Fused(glu) = &m.experts {
+        if let Some(pe) = &m.paged {
+            pe.run_moe(self.be, m.sh_gate, m.sh_up, m.shared_down, a.cur, a.ids, k, a.act, a.src, a.sh_gu, a.shared, n, hp.n_embd, hp.n_ff_exp, m.sh_gate.rows)?;
+            self.tick("moe: paged experts (routed + shared)")?;
+        } else if let Glu::Fused(glu) = &m.experts {
             // routed and shared experts in one op (the shared expert's
             // products ride in the routed launches where the backend can)
             let q = QMoe { glu: *glu, down: m.down, sh_gate: m.sh_gate, sh_up: m.sh_up, sh_down: m.shared_down, x: a.cur, ids: a.ids, k, act: a.act, y: a.src, sh_gu: a.sh_gu, sh_y: a.shared, n_rows: n };

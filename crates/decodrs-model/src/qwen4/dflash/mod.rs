@@ -141,6 +141,13 @@ struct DevDraftLayer {
     v_cache: Buf,
 }
 
+/// Snapshot of the 5-layer DFlash2 ring KV cache (~20 MiB) for O(1) multi-turn prefix reuse.
+pub struct DraftKvSnap {
+    k_cache: Vec<Buf>,
+    v_cache: Vec<Buf>,
+    pub ctx_len: usize,
+}
+
 /// GPU-resident DFlash2 drafter weights (~277 MiB), 5-layer ring KV cache (~5 MiB), and scratch.
 pub struct DFlashDevice {
     pub hp: DFlashHparams,
@@ -292,6 +299,40 @@ impl DFlashDevice {
 
     pub fn reset(&mut self) {
         self.ctx_len = 0;
+    }
+
+    /// Allocate a reusable snapshot buffer for this drafter's ring KV cache.
+    pub fn alloc_kv_snap<B: Qwen4Ops>(&self, be: &mut B) -> Result<DraftKvSnap, String> {
+        let kv_bytes = self.hp.sliding_window * self.hp.num_kv_heads * self.hp.head_dim * 2;
+        let mut k_cache = Vec::with_capacity(self.layers.len());
+        let mut v_cache = Vec::with_capacity(self.layers.len());
+        for _ in 0..self.layers.len() {
+            k_cache.push(be.alloc(kv_bytes).map_err(dev)?);
+            v_cache.push(be.alloc(kv_bytes).map_err(dev)?);
+        }
+        Ok(DraftKvSnap { k_cache, v_cache, ctx_len: 0 })
+    }
+
+    /// Copy the current ring KV cache into `snap`.
+    pub fn save_kv_snap<B: Qwen4Ops>(&self, be: &mut B, snap: &mut DraftKvSnap) -> Result<(), String> {
+        let kv_bytes = self.hp.sliding_window * self.hp.num_kv_heads * self.hp.head_dim * 2;
+        for (i, l) in self.layers.iter().enumerate() {
+            be.copy(l.k_cache.into(), snap.k_cache[i].into(), kv_bytes).map_err(dev)?;
+            be.copy(l.v_cache.into(), snap.v_cache[i].into(), kv_bytes).map_err(dev)?;
+        }
+        snap.ctx_len = self.ctx_len;
+        Ok(())
+    }
+
+    /// Restore the ring KV cache from `snap`.
+    pub fn restore_kv_snap<B: Qwen4Ops>(&mut self, be: &mut B, snap: &DraftKvSnap) -> Result<(), String> {
+        let kv_bytes = self.hp.sliding_window * self.hp.num_kv_heads * self.hp.head_dim * 2;
+        for (i, l) in self.layers.iter().enumerate() {
+            be.copy(snap.k_cache[i].into(), l.k_cache.into(), kv_bytes).map_err(dev)?;
+            be.copy(snap.v_cache[i].into(), l.v_cache.into(), kv_bytes).map_err(dev)?;
+        }
+        self.ctx_len = snap.ctx_len;
+        Ok(())
     }
 
     /// Project `n_rows` target aux hidden states (`[n_rows, nf * H]`) and write K/V

@@ -145,6 +145,9 @@ impl Backend for Nv2Backend {
     fn load_qmat(&mut self, fmt: crate::qmat::QFmt, data: &[u8], rows: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<crate::QMat> {
         self.load_qmat_impl(fmt, data, rows, cols, n_mat, scale)
     }
+    fn pack_qmat_mat(&self, fmt: crate::qmat::QFmt, raw: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+        crate::qmat::to_device(fmt, raw, rows, cols, 1)
+    }
     fn linear_q(&mut self, w: &crate::QMat, x: View, y: View, n_rows: usize) -> Result<()> {
         self.linear_q_impl(w, x, y, n_rows)
     }

@@ -123,6 +123,9 @@ pub(crate) fn choose(m: usize, n: usize, k: usize, glu: bool, _sms: usize) -> us
             (0..=16, _) => "t3",
             (17..=128, 2) => "n2",
             (17..=128, _) => "n3",
+            // 129..=256 rows into <= 1024 outputs: w (64x32, 128 CTAs) fills all 82 SMs
+            // whereas m (64x64) only launches 64 CTAs (-7.3% attn_out, -4.8% down at m=256).
+            (129..=256, _) if n <= 1024 => "w",
             _ => "m",
         }
     } else {

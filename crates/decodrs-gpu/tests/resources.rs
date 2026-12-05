@@ -408,6 +408,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q5_0_mv_gin", 80, 0),
     ("iq4nl_mv_gin", 80, 0),
     ("q8_mv_gin", 80, 0),
+    // the quantized mixer's products with its glue in the epilogue
+    // (kernels/qhc_mv.ptx): the few-row budget
+    ("q8_mv_many_hclo", 80, 0),
+    ("q5k_mv_many_hclo", 80, 0),
+    ("q8_mv_hcpost", 80, 0),
+    ("q6k_mv_hcpost", 80, 0),
+    ("q5k_mv_hcpost", 80, 0),
     // the shared expert riding in the routed experts' launches
     // (kernels/ride_mv.ptx): the routed body and the shared products'
     // bodies in one entry, qmix_mv_many_d's budget

@@ -141,6 +141,7 @@ mod q4_glue_tc;
 mod q4_glue_ple;
 mod q4_glue_router;
 mod q4_hc;
+mod q4_hc_epi;
 mod q4_gdn;
 mod ink_glue;
 mod ink_glue_conv;
@@ -369,6 +370,7 @@ pub struct NvBackend {
     pub(crate) q3_carry: Option<q3_carry::Q3Carry>,
     pub(crate) q3_dmf_smem_set: u8,
     pub(crate) q3_dmf_calls: u64,
+    pub(crate) q4g_p1_smem_set: bool,
     pub(crate) attn_mma_ck_smem_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
     pub(crate) stage: stage::Stage,
@@ -534,6 +536,7 @@ impl NvBackend {
                 q3_carry: None,
                 q3_dmf_smem_set: 0,
                 q3_dmf_calls: 0,
+                q4g_p1_smem_set: false,
                 attn_mma_ck_smem_set: false,
                 stage: Default::default(),
             })

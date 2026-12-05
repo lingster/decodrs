@@ -36,6 +36,7 @@ impl<B: Qwen4Ops> Up<'_, B> {
         let fmt = qfmt(m.ggml_type(), m.name())?;
         // an expert stack is the whole tensor; a 2-D matrix may be a fused projection's rows
         let bytes = if n_mat > 1 { m.tensor_bytes() } else { m.rows_bytes() };
+        m.verify_host_bytes(bytes)?;
         self.bytes += bytes.len() + scale.map_or(0, |s| s.len() * 4);
         self.be.set_upload_label(m.name());
         self.be.load_qmat(fmt, bytes, m.n_out, m.n_in, n_mat, scale).map_err(|e| format!("{}: {}", m.name(), dev(e)))
@@ -52,8 +53,16 @@ impl<B: Qwen4Ops> Up<'_, B> {
     /// F32 / BF16 as stored, anything else as F32.
     pub fn dense(&mut self, m: &Mat) -> Result<Dense, String> {
         let (buf, dtype) = match m.ggml_type() {
-            ggml_type::F32 => (self.raw(m.rows_bytes())?, DType::F32),
-            ggml_type::BF16 => (self.raw(m.rows_bytes())?, DType::BF16),
+            ggml_type::F32 => {
+                let b = m.rows_bytes();
+                m.verify_host_bytes(b)?;
+                (self.raw(b)?, DType::F32)
+            }
+            ggml_type::BF16 => {
+                let b = m.rows_bytes();
+                m.verify_host_bytes(b)?;
+                (self.raw(b)?, DType::BF16)
+            }
             _ => (self.vec(&m.to_f32())?, DType::F32),
         };
         Ok(Dense { buf, dtype, rows: m.n_out, cols: m.n_in })
@@ -70,11 +79,15 @@ impl<B: Qwen4Ops> Up<'_, B> {
             return Ok(Glu::Split { gate: self.qmat_scaled(gate, n_mat, gate_scale)?, up: self.qmat_scaled(up, n_mat, up_scale)? });
         }
         let fmt = qfmt(gate.ggml_type(), gate.name())?;
-        self.bytes += gate.tensor_bytes().len() + up.tensor_bytes().len() + gate_scale.map_or(0, |s| s.len() * 4);
+        let gb = gate.tensor_bytes();
+        let ub = up.tensor_bytes();
+        gate.verify_host_bytes(gb)?;
+        up.verify_host_bytes(ub)?;
+        self.bytes += gb.len() + ub.len() + gate_scale.map_or(0, |s| s.len() * 4);
         self.be.set_upload_label(gate.name());
         let m = self
             .be
-            .load_qmat_glu_scaled(fmt, gate.tensor_bytes(), up.tensor_bytes(), nff, gate.n_in, n_mat, gate_scale)
+            .load_qmat_glu_scaled(fmt, gb, ub, nff, gate.n_in, n_mat, gate_scale)
             .map_err(|e| format!("{}: {}", gate.name(), dev(e)))?;
         Ok(Glu::Fused(m))
     }

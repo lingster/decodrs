@@ -79,6 +79,22 @@ pub fn run_mix_q<B: Q4Be + Backend>(
     norm: &[f32],
     poison: bool,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    run_mix_q_as(be, wq, r, res, add, norm, poison, false)
+}
+
+/// [`run_mix_q`], or (`composed`) its definition `mix_q_composed` on the
+/// same backend.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mix_q_as<B: Q4Be + Backend>(
+    be: &mut B,
+    wq: &MixQW,
+    r: usize,
+    res: &[f32],
+    add: Option<&(OutIn, &[f32])>,
+    norm: &[f32],
+    poison: bool,
+    composed: bool,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let (n, rank) = (wq.n, wq.rank);
     let w = HC * n;
     let mut b = Bufs::default();
@@ -105,7 +121,11 @@ pub fn run_mix_q<B: Q4Be + Backend>(
     if poison {
         be.poison();
     }
-    be.q4_mix_q(&a).unwrap();
+    if composed {
+        decodrs_gpu::q4::mix_q_composed(be, &a).unwrap();
+    } else {
+        be.q4_mix_q(&a).unwrap();
+    }
     let out = (get(be, a.res, r * w), get(be, a.cur, r * n), if inject.is_some() { get(be, a.inj, r * HC) } else { Vec::new() });
     for m in [Some(down), inject, Some(up)].into_iter().flatten() {
         be.free(m.buf).unwrap();

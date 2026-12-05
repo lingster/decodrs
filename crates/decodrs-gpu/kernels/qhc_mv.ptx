@@ -1,0 +1,81 @@
+// The quantized hyper-connection mixer's products with their glue in the
+// epilogue (Qwen4-35B-A3B: hc_*_down / inject Q8_0 or Q5_K, hc_*_up Q6_K
+// or Q5_K; host side src/nv/q4_hc_epi.rs):
+//
+//   *_mv_many_hclo  the down and inject products in one launch (q_mv.inc's
+//                   several-products kernel), each output then as q4g_hc_lo
+//                   computes it: lo = silu(y * inv), inj = y * inv (byte j
+//                   of p_hcm: 1 silu, 2 scale).
+//   *_mv_hcpost     the up product (rows = 4 n): a CTA computes the tile of
+//                   output channels [32 t, 32 t + 32) of all four streams
+//                   (four tiles, each summed as the product alone sums it),
+//                   then q4g_hc_post's gate and mean into cur [R][n].
+//
+// The products' bits are the few-row kernels' (src/qmat/arith.rs), the glue
+// the glue kernels' instructions: the outputs equal the three-launch
+// composition (pre, down + inject, lo, up, post) bit for bit.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+#include "inkg_math.inc"
+#include "q4g_common.inc"
+#include "kq.inc"
+
+.extern .shared .align 16 .b8 qmv_sm[];
+
+#def MV_FAST 1
+#include "q_mv.inc"
+#include "q_mv_stage.inc"
+#include "q_mv_hc.inc"
+#include "kq_mv.inc"
+#include "q8_mv.inc"
+#def HCLO 1
+
+// MV_MANY_PARAMS + the epilogue modes and 1 / hc
+#macro MV_HCLO_PARAMS name
+.visible .entry $(name)(
+    .param .u32 p_cols, .param .u32 p_np, .param .u32 p_nt,
+    .param .u64 p_o0, .param .u64 p_w0, .param .u64 p_q0, .param .u64 p_d0, .param .u64 p_y0,
+    .param .u64 p_o1, .param .u64 p_w1, .param .u64 p_q1, .param .u64 p_d1, .param .u64 p_y1,
+    .param .u64 p_o2, .param .u64 p_w2, .param .u64 p_q2, .param .u64 p_d2, .param .u64 p_y2,
+    .param .u64 p_o3, .param .u64 p_w3, .param .u64 p_q3, .param .u64 p_d3, .param .u64 p_y3,
+    .param .u64 p_o4, .param .u64 p_w4, .param .u64 p_q4, .param .u64 p_d4, .param .u64 p_y4,
+    .param .u64 p_hcm, .param .f32 p_inv)
+#endmacro
+
+// MV_PARAMS + xn [R][4][n] and 1 / hc (p_y: cur [R][n])
+#macro MV_HCPOST_PARAMS name
+.visible .entry $(name)(
+    .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
+    .param .u64 p_xq, .param .u64 p_xd, .param .u32 p_xdiv, .param .u64 p_sc,
+    .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_np,
+    .param .u32 p_nt, .param .u64 p_xn, .param .f32 p_inv)
+#endmacro
+
+#MV_HCLO_PARAMS q8_mv_many_hclo
+{
+    #Q8_MV_BODY 1, 0, 0
+}
+
+#MV_HCLO_PARAMS q5k_mv_many_hclo
+{
+    #KQ_MV_BODY 1, 4, 1, 32, 1, 0, 0, 1, 0, 0
+}
+
+#MV_HCPOST_PARAMS q6k_mv_hcpost
+{
+    #KQ_MV_BODY 4, 4, 2, 16, 0, 32, 0, 1, 0, 0
+}
+
+#MV_HCPOST_PARAMS q5k_mv_hcpost
+{
+    #KQ_MV_BODY 4, 4, 1, 32, 1, 0, 0, 1, 0, 0
+}
+
+#MV_HCPOST_PARAMS q8_mv_hcpost
+{
+    #Q8_MV_BODY 4, 0, 0
+}
