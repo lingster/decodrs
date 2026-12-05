@@ -23,6 +23,15 @@ pub const Q4_CHUNK: usize = 128;
 fn span() -> usize {
     std::env::var("DECODRS_Q4_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
 }
+/// Opt-in Tensor-Core QSA kernel (`q4_attn_tc.ptx`, G <= 16, `DECODRS_Q4_ATTN_TC=1`):
+/// 1.37-1.50x faster in prefill and 1.20-1.25x faster at R=4..16 decode, with two-part
+/// f16 arithmetic (~1e-6 from f32 CUDA-core). Default stays CUDA-core (`q4_attn*.ptx`)
+/// to keep all recorded Qwen4 logit fingerprints and greedy gates bit-identical.
+fn attn_tc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DECODRS_Q4_ATTN_TC").is_ok_and(|v| v == "1"))
+}
+
 /// f32 per record: m, l, padding, acc[256].
 const Q4_REC: usize = Q4_HD + 4;
 
@@ -61,9 +70,12 @@ impl NvBackend {
             Some(s) => (self.ptr(s, nr * a.n_top * 4)?, a.ratio, a.n_top),
             None => (0, 0, 0),
         };
+        let want = std::env::var("DECODRS_Q4_HEADS").ok().and_then(|v| v.parse::<usize>().ok());
+        let use_tc = want.is_none() && attn_tc() && group > 0 && group <= 16;
+        let chunk = Q4_CHUNK;
         // the longest list a row of the call can have
         let max_keys = if sel != 0 { a.rows.max_kv.min(ntop * ratio + ratio - 1) } else { a.rows.max_kv };
-        let maxch = max_keys.div_ceil(Q4_CHUNK).max(1);
+        let maxch = max_keys.div_ceil(chunk).max(1);
         let pos = self.ptr(a.rows.pos, nr * 4)?;
         let seq = self.ptr(a.rows.seq, nr * 4)?;
         let part_bytes = nr * nh * maxch * Q4_REC * 4;
@@ -71,39 +83,68 @@ impl NvBackend {
         let pp = self.ptr(part.into(), part_bytes)?;
         let [tbl, stride, prows, bb] = c.args();
         let sp = span().max(1);
-        let want = std::env::var("DECODRS_Q4_HEADS").ok().and_then(|v| v.parse::<usize>().ok());
-        let (g, entry) = match want {
-            Some(w) => *fits.iter().find(|f| f.0 == w).unwrap_or(&fits[0]),
-            None => *fits.iter().find(|f| 2 * f.0 == group).or_else(|| fits.iter().find(|f| f.0 == group)).unwrap_or(&fits[0]),
-        };
-        let hs = group / g;
-        self.launch(
-            entry,
-            (maxch.div_ceil(sp) as u32, (nr * nkv * hs) as u32),
-            128,
-            0,
-            &[
-                Arg::Ptr(q),
-                Arg::Ptr(c.kbase),
-                Arg::Ptr(c.vbase),
-                tbl,
-                stride,
-                prows,
-                bb,
-                Arg::Ptr(pos),
-                Arg::Ptr(seq),
-                Arg::Ptr(sel),
-                Arg::U32(ratio as u32),
-                Arg::U32(ntop as u32),
-                Arg::Ptr(pp),
-                Arg::U32(nh as u32),
-                Arg::U32(nkv as u32),
-                Arg::F32(a.scale),
-                Arg::U32(maxch as u32),
-                Arg::U32(sp as u32),
-                Arg::U32(hs as u32),
-            ],
-        )?;
+        if use_tc {
+            self.launch(
+                "q4_attn_tc",
+                (maxch.div_ceil(sp) as u32, (nr * nkv) as u32),
+                128,
+                0,
+                &[
+                    Arg::Ptr(q),
+                    Arg::Ptr(c.kbase),
+                    Arg::Ptr(c.vbase),
+                    tbl,
+                    stride,
+                    prows,
+                    bb,
+                    Arg::Ptr(pos),
+                    Arg::Ptr(seq),
+                    Arg::Ptr(sel),
+                    Arg::U32(ratio as u32),
+                    Arg::U32(ntop as u32),
+                    Arg::Ptr(pp),
+                    Arg::U32(nh as u32),
+                    Arg::U32(nkv as u32),
+                    Arg::F32(a.scale),
+                    Arg::U32(maxch as u32),
+                    Arg::U32(sp as u32),
+                    Arg::U32(group as u32),
+                ],
+            )?;
+        } else {
+            let (g, entry) = match want {
+                Some(w) => *fits.iter().find(|f| f.0 == w).unwrap_or(&fits[0]),
+                None => *fits.iter().find(|f| 2 * f.0 == group).or_else(|| fits.iter().find(|f| f.0 == group)).unwrap_or(&fits[0]),
+            };
+            let hs = group / g;
+            self.launch(
+                entry,
+                (maxch.div_ceil(sp) as u32, (nr * nkv * hs) as u32),
+                128,
+                0,
+                &[
+                    Arg::Ptr(q),
+                    Arg::Ptr(c.kbase),
+                    Arg::Ptr(c.vbase),
+                    tbl,
+                    stride,
+                    prows,
+                    bb,
+                    Arg::Ptr(pos),
+                    Arg::Ptr(seq),
+                    Arg::Ptr(sel),
+                    Arg::U32(ratio as u32),
+                    Arg::U32(ntop as u32),
+                    Arg::Ptr(pp),
+                    Arg::U32(nh as u32),
+                    Arg::U32(nkv as u32),
+                    Arg::F32(a.scale),
+                    Arg::U32(maxch as u32),
+                    Arg::U32(sp as u32),
+                    Arg::U32(hs as u32),
+                ],
+            )?;
+        }
         self.launch(
             "q4_attn_merge",
             (nh as u32, nr as u32),
@@ -117,7 +158,7 @@ impl NvBackend {
                 Arg::Ptr(pp),
                 Arg::U32(nh as u32),
                 Arg::U32(maxch as u32),
-                Arg::U32(Q4_CHUNK as u32),
+                Arg::U32(chunk as u32),
                 Arg::Ptr(gate),
                 Arg::U32(a.gate_stride as u32),
                 Arg::Ptr(out),

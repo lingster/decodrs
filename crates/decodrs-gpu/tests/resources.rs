@@ -150,6 +150,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_attn_h6", 255, 20 * 1024),
     ("q4_attn_g8", 255, 28 * 1024),
     ("q4_attn_h4", 255, 16 * 1024),
+    ("q4_attn_tc", 168, 32 * 1024),
     ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),
