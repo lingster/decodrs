@@ -51,8 +51,8 @@
 <text class="ink val" x="671.3" y="185">100.6</text>
 <path class="s-one" d="M330,190h228.7a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-228.7z"/>
 <text class="ink val" x="568.7" y="201">69.8</text>
-<path class="s-ag1" d="M330,206h131.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-131.0z"/>
-<text class="ink val" x="471.0" y="217">40.5</text>
+<path class="s-ag1" d="M330,206h123.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-123.3z"/>
+<text class="ink val" x="463.3" y="217">38.2</text>
 <path class="s-ag2" d="M330,222h100.7a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-100.7z"/>
 <text class="ink val" x="440.7" y="233">31.4</text>
 <text class="ink" x="320" y="284.0" text-anchor="end">Qwen3.8-Flash-Next (GSQ-RCO Q2_0)</text>
@@ -67,16 +67,17 @@
 <text class="sub" x="320" y="381.0" text-anchor="end">vs llama.cpp -np 8, split over two cards</text>
 <path class="s-ref" d="M330,338h235.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-235.0z"/>
 <text class="ink val" x="575.0" y="349">71.7</text>
-<text class="sub note" x="336" y="365">decodrs, single-request server: not measured yet</text>
-<text class="sub note" x="336" y="381">decodrs agentic, one card: not measured yet</text>
-<text class="sub note" x="336" y="397">decodrs agentic, two cards: not measured yet</text>
+<text class="sub note" x="336" y="365">decodrs, single-request server: not applicable (does not fit one card)</text>
+<text class="sub note" x="336" y="381">decodrs agentic, one card: not applicable (does not fit one card)</text>
+<path class="s-ag2" d="M330,386h108.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-108.3z"/>
+<text class="ink val" x="448.3" y="397">33.7</text>
 <text class="ink" x="320" y="448.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
 <text class="sub" x="320" y="463.0" text-anchor="end">vs llama.cpp -np 8, one card · provisional</text>
 <path class="s-ref" d="M330,420h163.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-163.0z"/>
 <text class="ink val" x="503.0" y="431">50.1</text>
 <text class="sub note" x="336" y="447">decodrs, single-request server: not measured</text>
-<path class="s-ag1" d="M330,452h95.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-95.0z"/>
-<text class="ink val" x="435.0" y="463">29.7</text>
+<path class="s-ag1" d="M330,452h85.7a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-85.7z"/>
+<text class="ink val" x="425.7" y="463">26.9</text>
 <path class="s-ag2" d="M330,468h111.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-111.0z"/>
 <text class="ink val" x="451.0" y="479">34.5</text>
 </svg>

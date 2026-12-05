@@ -1,4 +1,12 @@
-# Handover, 2026-12-04 22:15
+# Handover, 2026-12-04 22:15 (Completed 2026-12-05)
+
+> **Status (2026-12-05):** All handover items and Qwen4 Options 1–4 are merged onto `main`:
+> - `0bec64a`: Merged `merge/qwen4` + `perf/q3-chunk256` after full CPU + GPU regression with `DECODRS_Q4_STRICT_FINGERPRINTS=1` (0 skips, 0 fingerprint mismatches; Qwen4-35B-A3B documented provisional for the 3/1,717 `p100_prose` greedy steps). Measured Qwen3.8-Flash-Next Coder single-stream (`87.7 / 85.3 / 86.3 tok/s`) and agentbench (`33.7 s`, `-53%`), plus Inkling 3-run quiet agentbench (`40.1 / 38.2 / 39.0 s`, zero repeat-run penalty). Logs: `/data/cache/bonsai/merge-q4-logs/r3/`.
+> - `a02ee19`: Split `crates/decodrs-server/src/lib.rs` into `lib.rs`, `routes.rs`, `generate.rs`, `chat.rs`.
+> - `5ebbf6d` (Option 3): Fused GDN (`kernels/q4_gdn_fused.ptx`) + CUDA-graph pass replay on `Qwen4Batch` (`<= 16` rows, bit-identical). Logs: `/data/cache/bonsai/opt-logs/opt3/`.
+> - `b041b59` (Option 2): Opt-in Tensor-Core QSA sparse GQA (`kernels/q4_attn_tc.ptx`, `DECODRS_Q4_ATTN_TC=1`, `+14.9%` at 32K prompt). Logs: `/data/cache/bonsai/opt-logs/opt2/`.
+> - `5254c0e` (Option 4): Native NVFP4 routed experts (`ride_fp4_glu`/`ride_fp4_down`), `moe_sort2` two-table dispatch, and `tools/convert_qwen4_nvfp4_gguf.py` (`RadixArk/Qwen4-35B-A3B-NVFP4`). Logs: `/data/cache/bonsai/opt-logs/opt4/`.
+> - `7aea246` (Option 1): DFlash2 speculative decoding (`kernels/dflash.ptx`, `tools/convert_dflash2_gguf.py`, O(1) rollback, `DECODRS_Q4_DFLASH`, exact greedy match, up to `237.6 tok/s` HTTP). Logs: `/data/cache/bonsai/opt-logs/opt1/` and `/data/cache/bonsai/opt-logs/final-http/`.
 
 Work was paused at the owner's request. Nothing is running on either GPU or on the host, and no
 server is listening on port 8080. Everything below is pushed to `origin`.

@@ -7,13 +7,10 @@ server path on an RTX 3080 and was first called bonsai-rs after that model. Mode
 - Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights)
 - Inkling-2-Mini (GGUF arch `inkling2_loop`, NVFP4 and Q8_0 weights)
 - Qwen3-0.6B, 16-bit and Q8_0 (arch `qwen3`); see [`docs/qwen3-port.md`](docs/qwen3-port.md)
-
-Ported on branches, not yet on `main` (measured 2026-12-04; see the tables below):
-
 - Qwen3.8-Flash-Next, GSQ-RCO Q2_0 and Coder builds (arch `qwen4exp`; one copy split across two
-  cards) on `port/qwen4exp`
-- Qwen4-35B-A3B, UD-IQ4_XS (arch `qwen4exp`; one copy per card): CPU reference and loading done,
-  runs on a GPU, accuracy checks against the reference still open, on `port/qwen4exp`
+  cards); see [`docs/qwen4exp-port.md`](docs/qwen4exp-port.md)
+- Qwen4-35B-A3B, UD-IQ4_XS and native NVFP4 with optional DFlash2 speculative decoding (arch
+  `qwen4exp`; one copy per card; provisional — see [`docs/qwen4-35b-accuracy.md`](docs/qwen4-35b-accuracy.md))
 
 Crates (`crates/*`):
 - `decodrs-api`    shared `Engine` trait
@@ -41,22 +38,27 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | reference: llama.cpp | 78.4 / 75.9 / 74.2 | | 373 / 1386 / 1558 | |
 | | | decodrs | 115.8 / 112.8 / 111.0 | +48% / +49% / +50% | 1260 / 2064 / 1900 | +238% / +49% / +22% |
 | Qwen3.8-Flash-Next (GSQ-RCO Q2_0) | 2x RTX 3090, layers split | reference: llama.cpp | 77.8 / 75.7 / 73.5 | | 531 / 1751 / 1983 | |
-| | | decodrs (branch `port/qwen4exp`) | 98.7 / 95.4 / 95.7 | +27% / +26% / +30% | 1711 / 3247 / 2241 | +222% / +85% / +13% |
+| | | decodrs | 104.2 / 102.5 / 102.8 | +34% / +35% / +40% | 1699 / 3239 / 2254 | +220% / +85% / +14% |
 | Qwen3.8-Flash-Next Coder (256 experts) | 2x RTX 3090, layers split | reference: llama.cpp | 70.4 / 69.1 / 68.4 | | 368 / 1615 / 2029 | |
-| | | decodrs | not measured yet | | not measured yet | |
+| | | decodrs | 87.7 / 85.3 / 86.3 | +25% / +23% / +26% | 1583 / 2908 / 2073 | +330% / +80% / +2% |
 | Qwen4-35B-A3B (UD-IQ4_XS) | RTX 3090 | reference: llama.cpp | 110.3 / 109.0 / 107.1 | | 586 / 2760 / 3358 | |
-| | | decodrs (branch `port/qwen4exp`, provisional) | 130.2 / 126.9 / 127.1 | +18% / +16% / +19% | 2038 / 3077 / 2916 | +248% / +11% / -13% |
+| | | decodrs (provisional) | 146.6 / 144.4 / 144.0 | +33% / +33% / +34% | 2041 / 3110 / 2945 | +248% / +13% / -12% |
+| | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 237.6 / 178.7 / 159.8 | +115% / +64% / +49% | 2016 / 3016 / 2863 | +244% / +9% / -15% |
+| Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 222.7 / 153.9 / 154.9 | +102% / +41% / +45% | 2035 / 2995 / 2844 | +247% / +9% / -15% |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
 
 The chart shows the 2,000-token column. Where the RTX 3080 reference prefill was measured as a
 range, the change and the bar use the middle of the range. Bonsai decodes with one drafted token
-per pass in both servers; Inkling and Qwen have no drafting in either. The Qwen3.8-Flash-Next
-decodrs row was taken with identical prompts (`--reasoning-effort default`) on the build whose
-real-model checks pass (17 of 17 next-token prompts, greedy differences at near-ties only). The
-Qwen4-35B-A3B decodrs rows are provisional: on that model 14 of 17 next-token prompts are inside
-the limits and one greedy check fails, and llama.cpp itself gives different answers there
-depending on how it batches the same tokens, so how to check it is not settled.
+per pass in both servers; Inkling, Qwen3.8-Flash-Next, and the plain Qwen4-35B-A3B row have no
+drafting in either. The DFlash2 rows use `RadixArk/Qwen4-35B-A3B-Dflash2` (7-token block drafting
+with O(1) state rollback; character-for-character identical output to plain decodrs on all prompts
+tested; NVFP4 change is shown against the llama.cpp UD-IQ4_XS reference because SGLang OOMs on one
+24 GB card). Both Qwen3.8-Flash-Next builds pass all real-model gates (17/17 next-token + greedy on
+General; 4/4 next-token + greedy on Coder) with strict recorded fingerprints. Qwen4-35B-A3B is
+labelled provisional: 17 of 17 next-token prompts pass, while `greedy_a3b` disagrees on 3 of 1,717
+teacher-forced steps (`p100_prose` steps 10, 83, 298) against a llama.cpp reference that itself
+varies with batching; see [`docs/qwen4-35b-accuracy.md`](docs/qwen4-35b-accuracy.md).
 
 ### Many short requests (Qwen3-0.6B)
 
@@ -116,14 +118,14 @@ against the reference server.
 | | decodrs agentic, a replica per card | 43.9 s | -66% | 0.76 / 1.39 s | 43.6 tok/s |
 | Inkling-2-Mini | reference: llama.cpp `-np 8`, one card | 100.6 s | | 3.86 / 42.0 s | 27.3 tok/s |
 | | decodrs single-request, one card | 69.8 s | -31% | 6.87 / 14.05 s | 106.8 tok/s |
-| | decodrs agentic, one card | 40.5 s | -60% | 1.21 / 2.78 s | 42.6 tok/s |
+| | decodrs agentic, one card | 38.2 s | -62% | 1.41 / 2.85 s | 50.5 tok/s |
 | | decodrs agentic, a replica per card | 31.4 s | -69% | 0.49 / 2.49 s | 75.6 tok/s |
 | Qwen3.8-Flash-Next | reference: llama.cpp `-np 8`, split over two cards | 68.2 s | | 2.10 / 21.35 s | 33.8 tok/s |
-| | decodrs agentic, split over two cards (branch `port/qwen4exp`) | 31.3 s | -54% | 0.55 / 1.72 s | 50.0 tok/s |
+| | decodrs agentic, split over two cards | 31.3 s | -54% | 0.55 / 1.72 s | 50.0 tok/s |
 | Qwen3.8-Flash-Next Coder | reference: llama.cpp `-np 8`, split over two cards | 71.7 s | | 2.30 / 21.88 s | 30.3 tok/s |
-| | decodrs agentic | not measured yet | | | |
+| | decodrs agentic, split over two cards | 33.7 s | -53% | 0.56 / 1.91 s | 42.3 tok/s |
 | Qwen4-35B-A3B | reference: llama.cpp `-np 8`, one card | 50.1 s | | 1.38 / 12.8 s | 39.8 tok/s |
-| | decodrs agentic, one card (branch `port/qwen4exp`, provisional) | 29.7 s | -41% | 0.57 s / not recorded | 65-70 tok/s |
+| | decodrs agentic, one card (provisional) | 26.9 s | -46% | 0.64 / 1.68 s | 79.5 tok/s |
 | | decodrs agentic, a copy per card (provisional) | 34.5 s | -31% | not recorded | 88-97 tok/s |
 
 ![Wall time of the agent benchmark per model and server](docs/agentic.svg)
@@ -137,20 +139,39 @@ opencode game, two-card serving, how each number was taken, what was not measure
 [`docs/model-benchmarks.md`](docs/model-benchmarks.md). Regenerate the charts with
 `python3 tools/plot_speeds.py` after adding a row.
 
-### Measured on branches, not yet in the tables above (2026-12-04)
+### Qwen4 optimizations and repeat-run serving (on `main`, 2026-12-05)
 
-- **Repeat runs on one server.** With the scheduler's eviction order rewritten (branch
-  `merge/qwen4`), Inkling's agent benchmark run three times in a row on one server and one card
-  took 38.9, 38.4 and 39.2 s, evaluating 32,714, 30,678 and 31,564 prompt tokens. Before, the
-  second run took 60.6 s against 46.3 s for the first, because a new session's fresh checkpoints
-  were evicted before a finished session's leftovers. The host was busy during the new runs.
-- **Qwen3.8-Flash-Next Coder:** its real-model checks pass on both cards (4 next-token prompts,
-  greedy differences at near-ties only). Its speed on decodrs has not been measured.
-- **SGLang for the other models:** only Qwen3-0.6B could be measured so far. A 4-bit AWQ build of
-  Bonsai's base model ran out of memory on one 24 GB card (the weights take 19.1 GB); a two-card
-  run and an unmerged-patch build for Qwen4-35B-A3B were prepared but not run. SGLang 1.0.0
-  cannot run Inkling-2-Mini on these cards (its attention path has no kernels for this GPU
-  generation), and Qwen3.8-Flash-Next does not fit in 48 GB there.
+- **Fused GDN + CUDA-graph pass replay (`q4_gdn_fused.ptx`).** Fused the 3-kernel GDN sequence
+  (`conv` + `rec` + `norm`) into one self-resetting CUDA-graph-safe launch (61 regs, 0 spills,
+  bit-identical) and enabled CUDA-graph pass replay for `<= 16` rows on single- and dual-card
+  Qwen4 batches (`+6.4%` to `+8.6%` decode on `q4_bench`; 35B-A3B plain HTTP decode rose from
+  `130.2 / 126.9 / 127.1` to `146.6 / 144.4 / 144.0 tok/s` and Flash-Next General from `98.7 / 95.4 / 95.7`
+  to `104.2 / 102.5 / 102.8 tok/s`).
+- **Opt-in Tensor-Core QSA attention (`DECODRS_Q4_ATTN_TC=1`, `q4_attn_tc.ptx`).** Coalesced
+  split-K/V `cp.async.cg` + two-part f16 `m16n8k16` MMA kernel for QSA sparse GQA (154 regs, 32 KiB
+  smem, 0 spills): up to `1.50x` faster attention at 16K context and `+14.9%` end-to-end prefill at
+  32K context on Qwen4-35B-A3B (`2,783 -> 3,198 tok/s`, `+7.9%` on Flash-Next General). Kept opt-in
+  because two-part f16 rounding (`~1e-6`) shifts strict bit-exact fingerprints.
+- **Native NVFP4 routed experts (`ride_fp4_glu`, `ride_fp4_down`).** Supports per-expert tensor
+  scales and fused gate+up NVFP4 mat-vec alongside Q8_0 shared experts, with
+  `tools/convert_qwen4_nvfp4_gguf.py` converting `RadixArk/Qwen4-35B-A3B-NVFP4` into GGUF (19.22 GiB
+  on GPU, leaving a 2,711 MiB KV/state pool on one 24 GB RTX 3090 — `+434 MiB` over `UD-IQ4_XS`).
+- **DFlash2 speculative decoding (`DECODRS_Q4_DFLASH=<dflash2.gguf>`, `kernels/dflash.ptx`).**
+  Converts `RadixArk/Qwen4-35B-A3B-Dflash2` via `tools/convert_dflash2_gguf.py` (287 MiB Q8_0 GPU
+  weights + host-resident BF16 `CandidateSelector` codebooks), captures auxiliary hidden states at
+  layers `[20, 24, 28, 32, 36]`, drafts 7 tokens per step (`~2.3 ms`), verifies 8 rows via CUDA-graph
+  replay (`~13.5 ms`), and rolls back PLE/GDN/KV state in O(1) (`~0.3 ms`). Verified 100% greedy
+  token-for-token identical across 768 benchmark tokens (up to `224.7 tok/s` / `1.61x` on math on
+  NVFP4, `avg_acc=3.17 tok/step`) and up to `237.6 tok/s` (`2.15x` vs llama.cpp) over HTTP on
+  `UD-IQ4_XS`.
+- **Repeat runs on one server.** Rewriting the scheduler's eviction order removed the second-run
+  penalty on agentbench: three consecutive Inkling runs on one quiet card took `40.1`, `38.2`, and
+  `39.0 s` (`92.2% / 93.1% / 92.8%` prefix cache hit rate; previously `46.3 s` then `60.6 s`).
+- **SGLang comparison on other models.** Only Qwen3-0.6B runs head-to-head on these cards:
+  `RadixArk/Qwen4-35B-A3B-NVFP4` OOMs on one 24 GB RTX 3090 in SGLang (`22.30 GiB` allocated before
+  the `970 MiB` `lm_head`, and `--language-only` rejects `Qwen4ExpForConditionalGeneration`),
+  SGLang 1.0.0 lacks `sm_86` attention kernels for Inkling-2-Mini, and Qwen3.8-Flash-Next does not
+  fit in 48 GB there.
 
 ### Writing a small game with opencode (a sanity check, not a benchmark)
 
@@ -167,9 +188,9 @@ server exactly as you would run it.
 | Inkling-2-Mini | decodrs, `-np 8` | 1 | 381 s | 47 | 39,577 | 50,604 | 64.5 tok/s |
 | Inkling-2-Mini | decodrs, `--backend gpu2 -np 8` | 2 | 238 s | 43 | 29,098 | 45,204 | 81.8 tok/s |
 | Qwen3.8-Flash-Next | reference: llama.cpp, `-np 4`, split | 2 | did not finish (1,760 s) | 104 | 90,135 | 191,212 | 58.8 tok/s |
-| Qwen3.8-Flash-Next | decodrs, `--backend gpu2 -np 4` (branch `port/qwen4exp`) | 2 | 327 s | 44 | 31,465 | 31,596 | 83.1 tok/s |
+| Qwen3.8-Flash-Next | decodrs, `--backend gpu2 -np 4` | 2 | 327 s | 44 | 31,465 | 31,596 | 83.1 tok/s |
 | Qwen4-35B-A3B | reference: llama.cpp, `-np 4` | 1 | 588 s | 37 | 21,509 | 57,022 | 38.7 tok/s |
-| Qwen4-35B-A3B | decodrs, `-np 4` (branch `port/qwen4exp`) | 1 | 335 s | 49 | 44,235 | 113,295 | 75.4 tok/s |
+| Qwen4-35B-A3B | decodrs, `-np 4` (provisional) | 1 | 335 s | 49 | 44,235 | 113,295 | 75.4 tok/s |
 
 This is not scientific; read it as a reference for what day-to-day agent work feels like:
 

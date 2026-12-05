@@ -21,24 +21,26 @@ SINGLE = [
     ("Inkling-2-Mini (UD-Q4_K_XL)", "RTX 3090 · vs llama.cpp", "",
      {ONE: (112.8, 2064), REF: (75.9, 1386)}),
     ("Qwen3.8-Flash-Next (GSQ-RCO Q2_0)", "2x RTX 3090, split · vs llama.cpp", "",
-     {ONE: (95.4, 3247), REF: (75.7, 1751)}),
-    ("Qwen3.8-Flash-Next Coder (256 experts)", "2x RTX 3090, split · vs llama.cpp", "not measured yet",
-     {ONE: None, REF: (69.1, 1615)}),
+     {ONE: (102.5, 3239), REF: (75.7, 1751)}),
+    ("Qwen3.8-Flash-Next Coder (256 experts)", "2x RTX 3090, split · vs llama.cpp", "",
+     {ONE: (85.3, 2908), REF: (69.1, 1615)}),
     ("Qwen4-35B-A3B (UD-IQ4_XS)", "RTX 3090 · vs llama.cpp · provisional", "",
-     {ONE: (126.9, 3077), REF: (109.0, 2760)}),
+     {ONE: (144.4, 3110), REF: (109.0, 2760)}),
+    ("Qwen4-35B-A3B + DFlash2 (UD-IQ4_XS)", "RTX 3090 · vs llama.cpp · provisional", "",
+     {ONE: (178.7, 3016), REF: (109.0, 2760)}),
 ]
 # (model, sub-label, note, {series: wall seconds}); best of two runs where two were made
 AGENTIC = [
     ("Ternary Bonsai 2 27B (PTQ1_0)", "RTX 3090s · vs llama.cpp fork -np 8, one card", "not measured",
      {REF: 130.0, ONE: 76.5, AG1: 52.8, AG2: 43.9}),
     ("Inkling-2-Mini (UD-Q4_K_XL)", "RTX 3090s · vs llama.cpp -np 8, one card", "not measured",
-     {REF: 100.6, ONE: 69.8, AG1: 40.5, AG2: 31.4}),
+     {REF: 100.6, ONE: 69.8, AG1: 38.2, AG2: 31.4}),
     ("Qwen3.8-Flash-Next (GSQ-RCO Q2_0)", "vs llama.cpp -np 8, split over two cards", "not applicable (does not fit one card)",
      {REF: 68.2, ONE: None, AG1: None, AG2: 31.3}),
-    ("Qwen3.8-Flash-Next Coder (256 experts)", "vs llama.cpp -np 8, split over two cards", "not measured yet",
-     {REF: 71.7, ONE: None, AG1: None, AG2: None}),
+    ("Qwen3.8-Flash-Next Coder (256 experts)", "vs llama.cpp -np 8, split over two cards", "not applicable (does not fit one card)",
+     {REF: 71.7, ONE: None, AG1: None, AG2: 33.7}),
     ("Qwen4-35B-A3B (UD-IQ4_XS)", "vs llama.cpp -np 8, one card · provisional", "not measured",
-     {REF: 50.1, ONE: None, AG1: 29.7, AG2: 34.5}),
+     {REF: 50.1, ONE: None, AG1: 26.9, AG2: 34.5}),
 ]
 
 W, LEFT, PLOT, BAR, GAP, GROUP = 940, 330, 500, 14, 2, 20
@@ -119,9 +121,9 @@ def main(out_dir):
     both = [ONE, REF]
     write(f"{out_dir}/speeds.svg", "Single-stream speed at a 2K-token prompt",
           "Decode and prefill tokens per second for each model, decodrs against its reference server", both,
-          [("Decode, tok/s (higher is better)", SINGLE, both, lambda v: v and v[0], 125, [0, 25, 50, 75, 100, 125]),
-           ("Prefill, tok/s (higher is better)", SINGLE, both, lambda v: v and v[1], 3000,
-            [0, 500, 1000, 1500, 2000, 2500, 3000])])
+          [("Decode, tok/s (higher is better)", SINGLE, both, lambda v: v and v[0], 200, [0, 50, 100, 150, 200]),
+           ("Prefill, tok/s (higher is better)", SINGLE, both, lambda v: v and v[1], 3500,
+            [0, 500, 1000, 1500, 2000, 2500, 3000, 3500])])
     four = [REF, ONE, AG1, AG2]
     write(f"{out_dir}/agentic.svg", "Agent benchmark: a lead agent and six subagents, 34 requests",
           "Wall time of the agent benchmark for each model and server", four,

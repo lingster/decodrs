@@ -34,20 +34,20 @@ and 6, and name the report the numbers come from:
 
 ## 2. Model facts
 
-| | Ternary-Bonsai-2-27B | Inkling-2-Mini | Qwen3.8-Flash-Next (port in progress) |
-|---|---|---|---|
-| GGUF architecture | `qwen35` | `inkling2_loop` | `qwen4exp` |
-| Parameters | 27B (name) | 26.4B in the original checkpoint, vision tower included | 180B in the original checkpoint |
-| File served | `Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf` | `Inkling-2-Mini-UD-Q4_K_XL.gguf` | general: GSQ-RCO Q2_0; Coder: GSQ-RCO, 256 of 512 experts |
-| Weight formats that carry the bytes | PTQ1_0 ternary | NVFP4 (experts of 20 layers), Q8_0 (attention, head, experts of 4 layers) | general: Q2_0; Coder: IQ4_NL, IQ3_XXS, IQ2_S, IQ3_S |
-| Structure | recurrent and attention layers, MTP draft head | MoE, 128 experts, 8 used; 24 layers run as 48 visits (a looped core); 40 sliding-window and 8 full-attention cache slots | 48 blocks (36 recurrent, 12 attention), MoE with 512 experts, 10 used, per-layer n-gram table |
-| Weights on a card | about 5.6 GB (8,236 MiB in use with the draft head and a 28,672 context) | 16,801 MiB | general 37.6 GB file, Coder 29.6 GB file, across both cards; a 28.8 GB n-gram table on the host |
-| Cache pool left on one 24 GB card | 17,200 MiB = 1,075 pages | 6,112 MiB = 764 units | not measured |
-| Cache per 256 positions (a page) | 16 MiB | 8 MiB | not measured |
-| Fixed cost per live sequence or checkpoint | 160 MiB | 208 MiB | not measured |
-| What fits on one card | 45 subagents with 3,000 private tokens over a 15K shared prefix | two unshared 65,536-position sequences, or 18 of 4,096 | not measured |
-| Two-card mode in serving | a replica per card | a replica per card | one model split across the cards (it does not fit one) |
-| Drafting | MTP draft on the single-request path; none in the scheduler path | none | not built |
+| | Ternary-Bonsai-2-27B | Inkling-2-Mini | Qwen3.8-Flash-Next | Qwen4-35B-A3B (provisional) |
+|---|---|---|---|---|
+| GGUF architecture | `qwen35` | `inkling2_loop` | `qwen4exp` | `qwen4exp` |
+| Parameters | 27B (name) | 26.4B in the original checkpoint, vision tower included | 180B in the original checkpoint | 35B total, ~3B active |
+| File served | `Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf` | `Inkling-2-Mini-UD-Q4_K_XL.gguf` | general: GSQ-RCO Q2_0; Coder: GSQ-RCO, 256 of 512 experts | `UD-IQ4_XS` or `RadixArk/Qwen4-35B-A3B-NVFP4` (converted) |
+| Weight formats that carry the bytes | PTQ1_0 ternary | NVFP4 (experts of 20 layers), Q8_0 (attention, head, experts of 4 layers) | general: Q2_0; Coder: IQ4_NL, IQ3_XXS, IQ2_S, IQ3_S | `UD-IQ4_XS`: IQ4_XS + Q8_0; `NVFP4`: NVFP4 routed + Q8_0 shared/dense |
+| Structure | recurrent and attention layers, MTP draft head | MoE, 128 experts, 8 used; 24 layers run as 48 visits (a looped core); 40 sliding-window and 8 full-attention cache slots | 48 blocks (36 GDN, 12 QSA), MoE 512/256 experts, 10 used, PLE n-gram table | 40 blocks (30 GDN, 10 QSA), MoE 256 experts, 8 used, PLE n-gram table |
+| Weights on a card | about 5.6 GB (8,236 MiB in use with the draft head and a 28,672 context) | 16,801 MiB | general 37.6 GB file, Coder 29.6 GB file, split across two cards; 28.8 GB PLE on host | `UD-IQ4_XS`: 18.23 GiB; `NVFP4`: 19.22 GiB (+287 MiB optional DFlash2); 10.7 GiB PLE on host |
+| Cache pool left on one 24 GB card | 17,200 MiB = 1,075 pages | 6,112 MiB = 764 units | split across two cards | `UD-IQ4_XS`: 2,277 MiB; `NVFP4`: 2,711 MiB (2,000+ MiB with DFlash2) |
+| Cache per 256 positions (a page) | 16 MiB | 8 MiB | QSA sparse KV + GDN state | QSA sparse KV + GDN state |
+| Fixed cost per live sequence or checkpoint | 160 MiB | 208 MiB | see `docs/qwen4exp-port.md` | see `docs/qwen4exp-port.md` |
+| What fits on one card | 45 subagents with 3,000 private tokens over a 15K shared prefix | two unshared 65,536-position sequences, or 18 of 4,096 | split across two cards (does not fit one) | `-np 8 -c 20480` or `-np 1 -c 32768` (+DFlash2) |
+| Two-card mode in serving | a replica per card | a replica per card | one model split across two cards (`--backend gpu2`) | a replica per card (`--backend gpu2`) |
+| Drafting | MTP draft on the single-request path; none in the scheduler path | none | none | DFlash2 7-token block drafting (`DECODRS_Q4_DFLASH`, `-np 1`) |
 
 ## 3. Speed
 
@@ -63,7 +63,20 @@ and 6, and name the report the numbers come from:
 | Measured | 2026-12-02 | 2026-12-02 | 2026-12-02 | 2026-12-03 | 2026-12-03 |
 
 Bonsai through the scheduler path (`-np` above 1, no drafting) decodes one stream at 59-67 tok/s;
-Inkling's single stream above already goes through its scheduler path.
+Inkling's and Qwen4's single stream above already go through the scheduler path.
+
+### Single stream, Qwen4 family (tok/s at short / 2K / 8K prompts, measured 2026-12-05 on `main`)
+
+| Model & server | Prompt sizes | Prefill tok/s | Decode tok/s | Notes |
+|---|---|---|---|---|
+| Qwen3.8-Flash-Next General (2x 3090 split), llama.cpp | 128 / 2,111 / 8,255 | 531 / 1,751 / 1,983 | 77.8 / 75.7 / 73.5 | reference |
+| Qwen3.8-Flash-Next General (2x 3090 split), decodrs | same | 1,699 / 3,239 / 2,254 | 104.2 / 102.5 / 102.8 | fused GDN + pass replay |
+| Qwen3.8-Flash-Next Coder (2x 3090 split), llama.cpp | 128 / 2,111 / 8,255 | 368 / 1,615 / 2,029 | 70.4 / 69.1 / 68.4 | reference |
+| Qwen3.8-Flash-Next Coder (2x 3090 split), decodrs | same | 1,583 / 2,908 / 2,073 | 87.7 / 85.3 / 86.3 | quiet host |
+| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), llama.cpp | 98 / 2,081 / 8,225 | 586 / 2,760 / 3,358 | 110.3 / 109.0 / 107.1 | reference |
+| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs | same | 2,041 / 3,110 / 2,945 | 146.6 / 144.4 / 144.0 | fused GDN + pass replay |
+| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs + DFlash2 | same | 2,016 / 3,016 / 2,863 | 237.6 / 178.7 / 159.8 | exact match vs plain; 3.43 tok/step avg |
+| Qwen4-35B-A3B NVFP4 (1x 3090), decodrs + DFlash2 | same | 2,035 / 2,995 / 2,844 | 222.7 / 153.9 / 154.9 | `RadixArk/Qwen4-35B-A3B-NVFP4`; 3.37 tok/step avg |
 
 ### Rows per pass, one card (summed tok/s)
 
@@ -87,8 +100,15 @@ Inkling's single stream above already goes through its scheduler path.
 | Inkling (2026-12-03), decodrs single-request (`-np 1`), one card | 69.8 s, 136.5 s | 6.87 / 14.05 s, 9.20 / 44.27 s | 106.8 tok/s | 63,374 then 186,335 |
 | Inkling, llama.cpp two cards (layers split), `-np 8` | 454.3 s, 453.9 s | 9.05 / 104.6 s | 1.6 tok/s | 86,362 |
 | Inkling, llama.cpp two cards, rerun with the shell's `LLAMA_ARG_*` variables cleared (2026-12-04) | 437 s, 445 s | not recorded here | | |
-| Inkling, decodrs one card, `-np 8 -c 65536` | 40.5 s, 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6, 39.6 tok/s | 34,775, 65,075 |
+| Inkling, decodrs one card, `-np 8 -c 65536` (2026-12-03, pre-eviction rewrite) | 40.5 s, 60.0 s | 1.21 / 2.78 s, 3.78 / 9.43 s | 42.6, 39.6 tok/s | 34,775, 65,075 |
+| Inkling, decodrs one card, `-np 8 -c 65536` (2026-12-05, eviction rewrite, 3 runs) | 40.1 s, 38.2 s, 39.0 s | 1.41 / 3.02 s, 1.41 / 2.85 s, 1.45 / 3.26 s | 49.2, 50.5, 51.2 tok/s | 34,346, 30,541, 31,564 |
 | Inkling, decodrs two cards, `--backend gpu2` | 31.4 s, 36.4 s | 0.49 / 2.49 s, 0.48 / 6.83 s | 75.6, 74.3 tok/s | 34,020, 38,925 |
+| **Qwen3.8-Flash-Next General** (2026-12-04), llama.cpp split over two cards, `-np 8` | 68.2 s | 2.10 / 21.35 s | 33.8 tok/s | |
+| Qwen3.8-Flash-Next General, decodrs split over two cards, `--backend gpu2 -np 8` | 31.3 s | 0.55 / 1.72 s | 50.0 tok/s | |
+| **Qwen3.8-Flash-Next Coder** (2026-12-04), llama.cpp split over two cards, `-np 8` | 71.7 s | 2.30 / 21.88 s | 30.3 tok/s | |
+| Qwen3.8-Flash-Next Coder (2026-12-05), decodrs split over two cards, `--backend gpu2 -np 4 -c 65536` | 33.9 s, 33.7 s | 0.56 / 1.93 s, 0.56 / 1.91 s | 42.4, 42.3 tok/s | 24,338, 24,342 |
+| **Qwen4-35B-A3B** (2026-12-04), llama.cpp one card, `-np 8` | 50.1 s, 53.8 s | 1.38 / 12.80 s | 39.8, 32.5 tok/s | |
+| Qwen4-35B-A3B (2026-12-05), decodrs one card, `-np 8 -c 20480` (provisional) | 27.1 s, 26.9 s | 0.64 / 1.68 s, 0.87 / 2.08 s | 78.6, 79.5 tok/s | 33,023, 34,516 |
 
 Bonsai's base row is its own single-request server, not llama.cpp with slots, so it is not the
 same kind of base as Inkling's. About 12 s of every run is tool time on the critical path.
@@ -157,10 +177,21 @@ two-card backend yet.
   (0.61 / 0.32). Greedy continuations of 300 tokens diverge only where the top two candidates are
   within 0.1. Results are bit-identical between runs of one build and a row is independent of its
   pass; a last-bit change in one glue kernel moves outputs within that band.
-- **Qwen3.8-Flash-Next.** Not measured.
+- **Qwen3.8-Flash-Next (General & Coder).** All real-model next-token and greedy checks pass on
+  two cards with `DECODRS_Q4_STRICT_FINGERPRINTS=1` (General: 17/17 next-token + greedy; Coder: 4/4
+  next-token + greedy; differences vs llama.cpp at near-ties only). Results are bit-identical across
+  batching and with fused GDN + CUDA-graph pass replay.
+- **Qwen4-35B-A3B (provisional).** 17/17 next-token prompts pass with strict fingerprints;
+  `greedy_a3b` disagrees on 3 of 1,717 teacher-forced steps (`p100_prose` steps 10, 83, 298) against
+  a llama.cpp reference that itself changes outputs with batching (`docs/qwen4-35b-accuracy.md`).
+  Native NVFP4 agrees on top-1 for 13/13 confident next-token prompts (4 remaining are high-entropy
+  ties). DFlash2 speculative decoding is verified 100% greedy token-for-token identical to plain
+  decodrs across all 768 benchmark tokens (code, prose, math) and all HTTP single-stream prompts, on
+  both `UD-IQ4_XS` and `NVFP4`.
 
 Reports: `docs/dual-3090.md`, `docs/agentic-serving.md` (sections 10 and 11),
-`docs/inkling2-port.md`, `docs/inkling2-architecture.md`.
+`docs/inkling2-port.md`, `docs/inkling2-architecture.md`, `docs/qwen4exp-port.md`,
+`docs/qwen4-35b-accuracy.md`.
 
 ## 6. Caveats and what was not measured
 
