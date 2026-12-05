@@ -4,7 +4,10 @@
 //! them as PTX kernels, the two-card backend forwards each to the card that
 //! holds its data.
 
-use super::{mix_q_composed, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4MixQ, Q4Ple, Q4Router, Q4Select};
+use super::{
+    mix_q_composed, DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4MixQ, Q4Ple, Q4Router,
+    Q4Select,
+};
 use crate::{Backend, Buf, QLinear, Result};
 
 /// Ops of the Qwen3.8-Flash-Next pass. Every op takes the rows of a pass;
@@ -92,4 +95,24 @@ pub trait Qwen4Ops: Backend {
 
     /// Gated attention over the selected (or all causal) positions ([`Q4Attn`]).
     fn q4_attention(&mut self, a: &Q4Attn) -> Result<()>;
+
+    // ---- DFlash2 speculative drafter ops ----
+    fn dflash_rms_norm(&mut self, _a: &DFlashRmsNorm) -> Result<()> {
+        Err(crate::Error::Unavailable("dflash_rms_norm not implemented".into()))
+    }
+    fn dflash_grouped_conv(&mut self, _a: &DFlashConv) -> Result<()> {
+        Err(crate::Error::Unavailable("dflash_grouped_conv not implemented".into()))
+    }
+    fn dflash_kv_write(&mut self, _a: &DFlashKvWrite) -> Result<()> {
+        Err(crate::Error::Unavailable("dflash_kv_write not implemented".into()))
+    }
+    fn dflash_qkv_prep(&mut self, _a: &DFlashQkvPrep) -> Result<()> {
+        Err(crate::Error::Unavailable("dflash_qkv_prep not implemented".into()))
+    }
+    fn dflash_attn(&mut self, _a: &DFlashAttn) -> Result<()> {
+        Err(crate::Error::Unavailable("dflash_attn not implemented".into()))
+    }
+    fn dflash_topk16_part(&mut self, _a: &DFlashTopk16) -> Result<()> {
+        Err(crate::Error::Unavailable("dflash_topk16_part not implemented".into()))
+    }
 }

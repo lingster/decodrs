@@ -44,6 +44,9 @@ impl<B: Qwen4Ops> Pass<'_, B> {
             dil: ple.ngram_size,
             eps: hp.eps,
         };
+        if let Some(rb) = self.rollback.as_mut() {
+            rb.record_ple(self.be, &op, hp)?;
+        }
         self.be.q4_ple(&op).map_err(dev)?;
         self.tick("ple")
     }
@@ -75,6 +78,9 @@ impl<B: Qwen4Ops> Pass<'_, B> {
             l2_eps: hp.eps,
             eps: hp.eps,
         };
+        if let Some(rb) = self.rollback.as_mut() {
+            rb.record_gdn(self.be, il, &op)?;
+        }
         self.be.q4_gdn(&op).map_err(dev)?;
         self.tick("gdn")?;
         self.be.linear_q(&g.out, a.o, a.out, n).map_err(dev)?;

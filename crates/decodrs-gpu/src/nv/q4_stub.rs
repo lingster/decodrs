@@ -6,7 +6,9 @@
 //! (`Nv2Backend` forwards straight to these).
 
 use super::NvBackend;
-use crate::q4::{Q4HcLo, Q4HcPost, Q4HcPre, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use crate::q4::{
+    DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops,
+};
 use crate::{QLinear, Result};
 
 /// Row limit up to which `q4_begin_pass` keeps pass replay active.
@@ -67,5 +69,29 @@ impl Qwen4Ops for NvBackend {
     fn q4_attention(&mut self, a: &Q4Attn) -> Result<()> {
         self.enter()?;
         self.q4_attention_nv(a)
+    }
+    fn dflash_rms_norm(&mut self, a: &DFlashRmsNorm) -> Result<()> {
+        self.enter()?;
+        self.dflash_rms_norm_nv(a)
+    }
+    fn dflash_grouped_conv(&mut self, a: &DFlashConv) -> Result<()> {
+        self.enter()?;
+        self.dflash_grouped_conv_nv(a)
+    }
+    fn dflash_kv_write(&mut self, a: &DFlashKvWrite) -> Result<()> {
+        self.enter()?;
+        self.dflash_kv_write_nv(a)
+    }
+    fn dflash_qkv_prep(&mut self, a: &DFlashQkvPrep) -> Result<()> {
+        self.enter()?;
+        self.dflash_qkv_prep_nv(a)
+    }
+    fn dflash_attn(&mut self, a: &DFlashAttn) -> Result<()> {
+        self.enter()?;
+        self.dflash_attn_nv(a)
+    }
+    fn dflash_topk16_part(&mut self, a: &DFlashTopk16) -> Result<()> {
+        self.enter()?;
+        self.dflash_topk16_part_nv(a)
     }
 }

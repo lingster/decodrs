@@ -151,6 +151,13 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_attn_g8", 255, 28 * 1024),
     ("q4_attn_h4", 255, 16 * 1024),
     ("q4_attn_tc", 168, 32 * 1024),
+    // DFlash2 speculative drafter (kernels/dflash.ptx)
+    ("dflash_rms_norm", 42, 64),
+    ("dflash_grouped_conv", 42, 0),
+    ("dflash_kv_write", 64, 1024),
+    ("dflash_qkv_prep", 64, 1024),
+    ("dflash_attn", 64, 64),
+    ("dflash_topk16_part", 64, 9 * 1024),
     ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),

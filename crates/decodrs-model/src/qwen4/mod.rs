@@ -28,6 +28,7 @@
 
 pub mod attn;
 pub mod batch;
+pub mod dflash;
 pub mod forward;
 pub mod gdn;
 pub mod hc;

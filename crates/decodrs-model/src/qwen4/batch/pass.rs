@@ -11,6 +11,7 @@ use super::super::hparams::Qwen4Hparams;
 use super::arena::Arena;
 use super::layout::Q4Layout;
 use super::memory::{dev, Pool, RowTable};
+use super::spec::{PassCapture, PassRollback};
 use super::weights::{DevHc, DevMixer, DevWeights, HcProj};
 
 /// Seconds and calls per op name, accumulated over the profiled passes.
@@ -40,6 +41,8 @@ pub struct Pass<'a, B: Qwen4Ops> {
     pub n: usize,
     pub prof: Option<&'a mut Prof>,
     pub trace: Option<&'a mut Tracer>,
+    pub capture: Option<&'a mut PassCapture>,
+    pub rollback: Option<&'a mut PassRollback>,
 }
 
 impl<B: Qwen4Ops> Pass<'_, B> {
@@ -100,8 +103,12 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         }
         self.tick("upload")?;
         // Pause pass replay for large prompt passes; resume for decode/small passes.
-        // When profiling or tracing, disable replay so every op syncs individually.
-        let replay_n = if self.prof.is_some() || self.trace.is_some() { usize::MAX } else { self.n };
+        // When profiling, tracing, or capturing/verifying, pause replay unless explicitly enabled.
+        let replay_n = if self.prof.is_some() || self.trace.is_some() || (self.capture.is_some() && !spec_replay_enabled()) {
+            usize::MAX
+        } else {
+            self.n
+        };
         self.be.q4_begin_pass(replay_n).map_err(dev)?;
         let mut add: Option<Q4Add> = None;
         let mut turn = 0;
@@ -112,6 +119,9 @@ impl<B: Qwen4Ops> Pass<'_, B> {
                 self.emit(il, "ple_out", a.res, hd)?;
             }
             self.mix(&b.hc_attn, add, a.inj[turn])?;
+            if let Some(cap) = self.capture.as_mut() {
+                cap.maybe_record(self.be, il, a.cur, self.n, ne)?;
+            }
             self.emit(il, "streams_in", a.res, hd)?;
             self.emit(il, "hc_mixed_attn", a.cur, ne)?;
             match &b.mixer {
@@ -166,4 +176,9 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         self.tick("head: read logits")?;
         out
     }
+}
+
+fn spec_replay_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("DECODRS_Q4_SPEC_REPLAY").is_ok_and(|v| v == "0"))
 }

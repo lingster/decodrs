@@ -5,7 +5,10 @@
 //! card). Caches and states are per-card pools (`q4_alloc_placed`).
 
 use super::Nv2Backend;
-use crate::q4::{Q4HcLo, Q4HcPost, Q4HcPre, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4IdxPrep, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use crate::q4::{
+    DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4IdxPrep, Q4Mix, Q4Ple, Q4Router, Q4Select,
+    Qwen4Ops,
+};
 use crate::{Backend, Buf, Result};
 
 impl Qwen4Ops for Nv2Backend {
@@ -179,5 +182,74 @@ impl Qwen4Ops for Nv2Backend {
         let out = self.wr(d, a.out, nr * nh * hd * 4)?;
         self.cur = d;
         self.nv[d].q4_attention(&Q4Attn { rows: &rows, q, gate, cache, sel, out, ..*a })
+    }
+
+    fn dflash_rms_norm(&mut self, a: &DFlashRmsNorm) -> Result<()> {
+        let d = self.q4_dev(a.w)?;
+        let n = a.rows * a.h * 4;
+        let x = self.rd(d, a.x, n)?;
+        let res = match a.res {
+            Some(r) => Some(self.rw(d, r, n)?),
+            None => None,
+        };
+        let w = self.rd(d, a.w, a.h * 4)?;
+        let out = self.wr(d, a.out, n)?;
+        self.cur = d;
+        self.nv[d].dflash_rms_norm(&DFlashRmsNorm { x, res, w, out, ..*a })
+    }
+
+    fn dflash_grouped_conv(&mut self, a: &DFlashConv) -> Result<()> {
+        let d = self.q4_dev(a.base)?;
+        let ng = a.h / a.group_size;
+        let x = self.rd(d, a.x, a.rows * a.h * 4)?;
+        let delta = self.rd(d, a.delta, a.rows * 4 * ng * 4)?;
+        let base = self.rd(d, a.base, 4 * a.h * 4)?;
+        let out = self.wr(d, a.out, a.rows * a.h * 4)?;
+        self.cur = d;
+        self.nv[d].dflash_grouped_conv(&DFlashConv { x, delta, base, out, ..*a })
+    }
+
+    fn dflash_kv_write(&mut self, a: &DFlashKvWrite) -> Result<()> {
+        let d = self.q4_dev(a.k_norm)?;
+        let kv = self.rd(d, a.kv, a.rows * 2 * a.n_kv * a.hd * 4)?;
+        let k_norm = self.rd(d, a.k_norm, a.hd * 4)?;
+        let inv_freq = self.rd(d, a.inv_freq, (a.hd / 2) * 4)?;
+        let k_cache = self.rw(d, a.k_cache, a.win * a.n_kv * a.hd * 2)?;
+        let v_cache = self.rw(d, a.v_cache, a.win * a.n_kv * a.hd * 2)?;
+        self.cur = d;
+        self.nv[d].dflash_kv_write(&DFlashKvWrite { kv, k_norm, inv_freq, k_cache, v_cache, ..*a })
+    }
+
+    fn dflash_qkv_prep(&mut self, a: &DFlashQkvPrep) -> Result<()> {
+        let d = self.q4_dev(a.q_norm)?;
+        let qkv = self.rd(d, a.qkv, a.rows * (a.n_head + 2 * a.n_kv) * a.hd * 4)?;
+        let q_norm = self.rd(d, a.q_norm, a.hd * 4)?;
+        let k_norm = self.rd(d, a.k_norm, a.hd * 4)?;
+        let inv_freq = self.rd(d, a.inv_freq, (a.hd / 2) * 4)?;
+        let q_out = self.wr(d, a.q_out, a.rows * a.n_head * a.hd * 4)?;
+        let k_out = self.wr(d, a.k_out, a.rows * a.n_kv * a.hd * 4)?;
+        let v_out = self.wr(d, a.v_out, a.rows * a.n_kv * a.hd * 4)?;
+        self.cur = d;
+        self.nv[d].dflash_qkv_prep(&DFlashQkvPrep { qkv, q_norm, k_norm, inv_freq, q_out, k_out, v_out, ..*a })
+    }
+
+    fn dflash_attn(&mut self, a: &DFlashAttn) -> Result<()> {
+        let d = self.q4_dev(a.k_cache)?;
+        let q = self.rd(d, a.q, a.rows * a.n_head * a.hd * 4)?;
+        let k_blk = self.rd(d, a.k_blk, a.rows * a.n_kv * a.hd * 4)?;
+        let v_blk = self.rd(d, a.v_blk, a.rows * a.n_kv * a.hd * 4)?;
+        let k_cache = self.rd(d, a.k_cache, a.win * a.n_kv * a.hd * 2)?;
+        let v_cache = self.rd(d, a.v_cache, a.win * a.n_kv * a.hd * 2)?;
+        let out = self.wr(d, a.out, a.rows * a.n_head * a.hd * 4)?;
+        self.cur = d;
+        self.nv[d].dflash_attn(&DFlashAttn { q, k_blk, v_blk, k_cache, v_cache, out, ..*a })
+    }
+
+    fn dflash_topk16_part(&mut self, a: &DFlashTopk16) -> Result<()> {
+        let d = self.cur;
+        let logits = self.rd(d, a.logits, a.rows * a.vocab * 4)?;
+        let vals = self.wr(d, a.vals, a.rows * a.n_ctas * 16 * 4)?;
+        let ids = self.wr(d, a.ids, a.rows * a.n_ctas * 16 * 4)?;
+        self.nv[d].dflash_topk16_part(&DFlashTopk16 { logits, vals, ids, ..*a })
     }
 }

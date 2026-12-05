@@ -24,6 +24,7 @@ pub mod layout;
 pub mod memory;
 pub mod pass;
 pub mod seqs;
+pub mod spec;
 pub mod upload;
 pub mod weights;
 
@@ -225,7 +226,20 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
             }
         }
         let hp = self.model.hparams();
-        let mut pass = Pass { be: &mut self.be, hp, lay: &self.lay, w: &self.w, a: &self.arena, t: &table, pool: &self.pool, n: row, prof: self.prof.as_mut(), trace: self.trace.as_deref_mut() };
+        let mut pass = Pass {
+            be: &mut self.be,
+            hp,
+            lay: &self.lay,
+            w: &self.w,
+            a: &self.arena,
+            t: &table,
+            pool: &self.pool,
+            n: row,
+            prof: self.prof.as_mut(),
+            trace: self.trace.as_deref_mut(),
+            capture: None,
+            rollback: None,
+        };
         pass.run(&res0, emb.as_deref())?;
         let mut logits = pass.head(&want)?.into_iter();
         for e in entries {

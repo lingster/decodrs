@@ -12,6 +12,7 @@ use decodrs_engine::{CacheConfig, CpuForward, ModelEngine};
 use decodrs_server::mock::MockEngine;
 use decodrs_server::{router, ServerConfig};
 
+mod dflash_q4;
 mod sched_engine;
 mod sched_ink;
 mod sched_q3;

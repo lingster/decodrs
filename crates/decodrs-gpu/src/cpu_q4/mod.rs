@@ -4,12 +4,16 @@
 //! prep, pool selection, attention.
 
 mod attn;
+mod dflash;
 mod hc;
 mod seq;
 
 use super::CpuBackend;
 use super::ink::math::{dot64, matvec, rms_inplace, sigmoid};
-use crate::q4::{InkDense, Q4Add, Q4Attn, Q4HcLo, Q4HcPost, Q4HcPre, Q4AttnPrep, Q4Gdn, Q4Mix, Q4Out, Q4Ple, Q4Router, Q4Select, Qwen4Ops};
+use crate::q4::{
+    DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4Out, Q4Ple, Q4Router,
+    Q4Select, Qwen4Ops,
+};
 use crate::{Error, Result};
 
 /// The mixer's projection definition: the tensor-core one — the weights of
@@ -206,5 +210,23 @@ impl Qwen4Ops for CpuBackend {
     }
     fn q4_attention(&mut self, a: &Q4Attn) -> Result<()> {
         self.q4_attention_impl(a)
+    }
+    fn dflash_rms_norm(&mut self, a: &DFlashRmsNorm) -> Result<()> {
+        self.dflash_rms_norm_impl(a)
+    }
+    fn dflash_grouped_conv(&mut self, a: &DFlashConv) -> Result<()> {
+        self.dflash_grouped_conv_impl(a)
+    }
+    fn dflash_kv_write(&mut self, a: &DFlashKvWrite) -> Result<()> {
+        self.dflash_kv_write_impl(a)
+    }
+    fn dflash_qkv_prep(&mut self, a: &DFlashQkvPrep) -> Result<()> {
+        self.dflash_qkv_prep_impl(a)
+    }
+    fn dflash_attn(&mut self, a: &DFlashAttn) -> Result<()> {
+        self.dflash_attn_impl(a)
+    }
+    fn dflash_topk16_part(&mut self, a: &DFlashTopk16) -> Result<()> {
+        self.dflash_topk16_part_impl(a)
     }
 }
