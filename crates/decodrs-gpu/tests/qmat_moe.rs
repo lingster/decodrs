@@ -39,6 +39,8 @@ const SHAPES: &[Shape] = &[
     Shape { glu: QFmt::Q2_0, down: QFmt::Q2_0, sh: [QFmt::Q6K, QFmt::Q2_0, QFmt::Q2_0], cols: 2560, nff: 640, nsh: 640, n_mat: 40, k: 10 },
     // Qwen4-35B-A3B
     Shape { glu: QFmt::Iq4Xs, down: QFmt::Q4K, sh: [QFmt::Q8_0, QFmt::Q8_0, QFmt::Q8_0], cols: 2048, nff: 512, nsh: 512, n_mat: 32, k: 8 },
+    // Qwen4-35B-A3B NVFP4 (with per-expert output scales)
+    Shape { glu: QFmt::Nvfp4, down: QFmt::Nvfp4, sh: [QFmt::Q8_0, QFmt::Q8_0, QFmt::Q8_0], cols: 2048, nff: 512, nsh: 512, n_mat: 32, k: 8 },
     // awkward: few groups, shared width != routed, many pairs per expert
     Shape { glu: QFmt::Q4K, down: QFmt::Iq4Xs, sh: [QFmt::Q8_0, QFmt::Q6K, QFmt::Q5_0], cols: 768, nff: 256, nsh: 384, n_mat: 5, k: 3 },
     Shape { glu: QFmt::Q2_0, down: QFmt::Q4K, sh: [QFmt::Q4_0, QFmt::Iq4Nl, QFmt::Q2_0], cols: 384, nff: 256, nsh: 128, n_mat: 3, k: 2 },
@@ -73,8 +75,10 @@ fn run(nv: &mut NvBackend, m: &QMoe, fused: bool) -> (Vec<f32>, Vec<f32>, Vec<f3
 
 fn load(nv: &mut NvBackend, rng: &mut Rng, s: &Shape) -> (QMat, QMat, [QMat; 3]) {
     let (gate, up) = (random_matrix(s.glu, rng, s.nff, s.cols, s.n_mat), random_matrix(s.glu, rng, s.nff, s.cols, s.n_mat));
-    let glu = nv.load_qmat_glu(s.glu, &gate, &up, s.nff, s.cols, s.n_mat).unwrap();
-    let down = nv.load_qmat(s.down, &random_matrix(s.down, rng, s.cols, s.nff, s.n_mat), s.cols, s.nff, s.n_mat, None).unwrap();
+    let sc = (s.glu == QFmt::Nvfp4).then(|| (0..s.n_mat).map(|i| 0.0002 + (i as f32) * 1.1e-5).collect::<Vec<f32>>());
+    let sc_d = (s.down == QFmt::Nvfp4).then(|| (0..s.n_mat).map(|i| 0.0003 + (i as f32) * 1.3e-5).collect::<Vec<f32>>());
+    let glu = nv.load_qmat_glu_scaled(s.glu, &gate, &up, s.nff, s.cols, s.n_mat, sc.as_deref()).unwrap();
+    let down = nv.load_qmat(s.down, &random_matrix(s.down, rng, s.cols, s.nff, s.n_mat), s.cols, s.nff, s.n_mat, sc_d.as_deref()).unwrap();
     let shape = [(s.nsh, s.cols), (s.nsh, s.cols), (s.cols, s.nsh)];
     let sh = [0, 1, 2].map(|i| {
         let (r, c) = shape[i];
@@ -118,6 +122,9 @@ fn shared_expert_rides_bit_identical() {
         }
         for w in [glu, down, sh_gate, sh_up, sh_down] {
             nv.free(w.buf).unwrap();
+            if let Some(sc) = w.scale {
+                nv.free(sc).unwrap();
+            }
         }
     }
     println!("{rode} fused cases");

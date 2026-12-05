@@ -29,12 +29,16 @@ impl<B: Qwen4Ops> Up<'_, B> {
     }
 
     pub fn qmat(&mut self, m: &Mat, n_mat: usize) -> Result<QMat, String> {
+        self.qmat_scaled(m, n_mat, None)
+    }
+
+    pub fn qmat_scaled(&mut self, m: &Mat, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat, String> {
         let fmt = qfmt(m.ggml_type(), m.name())?;
         // an expert stack is the whole tensor; a 2-D matrix may be a fused projection's rows
         let bytes = if n_mat > 1 { m.tensor_bytes() } else { m.rows_bytes() };
-        self.bytes += bytes.len();
+        self.bytes += bytes.len() + scale.map_or(0, |s| s.len() * 4);
         self.be.set_upload_label(m.name());
-        self.be.load_qmat(fmt, bytes, m.n_out, m.n_in, n_mat, None).map_err(|e| format!("{}: {}", m.name(), dev(e)))
+        self.be.load_qmat(fmt, bytes, m.n_out, m.n_in, n_mat, scale).map_err(|e| format!("{}: {}", m.name(), dev(e)))
     }
 
     /// A quantized matrix as a [`Proj::Q`], F32 / BF16 as a [`Proj::D`].
@@ -55,15 +59,23 @@ impl<B: Qwen4Ops> Up<'_, B> {
         Ok(Dense { buf, dtype, rows: m.n_out, cols: m.n_in })
     }
 
-    /// A gate/up pair of `nff` rows each (`n_mat` experts).
-    pub fn glu(&mut self, gate: &Mat, up: &Mat, nff: usize, n_mat: usize) -> Result<Glu, String> {
-        if gate.ggml_type() != up.ggml_type() {
-            return Ok(Glu::Split { gate: self.qmat(gate, n_mat)?, up: self.qmat(up, n_mat)? });
+    /// A gate/up pair of `nff` rows each (`n_mat` experts), with optional per-expert scales.
+    pub fn glu(&mut self, gate: &Mat, up: &Mat, nff: usize, n_mat: usize, gate_scale: Option<&[f32]>, up_scale: Option<&[f32]>) -> Result<Glu, String> {
+        let same_scale = match (gate_scale, up_scale) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            _ => false,
+        };
+        if gate.ggml_type() != up.ggml_type() || !same_scale {
+            return Ok(Glu::Split { gate: self.qmat_scaled(gate, n_mat, gate_scale)?, up: self.qmat_scaled(up, n_mat, up_scale)? });
         }
         let fmt = qfmt(gate.ggml_type(), gate.name())?;
-        self.bytes += gate.tensor_bytes().len() + up.tensor_bytes().len();
+        self.bytes += gate.tensor_bytes().len() + up.tensor_bytes().len() + gate_scale.map_or(0, |s| s.len() * 4);
         self.be.set_upload_label(gate.name());
-        let m = self.be.load_qmat_glu(fmt, gate.tensor_bytes(), up.tensor_bytes(), nff, gate.n_in, n_mat).map_err(|e| format!("{}: {}", gate.name(), dev(e)))?;
+        let m = self
+            .be
+            .load_qmat_glu_scaled(fmt, gate.tensor_bytes(), up.tensor_bytes(), nff, gate.n_in, n_mat, gate_scale)
+            .map_err(|e| format!("{}: {}", gate.name(), dev(e)))?;
         Ok(Glu::Fused(m))
     }
 

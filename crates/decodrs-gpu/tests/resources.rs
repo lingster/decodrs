@@ -409,6 +409,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ride_iq4xs_down", 96, 0),
     ("ride_q4k_glu", 96, 0),
     ("ride_q4k_down", 96, 0),
+    ("ride_fp4_glu", 96, 0),
+    ("ride_fp4_down", 96, 0),
     ("q8_act_glu", 42, 0),
     // 64-pair tensor-core tiles (wide dense calls): 32 accumulators and
     // 32 partial sums per thread plus the decode: one or two 128-thread

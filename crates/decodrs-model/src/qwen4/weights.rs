@@ -77,6 +77,10 @@ pub struct MoeWeights {
     pub up: Mat,
     pub gate: Mat,
     pub down: Mat,
+    /// Optional per-expert output scales (length `n_expert`, e.g. NVFP4 `weight_scale_2`).
+    pub up_scale: Option<Vec<f32>>,
+    pub gate_scale: Option<Vec<f32>>,
+    pub down_scale: Option<Vec<f32>>,
     pub up_sh: Mat,
     pub gate_sh: Mat,
     pub down_sh: Mat,
@@ -114,6 +118,12 @@ impl Loader<'_> {
     }
     fn vec(&self, name: &str, len: usize) -> Result<Vec<f32>, ModelError> {
         load_vec(self.s.get(name)?.0, name, len)
+    }
+    fn vec_opt(&self, name: &str, len: usize) -> Result<Option<Vec<f32>>, ModelError> {
+        match self.s.find(name) {
+            Some((g, _)) => load_vec(g, name, len).map(Some),
+            None => Ok(None),
+        }
     }
     /// Two projections of one input: stored apart (`a`, `b`) or fused (`ab`,
     /// the rows of `a` then those of `b`, upstream's `create_merged`).
@@ -221,11 +231,18 @@ fn load_block(l: &Loader<'_>, hp: &Qwen4Hparams, il: usize) -> Result<BlockWeigh
         _ => None,
     };
     let (nff, nsh, nx) = (hp.n_ff_exp, hp.n_ff_shexp, hp.n_expert);
+    let gu_scale = l.vec_opt(&b("ffn_gate_up_exps.scale"), nx)?;
+    let gate_scale = l.vec_opt(&b("ffn_gate_exps.scale"), nx)?.or_else(|| gu_scale.clone());
+    let up_scale = l.vec_opt(&b("ffn_up_exps.scale"), nx)?.or(gu_scale);
+    let down_scale = l.vec_opt(&b("ffn_down_exps.scale"), nx)?;
     let moe = MoeWeights {
         gate_inp: l.mat(&b("ffn_gate_inp.weight"), ne, nx)?,
         up: l.experts(&b("ffn_up_exps.weight"), ne, nff, nx)?,
         gate: l.experts(&b("ffn_gate_exps.weight"), ne, nff, nx)?,
         down: l.experts(&b("ffn_down_exps.weight"), nff, ne, nx)?,
+        up_scale,
+        gate_scale,
+        down_scale,
         up_sh: l.mat(&b("ffn_up_shexp.weight"), ne, nsh)?,
         gate_sh: l.mat(&b("ffn_gate_shexp.weight"), ne, nsh)?,
         down_sh: l.mat(&b("ffn_down_shexp.weight"), nsh, ne)?,

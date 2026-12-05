@@ -113,6 +113,8 @@ pub(crate) fn ride_kernel(fmt: QFmt, glu: bool) -> Option<&'static str> {
         (QFmt::Iq4Xs, false) => "ride_iq4xs_down",
         (QFmt::Q4K, true) => "ride_q4k_glu",
         (QFmt::Q4K, false) => "ride_q4k_down",
+        (QFmt::Nvfp4, true) => "ride_fp4_glu",
+        (QFmt::Nvfp4, false) => "ride_fp4_down",
         _ => return None,
     })
 }

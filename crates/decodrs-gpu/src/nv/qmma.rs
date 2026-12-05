@@ -37,7 +37,7 @@ impl NvBackend {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn q_mma(&mut self, w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, pairs: &Pairs, py: u64) -> Result<()> {
         let n = pairs.n;
-        let old = matches!(w.fmt.image(), crate::qmat::QFmt::Q8_0 | crate::qmat::QFmt::Nvfp4);
+        let old = matches!(w.fmt.image(), crate::qmat::QFmt::Q8_0) || (w.fmt.image() == crate::qmat::QFmt::Nvfp4 && w.n_mat <= 128);
         if pairs.ids != 0 && !old {
             return self.q_mma_two_tables(w, pw, mb, psc, xq, xd, pairs, py);
         }

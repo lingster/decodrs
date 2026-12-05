@@ -882,6 +882,13 @@ pub trait Backend {
     /// `[gate_e ; up_e]` matrices (`rows = 2 nff`), for
     /// [`Backend::linear_q_experts_glu`] and [`Backend::linear_q_glu`].
     fn load_qmat_glu(&mut self, fmt: qmat::QFmt, gate: &[u8], up: &[u8], nff: usize, cols: usize, n_mat: usize) -> Result<QMat> {
+        self.load_qmat_glu_scaled(fmt, gate, up, nff, cols, n_mat, None)
+    }
+
+    /// Like [`Backend::load_qmat_glu`], with an optional per-expert output scale
+    /// (shared by `gate_e` and `up_e`, e.g. NVFP4 `weight_scale_2`).
+    #[allow(clippy::too_many_arguments)]
+    fn load_qmat_glu_scaled(&mut self, fmt: qmat::QFmt, gate: &[u8], up: &[u8], nff: usize, cols: usize, n_mat: usize, scale: Option<&[f32]>) -> Result<QMat> {
         let mb = fmt.mat_bytes(nff, cols, 1);
         if gate.len() != n_mat * mb || up.len() != n_mat * mb {
             return Err(Error::Shape(format!("load_qmat_glu: {:?} {} x {} x {}: {} + {} bytes", fmt, nff, cols, n_mat, gate.len(), up.len())));
@@ -891,7 +898,7 @@ pub trait Backend {
             st.extend_from_slice(&gate[e * mb..(e + 1) * mb]);
             st.extend_from_slice(&up[e * mb..(e + 1) * mb]);
         }
-        self.load_qmat(fmt, &st, 2 * nff, cols, n_mat, None)
+        self.load_qmat(fmt, &st, 2 * nff, cols, n_mat, scale)
     }
 
     /// The expert gate+up product with ggml's SiLU GLU (`LLM_FFN_SILU`):

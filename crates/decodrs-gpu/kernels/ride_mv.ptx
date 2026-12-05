@@ -24,6 +24,7 @@
 #include "q2_mv.inc"
 #include "kq_mv.inc"
 #include "q8_mv.inc"
+#include "fp4_mv.inc"
 #include "ride_mv.inc"
 #def RIDE 1
 
@@ -69,3 +70,21 @@
 
 #RIDE_ENTRIES iq4xs, 4, 0, 32, 0, 0, 1, 1
 #RIDE_ENTRIES q4k, 4, 0, 32, 1, 0, 0, 1
+
+#RIDE_PARAMS ride_fp4_glu
+{
+    #RIDE_HEAD
+    {
+    #FP4_MV_BODY 3, 0
+    }
+    #RIDE_SHARED 0
+}
+
+#RIDE_PARAMS ride_fp4_down
+{
+    #RIDE_HEAD
+    {
+    #FP4_MV_BODY 0, 0
+    }
+    #RIDE_SHARED 1
+}

@@ -56,7 +56,10 @@ pub fn moe(hp: &Qwen4Hparams, w: &MoeWeights, x: &[f32], n_tok: usize) -> Vec<f3
     let mut parts = vec![0.0f32; n_tok * k * ne];
     for (&e, users) in &by_expert {
         let xs: Vec<f32> = users.iter().flat_map(|&(t, _)| x[t * ne..(t + 1) * ne].iter().copied()).collect();
-        let y = swiglu(&w.gate.expert(e, 1.0), &w.up.expert(e, 1.0), &w.down.expert(e, 1.0), &xs, users.len());
+        let sg = w.gate_scale.as_ref().map_or(1.0, |s| s[e]);
+        let su = w.up_scale.as_ref().map_or(1.0, |s| s[e]);
+        let sd = w.down_scale.as_ref().map_or(1.0, |s| s[e]);
+        let y = swiglu(&w.gate.expert(e, sg), &w.up.expert(e, su), &w.down.expert(e, sd), &xs, users.len());
         for (i, &(t, slot)) in users.iter().enumerate() {
             let wt = routes[t][slot].1;
             parts[(t * k + slot) * ne..][..ne].iter_mut().zip(&y[i * ne..][..ne]).for_each(|(d, &v)| *d = v * wt);
