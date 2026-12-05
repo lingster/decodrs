@@ -59,14 +59,14 @@
 <text class="ink val" x="508.8" y="319">69.1</text>
 <text class="ink" x="320" y="354.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
 <text class="sub" x="320" y="369.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
-<path class="s-one" d="M330,342h357.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-357.0z"/>
-<text class="ink val" x="697.0" y="353">144.4</text>
+<path class="s-one" d="M330,342h357.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-357.2z"/>
+<text class="ink val" x="697.2" y="353">144.5</text>
 <path class="s-ref" d="M330,358h268.5a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-268.5z"/>
 <text class="ink val" x="608.5" y="369">109</text>
 <text class="ink" x="320" y="404.0" text-anchor="end">Qwen4-35B-A3B + DFlash2 (UD-IQ4_XS)</text>
 <text class="sub" x="320" y="419.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
-<path class="s-one" d="M330,392h442.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-442.8z"/>
-<text class="ink val" x="782.8" y="403">178.7</text>
+<path class="s-one" d="M330,392h453.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-453.2z"/>
+<text class="ink val" x="793.2" y="403">182.9</text>
 <path class="s-ref" d="M330,408h268.5a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-268.5z"/>
 <text class="ink val" x="608.5" y="419">109</text>
 <text class="ink title" x="16" y="468">Prefill, tok/s (higher is better)</text>
@@ -118,14 +118,14 @@
 <text class="ink val" x="566.7" y="709">1,615</text>
 <text class="ink" x="320" y="744.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
 <text class="sub" x="320" y="759.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
-<path class="s-one" d="M330,732h440.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-440.3z"/>
-<text class="ink val" x="780.3" y="743">3,110</text>
+<path class="s-one" d="M330,732h438.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-438.0z"/>
+<text class="ink val" x="778.0" y="743">3,094</text>
 <path class="s-ref" d="M330,748h390.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-390.3z"/>
 <text class="ink val" x="730.3" y="759">2,760</text>
 <text class="ink" x="320" y="794.0" text-anchor="end">Qwen4-35B-A3B + DFlash2 (UD-IQ4_XS)</text>
 <text class="sub" x="320" y="809.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
-<path class="s-one" d="M330,782h426.9a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-426.9z"/>
-<text class="ink val" x="766.9" y="793">3,016</text>
+<path class="s-one" d="M330,782h436.6a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-436.6z"/>
+<text class="ink val" x="776.6" y="793">3,084</text>
 <path class="s-ref" d="M330,798h390.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-390.3z"/>
 <text class="ink val" x="730.3" y="809">2,760</text>
 </svg>

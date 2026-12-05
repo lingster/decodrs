@@ -11,8 +11,8 @@ mod seq;
 use super::CpuBackend;
 use super::ink::math::{dot64, matvec, rms_inplace, sigmoid};
 use crate::q4::{
-    DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4Out, Q4Ple, Q4Router,
-    Q4Select, Qwen4Ops,
+    DFlashAttn, DFlashCapFeat, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Add, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4Out, Q4Ple,
+    Q4Router, Q4Select, Qwen4Ops,
 };
 use crate::{Error, Result};
 
@@ -228,5 +228,8 @@ impl Qwen4Ops for CpuBackend {
     }
     fn dflash_topk16_part(&mut self, a: &DFlashTopk16) -> Result<()> {
         self.dflash_topk16_part_impl(a)
+    }
+    fn dflash_cap_feat(&mut self, a: &DFlashCapFeat) -> Result<()> {
+        self.dflash_cap_feat_impl(a)
     }
 }

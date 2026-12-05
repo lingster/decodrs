@@ -187,16 +187,9 @@ impl<B: Qwen4Ops> DFlashSession<B> {
         let mut anchor = first_tok;
         while out_tokens.len() < max_tokens && pos + bs <= n_ctx {
             let td = Instant::now();
-            // Borrow target output_head and model safely without double-borrow
-            let target_head = *self.target.output_head();
-            let target_model = std::sync::Arc::new(()); // dummy; access via raw ref below
-            let _ = target_model;
             let drafts = {
-                // Split borrow: draft_model + draft are separate fields from target
-                let model_ptr = self.target.model() as *const crate::qwen4::Qwen4Model;
-                // SAFETY: `self.target.model()` is Arc-backed and immutable while backend runs.
-                let model_ref = unsafe { &*model_ptr };
-                self.draft.draft_greedy(self.target.backend(), &self.draft_model, model_ref, &target_head, anchor)?
+                let (be, model_ref, target_head) = self.target.dflash_parts();
+                self.draft.draft_greedy(be, &self.draft_model, model_ref, &target_head, anchor)?
             };
             stats.draft_ms += td.elapsed().as_secs_f64() * 1e3;
 

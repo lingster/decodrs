@@ -713,3 +713,44 @@ L_tk_mask:
     add.u32 %k, %k, 1;
     bra.uni L_tk_round;
 }
+
+// Graph-safe strided f32 copy: dst[(r * n_feat + feat_idx) * width + c] = src[r * width + c].
+// With rows=1, n_feat=1, feat_idx=0 this is a plain contiguous f32 copy inside CUDA-graph replay.
+.visible .entry dflash_cap_feat(
+    .param .u64 p_src, .param .u64 p_dst,
+    .param .u32 p_rows, .param .u32 p_width,
+    .param .u32 p_nfeat, .param .u32 p_fidx)
+{
+    .reg .pred %p;
+    .reg .b32 %tx, %cta, %idx, %rows, %w, %nf, %fi, %tot, %r, %c, %drow, %didx;
+    .reg .b64 %psrc, %pdst, %off, %a;
+    .reg .f32 %v;
+
+    mov.u32 %tx, %tid.x;
+    mov.u32 %cta, %ctaid.x;
+    mad.lo.u32 %idx, %cta, 256, %tx;
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %w, [p_width];
+    mul.lo.u32 %tot, %rows, %w;
+    setp.ge.u32 %p, %idx, %tot;
+    @%p ret;
+
+    ld.param.u64 %psrc, [p_src];
+    ld.param.u64 %pdst, [p_dst];
+    ld.param.u32 %nf, [p_nfeat];
+    ld.param.u32 %fi, [p_fidx];
+
+    mul.wide.u32 %off, %idx, 4;
+    add.u64 %a, %psrc, %off;
+    ld.global.f32 %v, [%a];
+
+    div.u32 %r, %idx, %w;
+    mul.lo.u32 %c, %r, %w;
+    sub.u32 %c, %idx, %c;
+    mad.lo.u32 %drow, %r, %nf, %fi;
+    mad.lo.u32 %didx, %drow, %w, %c;
+    mul.wide.u32 %off, %didx, 4;
+    add.u64 %a, %pdst, %off;
+    st.global.f32 [%a], %v;
+    ret;
+}

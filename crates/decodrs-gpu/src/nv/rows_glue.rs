@@ -63,6 +63,19 @@ impl NvBackend {
         if n_rows == 0 {
             return Ok(Vec::new());
         }
+        if k == 1 && n > 0 {
+            let top = self.argmax_rows_launch(x, n, n_rows)?;
+            let mut b = vec![0u8; n_rows * 8];
+            self.download_impl(top, &mut b)?;
+            return Ok(b
+                .chunks_exact(8)
+                .map(|c| {
+                    let id = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let val = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                    vec![(id, val)]
+                })
+                .collect());
+        }
         if k == 0 || k > ROWS_TOP_CAP / 2 || n == 0 {
             return (0..n_rows).map(|r| self.top_candidates(x.add_f32(r * n), n, k)).collect();
         }

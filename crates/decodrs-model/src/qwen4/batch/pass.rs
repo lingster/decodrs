@@ -151,7 +151,7 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         if l > a.logit_rows {
             return Err(format!("qwen4 batch: {l} rows want logits, at most {}", a.logit_rows));
         }
-        let head_src = if l == 1 && rows[0].0 == 0 {
+        let head_src = if rows.iter().enumerate().all(|(i, &(r, _))| r == i) {
             a.cur
         } else {
             for (i, &(r, _)) in rows.iter().enumerate() {
@@ -161,18 +161,22 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         };
         self.be.linear_q(&w.output, head_src, a.logits, l).map_err(dev)?;
         self.tick("head: output linear")?;
-        let out = rows
-            .iter()
-            .enumerate()
-            .map(|(i, &(_, k))| {
-                let v = a.logits.add_f32(i * nv);
-                if k == 0 || k >= nv {
-                    self.be.download_f32(v, nv).map(Logits::Dense).map_err(dev)
-                } else {
-                    self.be.top_candidates(v, nv, k).map(Logits::Sparse).map_err(dev)
-                }
-            })
-            .collect();
+        let out = if l > 1 && rows.iter().all(|&(_, k)| k > 0 && k < nv) {
+            let k = rows.iter().map(|&(_, k)| k).max().unwrap_or(1);
+            self.be.top_candidates_rows(a.logits, nv, k, l).map(|v| v.into_iter().map(Logits::Sparse).collect()).map_err(dev)
+        } else {
+            rows.iter()
+                .enumerate()
+                .map(|(i, &(_, k))| {
+                    let v = a.logits.add_f32(i * nv);
+                    if k == 0 || k >= nv {
+                        self.be.download_f32(v, nv).map(Logits::Dense).map_err(dev)
+                    } else {
+                        self.be.top_candidates(v, nv, k).map(Logits::Sparse).map_err(dev)
+                    }
+                })
+                .collect()
+        };
         self.tick("head: read logits")?;
         out
     }

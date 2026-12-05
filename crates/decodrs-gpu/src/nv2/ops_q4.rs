@@ -6,8 +6,8 @@
 
 use super::Nv2Backend;
 use crate::q4::{
-    DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4IdxPrep, Q4Mix, Q4Ple, Q4Router, Q4Select,
-    Qwen4Ops,
+    DFlashAttn, DFlashCapFeat, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4IdxPrep, Q4Mix, Q4Ple,
+    Q4Router, Q4Select, Qwen4Ops,
 };
 use crate::{Backend, Buf, Result};
 
@@ -251,5 +251,12 @@ impl Qwen4Ops for Nv2Backend {
         let vals = self.wr(d, a.vals, a.rows * a.n_ctas * 16 * 4)?;
         let ids = self.wr(d, a.ids, a.rows * a.n_ctas * 16 * 4)?;
         self.nv[d].dflash_topk16_part(&DFlashTopk16 { logits, vals, ids, ..*a })
+    }
+
+    fn dflash_cap_feat(&mut self, a: &DFlashCapFeat) -> Result<()> {
+        let d = self.cur;
+        let src = self.rd(d, a.src, a.rows * a.width * 4)?;
+        let dst = self.rw(d, a.dst, a.rows * a.n_feat * a.width * 4)?;
+        self.nv[d].dflash_cap_feat(&DFlashCapFeat { src, dst, ..*a })
     }
 }

@@ -2,7 +2,7 @@
 
 use crate::cpu::CpuBackend;
 use crate::host::{f16_to_f32, f32_to_f16};
-use crate::q4::{DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16};
+use crate::q4::{DFlashAttn, DFlashCapFeat, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16};
 use crate::Result;
 
 fn head_norm_rope(v: &mut [f32], wn: &[f32], invf: &[f32], pos: usize, eps: f32) {
@@ -215,5 +215,17 @@ impl CpuBackend {
         }
         self.wr(a.vals, &vals)?;
         self.wr_u32(a.ids, &ids)
+    }
+
+    pub(crate) fn dflash_cap_feat_impl(&mut self, a: &DFlashCapFeat) -> Result<()> {
+        if a.rows == 0 || a.width == 0 {
+            return Ok(());
+        }
+        let src = self.rd(a.src, a.rows * a.width)?;
+        for r in 0..a.rows {
+            let dst_v = a.dst.add_f32((r * a.n_feat + a.feat_idx) * a.width);
+            self.wr(dst_v, &src[r * a.width..(r + 1) * a.width])?;
+        }
+        Ok(())
     }
 }

@@ -23,13 +23,26 @@ pub const Q4_CHUNK: usize = 128;
 fn span() -> usize {
     std::env::var("DECODRS_Q4_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(1)
 }
-/// Opt-in Tensor-Core QSA kernel (`q4_attn_tc.ptx`, G <= 16, `DECODRS_Q4_ATTN_TC=1`):
-/// 1.37-1.50x faster in prefill and 1.20-1.25x faster at R=4..16 decode, with two-part
-/// f16 arithmetic (~1e-6 from f32 CUDA-core). Default stays CUDA-core (`q4_attn*.ptx`)
-/// to keep all recorded Qwen4 logit fingerprints and greedy gates bit-identical.
-fn attn_tc() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DECODRS_Q4_ATTN_TC").is_ok_and(|v| v == "1"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttnTcMode {
+    Off,
+    Always,
+    Auto,
+}
+
+/// Opt-in Tensor-Core QSA kernel (`q4_attn_tc.ptx`, G <= 16):
+/// - `DECODRS_Q4_ATTN_TC=1`: always use `q4_attn_tc` (1.37-1.50x faster in prefill and 1.20-1.25x
+///   at R=4..16 decode; two-part f16 arithmetic, ~1e-6 from f32 CUDA-core).
+/// - `DECODRS_Q4_ATTN_TC=auto`: use `q4_attn_tc` only where it wins (`rows >= 4 || max_kv >= 8192`),
+///   keeping scalar `q4_attn_h4`/`h6` for short R=1 decode.
+/// Default stays CUDA-core (`Off`) to keep recorded Qwen4 logit fingerprints bit-identical.
+fn attn_tc_mode() -> AttnTcMode {
+    static MODE: std::sync::OnceLock<AttnTcMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DECODRS_Q4_ATTN_TC").as_deref() {
+        Ok("1") => AttnTcMode::Always,
+        Ok("auto") => AttnTcMode::Auto,
+        _ => AttnTcMode::Off,
+    })
 }
 
 /// f32 per record: m, l, padding, acc[256].
@@ -71,7 +84,12 @@ impl NvBackend {
             None => (0, 0, 0),
         };
         let want = std::env::var("DECODRS_Q4_HEADS").ok().and_then(|v| v.parse::<usize>().ok());
-        let use_tc = want.is_none() && attn_tc() && group > 0 && group <= 16;
+        let tc_want = match attn_tc_mode() {
+            AttnTcMode::Off => false,
+            AttnTcMode::Always => true,
+            AttnTcMode::Auto => nr >= 4 || a.rows.max_kv >= 8192,
+        };
+        let use_tc = want.is_none() && tc_want && group > 0 && group <= 16;
         let chunk = Q4_CHUNK;
         // the longest list a row of the call can have
         let max_keys = if sel != 0 { a.rows.max_kv.min(ntop * ratio + ratio - 1) } else { a.rows.max_kv };

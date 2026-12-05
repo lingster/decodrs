@@ -56,6 +56,15 @@ fn decode_reserve() -> usize {
     std::env::var("DECODRS_Q3_RESERVE").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_RESERVE)
 }
 
+/// Prefill-first while a prompt backlog exists (on by default for Qwen3;
+/// `DECODRS_Q3_PREFILL_FIRST=0` restores decode-first). Measured on RTX 3090:
+/// cuts c=128/256 median TTFT by 2.2-2.7x (0.16->0.073 s, 1.77->0.65 s) and
+/// lifts c=128/256 aggregate throughput to 6,553 / 6,401 tok/s (4,562 / 4,476
+/// with a 1,000-token shared prefix).
+fn prefill_first() -> bool {
+    !std::env::var("DECODRS_Q3_PREFILL_FIRST").is_ok_and(|v| v == "0")
+}
+
 /// The recorded pass (`decodrs_gpu::nv::replay`), on unless
 /// `DECODRS_Q3_REPLAY=0`: the kernel launches of a pass of few rows (up to
 /// `DECODRS_Q3_REPLAY_ROWS`, 16) are replayed as one driver-API graph per
@@ -91,7 +100,7 @@ pub fn replica<B: Qwen3Ops + Send + 'static>(a: &SchedArgs, be: B, what: &str, b
     eprintln!("srv    load_model: {what}: {live} sequences at once, {rows} rows per pass ({mixed} while sequences decode), context up to {} positions per sequence", a.n_ctx);
     let v = vocab(a.path)?;
     let boundary = v.eog_ids();
-    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, decode_reserve: decode_reserve(), ..SchedConfig::default() };
+    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, decode_reserve: decode_reserve(), prefill_first: prefill_first(), ..SchedConfig::default() };
     Ok(Arc::new(SchedEngine::new(Box::new(Q3Batch::new(b)), v, cfg)))
 }
 
@@ -125,7 +134,7 @@ fn null_replica(a: &SchedArgs, ta: f64, tb: f64) -> Result<Arc<dyn Engine>, Stri
     let mixed = a.mixed_rows.max(live + PREFILL_ROOM).min(rows);
     let v = vocab(a.path)?;
     let boundary = v.eog_ids();
-    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, decode_reserve: decode_reserve(), ..SchedConfig::default() };
+    let cfg = SchedConfig { row_cap: rows, mixed_row_cap: mixed, max_live: live, snapshot_interval: a.snapshot_interval, boundary, decode_reserve: decode_reserve(), prefill_first: prefill_first(), ..SchedConfig::default() };
     Ok(Arc::new(SchedEngine::new(Box::new(decodrs_sched::NullForward::new(caps, ta, tb)), v, cfg)))
 }
 

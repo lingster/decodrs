@@ -65,6 +65,9 @@ pub struct SchedConfig {
     /// Check allocator, tree and sequence invariants after every step
     /// (tests; always on with debug assertions).
     pub check_invariants: bool,
+    /// Fill `row_cap` with prefill rows first while a prompt backlog exists
+    /// (`false` keeps decode-first scheduling).
+    pub prefill_first: bool,
 }
 
 impl Default for SchedConfig {
@@ -83,6 +86,7 @@ impl Default for SchedConfig {
             decode_reserve: 256,
             boundary: Vec::new(),
             check_invariants: false,
+            prefill_first: false,
         }
     }
 }
@@ -258,6 +262,7 @@ impl Scheduler {
             mixed_row_cap: cfg.mixed_row_cap.max(1),
             prefill_chunk: cfg.prefill_chunk.max(1),
             draft_below: cfg.draft_below,
+            prefill_first: cfg.prefill_first,
         };
         let max_live = cfg.max_live.clamp(1, row_cap);
         let alloc = Allocator::new(caps.page_size, caps.page_bytes, caps.state_bytes, caps.budget_bytes);

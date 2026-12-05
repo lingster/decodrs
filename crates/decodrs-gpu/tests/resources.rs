@@ -158,6 +158,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("dflash_qkv_prep", 64, 1024),
     ("dflash_attn", 64, 64),
     ("dflash_topk16_part", 64, 9 * 1024),
+    ("dflash_cap_feat", 42, 0),
     ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),

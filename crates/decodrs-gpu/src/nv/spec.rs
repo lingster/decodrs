@@ -251,6 +251,14 @@ impl NvBackend {
         if k == 0 || k > TOP_CAP / 2 || n == 0 {
             return Ok(None);
         }
+        if k == 1 {
+            let top = self.argmax_launch(x, n)?;
+            let mut b = [0u8; 8];
+            self.download_impl(top, &mut b)?;
+            let id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let val = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            return Ok(Some(vec![(id, val)]));
+        }
         let px = self.ptr_f32(x, n)?;
         let top = self.argmax_launch(x, n)?;
         let ptop = self.ptr(top, 8)?;

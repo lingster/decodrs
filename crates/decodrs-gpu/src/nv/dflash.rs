@@ -1,7 +1,7 @@
 //! [`NvBackend`] launches for the DFlash2 drafter kernels (`kernels/dflash.ptx`).
 
 use super::{Arg, NvBackend};
-use crate::q4::{DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16};
+use crate::q4::{DFlashAttn, DFlashCapFeat, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16};
 use crate::{Error, Result};
 
 impl NvBackend {
@@ -170,6 +170,27 @@ impl NvBackend {
             256,
             0,
             &[Arg::Ptr(plog), Arg::Ptr(pvals), Arg::Ptr(pids), Arg::U32(a.vocab as u32)],
+        )
+    }
+
+    pub(crate) fn dflash_cap_feat_nv(&mut self, a: &DFlashCapFeat) -> Result<()> {
+        if a.rows == 0 || a.width == 0 {
+            return Ok(());
+        }
+        let psrc = self.ptr_f32(a.src, a.rows * a.width)?;
+        let pdst = self.ptr_f32(a.dst, a.rows * a.n_feat * a.width)?;
+        self.launch_1d(
+            "dflash_cap_feat",
+            a.rows * a.width,
+            256,
+            &[
+                Arg::Ptr(psrc),
+                Arg::Ptr(pdst),
+                Arg::U32(a.rows as u32),
+                Arg::U32(a.width as u32),
+                Arg::U32(a.n_feat as u32),
+                Arg::U32(a.feat_idx as u32),
+            ],
         )
     }
 }

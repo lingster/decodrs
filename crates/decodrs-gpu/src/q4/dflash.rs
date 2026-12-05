@@ -95,3 +95,15 @@ pub struct DFlashTopk16 {
     pub vocab: usize,
     pub n_ctas: usize,
 }
+
+/// Graph-safe strided f32 copy: `dst[(r * n_feat + feat_idx) * width + c] = src[r * width + c]`.
+/// With `rows = 1, n_feat = 1, feat_idx = 0` this copies `width` contiguous f32s inside CUDA-graph replay.
+#[derive(Clone, Copy, Debug)]
+pub struct DFlashCapFeat {
+    pub src: View,
+    pub dst: View,
+    pub rows: usize,
+    pub width: usize,
+    pub n_feat: usize,
+    pub feat_idx: usize,
+}

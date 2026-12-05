@@ -7,7 +7,8 @@
 
 use super::NvBackend;
 use crate::q4::{
-    DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4Ple, Q4Router, Q4Select, Qwen4Ops,
+    DFlashAttn, DFlashCapFeat, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4Ple, Q4Router,
+    Q4Select, Qwen4Ops,
 };
 use crate::{QLinear, Result};
 
@@ -93,5 +94,9 @@ impl Qwen4Ops for NvBackend {
     fn dflash_topk16_part(&mut self, a: &DFlashTopk16) -> Result<()> {
         self.enter()?;
         self.dflash_topk16_part_nv(a)
+    }
+    fn dflash_cap_feat(&mut self, a: &DFlashCapFeat) -> Result<()> {
+        self.enter()?;
+        self.dflash_cap_feat_nv(a)
     }
 }

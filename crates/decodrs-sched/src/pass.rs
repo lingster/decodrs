@@ -23,6 +23,10 @@ pub struct PassLimits {
     /// A draft row is added only while the pass has fewer rows than this
     /// (the bandwidth-bound row count of design section 4, open question 1).
     pub draft_below: usize,
+    /// When true and prompt rows are waiting, fill `row_cap` with prefill rows
+    /// first (then any remaining capacity with decode rows), keeping decode
+    /// entries first in the returned plan. Cuts burst TTFT on small models.
+    pub prefill_first: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +71,33 @@ impl RowPlan {
 pub fn build_pass(seqs: &[SeqState], lim: &PassLimits) -> Vec<RowPlan> {
     let mut order: Vec<&SeqState> = seqs.iter().collect();
     order.sort_by_key(|s| s.req);
+    if lim.prefill_first && order.iter().any(|s| matches!(s.phase, SeqPhase::Prefill { .. })) {
+        let mut pre_plan: Vec<RowPlan> = Vec::new();
+        let mut pre_rows = 0usize;
+        for s in &order {
+            if let SeqPhase::Prefill { remaining, until_ckpt } = s.phase {
+                debug_assert!(remaining > 0 && until_ckpt > 0);
+                let n = remaining.min(until_ckpt).min(lim.prefill_chunk).min(lim.row_cap - pre_rows);
+                if n == 0 {
+                    break;
+                }
+                pre_plan.push(RowPlan { req: s.req, kind: RowKind::Prefill, n, draft: false });
+                pre_rows += n;
+            }
+        }
+        let mut plan: Vec<RowPlan> = Vec::new();
+        let mut rows = pre_rows;
+        for s in &order {
+            if let SeqPhase::Decode { .. } = s.phase {
+                if rows < lim.row_cap {
+                    plan.push(RowPlan { req: s.req, kind: RowKind::Decode, n: 1, draft: false });
+                    rows += 1;
+                }
+            }
+        }
+        plan.extend(pre_plan);
+        return plan;
+    }
     let mut plan: Vec<RowPlan> = Vec::new();
     let mut rows = 0usize;
     for s in &order {
@@ -107,7 +138,7 @@ mod tests {
     use super::*;
 
     fn lim() -> PassLimits {
-        PassLimits { row_cap: 256, mixed_row_cap: 32, prefill_chunk: 64, draft_below: 4 }
+        PassLimits { row_cap: 256, mixed_row_cap: 32, prefill_chunk: 64, draft_below: 4, prefill_first: false }
     }
     fn dec(req: u64, can_draft: bool) -> SeqState {
         SeqState { req, phase: SeqPhase::Decode { can_draft } }
@@ -147,11 +178,25 @@ mod tests {
 
     #[test]
     fn mixed_cap_never_starves_decoders() {
-        let l = PassLimits { row_cap: 8, mixed_row_cap: 2, prefill_chunk: 64, draft_below: 1 };
+        let l = PassLimits { row_cap: 8, mixed_row_cap: 2, prefill_chunk: 64, draft_below: 1, prefill_first: false };
         let seqs: Vec<SeqState> = (0..5).map(|i| dec(i, true)).chain([pre(9, 50, 50)]).collect();
         let p = build_pass(&seqs, &l);
         assert_eq!(p.len(), 5); // every decoder, no room for prefill
         let p = build_pass(&[pre(9, 50, 50), pre(10, 50, 50)], &l);
         assert_eq!(summary(&p), vec![(9, 8, false)]);
+    }
+
+    #[test]
+    fn prefill_first_drains_prompt_backlog_and_keeps_decoders_leading() {
+        let l = PassLimits { row_cap: 10, mixed_row_cap: 4, prefill_chunk: 64, draft_below: 1, prefill_first: true };
+        // 6 prefill rows fit first, leaving room for 4 of 5 decoders; decoders appear first in plan
+        let seqs = [dec(1, false), dec(2, false), dec(3, false), dec(4, false), dec(5, false), pre(6, 6, 6)];
+        let p = build_pass(&seqs, &l);
+        assert_eq!(summary(&p), vec![(1, 1, false), (2, 1, false), (3, 1, false), (4, 1, false), (6, 6, false)]);
+        assert!(p[..4].iter().all(|r| r.kind == RowKind::Decode));
+        assert_eq!(p[4].kind, RowKind::Prefill);
+        // Large prefill fills the whole row_cap
+        let p = build_pass(&[dec(1, false), pre(2, 20, 20)], &l);
+        assert_eq!(summary(&p), vec![(2, 10, false)]);
     }
 }

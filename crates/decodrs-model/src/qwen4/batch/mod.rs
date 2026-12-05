@@ -134,6 +134,10 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
     pub fn backend(&mut self) -> &mut B {
         &mut self.be
     }
+    /// Safe split-borrow of backend, host model, and output head for DFlash2 drafting.
+    pub fn dflash_parts(&mut self) -> (&mut B, &Qwen4Model, decodrs_gpu::QMat) {
+        (&mut self.be, &self.model, self.w.output)
+    }
     pub fn weight_bytes(&self) -> usize {
         self.w.bytes
     }

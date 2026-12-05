@@ -2,7 +2,7 @@
 //! hooks for DFlash2 speculative decoding on [`Qwen4Batch`].
 
 use decodrs_api::Logits;
-use decodrs_gpu::q4::{Q4Add, Q4Gdn, Q4Out, Q4Ple, Qwen4Ops};
+use decodrs_gpu::q4::{DFlashCapFeat, Q4Add, Q4Gdn, Q4Out, Q4Ple, Qwen4Ops};
 use decodrs_gpu::{Buf, QMat, View};
 
 use super::super::hparams::Qwen4Hparams;
@@ -27,13 +27,7 @@ impl PassCapture {
             return Ok(());
         };
         let nf = self.layers.len();
-        let dst_base: View = self.buf.into();
-        for r in 0..n_rows {
-            let src = cur.add_f32(r * ne);
-            let dst = dst_base.add_f32((r * nf + k) * ne);
-            be.copy(src, dst, ne * 4).map_err(dev)?;
-        }
-        Ok(())
+        be.dflash_cap_feat(&DFlashCapFeat { src: cur, dst: self.buf.into(), rows: n_rows, width: ne, n_feat: nf, feat_idx: k }).map_err(dev)
     }
 }
 
@@ -109,41 +103,32 @@ impl PassRollback {
         })
     }
 
-    pub fn record_ple<B: Qwen4Ops>(&mut self, be: &mut B, op: &Q4Ple, hp: &Qwen4Hparams) -> Result<(), String> {
+    /// Save pre-PLE streams and pending combine inputs using graph-safe `dflash_cap_feat`
+    /// (`ple_key` and `ple_value` are already written directly into `rb` by `Pass::ple`).
+    pub fn record_ple_state<B: Qwen4Ops>(&mut self, be: &mut B, op: &Q4Ple, hp: &Qwen4Hparams) -> Result<(), String> {
         let n = op.rows.n_rows;
         debug_assert!(n <= self.max_k);
         let (ne, hd) = (hp.n_embd, hp.hc_dim());
-        be.copy(op.res, self.ple_res.into(), n * hd * 4).map_err(dev)?;
-        be.copy(op.key_raw, self.ple_key.into(), n * hd * 4).map_err(dev)?;
-        be.copy(op.value, self.ple_value.into(), n * ne * 4).map_err(dev)?;
+        let copy_f32 = |be: &mut B, src: View, dst: Buf, count: usize| -> Result<(), String> {
+            be.dflash_cap_feat(&DFlashCapFeat { src, dst: dst.into(), rows: 1, width: count, n_feat: 1, feat_idx: 0 }).map_err(dev)
+        };
+        copy_f32(be, op.res, self.ple_res, n * hd)?;
         self.ple_had_moe_add = false;
         if let Some(add) = &op.add {
-            be.copy(add.inj, self.ple_inj.into(), n * hp.hc * 4).map_err(dev)?;
+            copy_f32(be, add.inj, self.ple_inj, n * hp.hc)?;
             match add.out {
                 Q4Out::Moe { src, wts, k, shared, sgate } => {
                     self.ple_had_moe_add = true;
-                    be.copy(src, self.ple_src.into(), n * k * ne * 4).map_err(dev)?;
-                    be.copy(wts, self.ple_wts.into(), n * k * 4).map_err(dev)?;
-                    be.copy(shared, self.ple_shared.into(), n * ne * 4).map_err(dev)?;
-                    be.copy(sgate, self.ple_sgate.into(), n * 4).map_err(dev)?;
+                    copy_f32(be, src, self.ple_src, n * k * ne)?;
+                    copy_f32(be, wts, self.ple_wts, n * k)?;
+                    copy_f32(be, shared, self.ple_shared, n * ne)?;
+                    copy_f32(be, sgate, self.ple_sgate, n)?;
                 }
                 Q4Out::Plain(v) => {
-                    be.copy(v, self.ple_shared.into(), n * ne * 4).map_err(dev)?;
+                    copy_f32(be, v, self.ple_shared, n * ne)?;
                 }
             }
         }
-        Ok(())
-    }
-
-    pub fn record_gdn<B: Qwen4Ops>(&mut self, be: &mut B, il: usize, op: &Q4Gdn) -> Result<(), String> {
-        let idx = self.gdn_block_to_idx[il].expect("gdn block index");
-        let n = op.rows.n_rows;
-        debug_assert!(n <= self.max_k);
-        let c = 2 * op.hk * op.d + op.hv * op.d;
-        be.copy(op.qkv, self.gdn_qkv[idx].into(), n * c * 4).map_err(dev)?;
-        be.copy(op.alpha, self.gdn_alpha[idx].into(), n * op.hv * 4).map_err(dev)?;
-        be.copy(op.beta, self.gdn_beta[idx].into(), n * op.hv * 4).map_err(dev)?;
-        be.copy(op.z, self.gdn_z[idx].into(), n * op.hv * op.d * 4).map_err(dev)?;
         Ok(())
     }
 }
@@ -279,6 +264,8 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
         let page_units = h.pages[..n_pages].iter().map(|&p| self.pool.page(p)).collect::<Result<Vec<_>, _>>()?;
         let seqs = [PassSeq { pos: h.orig_pos, n_rows: m, pages: page_units, slot: dst }];
         let table = RowTable::upload(&mut self.be, &self.lay, self.meta, &seqs)?;
+        // Replay PLE + 30 GDN rollback launches as one CUDA graph per accepted length m (1..=7)
+        self.be.q4_begin_pass(m).map_err(dev)?;
         let hp = self.model.hparams();
 
         // Replay PLE conv state (if present) for rows 0..m
@@ -296,8 +283,8 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
             } else {
                 None
             };
-            // Copy saved ple_res into arena.res so q4_ple doesn't clobber rb.ple_res
-            self.be.copy(rb.ple_res.into(), self.arena.res, m * hp.hc_dim() * 4).map_err(dev)?;
+            // Copy saved ple_res into arena.res inside the CUDA graph so q4_ple doesn't clobber rb.ple_res
+            self.be.dflash_cap_feat(&DFlashCapFeat { src: rb.ple_res.into(), dst: self.arena.res, rows: 1, width: m * hp.hc_dim(), n_feat: 1, feat_idx: 0 }).map_err(dev)?;
             let op = Q4Ple {
                 rows: &table.rows,
                 key_raw: rb.ple_key.into(),

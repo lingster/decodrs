@@ -42,9 +42,9 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | Qwen3.8-Flash-Next Coder (256 experts) | 2x RTX 3090, layers split | reference: llama.cpp | 70.4 / 69.1 / 68.4 | | 368 / 1615 / 2029 | |
 | | | decodrs | 87.7 / 85.3 / 86.3 | +25% / +23% / +26% | 1583 / 2908 / 2073 | +330% / +80% / +2% |
 | Qwen4-35B-A3B (UD-IQ4_XS) | RTX 3090 | reference: llama.cpp | 110.3 / 109.0 / 107.1 | | 586 / 2760 / 3358 | |
-| | | decodrs (provisional) | 146.6 / 144.4 / 144.0 | +33% / +33% / +34% | 2041 / 3110 / 2945 | +248% / +13% / -12% |
-| | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 237.6 / 178.7 / 159.8 | +115% / +64% / +49% | 2016 / 3016 / 2863 | +244% / +9% / -15% |
-| Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 222.7 / 153.9 / 154.9 | +102% / +41% / +45% | 2035 / 2995 / 2844 | +247% / +9% / -15% |
+| | | decodrs (provisional) | 147.5 / 144.5 / 144.8 | +34% / +33% / +35% | 2048 / 3094 / 2935 | +249% / +12% / -13% |
+| | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 241.9 / 182.9 / 161.6 | +119% / +68% / +51% | 2034 / 3084 / 2930 | +247% / +12% / -13% |
+| Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 226.3 / 157.3 / 159.8 | +105% / +44% / +49% | 2026 / 3060 / 2902 | +246% / +11% / -14% |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
 
@@ -73,33 +73,33 @@ runs; decodrs used a 6 GiB cache pool. Measured 2026-12-04.
 | reference: vLLM, 16-bit | 358 | 2,068 | 3,928 | 5,072 | 6,087 | 5,847 |
 | reference: SGLang, 16-bit | 399 | 2,177 | 4,246 | 3,352 | 5,114 | 5,870 |
 | reference: llama.cpp, 16-bit | 325 | 1,192 | 1,158 | 1,206 | | |
-| decodrs, 16-bit | 390 | 2,133 | 4,572 | 5,727 | 6,221 | 6,157 |
-| change against vLLM | +9% | +3% | +16% | +13% | +2% | +5% |
-| change against SGLang | -2% | -2% | +8% | +71% | +22% | +5% |
+| decodrs, 16-bit | 399 | 2,203 | 4,647 | 5,906 | 6,553 | 6,401 |
+| change against vLLM | +11% | +7% | +18% | +16% | +8% | +9% |
+| change against SGLang | 0% | +1% | +9% | +76% | +28% | +9% |
 | reference: llama.cpp, Q8_0 | 425 | 1,248 | 1,256 | 1,227 | | |
 | decodrs, Q8_0 | 447 | 2,318 | 4,558 | 5,595 | 5,740 | 5,592 |
 | reference: vLLM, 1,000-token shared prefix | 335 | 1,465 | 2,442 | 2,784 | 2,985 | 2,812 |
 | reference: SGLang, 1,000-token shared prefix | 388 | 1,995 | 3,505 | 3,179 | 4,364 | 4,360 |
 | reference: llama.cpp, 16-bit, shared prefix | 310 | 1,031 | 976 | 798 | | |
-| decodrs, 16-bit, shared prefix | 357 | 1,885 | 3,417 | 4,037 | 4,271 | 4,147 |
-| change against vLLM | +7% | +29% | +40% | +45% | +43% | +47% |
-| change against SGLang | -8% | -6% | -3% | +27% | -2% | -5% |
+| decodrs, 16-bit, shared prefix | 364 | 1,913 | 3,486 | 4,223 | 4,562 | 4,476 |
+| change against vLLM | +9% | +31% | +43% | +52% | +53% | +59% |
+| change against SGLang | -6% | -4% | -1% | +33% | +5% | +3% |
 
-The decodrs 16-bit rows are the build on `main` at the end of 2026-12-04 (tensor-core decode
-attention that reads a shared prefix once per group of rows, a variant of it for few rows,
-recorded small passes replayed as one graph, and rounded outputs handed from one kernel to the
-next), measured in a later window than the references, mean of two runs. decodrs is ahead of vLLM
-in every column and ahead of SGLang from 32 requests up without the prefix; SGLang is ahead by
-2% at 1 and 8 requests without it and by 2-8% with the shared prefix everywhere but 64, where
-SGLang's own throughput dips below its 32-stream figure in both runs (not investigated). A
-256-key decode chunk (a switch, not the default) gives 403 and about 2,260 at 1 and 8 requests,
-ahead of SGLang, for about 1% less at 64-256 with the prefix. Median time to first token at 256
-concurrent requests was last measured on the earlier build: SGLang 0.62 s, vLLM 0.71 s, decodrs
-1.77 s (at 128: 0.07 s, 0.11 s and 0.16 s).
-card; its two runs at 64 with the shared prefix were 936 and 660 tok/s. The Q8_0 file's
-accuracy gates pass at a later commit of the port, with limits set from llama.cpp's own CPU
-against GPU difference on that file; its speed row predates that commit and the new decode attention.
-In process, decode only, decodrs reached 12,900 tok/s at 256 rows per pass in an earlier build.
+The decodrs 16-bit rows are the build on `main` (2026-12-05: tensor-core decode attention reading
+a shared prefix once per group of rows, few-row variant, CUDA-graph pass replay, carried 16-bit
+outputs, direct `argmax` fast-path for greedy `k = 1`, and prefill-first burst scheduling enabled
+by default on Qwen3 via `DECODRS_Q3_PREFILL_FIRST`, `=0` turns it off). Without a shared prefix,
+decodrs now matches or beats both vLLM (`+7%` to `+18%`) and SGLang (`0%` to `+76%`) in every
+concurrency column; with the 1,000-token shared prefix, decodrs beats vLLM everywhere (`+9%` to
+`+59%`) and beats SGLang at `c = 64, 128, 256` (`+33% / +5% / +3%`). Median time to first token
+without prefix at `c = 128 / 256`: SGLang `0.07 / 0.62 s`, decodrs `0.073 / 0.65 s` (down from
+`0.16 / 1.77 s` before prefill-first), vLLM `0.11 / 0.71 s`. With the 1,000-token prefix, decodrs
+median TTFT at `c = 128 / 256` dropped from `0.24 / 2.43 s` to `0.118 / 1.01 s`. A 256-key decode
+chunk (`DECODRS_Q3_DM_CHUNK=256`, a switch, not the default) lifts `c = 1` and `c = 8` further for
+about 1% less at `c = 64..256` with the prefix. The Q8_0 file's accuracy gates pass at a later
+commit of the port, with limits set from llama.cpp's own CPU against GPU difference on that file;
+its speed row predates the new decode attention and prefill-first scheduling. In process, decode
+only, decodrs reached 12,900 tok/s at 256 rows per pass in an earlier build.
 
 ### Agentic serving
 
@@ -147,11 +147,12 @@ opencode game, two-card serving, how each number was taken, what was not measure
   Qwen4 batches (`+6.4%` to `+8.6%` decode on `q4_bench`; 35B-A3B plain HTTP decode rose from
   `130.2 / 126.9 / 127.1` to `146.6 / 144.4 / 144.0 tok/s` and Flash-Next General from `98.7 / 95.4 / 95.7`
   to `104.2 / 102.5 / 102.8 tok/s`).
-- **Opt-in Tensor-Core QSA attention (`DECODRS_Q4_ATTN_TC=1`, `q4_attn_tc.ptx`).** Coalesced
+- **Opt-in Tensor-Core QSA attention (`DECODRS_Q4_ATTN_TC=1|auto`, `q4_attn_tc.ptx`).** Coalesced
   split-K/V `cp.async.cg` + two-part f16 `m16n8k16` MMA kernel for QSA sparse GQA (154 regs, 32 KiB
   smem, 0 spills): up to `1.50x` faster attention at 16K context and `+14.9%` end-to-end prefill at
-  32K context on Qwen4-35B-A3B (`2,783 -> 3,198 tok/s`, `+7.9%` on Flash-Next General). Kept opt-in
-  because two-part f16 rounding (`~1e-6`) shifts strict bit-exact fingerprints.
+  32K context on Qwen4-35B-A3B (`2,783 -> 3,198 tok/s`, `+7.9%` on Flash-Next General). `auto`
+  engages `q4_attn_tc` only where it wins (`rows >= 4 || max_kv >= 8192`). Kept opt-in because
+  two-part f16 rounding (`~1e-6`) shifts strict bit-exact fingerprints.
 - **Native NVFP4 routed experts (`ride_fp4_glu`, `ride_fp4_down`).** Supports per-expert tensor
   scales and fused gate+up NVFP4 mat-vec alongside Q8_0 shared experts, with
   `tools/convert_qwen4_nvfp4_gguf.py` converting `RadixArk/Qwen4-35B-A3B-NVFP4` into GGUF (19.22 GiB
@@ -159,11 +160,18 @@ opencode game, two-card serving, how each number was taken, what was not measure
 - **DFlash2 speculative decoding (`DECODRS_Q4_DFLASH=<dflash2.gguf>`, `kernels/dflash.ptx`).**
   Converts `RadixArk/Qwen4-35B-A3B-Dflash2` via `tools/convert_dflash2_gguf.py` (287 MiB Q8_0 GPU
   weights + host-resident BF16 `CandidateSelector` codebooks), captures auxiliary hidden states at
-  layers `[20, 24, 28, 32, 36]`, drafts 7 tokens per step (`~2.3 ms`), verifies 8 rows via CUDA-graph
-  replay (`~13.5 ms`), and rolls back PLE/GDN/KV state in O(1) (`~0.3 ms`). Verified 100% greedy
-  token-for-token identical across 768 benchmark tokens (up to `224.7 tok/s` / `1.61x` on math on
-  NVFP4, `avg_acc=3.17 tok/step`) and up to `237.6 tok/s` (`2.15x` vs llama.cpp) over HTTP on
-  `UD-IQ4_XS`.
+  layers `[20, 24, 28, 32, 36]` via graph-safe `dflash_cap_feat`, writes GDN/PLE rollback inputs
+  directly into rollback buffers (zero device copies, unbroken 40-layer CUDA-graph verify pass),
+  drafts 7 tokens per step via CUDA-graph replay (`~2.3 ms`, single contiguous output download),
+  verifies 8 rows (`~12.5 ms`) with batched greedy `argmax_rows`, and rolls back PLE/GDN/KV state
+  in O(1) (`~0.25 ms`). Verified 100% greedy token-for-token identical across 768 benchmark tokens
+  (in-process overall `208.6 tok/s`, up to `242.9 tok/s` / `1.74x` on math on NVFP4; `195.5 tok/s`
+  on `UD-IQ4_XS`) and up to `241.9 tok/s` (`2.19x` vs llama.cpp) over HTTP on `UD-IQ4_XS`.
+- **Greedy `k = 1` fast-path & Qwen3 prefill-first burst scheduling.** Direct `argmax` /
+  `argmax_rows` readback (8 B/row, inside the CUDA graph) replaces `select_ge` scans for greedy
+  decoding across all models, and prefill-first scheduling on Qwen3 cuts `c = 128 / 256` median
+  TTFT by `2.2-2.7x` while raising aggregate throughput to `6,553 / 6,401 tok/s` (`4,562 / 4,476`
+  with a 1K shared prefix).
 - **Repeat runs on one server.** Rewriting the scheduler's eviction order removed the second-run
   penalty on agentbench: three consecutive Inkling runs on one quiet card took `40.1`, `38.2`, and
   `39.0 s` (`92.2% / 93.1% / 92.8%` prefix cache hit rate; previously `46.3 s` then `60.6 s`).

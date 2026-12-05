@@ -356,6 +356,16 @@ impl Backend for Nv2Backend {
         self.nv[d].top_candidates(x, n, k)
     }
 
+    fn top_candidates_rows(&mut self, x: View, n: usize, k: usize, n_rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
+        if n_rows == 0 {
+            return Ok(Vec::new());
+        }
+        let d = self.pick(x)?;
+        let x = self.rd(d, x, n * n_rows * 4)?;
+        self.cur = d;
+        self.nv[d].top_candidates_rows(x, n, k, n_rows)
+    }
+
     fn argmax(&mut self, x: View, n: usize) -> Result<u32> {
         let d = self.pick(x)?;
         let x = self.rd(d, x, n * 4)?;

@@ -5,8 +5,8 @@
 //! holds its data.
 
 use super::{
-    mix_q_composed, DFlashAttn, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4MixQ, Q4Ple, Q4Router,
-    Q4Select,
+    mix_q_composed, DFlashAttn, DFlashCapFeat, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4MixQ,
+    Q4Ple, Q4Router, Q4Select,
 };
 use crate::{Backend, Buf, QLinear, Result};
 
@@ -114,5 +114,8 @@ pub trait Qwen4Ops: Backend {
     }
     fn dflash_topk16_part(&mut self, _a: &DFlashTopk16) -> Result<()> {
         Err(crate::Error::Unavailable("dflash_topk16_part not implemented".into()))
+    }
+    fn dflash_cap_feat(&mut self, _a: &DFlashCapFeat) -> Result<()> {
+        Err(crate::Error::Unavailable("dflash_cap_feat not implemented".into()))
     }
 }

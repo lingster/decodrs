@@ -169,9 +169,14 @@ pub struct DFlashDevice {
     mlp_act: Buf,
     // Candidate selector scratch (block_size - 1 = 7)
     logits: Buf,
-    topk_vals: Buf,
-    topk_ids: Buf,
-    hproj: Buf,
+    /// Single contiguous output buffer holding `[topk_vals | topk_ids | hproj]`
+    /// so all three return in one D2H copy per draft step.
+    draft_out: Buf,
+    /// Pre-allocated host receive buffer for `draft_out`.
+    draft_out_host: Vec<u8>,
+    /// Cached host embedding buffer (`[bs, h]`): rows `1..bs` stay filled with `mask_token_id`.
+    emb_buf: Vec<f32>,
+    emb_mask_init: bool,
     /// Number of committed context tokens currently in the draft KV cache.
     pub ctx_len: usize,
     /// Bytes uploaded to GPU.
@@ -250,6 +255,8 @@ impl DFlashDevice {
         let n_pred = bs - 1;
         let vocab_size = hp.vocab_size;
         let selector_rank = hp.selector_rank;
+        let n_part = n_pred * TOPK_CTAS * 16;
+        let out_floats = 2 * n_part + n_pred * selector_rank;
         Ok(Self {
             hp,
             fc,
@@ -274,9 +281,10 @@ impl DFlashDevice {
             sub_out: alloc_f32(be, bs * h)?,
             mlp_act: alloc_f32(be, bs * inter)?,
             logits: alloc_f32(be, n_pred * vocab_size)?,
-            topk_vals: alloc_f32(be, n_pred * TOPK_CTAS * 16)?,
-            topk_ids: alloc_f32(be, n_pred * TOPK_CTAS * 16)?,
-            hproj: alloc_f32(be, n_pred * selector_rank)?,
+            draft_out: alloc_f32(be, out_floats)?,
+            draft_out_host: vec![0u8; out_floats * 4],
+            emb_buf: vec![0.0f32; bs * h],
+            emb_mask_init: false,
             ctx_len: 0,
             bytes,
         })
@@ -293,8 +301,9 @@ impl DFlashDevice {
             return Ok(());
         }
         assert!(n_rows <= self.max_ctx_rows);
-        // Pause target pass replay while running draft ops
-        be.q4_begin_pass(usize::MAX).map_err(dev)?;
+        // Enable CUDA-graph pass replay for small decode commits (<= 16 rows);
+        // large prompt prefill chunks stay direct automatically.
+        be.q4_begin_pass(n_rows).map_err(dev)?;
         let h = self.hp.hidden_size;
         be.linear_q(&self.fc, aux, self.ctx_proj.into(), n_rows).map_err(dev)?;
         be.dflash_rms_norm(&DFlashRmsNorm {
@@ -338,7 +347,6 @@ impl DFlashDevice {
         target_head: &QMat,
         anchor_token: u32,
     ) -> Result<Vec<u32>, String> {
-        be.q4_begin_pass(usize::MAX).map_err(dev)?;
         let (h, nh, nkv, hd, bs, gs) = (
             self.hp.hidden_size,
             self.hp.num_heads,
@@ -348,15 +356,21 @@ impl DFlashDevice {
             self.hp.conv_group_size,
         );
         // 1. Embed [anchor, mask, mask, ...] on host using target token_embd
-        let mut emb = vec![0.0f32; bs * h];
+        //    (rows 1..bs are constant mask_token_id and cached once).
         let te = &target_model.weights().token_embd;
-        te.decode_row(anchor_token as usize, &mut emb[0..h]);
-        let mask_id = self.hp.mask_token_id as usize;
-        te.decode_row(mask_id, &mut emb[h..2 * h]);
-        for r in 2..bs {
-            emb.copy_within(h..2 * h, r * h);
+        te.decode_row(anchor_token as usize, &mut self.emb_buf[0..h]);
+        if !self.emb_mask_init {
+            let mask_id = self.hp.mask_token_id as usize;
+            te.decode_row(mask_id, &mut self.emb_buf[h..2 * h]);
+            for r in 2..bs {
+                self.emb_buf.copy_within(h..2 * h, r * h);
+            }
+            self.emb_mask_init = true;
         }
-        be.upload_f32(self.res.into(), &emb).map_err(dev)?;
+        be.upload_f32(self.res.into(), &self.emb_buf).map_err(dev)?;
+        // Record the entire fixed-shape bs-row draft pass (~65 launches) as one CUDA graph
+        // (only the 10 ctx_len scalar nodes update in place per step).
+        be.q4_begin_pass(bs).map_err(dev)?;
 
         // 2. Five DFlash2 decoder layers
         let scale = (hd as f32).powf(-0.5);
@@ -430,25 +444,27 @@ impl DFlashDevice {
         let pred_view = View::from(self.x).add_f32(h);
 
         // 4. Borrow target lm_head on 7 rows + GPU partial top-16 + hidden_projection
+        let n_part = n_pred * TOPK_CTAS * 16;
+        let topk_vals_v = View::from(self.draft_out);
+        let topk_ids_v = topk_vals_v.add_f32(n_part);
+        let hproj_v = topk_ids_v.add_f32(n_part);
         be.linear_q(target_head, pred_view, self.logits.into(), n_pred).map_err(dev)?;
         be.dflash_topk16_part(&DFlashTopk16 {
             logits: self.logits.into(),
-            vals: self.topk_vals.into(),
-            ids: self.topk_ids.into(),
+            vals: topk_vals_v,
+            ids: topk_ids_v,
             rows: n_pred,
             vocab: self.hp.vocab_size,
             n_ctas: TOPK_CTAS,
         })
         .map_err(dev)?;
-        be.linear_q(&self.sel_hidden_proj, pred_view, self.hproj.into(), n_pred).map_err(dev)?;
+        be.linear_q(&self.sel_hidden_proj, pred_view, hproj_v, n_pred).map_err(dev)?;
 
-        // Download tiny outputs (56 KiB topk + 7 KiB hproj)
-        let n_part = n_pred * TOPK_CTAS * 16;
-        let part_vals = be.download_f32(self.topk_vals.into(), n_part).map_err(dev)?;
-        let mut part_ids_b = vec![0u8; n_part * 4];
-        be.download(self.topk_ids.into(), &mut part_ids_b).map_err(dev)?;
-        let part_ids: Vec<u32> = part_ids_b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let hproj = be.download_f32(self.hproj.into(), n_pred * self.hp.selector_rank).map_err(dev)?;
+        // Download all three outputs in ONE contiguous D2H transfer (flushes + replays graph)
+        be.download(self.draft_out.into(), &mut self.draft_out_host).map_err(dev)?;
+        let vals_bytes = &self.draft_out_host[..n_part * 4];
+        let ids_bytes = &self.draft_out_host[n_part * 4..2 * n_part * 4];
+        let hproj_bytes = &self.draft_out_host[2 * n_part * 4..];
 
         // 5. Reduce to global top-K per slot and walk CandidateSelector greedy path on host
         let topk = self.hp.selector_top_k;
@@ -461,14 +477,23 @@ impl DFlashDevice {
 
         for slot in 0..n_pred {
             let base = slot * TOPK_CTAS * 16;
-            let mut cands: Vec<(f32, u32)> = (0..TOPK_CTAS * 16).map(|j| (part_vals[base + j], part_ids[base + j])).collect();
+            let mut cands: Vec<(f32, u32)> = (0..TOPK_CTAS * 16)
+                .map(|j| {
+                    let o = (base + j) * 4;
+                    let v = f32::from_le_bytes([vals_bytes[o], vals_bytes[o + 1], vals_bytes[o + 2], vals_bytes[o + 3]]);
+                    let id = u32::from_le_bytes([ids_bytes[o], ids_bytes[o + 1], ids_bytes[o + 2], ids_bytes[o + 3]]);
+                    (v, id)
+                })
+                .collect();
             cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             cands.truncate(topk);
 
             draft_model.pred_row(prev_tok, &mut pred_vec);
-            let hp_row = &hproj[slot * rank..(slot + 1) * rank];
+            let hp_off = slot * rank * 4;
             for r in 0..rank {
-                ph[r] = pred_vec[r] * hp_row[r];
+                let o = hp_off + r * 4;
+                let hval = f32::from_le_bytes([hproj_bytes[o], hproj_bytes[o + 1], hproj_bytes[o + 2], hproj_bytes[o + 3]]);
+                ph[r] = pred_vec[r] * hval;
             }
             let mut best_score = f32::NEG_INFINITY;
             let mut best_tok = cands[0].1;

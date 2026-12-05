@@ -19,18 +19,24 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         let (hp, a, n) = (self.hp, self.a, self.n);
         let ple = hp.ple.as_ref().expect("n-gram weights without parameters");
         let (part, u, off) = self.lay.ple_at.expect("n-gram state placed");
-        let value = small(&p.value, a.emb, a.ple_value);
+        // During speculative verify, write ple_key and ple_value directly into the rollback
+        // buffers to avoid device copies and keep CUDA-graph pass replay unbroken.
+        let (ple_key, ple_value) = match self.rollback.as_ref() {
+            Some(rb) => (rb.ple_key.into(), rb.ple_value.into()),
+            None => (a.ple_key, a.ple_value),
+        };
+        let value = small(&p.value, a.emb, ple_value);
         match &p.key {
-            Proj::Q(k) => self.be.q4_linear_q_many_small(&[QLinear { w: *k, x: a.emb, y: a.ple_key }], &[value], n),
-            Proj::D(k) => self.be.q4_linear_small(&[small(k, a.emb, a.ple_key), value], n),
+            Proj::Q(k) => self.be.q4_linear_q_many_small(&[QLinear { w: *k, x: a.emb, y: ple_key }], &[value], n),
+            Proj::D(k) => self.be.q4_linear_small(&[small(k, a.emb, ple_key), value], n),
         }
         .map_err(dev)?;
         self.tick("ple: projections")?;
         let hist = self.t.state(self.lay, self.pool, part, (u, off));
         let op = Q4Ple {
             rows: &self.t.rows,
-            key_raw: a.ple_key,
-            value: a.ple_value,
+            key_raw: ple_key,
+            value: ple_value,
             res: a.res,
             add,
             norm_key: p.norm_key.into(),
@@ -45,7 +51,7 @@ impl<B: Qwen4Ops> Pass<'_, B> {
             eps: hp.eps,
         };
         if let Some(rb) = self.rollback.as_mut() {
-            rb.record_ple(self.be, &op, hp)?;
+            rb.record_ple_state(self.be, &op, hp)?;
         }
         self.be.q4_ple(&op).map_err(dev)?;
         self.tick("ple")
@@ -55,15 +61,24 @@ impl<B: Qwen4Ops> Pass<'_, B> {
     pub fn gdn(&mut self, il: usize, g: &DevGdn) -> Result<(), String> {
         let (hp, a, n) = (self.hp, self.a, self.n);
         let BlockPlace::Gdn { part, s_at, conv_at } = self.lay.blocks[il] else { unreachable!("block {il} is recurrent") };
-        let q = [QLinear { w: g.qkv, x: a.cur, y: a.qkv }, QLinear { w: g.gate, x: a.cur, y: a.z }];
-        self.be.q4_linear_q_many_small(&q, &[small(&g.alpha, a.cur, a.alpha), small(&g.beta, a.cur, a.beta)], n).map_err(dev)?;
+        // During speculative verify, project directly into the per-layer rollback buffers:
+        // zero extra copies and zero CUDA-graph splits across all 30 GDN layers.
+        let (qkv, alpha, beta, z) = match self.rollback.as_ref() {
+            Some(rb) => {
+                let idx = rb.gdn_block_to_idx[il].expect("gdn block index");
+                (rb.gdn_qkv[idx].into(), rb.gdn_alpha[idx].into(), rb.gdn_beta[idx].into(), rb.gdn_z[idx].into())
+            }
+            None => (a.qkv, a.alpha, a.beta, a.z),
+        };
+        let q = [QLinear { w: g.qkv, x: a.cur, y: qkv }, QLinear { w: g.gate, x: a.cur, y: z }];
+        self.be.q4_linear_q_many_small(&q, &[small(&g.alpha, a.cur, alpha), small(&g.beta, a.cur, beta)], n).map_err(dev)?;
         self.tick("gdn: projections")?;
         let op = Q4Gdn {
             rows: &self.t.rows,
-            qkv: a.qkv,
-            alpha: a.alpha,
-            beta: a.beta,
-            z: a.z,
+            qkv,
+            alpha,
+            beta,
+            z,
             taps: g.taps.into(),
             dt_bias: g.dt_bias.into(),
             a: g.a.into(),
@@ -78,9 +93,6 @@ impl<B: Qwen4Ops> Pass<'_, B> {
             l2_eps: hp.eps,
             eps: hp.eps,
         };
-        if let Some(rb) = self.rollback.as_mut() {
-            rb.record_gdn(self.be, il, &op)?;
-        }
         self.be.q4_gdn(&op).map_err(dev)?;
         self.tick("gdn")?;
         self.be.linear_q(&g.out, a.o, a.out, n).map_err(dev)?;
