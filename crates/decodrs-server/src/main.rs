@@ -33,10 +33,27 @@ struct Args {
     /// defaults) as YAML and exit.
     #[arg(long)]
     print_config: bool,
-    /// API key clients must send as `Authorization: Bearer <key>` (repeat or
+    /// API key clients must send as `Authorization: Bearer <key>` or
+    /// `x-api-key: <key>` (supports `label:secret` or bare `secret`; repeat or
     /// comma-separate for several). /health stays open. Unset: no check.
     #[arg(long, env = "DECODRS_API_KEY", value_delimiter = ',', value_name = "KEY")]
     api_key: Vec<String>,
+    /// Hot-reloadable file of API keys (one `label:secret` or bare `secret`
+    /// per line, `#` comments ignored). Add/revoke keys without restarting.
+    #[arg(long, env = "DECODRS_API_KEY_FILE", value_name = "FILE")]
+    api_key_file: Option<std::path::PathBuf>,
+    /// Allowed CORS origins (e.g. `*` or `https://chat.example.com`; repeat or
+    /// comma-separate). Handles OPTIONS preflight before auth. Unset: no CORS.
+    #[arg(long, env = "DECODRS_CORS_ORIGIN", value_delimiter = ',', value_name = "ORIGIN")]
+    cors_origin: Vec<String>,
+    /// Per-key sliding-window request rate limit (requests per minute; 429 when
+    /// exceeded). Unset: unlimited.
+    #[arg(long, env = "DECODRS_RATE_LIMIT_RPM", value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    rate_limit_rpm: Option<u32>,
+    /// Maximum concurrent in-flight requests per API key (429 when exceeded;
+    /// held across SSE streams). Unset: unlimited.
+    #[arg(long, env = "DECODRS_MAX_CONCURRENT_PER_KEY", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    max_concurrent_per_key: Option<u64>,
     /// Most tokens any request may generate; a larger max_tokens is clamped,
     /// and a request without one gets the context left, up to this. Unset: no cap.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
@@ -425,6 +442,10 @@ async fn main() {
         default_params: default_params(&args),
         log_timings: true,
         api_keys: args.api_key.clone(),
+        api_key_file: args.api_key_file.clone(),
+        cors_origins: args.cors_origin.clone(),
+        rate_limit_rpm: args.rate_limit_rpm,
+        max_concurrent_per_key: args.max_concurrent_per_key.map(|n| n as usize),
         limits: decodrs_server::limits::Limits {
             max_tokens_cap: args.max_tokens_cap.map(|n| n as usize),
             request_timeout: args.request_timeout.map(std::time::Duration::from_secs_f64),
@@ -447,10 +468,24 @@ async fn main() {
     };
     eprintln!("srv  llama_server: model loaded");
     eprintln!("srv  llama_server: listening on http://{addr}");
-    if args.api_key.iter().any(|k| !k.is_empty()) {
-        eprintln!("srv  llama_server: API key required on every route except /health");
+    let auth_on = args.api_key_file.is_some() || args.api_key.iter().any(|k| !k.trim().is_empty());
+    if auth_on {
+        if let Some(ref f) = args.api_key_file {
+            eprintln!("srv  llama_server: API key required on every route except /health (hot-reloading {})", f.display());
+        } else {
+            eprintln!("srv  llama_server: API key required on every route except /health");
+        }
     } else if !decodrs_server::auth::is_loopback(&args.host) {
-        eprintln!("srv  llama_server: warning: listening on {} without --api-key: anyone who can reach this address can use the model", args.host);
+        eprintln!("srv  llama_server: warning: listening on {} without --api-key or --api-key-file: anyone who can reach this address can use the model", args.host);
+    }
+    if !args.cors_origin.is_empty() {
+        eprintln!("srv  llama_server: CORS enabled for {:?}", args.cors_origin);
+    }
+    if args.rate_limit_rpm.is_some() || args.max_concurrent_per_key.is_some() {
+        eprintln!(
+            "srv  llama_server: per-key limits: rpm={:?}, max_concurrent={:?}",
+            args.rate_limit_rpm, args.max_concurrent_per_key
+        );
     }
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;

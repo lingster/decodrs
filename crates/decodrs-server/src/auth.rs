@@ -1,26 +1,130 @@
-//! Optional API-key check: with keys configured, every route except the
-//! health probes needs `Authorization: Bearer <key>`; without keys the router
-//! is built exactly as before (no layer at all).
+//! Optional API-key authentication, hot-reloadable key file, CORS, and
+//! per-key rate/concurrency limiting.
+//!
+//! - Auth accepts `Authorization: Bearer <key>` or `x-api-key: <key>`.
+//! - Keys can be passed inline (`--api-key` / `DECODRS_API_KEY`) or via a
+//!   hot-reloadable file (`--api-key-file` / `DECODRS_API_KEY_FILE`) with one
+//!   `label:secret` or bare `secret` per line (`#` comments and blank lines
+//!   ignored).
+//! - Health probes (`/health`, `/v1/health`) stay open and unthrottled.
+//! - CORS (`--cors-origin` / `DECODRS_CORS_ORIGIN`) handles `OPTIONS` preflight
+//!   before auth and attaches CORS headers to all responses (including 401/429).
+//! - Per-key sliding-window RPM (`--rate-limit-rpm`) and per-key active
+//!   concurrency cap (`--max-concurrent-per-key`) return OpenAI-style `429`
+//!   responses; the concurrency permit is held across streaming SSE bodies.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime};
 
+use axum::body::{Body, BodyDataStream};
 use axum::extract::{Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::header::HeaderName;
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use bytes::Bytes;
+use futures_util::Stream;
 use serde_json::json;
 
-/// Paths a load balancer or supervisor may probe without a key.
+use crate::metrics::Metrics;
+
+/// Paths a load balancer or supervisor may probe without a key or rate limit.
 const OPEN_PATHS: &[&str] = &["/health", "/v1/health"];
 
-/// Constant-time equality: the time depends on the lengths, never on where
-/// the first differing byte is.
+/// `x-api-key` header name (lowercase, per HTTP/2 and `http` crate rules).
+const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+
+/// Label of the authenticated key attached to request and response extensions
+/// (never the secret itself), used for `/metrics` and debug access logs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyLabel(pub String);
+
+/// Configuration for the auth + rate-limit + concurrency middleware.
+#[derive(Clone, Debug, Default)]
+pub struct AuthConfig {
+    /// Static keys (`label:secret` or bare `secret`) from `--api-key`.
+    pub api_keys: Vec<String>,
+    /// Optional hot-reloadable file of keys (`--api-key-file`).
+    pub api_key_file: Option<PathBuf>,
+    /// Allowed CORS origins (`*` or exact origins, `--cors-origin`).
+    pub cors_origins: Vec<String>,
+    /// Per-key requests-per-minute limit (`--rate-limit-rpm`).
+    pub rate_limit_rpm: Option<u32>,
+    /// Per-key concurrent in-flight request cap (`--max-concurrent-per-key`).
+    pub max_concurrent_per_key: Option<usize>,
+}
+
+impl AuthConfig {
+    /// True when authentication is active (any non-empty static key or a key file).
+    pub fn auth_enabled(&self) -> bool {
+        self.api_key_file.is_some() || self.api_keys.iter().any(|k| !k.trim().is_empty())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyEntry {
+    pub label: String,
+    pub secret: String,
+}
+
+fn valid_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+/// Parse one key spec (`label:secret` or bare `secret`).
+pub fn parse_key_entry(raw: &str, fallback_label: String) -> Option<KeyEntry> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((label, secret)) = trimmed.split_once(':') {
+        let label = label.trim();
+        let secret = secret.trim();
+        if valid_label(label) && !secret.is_empty() {
+            return Some(KeyEntry { label: label.to_string(), secret: secret.to_string() });
+        }
+    }
+    Some(KeyEntry { label: fallback_label, secret: trimmed.to_string() })
+}
+
+/// Parse a key file: one `label:secret` or bare `secret` per line, ignoring
+/// blank lines and lines starting with `#`.
+pub fn parse_key_file(text: &str) -> Vec<KeyEntry> {
+    let mut out = Vec::new();
+    let mut unnamed = 0usize;
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let fallback = format!("file-{}", unnamed + 1);
+        if let Some(entry) = parse_key_entry(s, fallback) {
+            if entry.label.starts_with("file-") {
+                unnamed += 1;
+            }
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Constant-time equality: time depends only on max length, never on where the
+/// first differing byte is, and length differences never wrap.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let n = a.len().max(b.len());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff: usize = a.len() ^ b.len();
     for i in 0..n {
-        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+        let x = a.get(i).copied().unwrap_or(0) as usize;
+        let y = b.get(i).copied().unwrap_or(0) as usize;
+        diff |= x ^ y;
     }
     diff == 0
 }
@@ -30,10 +134,252 @@ pub fn key_matches(keys: &[String], token: &str) -> bool {
     keys.iter().fold(false, |ok, k| ct_eq(k.as_bytes(), token.as_bytes()) | ok)
 }
 
+/// Match `token` against `entries` without early exit, returning the matched
+/// entry's label (if any).
+fn match_entries(entries: &[KeyEntry], token: &str) -> Option<String> {
+    let mut matched: Option<usize> = None;
+    for (idx, entry) in entries.iter().enumerate() {
+        let eq = ct_eq(entry.secret.as_bytes(), token.as_bytes());
+        if eq && matched.is_none() {
+            matched = Some(idx);
+        }
+    }
+    matched.map(|i| entries[i].label.clone())
+}
+
+struct FileKeys {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    len: u64,
+    entries: Vec<KeyEntry>,
+}
+
+impl FileKeys {
+    fn load(path: PathBuf) -> Result<Self, String> {
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| format!("cannot read api-key-file {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o077 != 0 {
+                crate::log_always!(
+                    "srv  auth: warning: api-key-file {} has permissions {:04o}; recommend chmod 600",
+                    path.display(),
+                    mode & 0o777
+                );
+            }
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read api-key-file {}: {e}", path.display()))?;
+        let entries = parse_key_file(&text);
+        Ok(Self {
+            path,
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+            entries,
+        })
+    }
+
+    /// Re-read the file if its mtime or size changed. Emptying the file revokes
+    /// all file keys; transient read errors keep the previous snapshot.
+    fn maybe_reload(&mut self) {
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return;
+        };
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        if mtime == self.mtime && len == self.len {
+            return;
+        }
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                self.entries = parse_key_file(&text);
+                self.mtime = mtime;
+                self.len = len;
+                crate::log_always!(
+                    "srv  auth: reloaded {} API key(s) from {}",
+                    self.entries.len(),
+                    self.path.display()
+                );
+            }
+            Err(e) => {
+                crate::log_always!(
+                    "srv  auth: error reloading {}: {e} (keeping previous keys)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
+struct KeyStore {
+    static_entries: Vec<KeyEntry>,
+    file: Option<Mutex<FileKeys>>,
+}
+
+impl KeyStore {
+    fn new(static_keys: &[String], file_path: Option<&Path>) -> Result<Self, String> {
+        let mut static_entries = Vec::new();
+        for (i, raw) in static_keys.iter().enumerate() {
+            if let Some(entry) = parse_key_entry(raw, format!("key-{}", i + 1)) {
+                static_entries.push(entry);
+            }
+        }
+        let file = match file_path {
+            Some(p) => Some(Mutex::new(FileKeys::load(p.to_path_buf())?)),
+            None => None,
+        };
+        Ok(Self { static_entries, file })
+    }
+
+    fn enabled(&self) -> bool {
+        !self.static_entries.is_empty() || self.file.is_some()
+    }
+
+    fn authenticate(&self, token: &str) -> Option<String> {
+        let static_hit = match_entries(&self.static_entries, token);
+        let file_hit = match &self.file {
+            Some(f) => {
+                let mut guard = f.lock().unwrap_or_else(|e| e.into_inner());
+                guard.maybe_reload();
+                match_entries(&guard.entries, token)
+            }
+            None => None,
+        };
+        static_hit.or(file_hit)
+    }
+}
+
+/// Per-key sliding-window RPM rate limiter and active concurrency tracker.
+struct KeyLimiter {
+    rpm: Option<u32>,
+    max_concurrent: Option<usize>,
+    windows: Mutex<HashMap<String, VecDeque<Instant>>>,
+    active: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+}
+
+impl KeyLimiter {
+    fn new(rpm: Option<u32>, max_concurrent: Option<usize>) -> Self {
+        Self {
+            rpm,
+            max_concurrent,
+            windows: Mutex::new(HashMap::new()),
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.rpm.is_some() || self.max_concurrent.is_some()
+    }
+
+    /// Check the 60-second sliding window; returns `Err(retry_after_secs)` if exceeded.
+    fn check_rpm(&self, key: &str) -> Result<(), u64> {
+        let Some(limit) = self.rpm else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut map = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let q = map.entry(key.to_string()).or_default();
+        while let Some(&oldest) = q.front() {
+            if now.saturating_duration_since(oldest) >= window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= limit as usize {
+            let wait = q
+                .front()
+                .map(|&oldest| {
+                    let elapsed = now.saturating_duration_since(oldest);
+                    window.saturating_sub(elapsed).as_secs().max(1)
+                })
+                .unwrap_or(1);
+            return Err(wait);
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
+    /// Try to acquire one concurrency slot for `key`.
+    fn try_acquire_slot(&self, key: &str) -> Result<Option<ConcurrencyGuard>, usize> {
+        let Some(cap) = self.max_concurrent else {
+            return Ok(None);
+        };
+        let counter = {
+            let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+                .clone()
+        };
+        loop {
+            let cur = counter.load(Ordering::Acquire);
+            if cur >= cap {
+                return Err(cap);
+            }
+            if counter
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(Some(ConcurrencyGuard { counter }));
+            }
+        }
+    }
+}
+
+struct ConcurrencyGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ConcurrencyGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Wraps a response body stream so the concurrency guard stays alive until the
+/// entire body (including SSE streams) finishes or the client disconnects.
+struct GuardedStream {
+    inner: BodyDataStream,
+    _guard: ConcurrencyGuard,
+}
+
+impl Stream for GuardedStream {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.get_mut().inner).poll_next(cx)
+    }
+}
+
 /// The bearer token of an `Authorization` header value.
 fn bearer(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+}
+
+enum AuthHeader<'a> {
+    Missing,
+    Malformed,
+    Token(&'a str),
+}
+
+fn extract_token(req: &Request) -> AuthHeader<'_> {
+    if let Some(v) = req.headers().get(header::AUTHORIZATION) {
+        return match v.to_str().ok().and_then(bearer) {
+            Some(t) if !t.is_empty() => AuthHeader::Token(t),
+            _ => AuthHeader::Malformed,
+        };
+    }
+    if let Some(v) = req.headers().get(&X_API_KEY) {
+        return match v.to_str().ok().map(str::trim) {
+            Some(t) if !t.is_empty() => AuthHeader::Token(t),
+            _ => AuthHeader::Malformed,
+        };
+    }
+    AuthHeader::Missing
 }
 
 fn unauthorized(message: &str) -> Response {
@@ -46,26 +392,187 @@ fn unauthorized(message: &str) -> Response {
         .into_response()
 }
 
-async fn check(State(keys): State<Arc<Vec<String>>>, req: Request, next: Next) -> Response {
+fn rate_limited(message: &str, retry_after_secs: u64) -> Response {
+    let body = json!({"error": {"message": message, "type": "rate_limit_error", "param": null, "code": "rate_limit_exceeded"}});
+    let mut res = (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        body.to_string(),
+    )
+        .into_response();
+    if let Ok(v) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+        res.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    res
+}
+
+struct AuthState {
+    store: KeyStore,
+    limiter: KeyLimiter,
+    metrics: Arc<Metrics>,
+}
+
+async fn check(State(st): State<Arc<AuthState>>, mut req: Request, next: Next) -> Response {
     if OPEN_PATHS.contains(&req.uri().path()) {
         return next.run(req).await;
     }
-    match req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        None => unauthorized("Missing API key: send 'Authorization: Bearer <key>'."),
-        Some(v) => match bearer(v) {
-            Some(t) if key_matches(&keys, t) => next.run(req).await,
-            _ => unauthorized("Incorrect API key provided."),
-        },
+
+    let key_label: Option<String> = if st.store.enabled() {
+        match extract_token(&req) {
+            AuthHeader::Missing => {
+                return unauthorized("Missing API key: send 'Authorization: Bearer <key>' or 'x-api-key: <key>'.");
+            }
+            AuthHeader::Malformed => {
+                return unauthorized("Incorrect API key provided.");
+            }
+            AuthHeader::Token(tok) => match st.store.authenticate(tok) {
+                Some(label) => Some(label),
+                None => return unauthorized("Incorrect API key provided."),
+            },
+        }
+    } else {
+        None
+    };
+
+    let bucket = key_label.as_deref().unwrap_or("default");
+
+    let slot_guard = match st.limiter.try_acquire_slot(bucket) {
+        Ok(g) => g,
+        Err(cap) => {
+            st.metrics.add_rate_limited();
+            let mut res = rate_limited(
+                &format!("Too many concurrent requests for this API key (limit {cap})."),
+                1,
+            );
+            if let Some(label) = key_label {
+                res.extensions_mut().insert(KeyLabel(label));
+            }
+            return res;
+        }
+    };
+
+    if let Err(wait) = st.limiter.check_rpm(bucket) {
+        drop(slot_guard);
+        st.metrics.add_rate_limited();
+        let mut res = rate_limited(
+            &format!(
+                "Rate limit exceeded ({} requests/min). Retry after {wait}s.",
+                st.limiter.rpm.unwrap_or(0)
+            ),
+            wait,
+        );
+        if let Some(label) = key_label {
+            res.extensions_mut().insert(KeyLabel(label));
+        }
+        return res;
+    }
+
+    if let Some(ref label) = key_label {
+        req.extensions_mut().insert(KeyLabel(label.clone()));
+    }
+
+    let mut res = next.run(req).await;
+
+    if let Some(guard) = slot_guard {
+        res = res.map(|body| {
+            Body::from_stream(GuardedStream {
+                inner: body.into_data_stream(),
+                _guard: guard,
+            })
+        });
+    }
+    if let Some(label) = key_label {
+        res.extensions_mut().insert(KeyLabel(label));
+    }
+    res
+}
+
+/// Wrap `app` in the key check and per-key rate/concurrency limiters; a no-op
+/// when no keys, key file, or per-key limits are configured.
+pub fn protect_with(app: Router, cfg: &AuthConfig, metrics: Arc<Metrics>) -> Result<Router, String> {
+    let store = KeyStore::new(&cfg.api_keys, cfg.api_key_file.as_deref())?;
+    let limiter = KeyLimiter::new(cfg.rate_limit_rpm, cfg.max_concurrent_per_key);
+    let app = if store.enabled() || limiter.enabled() {
+        let st = Arc::new(AuthState { store, limiter, metrics });
+        app.layer(middleware::from_fn_with_state(st, check))
+    } else {
+        app
+    };
+    Ok(cors_layer(app, &cfg.cors_origins))
+}
+
+/// Backwards-compatible wrapper for simple static key protection.
+pub fn protect(app: Router, keys: &[String]) -> Router {
+    let cfg = AuthConfig { api_keys: keys.to_vec(), ..AuthConfig::default() };
+    protect_with(app, &cfg, Arc::new(Metrics::default())).expect("static keys cannot fail")
+}
+
+struct CorsState {
+    any: bool,
+    origins: Vec<String>,
+}
+
+impl CorsState {
+    fn allow_origin(&self, req_origin: Option<&str>) -> Option<(HeaderValue, bool)> {
+        if self.any {
+            return Some((HeaderValue::from_static("*"), false));
+        }
+        let origin = req_origin?;
+        if self.origins.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
+            HeaderValue::from_str(origin).ok().map(|v| (v, true))
+        } else {
+            None
+        }
     }
 }
 
-/// Wrap `app` in the key check; a no-op for an empty key list.
-pub fn protect(app: Router, keys: &[String]) -> Router {
-    let keys: Vec<String> = keys.iter().filter(|k| !k.is_empty()).cloned().collect();
-    if keys.is_empty() {
+fn apply_cors(res: &mut Response, origin: Option<(HeaderValue, bool)>) {
+    let Some((val, vary)) = origin else {
+        return;
+    };
+    let h = res.headers_mut();
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
+    h.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Authorization, Content-Type, x-api-key"),
+    );
+    h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    if vary {
+        h.append(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
+async fn cors_mw(State(cors): State<Arc<CorsState>>, req: Request, next: Next) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let allowed = cors.allow_origin(origin.as_deref());
+    if req.method() == Method::OPTIONS {
+        let mut res = StatusCode::NO_CONTENT.into_response();
+        apply_cors(&mut res, allowed);
+        return res;
+    }
+    let mut res = next.run(req).await;
+    apply_cors(&mut res, allowed);
+    res
+}
+
+/// Optional CORS layer; a no-op when `origins` is empty.
+pub fn cors_layer(app: Router, origins: &[String]) -> Router {
+    let cleaned: Vec<String> = origins
+        .iter()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
         return app;
     }
-    app.layer(middleware::from_fn_with_state(Arc::new(keys), check))
+    let any = cleaned.iter().any(|s| s == "*");
+    let st = Arc::new(CorsState { any, origins: cleaned });
+    app.layer(middleware::from_fn_with_state(st, cors_mw))
 }
 
 /// True when `host` is a loopback address or `localhost`.
@@ -84,8 +591,21 @@ mod tests {
         assert!(!ct_eq(b"abc", b"abd"));
         assert!(!ct_eq(b"abc", b"abcd"));
         assert!(!ct_eq(b"", b"a"));
+        // lengths differing by 256 (0 vs 256 zeros) must NOT wrap to 0
+        assert!(!ct_eq(b"", &[0u8; 256]));
+        assert!(!ct_eq(&[0u8; 1], &[0u8; 257]));
         assert!(key_matches(&["x".into(), "sk-2".into()], "sk-2"));
         assert!(!key_matches(&["x".into()], "y"));
+    }
+
+    #[test]
+    fn key_file_parsing() {
+        let text = "\n# comment\nalice:sk-aaa\n  bob : sk-bbb \nsk-bare\n";
+        let entries = parse_key_file(text);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0], KeyEntry { label: "alice".into(), secret: "sk-aaa".into() });
+        assert_eq!(entries[1], KeyEntry { label: "bob".into(), secret: "sk-bbb".into() });
+        assert_eq!(entries[2], KeyEntry { label: "file-1".into(), secret: "sk-bare".into() });
     }
 
     #[test]

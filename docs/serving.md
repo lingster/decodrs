@@ -27,7 +27,11 @@ Every option is a command-line flag and a config-file key of the same name (sect
 | `--port` | `8080` | Port. |
 | `--max-tokens-cap N` | none | Most tokens any request may generate. A larger `max_tokens` is clamped, and a request without one gets the context left, up to N. |
 | `--request-timeout SECONDS` | none | Stop a generation after this long (section 6a). Fractions allowed. |
-| `--api-key KEY` | none | Require `Authorization: Bearer KEY` (section 4). Repeat or comma-separate for several. Env `DECODRS_API_KEY`. |
+| `--api-key KEY` | none | Require `Authorization: Bearer KEY` or `x-api-key: KEY` (section 4). Accepts `label:secret` or bare `secret`; repeat or comma-separate. Env `DECODRS_API_KEY`. |
+| `--api-key-file FILE` | none | Hot-reloadable file of API keys (one `label:secret` or bare `secret` per line, `#` comments ignored). Add or revoke keys without restarting. Env `DECODRS_API_KEY_FILE`. |
+| `--cors-origin ORIGIN` | none | Allowed CORS origins (`*` or exact origins; repeat or comma-separate). Handles `OPTIONS` preflight before auth. Env `DECODRS_CORS_ORIGIN`. |
+| `--rate-limit-rpm N` | none | Per-key sliding-window rate limit (requests per minute; `429` when exceeded). Env `DECODRS_RATE_LIMIT_RPM`. |
+| `--max-concurrent-per-key N` | none | Max concurrent in-flight requests per API key (`429` when exceeded; held across SSE streams). Env `DECODRS_MAX_CONCURRENT_PER_KEY`. |
 
 **Model**
 
@@ -114,19 +118,35 @@ value of the wrong type gets the usual option error. Every option, including one
 configurable: the file's entries are turned into arguments in front of the real ones before parsing
 (`crates/decodrs-server/src/config.rs`). `--print-config` leaves the API key out.
 
-## 4. API key
+## 4. API key, CORS, and per-key limits
 
-Without `--api-key` there is no check. With one or more keys, every route except `/health` and
-`/v1/health` needs `Authorization: Bearer <key>`, else the answer is 401 with an OpenAI-style error:
+Without `--api-key` or `--api-key-file` there is no check. With one or more keys (or a key file),
+every route except `/health` and `/v1/health` needs `Authorization: Bearer <key>` or
+`x-api-key: <key>`, else the answer is `401` with an OpenAI-style error:
 
 ```json
-{"error":{"message":"Missing API key: send 'Authorization: Bearer <key>'.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
+{"error":{"message":"Missing API key: send 'Authorization: Bearer <key>' or 'x-api-key: <key>'.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
 ```
 
-Keys are compared in constant time and never logged. Put the key in `DECODRS_API_KEY` (for the service:
-`~/.config/decodrs/env`, mode 600) rather than a world-readable file. Listening beyond loopback without
-a key prints a warning at start-up. The key authenticates, it does not encrypt: for use across a network
-put a reverse proxy (nginx, Caddy) with TLS in front.
+- **Named keys & hot-reloadable key file (`--api-key-file` / `DECODRS_API_KEY_FILE`):** Put one
+  `label:secret` (or bare `secret`) per line in a `chmod 600` file (blank lines and `#` comments
+  are ignored). Edits are picked up automatically on the next request without restarting or
+  reloading the model; emptying the file revokes all file-based keys without opening the server.
+  Authenticated requests are tagged by `label` in `--log-level debug` access logs and in
+  `/metrics` (`decodrs_requests_by_key_total{key="alice",status="200"}`) — secrets are never
+  logged.
+- **CORS (`--cors-origin` / `DECODRS_CORS_ORIGIN`):** Pass `*` or one or more exact origins
+  (e.g. `https://chat.example.com`) for browser-based UIs. `OPTIONS` preflight requests return
+  `204` before auth, and CORS headers are attached to normal and error (`401`/`429`) responses.
+- **Per-key throttling (`--rate-limit-rpm`, `--max-concurrent-per-key`):** Bounds each key's
+  requests per minute (60-second sliding window) and simultaneous active requests (held across
+  streaming SSE responses). Excess requests receive `429 Too Many Requests` with `Retry-After`
+  and `decodrs_rate_limited_total` increments.
+
+Keys are compared in constant time and never logged. Put keys in `DECODRS_API_KEY` or a `chmod 600`
+`--api-key-file` rather than a world-readable file. Listening beyond loopback without a key prints
+a warning at start-up. The key authenticates, it does not encrypt: for use across a network put a
+reverse proxy (nginx, Caddy) or Tailscale/WireGuard with TLS in front.
 
 ## 5. Run as a systemd user service
 

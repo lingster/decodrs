@@ -20,7 +20,7 @@ use decodrs_api::{EngineMetric, GenStats};
 /// Paths that get their own label; anything else is `other` (bounded labels).
 const ENDPOINTS: &[&str] = &[
     "/health", "/v1/health", "/models", "/v1/models", "/props", "/tokenize", "/detokenize", "/apply-template",
-    "/chat/completions", "/v1/chat/completions", "/metrics",
+    "/chat/completions", "/v1/chat/completions", "/completions", "/v1/completions", "/metrics",
 ];
 
 fn endpoint_label(path: &str) -> &'static str {
@@ -30,17 +30,23 @@ fn endpoint_label(path: &str) -> &'static str {
 #[derive(Default)]
 pub struct Metrics {
     requests: Mutex<BTreeMap<(&'static str, u16), u64>>,
+    requests_by_key: Mutex<BTreeMap<(String, u16), u64>>,
     in_flight: AtomicI64,
     awaiting_first_token: AtomicI64,
     prompt_evaluated: AtomicU64,
     prompt_cached: AtomicU64,
     generated: AtomicU64,
     timeouts: AtomicU64,
+    rate_limited: AtomicU64,
 }
 
 impl Metrics {
     fn record_request(&self, endpoint: &'static str, status: u16) {
         *self.requests.lock().unwrap_or_else(|e| e.into_inner()).entry((endpoint, status)).or_insert(0) += 1;
+    }
+
+    fn record_key_request(&self, key: &str, status: u16) {
+        *self.requests_by_key.lock().unwrap_or_else(|e| e.into_inner()).entry((key.to_string(), status)).or_insert(0) += 1;
     }
 
     /// A generation starts; the guard ends it on drop.
@@ -61,6 +67,10 @@ impl Metrics {
         self.timeouts.fetch_add(1, Relaxed);
     }
 
+    pub fn add_rate_limited(&self) {
+        self.rate_limited.fetch_add(1, Relaxed);
+    }
+
     /// The scrape: server numbers, then the engine's.
     pub fn render(&self, engine: &[EngineMetric]) -> String {
         let mut o = String::new();
@@ -78,6 +88,16 @@ impl Metrics {
             .map(|((e, s), n)| (format!("{{endpoint=\"{e}\",status=\"{s}\"}}"), *n as f64))
             .collect();
         block("decodrs_requests_total", "HTTP requests by endpoint and status.", "counter", &reqs);
+        let by_key: Vec<(String, f64)> = self
+            .requests_by_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|((k, s), n)| (format!("{{key=\"{k}\",status=\"{s}\"}}"), *n as f64))
+            .collect();
+        if !by_key.is_empty() {
+            block("decodrs_requests_by_key_total", "Authenticated HTTP requests by API key label and status.", "counter", &by_key);
+        }
         let one = |v: f64| vec![(String::new(), v)];
         block("decodrs_requests_in_flight", "Generations accepted and not yet finished.", "gauge", &one(self.in_flight.load(Relaxed) as f64));
         block("decodrs_requests_awaiting_first_token", "Generations that have not produced a token yet (waiting or reading the prompt).", "gauge", &one(self.awaiting_first_token.load(Relaxed) as f64));
@@ -85,6 +105,7 @@ impl Metrics {
         block("decodrs_prompt_tokens_cached_total", "Prompt tokens served from the prompt cache.", "counter", &one(self.prompt_cached.load(Relaxed) as f64));
         block("decodrs_generated_tokens_total", "Tokens generated.", "counter", &one(self.generated.load(Relaxed) as f64));
         block("decodrs_request_timeouts_total", "Generations stopped by --request-timeout.", "counter", &one(self.timeouts.load(Relaxed) as f64));
+        block("decodrs_rate_limited_total", "Requests rejected with 429 by --rate-limit-rpm or --max-concurrent-per-key.", "counter", &one(self.rate_limited.load(Relaxed) as f64));
         // engine metrics, grouped by name in first-seen order
         let mut names: Vec<&EngineMetric> = Vec::new();
         for m in engine {
@@ -131,8 +152,14 @@ async fn count(State(m): State<Arc<Metrics>>, req: Request, next: Next) -> Respo
     let method = req.method().clone();
     let start = Instant::now();
     let res = next.run(req).await;
-    m.record_request(endpoint, res.status().as_u16());
-    crate::log_debug!("srv  request: {method} {endpoint} -> {} in {:.1} ms", res.status().as_u16(), start.elapsed().as_secs_f64() * 1e3);
+    let status = res.status().as_u16();
+    m.record_request(endpoint, status);
+    if let Some(crate::auth::KeyLabel(label)) = res.extensions().get::<crate::auth::KeyLabel>() {
+        m.record_key_request(label, status);
+        crate::log_debug!("srv  request: {method} {endpoint} -> {status} key={label} in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+    } else {
+        crate::log_debug!("srv  request: {method} {endpoint} -> {status} in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+    }
     res
 }
 

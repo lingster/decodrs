@@ -8,12 +8,17 @@
 # --- network ---------------------------------------------------------------
 host: 127.0.0.1          # 0.0.0.0 to serve the LAN (then set api_key, and see docs/serving.md on TLS)
 port: 8080
-# api_key: sk-change-me  # clients send "Authorization: Bearer <key>"; a list or "k1,k2" for several.
-                         # Prefer the DECODRS_API_KEY environment variable on shared machines.
+# api_key: sk-change-me  # clients send "Authorization: Bearer <key>" or "x-api-key: <key>";
+                         # accepts "label:secret" or bare secret; a list or "k1,k2" for several.
+                         # Prefer DECODRS_API_KEY or api_key_file on shared machines.
+# api_key_file: ~/.config/decodrs/keys.txt  # hot-reloaded on edit (chmod 600; one label:secret per line)
+# cors_origin: ["https://chat.example.com"] # or "*" for browser UIs
 
 # --- limits ----------------------------------------------------------------
 # max_tokens_cap: 16384  # most tokens one request may generate (unset: no cap)
 # request_timeout: 600   # seconds; the generation ends with finish_reason "length" (unset: none)
+# rate_limit_rpm: 60     # per-key requests per minute (429 when exceeded; unset: unlimited)
+# max_concurrent_per_key: 2  # max active requests per key (held across SSE streams; unset: unlimited)
 
 # --- model -----------------------------------------------------------------
 model: /path/to/model.gguf   # required (unless mock: true)

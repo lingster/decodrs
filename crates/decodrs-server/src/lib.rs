@@ -29,6 +29,7 @@ pub(crate) use generate::{
     run_generation, timings_json, usage_json, GenControl, GenEvent,
 };
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -54,8 +55,17 @@ pub struct ServerConfig {
     pub default_params: GenParams,
     /// Print llama-server style per-request timing lines to stderr.
     pub log_timings: bool,
-    /// API keys; when non-empty every route but `/health` needs `Authorization: Bearer <key>`.
+    /// API keys (`label:secret` or bare `secret`); when non-empty every route
+    /// but `/health` needs `Authorization: Bearer <key>` or `x-api-key: <key>`.
     pub api_keys: Vec<String>,
+    /// Optional hot-reloadable file of API keys (`--api-key-file`).
+    pub api_key_file: Option<PathBuf>,
+    /// Allowed CORS origins (`*` or exact origins, `--cors-origin`).
+    pub cors_origins: Vec<String>,
+    /// Per-key requests-per-minute limit (`--rate-limit-rpm`).
+    pub rate_limit_rpm: Option<u32>,
+    /// Per-key active concurrency cap (`--max-concurrent-per-key`).
+    pub max_concurrent_per_key: Option<usize>,
     /// Token cap and request timeout (`--max-tokens-cap`, `--request-timeout`).
     pub limits: limits::Limits,
 }
@@ -69,6 +79,10 @@ impl Default for ServerConfig {
             default_params: GenParams::default(),
             log_timings: false,
             api_keys: Vec::new(),
+            api_key_file: None,
+            cors_origins: Vec::new(),
+            rate_limit_rpm: None,
+            max_concurrent_per_key: None,
             limits: limits::Limits::default(),
         }
     }
@@ -99,7 +113,13 @@ pub fn router<E: Engine + ?Sized + 'static>(
         &engine.eos_token(),
         cfg.chat.clone(),
     )?;
-    let keys = cfg.api_keys.clone();
+    let auth_cfg = auth::AuthConfig {
+        api_keys: cfg.api_keys.clone(),
+        api_key_file: cfg.api_key_file.clone(),
+        cors_origins: cfg.cors_origins.clone(),
+        rate_limit_rpm: cfg.rate_limit_rpm,
+        max_concurrent_per_key: cfg.max_concurrent_per_key,
+    };
     let metrics = Arc::new(metrics::Metrics::default());
     let state = Arc::new(AppState {
         engine,
@@ -122,7 +142,8 @@ pub fn router<E: Engine + ?Sized + 'static>(
         .route("/v1/completions", post(completions::completions::<E>))
         .route("/metrics", get(routes::metrics_page::<E>))
         .with_state(state);
-    Ok(metrics::count_layer(auth::protect(app, &keys), metrics))
+    let protected = auth::protect_with(app, &auth_cfg, metrics.clone())?;
+    Ok(metrics::count_layer(protected, metrics))
 }
 
 pub(crate) fn now_secs() -> u64 {
