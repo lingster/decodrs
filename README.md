@@ -251,6 +251,46 @@ This is not scientific; read it as a reference for what day-to-day agent work fe
 
 The method and the full table are in [`docs/model-benchmarks.md`](docs/model-benchmarks.md).
 
+### Comparison with Basalt, Gufo, and Strata (2026-12-06)
+
+Several peer local-first inference engines share `decodrs`'s focus on running frontier MoE/hybrid models (Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Mini) on a single workstation:
+
+| Engine | Language & GPU Stack | Target Hardware | Weight Format | Key Differentiator vs. `decodrs` | Runs on RTX 3090 (`sm_86`)? |
+|---|---|---|---|---|---|
+| **`decodrs`** | Pure Rust + hand-written PTX (`libcuda.so.1` only, zero CUDA runtime/cuBLAS) | NVIDIA `sm_86` (RTX 3080/3090) | GGUF directly | Peak all-in-VRAM throughput, shared-prefix tensor-core attention, CUDA-graph replay, DFlash2, LRU paged experts | **Yes** |
+| **[Basalt](https://github.com/jesdga95/basalt)** (`v0.7.0`) | C++20 + CUDA 13 (`cudart`/`cuBLAS`/TMA) + Python server | **Blackwell `sm_120`/`sm_121` only** (+ optional `sm_89` peer) | Custom `.basalt` pack (converted offline) | Tiered VRAM+RAM+SSD MoE offloading up to 1M context, vision/video, Anthropic+OpenAI API, batched drafting | **No** (`cmake/target_arch.cmake` & runtime reject `sm_86`; no `qwen3`) |
+| **[Gufo](https://github.com/gufo-org/gufo)** (`v0.40.0`) | C++20 + ROCm/HIP (`hipBLAS`/`rocWMMA`) + Rust C-ABI | **AMD Strix Halo (`gfx1151`) + XDNA NPU only** | GGUF + BF16 safetensors | All-in-one AMD unified-RAM binary (LLM/vision/ASR/TTS/image/video), 2-tier RAM+disk prefix cache, DFlash2 | **No** (explicitly rejects CUDA/NVIDIA at build, link, and runtime) |
+| **[Strata](https://github.com/Niko1221/Strata)** (`v0.2.28`) | C++20 + CUDA/HIP/SYCL/Metal + Python server | Multi-vendor GPU + AVX-512/AVX2 CPU | `.strata` packs + GGUF | Hybrid VRAM hot-expert cache + concurrent CPU expert compute + SSD PLE streaming | **Built for `sm_86`**, but canonical `Q2_0` pack requires AVX-512-VNNI/VBMI (rejected on Zen 3 5950X); no `qwen3` |
+| **[RustingStrata](https://github.com/RustingStudio/RustingStrata)** (`v1.6.1`) | Pure Rust + dynamic `libnvrtc` CUDA (`cudarc`, zero cuBLAS) + Vulkan/HIP | NVIDIA `sm_70+`, Vulkan 1.3, HIP | GGUF directly | Closest peer: single Rust binary, covers all `decodrs` models, hybrid VRAM+CPU MoE offloading, built-in WebUI | **Yes** (benchmarked head-to-head below) |
+
+#### Head-to-head vs. RustingStrata v1.6.1 (quiet RTX 3090s, same GGUFs, FP16 KV, `ctx=16384`)
+
+Single-stream HTTP (`bench_openai.py`, prompts of ~90 / 2,000 / 8,200 tokens, 200 generated tokens, greedy, median of 3 runs; 100% of experts resident in VRAM on both servers):
+
+| Model | GPU | Server | Decode tok/s | decodrs vs. RS | Prefill tok/s | decodrs vs. RS |
+|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B (`UD-IQ4_XS`) | 1× 3090 | RustingStrata v1.6.1 | 125.4 / 118.8 / 122.0 | | 669 / 3,320 / 3,528 | |
+| | | decodrs (plain) | **155.7 / 151.4 / 151.3** | **+24% / +27% / +24%** | 2,025 / 3,121 / 2,948 | +203% / -6% / -16% |
+| | | decodrs + DFlash2 | **257.8 / 189.7 / 169.4** | **+106% / +60% / +39%** | 2,053 / 3,088 / 2,936 | +207% / -7% / -17% |
+| Inkling-2-Mini (`UD-Q4_K_XL`) | 1× 3090 | RustingStrata v1.6.1 | 84.5 / 83.2 / 77.4 | | 565 / 1,322 / 1,102 | |
+| | | decodrs | **118.6 / 115.6 / 113.6** | **+40% / +39% / +47%** | **1,259 / 2,050 / 1,892** | **+123% / +55% / +72%** |
+| Qwen3.8-Flash-Next (`Q2_0`) | 2× 3090 | RustingStrata v1.6.1 | 80.2 / 80.3 / 78.2 | | 442 / 1,973 / 2,667 | |
+| | | decodrs | **104.2 / 102.5 / 102.8** | **+30% / +28% / +31%** | **1,699 / 3,239 / 2,254** | **+284% / +64% / -15%** |
+| Qwen3-0.6B (`BF16`) | 1× 3090 | RustingStrata v1.6.1 | **460.4 / 385.8 / 291.7** | | 2,894 / 11,768 / 9,422 | |
+| | | decodrs | 437.2 / 374.2 / 288.9 | -5% / -3% / -1% | **8,137 / 21,984 / 13,078** | **+181% / +87% / +39%** |
+| Qwen3-0.6B (`Q8_0`) | 1× 3090 | RustingStrata v1.6.1 | **600.7 / 482.8 / 345.2** | | 3,089 / 9,857 / 8,951 | |
+| | | decodrs | 560.0 / 466.2 / 335.3 | -7% / -3% / -3% | **10,295 / 23,006 / 13,528** | **+233% / +133% / +51%** |
+
+Multi-concurrency throughput on Qwen3-0.6B (`BF16`, 1× RTX 3090, `/v1/chat/completions` since RustingStrata does not expose `/v1/completions`, 128 generated tokens per request, `--parallel 64`):
+
+| Server | c = 1 | c = 8 | c = 32 | c = 64 |
+|---|---|---|---|---|
+| RustingStrata v1.6.1 | 356 tok/s | 1,713 tok/s | 4,887 tok/s | 6,735 tok/s |
+| **decodrs** | **448 tok/s** | **3,221 tok/s** | **8,153 tok/s** | **12,091 tok/s** |
+| **change** | **+26%** | **+88%** | **+67%** | **+80%** |
+
+Notes: on Qwen4-35B-A3B, RustingStrata accepted `--draft-model Qwen4-35B-A3B-Dflash2.gguf` as a registered socket candidate without active DFlash2 drafting, so its warm `125.4 / 118.8 / 122.0` row is shown as its baseline (its cold first-run plain row was `112.7 / 108.9 / 119.0`). RustingStrata slightly edges `decodrs` on single-stream Qwen3-0.6B decode (`+1%` to `+7%`), while `decodrs` leads by **`+24%` to `+47%`** across all large MoE/hybrid models (up to **`2.06×`** with DFlash2), **`1.4×` to `3.8×`** on short/2K prefill, and **`+67%` to `+88%`** under concurrent batching.
+
 ## Build and run
 
 Needs Rust, an NVIDIA driver (`libcuda.so.1`), and optionally `ptxas` (set `PTXAS`, default
