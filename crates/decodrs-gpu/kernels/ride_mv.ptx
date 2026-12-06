@@ -88,3 +88,61 @@
     }
     #RIDE_SHARED 1
 }
+
+// Low-register batch-1 ride kernels for NVFP4 routed + Q8_0 shared experts:
+// skip the 10-format switch so ptxas stays <= 56 regs/thread (double SM occupancy).
+#RIDE_PARAMS ride_fp4_glu_r1
+{
+    .reg .pred %xp;
+    .reg .b32 %xt, %xe, %xc;
+    .reg .b64 %xa;
+    ld.param.u32 %xe, [p_np];
+    mov.u32 %xt, %ctaid.y;
+    setp.lt.u32 %xp, %xt, %xe;
+    @%xp bra L_r1_routed_g;
+    sub.u32 %xt, %xt, %xe;
+    mov.u32 %xc, %nctaid.x;
+    mov.u32 %xe, %ctaid.x;
+    mad.lo.u32 %xt, %xt, %xc, %xe;
+    ld.param.u64 %xa, [p_o4];
+    cvt.u32.u64 %xe, %xa;
+    setp.ge.u32 %xp, %xt, %xe;
+    @%xp ret;
+    #def MVP p_s
+    {
+    #Q8_MV_R1_BODY 1, 0
+    }
+    #def MVP p_
+L_r1_routed_g:
+    {
+    #FP4_MV_R1_BODY 3
+    }
+}
+
+#RIDE_PARAMS ride_fp4_down_r1
+{
+    .reg .pred %xp;
+    .reg .b32 %xt, %xe, %xc;
+    .reg .b64 %xa;
+    ld.param.u32 %xe, [p_np];
+    mov.u32 %xt, %ctaid.y;
+    setp.lt.u32 %xp, %xt, %xe;
+    @%xp bra L_r1_routed_d;
+    sub.u32 %xt, %xt, %xe;
+    mov.u32 %xc, %nctaid.x;
+    mov.u32 %xe, %ctaid.x;
+    mad.lo.u32 %xt, %xt, %xc, %xe;
+    ld.param.u64 %xa, [p_o4];
+    cvt.u32.u64 %xe, %xa;
+    setp.ge.u32 %xp, %xt, %xe;
+    @%xp ret;
+    #def MVP p_s
+    {
+    #Q8_MV_R1_BODY 1, 1
+    }
+    #def MVP p_
+L_r1_routed_d:
+    {
+    #FP4_MV_R1_BODY 0
+    }
+}

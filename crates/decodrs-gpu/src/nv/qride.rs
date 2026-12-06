@@ -11,7 +11,7 @@ use super::qmat::{Epi, Pairs, QKernels, MV_CHUNK, MV_FUSED_MAX};
 use super::qmv::{mv_args, mv_chunk_fit, mv_shape, MvShape};
 use super::qnames::{ride_code, ride_kernel};
 use super::{Arg, NvBackend};
-use crate::qmat::GROUP;
+use crate::qmat::{QFmt, GROUP};
 use crate::{QLinear, QMat, QMoe, Result};
 
 /// One ride launch: the routed call (`w`, its pairs, rounded or f32 input,
@@ -41,8 +41,13 @@ impl NvBackend {
         let pa = self.ptr_f32(m.act, np * nff)?;
         let u = m.sh_gu.add_f32(n * nsh);
         let sh = [QLinear { w: m.sh_gate, x: m.x, y: m.sh_gu }, QLinear { w: m.sh_up, x: m.x, y: u }];
+        let r1_fp4 = n == 1
+            && !std::env::var("DECODRS_QMV_R1").is_ok_and(|v| v == "0")
+            && m.sh_gate.fmt == QFmt::Q8_0
+            && m.sh_up.fmt == QFmt::Q8_0
+            && m.sh_down.fmt == QFmt::Q8_0;
         let pairs = Pairs { ids: pid, n: np, xdiv: k, rows: n, epi: Epi::Glu, gin: false, act: None };
-        let name = ride_kernel(m.glu.fmt, true).expect("ride_fits");
+        let name = if r1_fp4 && m.glu.fmt == QFmt::Nvfp4 { "ride_fp4_glu_r1" } else { ride_kernel(m.glu.fmt, true).expect("ride_fits") };
         self.ride_launch(&Ride { name, w: &m.glu, pairs, x, py: pa, shared: &sh, sx: x })?;
         // down: the routed products of act, the shared one of the pair
         let xa = if fused { (0, pa) } else { self.q_act(m.act, np, nff)? };
@@ -50,7 +55,7 @@ impl NvBackend {
         let py = self.ptr_f32(m.y, np * m.down.rows)?;
         let shd = [QLinear { w: m.sh_down, x: m.sh_gu, y: m.sh_y }];
         let pairs = Pairs { ids: pid, n: np, xdiv: 1, rows: n, epi: Epi::None, gin: false, act: None };
-        let name = ride_kernel(m.down.fmt, false).expect("ride_fits");
+        let name = if r1_fp4 && m.down.fmt == QFmt::Nvfp4 { "ride_fp4_down_r1" } else { ride_kernel(m.down.fmt, false).expect("ride_fits") };
         self.ride_launch(&Ride { name, w: &m.down, pairs, x: xa, py, shared: &shd, sx })
     }
 

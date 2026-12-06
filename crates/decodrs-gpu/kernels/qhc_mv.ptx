@@ -79,3 +79,29 @@
 {
     #Q8_MV_BODY 4, 0, 0
 }
+
+// Single-launch split-K variants of *_mv_many_hclo for skinny N (e.g.
+// down 8192->256 + inject 8192->4 = only 9 tiles on 82 SMs).
+#def SPLITK 1
+#macro MV_HCLO_SK_PARAMS name
+.visible .entry $(name)(
+    .param .u32 p_cols, .param .u32 p_np, .param .u32 p_nt,
+    .param .u64 p_o0, .param .u64 p_w0, .param .u64 p_q0, .param .u64 p_d0, .param .u64 p_y0,
+    .param .u64 p_o1, .param .u64 p_w1, .param .u64 p_q1, .param .u64 p_d1, .param .u64 p_y1,
+    .param .u64 p_o2, .param .u64 p_w2, .param .u64 p_q2, .param .u64 p_d2, .param .u64 p_y2,
+    .param .u64 p_o3, .param .u64 p_w3, .param .u64 p_q3, .param .u64 p_d3, .param .u64 p_y3,
+    .param .u64 p_o4, .param .u64 p_w4, .param .u64 p_q4, .param .u64 p_d4, .param .u64 p_y4,
+    .param .u64 p_hcm, .param .f32 p_inv,
+    .param .u32 p_ks, .param .u64 p_sk_part, .param .u64 p_sk_cnt)
+#endmacro
+
+#MV_HCLO_SK_PARAMS q8_mv_many_hclo_sk
+{
+    #Q8_MV_BODY 1, 0, 0
+}
+
+#MV_HCLO_SK_PARAMS q5k_mv_many_hclo_sk
+{
+    #KQ_MV_BODY 1, 4, 1, 32, 1, 0, 0, 1, 0, 0
+}
+#def SPLITK 0

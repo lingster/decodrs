@@ -10,6 +10,10 @@
 // arithmetic per product (byte j of p_hcm: 0 none, 1 silu(y * p_inv), 2
 // y * p_inv)
 #def HCLO 0
+// SPLITK: single-launch split-K across grid.y CTAs for skinny dense calls
+// (p_ids == 0, np <= nt); partials go to p_sk_part in L2, last CTA via
+// self-resetting p_sk_cnt reduces g = 0..ng-1 in exact order (bit-identical).
+#def SPLITK 0
 
 #macro MV_MANY_PARAMS name
 .visible .entry $(name)(
@@ -65,6 +69,14 @@
     .param .u64 p_xq, .param .u64 p_xd, .param .u32 p_xdiv, .param .u64 p_sc,
     .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_np,
     .param .u32 p_nt)
+#endmacro
+
+#macro MV_SK_PARAMS name
+.visible .entry $(name)(
+    .param .u64 p_w, .param .u64 p_ms, .param .u64 p_ids, .param .u32 p_nmat,
+    .param .u64 p_xq, .param .u64 p_xd, .param .u32 p_xdiv, .param .u64 p_sc,
+    .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_np,
+    .param .u32 p_nt, .param .u32 p_ks, .param .u64 p_sk_part, .param .u64 p_sk_cnt)
 #endmacro
 
 // %wp = this lane's weights of group %g (MANY >= 2: groups ng.. are the up
@@ -129,6 +141,10 @@ L_u$(UID)_done:
     .reg .b64 %a, %off, %ids, %wbase, %wp, %xq, %xd, %wb0, %ms, %ysel, %scl;
     .reg .pred %pf, %psel;
     .reg .f32 %acc, %tot, %fi, %pr, %fs;
+#if SPLITK
+    .reg .b32 %sk_g1;
+    .reg .b64 %sk_a;
+#endif
 
 #if DENSE == 1
     // the first CTAs run the dense products (they then share the first
@@ -335,10 +351,25 @@ L_gathered:
     bar.warp.sync 0xffffffff;
     setp.eq.u32 %p, %L, 0;
     @%p bra L_exit;
+#if SPLITK
+    ld.param.u32 %t, [p_ks];
+    add.u32 %u, %ngl, %t;
+    sub.u32 %u, %u, 1;
+    div.u32 %u, %u, %t;
+    mov.u32 %v, %ctaid.y;
+    mul.lo.u32 %g, %v, %u;
+    add.u32 %sk_g1, %g, %u;
+    min.u32 %sk_g1, %sk_g1, %ngl;
+    add.u32 %g, %g, %warp;
+L_group:
+    setp.ge.u32 %p, %g, %sk_g1;
+    @%p bra L_sum;
+#else
     mov.u32 %g, %warp;
 L_group:
     setp.ge.u32 %p, %g, %ngl;
     @%p bra L_sum;
+#endif
 #endmacro
 
 // after the group loop body: next group of this warp, then the ordered sums
@@ -346,6 +377,66 @@ L_group:
     add.u32 %g, %g, %S;
     bra.uni L_group;
 L_sum:
+#if SPLITK
+    membar.gl;
+    bar.sync 0;
+    mov.u32 %t, %tid.x;
+    setp.ne.u32 %p, %t, 0;
+    @%p bra L_sk_wait;
+    ld.param.u64 %a, [p_sk_cnt];
+    mov.u32 %t, %ctaid.x;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    atom.global.add.u32 %u, [%a], 1;
+    ld.param.u32 %v, [p_ks];
+    sub.u32 %v, %v, 1;
+    setp.eq.u32 %p, %u, %v;
+    selp.u32 %u, 1, 0, %p;
+    @%p st.global.u32 [%a], 0;
+    st.shared.u32 [%part], %u;
+L_sk_wait:
+    bar.sync 0;
+    ld.shared.u32 %u, [%part];
+    setp.eq.u32 %p, %u, 0;
+    @%p bra L_exit;
+    membar.gl;
+    mov.u32 %tk, %warp;
+L_sum_t:
+    setp.ge.u32 %p, %tk, %L;
+    @%p bra L_sum_done;
+    mov.f32 %tot, 0f00000000;
+    mov.u32 %t, %ctaid.x;
+    mad.lo.u32 %t, %t, %nt, %tk;
+    mul.lo.u32 %t, %t, %ngl;
+    mad.lo.u32 %t, %t, 32, %lane;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %sk_a, [p_sk_part];
+    add.u64 %sk_a, %sk_a, %off;
+    mov.u32 %g, 0;
+L_sum_g8:
+    add.u32 %u, %g, 8;
+    setp.gt.u32 %p, %u, %ng;
+    @%p bra L_sum_g;
+    .reg .f32 %skf<8>;
+#rep k 0 8
+    ld.global.cg.f32 %skf$(k), [%sk_a + $(k * 128)];
+#endrep
+#rep k 0 8
+    add.rn.f32 %tot, %tot, %skf$(k);
+#endrep
+    add.u64 %sk_a, %sk_a, 1024;
+    add.u32 %g, %g, 8;
+    bra.uni L_sum_g8;
+L_sum_g:
+    setp.ge.u32 %p, %g, %ng;
+    @%p bra L_sum_g_done;
+    ld.global.cg.f32 %fi, [%sk_a];
+    add.rn.f32 %tot, %tot, %fi;
+    add.u64 %sk_a, %sk_a, 128;
+    add.u32 %g, %g, 1;
+    bra.uni L_sum_g;
+L_sum_g_done:
+#else
     bar.sync 0;
     mov.u32 %tk, %warp;
 L_sum_t:
@@ -365,6 +456,7 @@ L_sum_g:
     add.u32 %g, %g, 1;
     setp.lt.u32 %p, %g, %ng;
     @%p bra L_sum_g;
+#endif
 #if MANY == 4
     #MV_HCPOST
 #else
@@ -419,8 +511,12 @@ L_sum_next:
     add.u32 %tk, %tk, %S;
     bra.uni L_sum_t;
 L_sum_done:
+#if SPLITK
+    bra.uni L_exit;
+#else
     bar.sync 0;
     bra.uni L_chunk;
+#endif
 L_exit:
     ret;
 #endmacro

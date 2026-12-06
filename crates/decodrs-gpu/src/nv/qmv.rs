@@ -3,10 +3,45 @@
 //! shared memory per call. The kernels compute [`crate::qmat::arith`].
 
 use super::qmat::{Epi, Pairs, MV_CHUNK, MV_GROUPS_PER_WARP};
-use super::qnames::{kernel, mv_entries, table_bytes, QVar};
+use super::qnames::{kernel, mv_entries, mv_r1_kernel, mv_sk_kernel, table_bytes, QVar};
 use super::{Arg, NvBackend};
 use crate::qmat::{self, QFmt};
 use crate::{Error, QMat, Result};
+
+/// Maximum tiles supported by the self-resetting split-K counter buffer.
+pub(crate) const QMV_SPLIT_COUNTERS: usize = 1024;
+
+/// Choose the K-split factor `ks` for a skinny dense single-chunk call.
+pub(crate) fn mv_split_k(tiles: usize, ng: usize, nr: usize, sm_count: usize) -> usize {
+    if tiles == 0 || tiles > QMV_SPLIT_COUNTERS || nr == 0 || nr > MV_CHUNK || ng < 8 {
+        return 1;
+    }
+    if let Ok(v) = std::env::var("DECODRS_QMV_SK") {
+        if let Ok(forced) = v.parse::<usize>() {
+            if forced <= 1 {
+                return 1;
+            }
+            let want = forced.min(ng / 2).min(16);
+            if want <= 1 {
+                return 1;
+            }
+            let gpk = ng.div_ceil(want);
+            return ng.div_ceil(gpk);
+        }
+    }
+    // Only split genuinely SM-starved dense shapes (<= 24 tiles, ng >= 16).
+    if tiles > 24 || ng < 16 {
+        return 1;
+    }
+    let target_ctas = sm_count.max(64);
+    let max_ks = (ng / 4).min(8);
+    let want = target_ctas.div_ceil(tiles).min(max_ks);
+    if want <= 1 {
+        return 1;
+    }
+    let gpk = ng.div_ceil(want);
+    ng.div_ceil(gpk)
+}
 
 /// Pairs per pass of an expert call (more pairs on one expert: more passes).
 const MV_CHUNK_EXPERT: usize = 4;
@@ -89,7 +124,32 @@ impl NvBackend {
             Epi::Situ(..) => QVar::MvSitu,
             Epi::Glu => QVar::MvGlu,
         };
-        let name = kernel(w.fmt, var).ok_or_else(|| Error::Unavailable(format!("{:?}: no few-row kernel {:?}", w.fmt, var)))?;
+        if pairs.ids == 0 && var == QVar::Mv {
+            if let Some(sk_name) = mv_sk_kernel(w.fmt) {
+                let ng = w.cols / qmat::GROUP;
+                let ks = mv_split_k(sh.tiles, ng, pairs.n, self.info.sm_count as usize);
+                if ks > 1 {
+                    let gpk = ng.div_ceil(ks);
+                    let warps = gpk.clamp(1, 16);
+                    let nt = pairs.n;
+                    let smem = warps * (256 + nt * 144) + 16;
+                    let (pp, pc) = self.mv_split_scratch(sh.tiles, nt, ng)?;
+                    self.mv_smem_once()?;
+                    let mut args = mv_args(w, pw, mb, psc, xq, xd, pairs, py);
+                    args.extend([Arg::U32(nt as u32), Arg::U32(ks as u32), Arg::Ptr(pp), Arg::Ptr(pc)]);
+                    return self.launch(sk_name, (sh.tiles as u32, ks as u32), (warps * 32) as u32, smem as u32, &args);
+                }
+            }
+        }
+        let r1_on = pairs.rows == 1
+            && !std::env::var("DECODRS_QMV_R1").is_ok_and(|v| v == "0")
+            && (w.fmt.image() == QFmt::Nvfp4 || pairs.ids != 0 || sh.tiles >= 160);
+        let name = if r1_on {
+            mv_r1_kernel(w.fmt, var).or_else(|| kernel(w.fmt, var))
+        } else {
+            kernel(w.fmt, var)
+        }
+        .ok_or_else(|| Error::Unavailable(format!("{:?}: no few-row kernel {:?}", w.fmt, var)))?;
         self.mv_smem_once()?;
         let grid_y = if pairs.ids == 0 { 1 } else { pairs.n };
         let mut args = mv_args(w, pw, mb, psc, xq, xd, pairs, py);
@@ -99,6 +159,19 @@ impl NvBackend {
             args.extend([Arg::F32(beta), Arg::F32(1.0 / beta), Arg::F32(lbeta), Arg::F32(if lbeta > 0.0 { 1.0 / lbeta } else { 0.0 })]);
         }
         self.launch(name, (sh.tiles as u32, grid_y as u32), (sh.warps * 32) as u32, sh.smem() as u32, &args)
+    }
+
+    /// Scratch buffers `(part, cnt)` for single-launch split-K few-row calls.
+    pub(crate) fn mv_split_scratch(&mut self, tiles: usize, nt: usize, ng: usize) -> Result<(u64, u64)> {
+        let bytes = tiles * nt * ng * 32 * 4;
+        let part = self.scratch("qmv_split_part", bytes)?;
+        let pp = self.ptr(part.into(), bytes)?;
+        let fresh = self.scratch.get("qmv_split_cnt").is_none();
+        let cnt = self.scratch("qmv_split_cnt", QMV_SPLIT_COUNTERS * 4)?;
+        if fresh {
+            crate::Backend::zero(self, cnt.into(), QMV_SPLIT_COUNTERS * 4)?;
+        }
+        Ok((pp, self.ptr(cnt.into(), QMV_SPLIT_COUNTERS * 4)?))
     }
 
     /// The few-row entries' dynamic shared memory limit, raised once.

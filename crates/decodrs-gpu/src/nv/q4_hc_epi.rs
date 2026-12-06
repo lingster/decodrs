@@ -8,8 +8,8 @@
 //! the epilogue kernels do not take runs as composed.
 
 use super::qmat::{Epi, Pairs, QKernels, MV_CHUNK, MV_FUSED_MAX, MV_GROUPS_PER_WARP};
-use super::qmv::{mv_args, mv_chunk_fit, MvShape};
-use super::qnames::hc_kernel;
+use super::qmv::{mv_args, mv_chunk_fit, mv_split_k, MvShape};
+use super::qnames::{hc_kernel, hc_lo_sk_kernel};
 use super::{Arg, NvBackend};
 use crate::q4::{Q4HcLo, Q4HcPost, Q4HcPre, Q4MixQ};
 use crate::qmat::{GROUP, TILE};
@@ -57,6 +57,22 @@ impl NvBackend {
         let cols = ops[0].w.cols;
         let x = if nr <= MV_FUSED_MAX { (0, self.ptr_f32(ops[0].x, nr * cols)?) } else { self.q_act(ops[0].x, nr, cols)? };
         let ng = cols / GROUP;
+        let total_tiles: usize = ops.iter().map(|o| o.w.rows.div_ceil(TILE)).sum();
+        if let Some(sk_name) = hc_lo_sk_kernel(ops[0].w.fmt) {
+            let ks = mv_split_k(total_tiles, ng, nr, self.info.sm_count as usize);
+            if ks > 1 {
+                let gpk = ng.div_ceil(ks);
+                let warps = gpk.clamp(1, 16);
+                let nt = nr;
+                let smem = warps * (256 + nt * 144) + 16;
+                let (pp, pc) = self.mv_split_scratch(total_tiles, nt, ng)?;
+                let mut args = vec![Arg::U32(cols as u32), Arg::U32(nr as u32), Arg::U32(nt as u32)];
+                let tiles = self.many_product_args(ops, &[ops[0].x], &[x], nr, &mut args)?;
+                args.extend([Arg::Ptr(1 | 2 << 8), Arg::F32(inv), Arg::U32(ks as u32), Arg::Ptr(pp), Arg::Ptr(pc)]);
+                self.mv_smem_once()?;
+                return self.launch(sk_name, (tiles as u32, ks as u32), (warps * 32) as u32, smem as u32, &args);
+            }
+        }
         let warps = ng.div_ceil(MV_GROUPS_PER_WARP).clamp(1, 16);
         let nt = nr.min(MV_CHUNK).min(mv_chunk_fit(warps, ng, 0));
         let sh = MvShape { warps, ngl: ng, nt, tbl: 0, tiles: 0 };

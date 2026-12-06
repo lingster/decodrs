@@ -36,15 +36,15 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | | | decodrs | 101.5 / 100.5 / 97.2 | +6% / +10% / +11% | 865 / 1288 / 1248 | +51% / +8% / +4% |
 | | 2x RTX 3090, layers split | decodrs `--backend gpu2` (reference not measured) | 100.8 / 99.8 / 96.7 | | 881 / 2254 / 2290 | |
 | Inkling-2-Mini (UD-Q4_K_XL) | RTX 3090 | reference: llama.cpp | 78.4 / 75.9 / 74.2 | | 373 / 1386 / 1558 | |
-| | | decodrs | 115.8 / 112.8 / 111.0 | +48% / +49% / +50% | 1260 / 2064 / 1900 | +238% / +49% / +22% |
+| | | decodrs | 118.6 / 115.6 / 113.6 | +51% / +52% / +53% | 1259 / 2050 / 1892 | +238% / +48% / +21% |
 | Qwen3.8-Flash-Next (GSQ-RCO Q2_0) | 2x RTX 3090, layers split | reference: llama.cpp | 77.8 / 75.7 / 73.5 | | 531 / 1751 / 1983 | |
 | | | decodrs | 104.2 / 102.5 / 102.8 | +34% / +35% / +40% | 1699 / 3239 / 2254 | +220% / +85% / +14% |
 | Qwen3.8-Flash-Next Coder (256 experts) | 2x RTX 3090, layers split | reference: llama.cpp | 70.4 / 69.1 / 68.4 | | 368 / 1615 / 2029 | |
 | | | decodrs | 87.7 / 85.3 / 86.3 | +25% / +23% / +26% | 1583 / 2908 / 2073 | +330% / +80% / +2% |
 | Qwen4-35B-A3B (UD-IQ4_XS) | RTX 3090 | reference: llama.cpp | 110.3 / 109.0 / 107.1 | | 586 / 2760 / 3358 | |
-| | | decodrs (provisional) | 148.4 / 145.4 / 144.8 | +35% / +33% / +35% | 2048 / 3105 / 2942 | +249% / +13% / -12% |
-| | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 245.6 / 183.4 / 164.1 | +123% / +68% / +53% | 2040 / 3082 / 2929 | +248% / +12% / -13% |
-| Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 230.5 / 158.1 / 159.3 | +109% / +45% / +49% | 2062 / 3063 / 2904 | +252% / +11% / -14% |
+| | | decodrs (provisional) | 155.7 / 151.4 / 151.3 | +41% / +39% / +41% | 2025 / 3121 / 2948 | +246% / +13% / -12% |
+| | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 257.8 / 189.7 / 169.4 | +134% / +74% / +58% | 2053 / 3088 / 2936 | +250% / +12% / -13% |
+| Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 242.3 / 163.3 / 164.7 | +120% / +50% / +54% | 2038 / 3062 / 2907 | +248% / +11% / -13% |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
 
@@ -158,6 +158,19 @@ opencode game, two-card serving, how each number was taken, what was not measure
   scales and fused gate+up NVFP4 mat-vec alongside Q8_0 shared experts, with
   `tools/convert_qwen4_nvfp4_gguf.py` converting `RadixArk/Qwen4-35B-A3B-NVFP4` into GGUF (19.22 GiB
   on GPU, leaving a 2,711 MiB KV/state pool on one 24 GB RTX 3090 — `+434 MiB` over `UD-IQ4_XS`).
+- **Low-register batch-1 streaming GEMV (`*_mv_r1`, `ride_fp4_*_r1`) & single-launch Split-K (`*_sk`, 2026-12-06).**
+  Streams one quantized plane/block at a time on `rows == 1` (`fp4_mv_r1` / `fp4_mv_situ_r1` at 39
+  regs, `q8_mv_r1` at 42 regs, `fp4_mv_glu_r1` at 46 regs, `ride_fp4_down_r1` at 48 regs,
+  `ride_fp4_glu_r1` at 56 regs — down from 72–86 regs, lifting `sm_86` occupancy from 42–50% to
+  75–100% with zero spills), and adds single-launch self-resetting Split-K with 8-way unrolled L2
+  ordered reduction (`q8_mv_many_hclo_sk`, `q5k_mv_many_hclo_sk`, `q8/q4k/q5k/q6k/iq4xs_mv_sk`) for
+  SM-starved dense shapes (`tiles <= 24`, `ng >= 16`). Cuts the Qwen4-35B-A3B HC mixer from
+  `21.65 -> 17.37 us` at `r = 1` (`+24.6%`) and `34.08 -> 25.52 us` at `r = 8` (`+33.5%`),
+  `fp4/exp_down` from `21.4 -> 18.5 us` (`+15.7%`), and boosts bit-exact end-to-end decode:
+  NVFP4 plain `145.4 -> 154.3 tok/s` (`+6.1%`), NVFP4 + DFlash2 `214.4 -> 222.8 tok/s` (math
+  `260.4 tok/s`, HTTP `242.3 / 163.3 / 164.7`), UD-IQ4_XS plain HTTP `148.4 -> 155.7 tok/s`,
+  UD-IQ4_XS + DFlash2 HTTP `245.6 -> 257.8 tok/s` (peak `278.1`, `2.34x` vs llama.cpp), and
+  Inkling-2-Mini HTTP `115.8 -> 118.6 tok/s` (`+51%..+53%` vs llama.cpp).
 - **Fused quantized HC epilogues (`qhc_mv.ptx`, `q4_hc_epi.rs`).** Fuses `q4_hc_lo` into
   `down`/`inject` (`q8_mv_many_hclo`, `q5k_mv_many_hclo`) and `q4_hc_post` into `up`
   (`q8_mv_hcpost`, `q6k_mv_hcpost`, `q5k_mv_hcpost`), cutting 5 launches to 3 across all 81 HC

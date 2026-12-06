@@ -19,15 +19,15 @@ SINGLE = [
     ("Ternary Bonsai 2 27B (PTQ1_0)", "RTX 3090 · vs llama.cpp fork, MTP draft", "",
      {ONE: (100.5, 1288), REF: (91.7, 1193)}),
     ("Inkling-2-Mini (UD-Q4_K_XL)", "RTX 3090 · vs llama.cpp", "",
-     {ONE: (112.8, 2064), REF: (75.9, 1386)}),
+     {ONE: (115.6, 2050), REF: (75.9, 1386)}),
     ("Qwen3.8-Flash-Next (GSQ-RCO Q2_0)", "2x RTX 3090, split · vs llama.cpp", "",
      {ONE: (102.5, 3239), REF: (75.7, 1751)}),
     ("Qwen3.8-Flash-Next Coder (256 experts)", "2x RTX 3090, split · vs llama.cpp", "",
      {ONE: (85.3, 2908), REF: (69.1, 1615)}),
     ("Qwen4-35B-A3B (UD-IQ4_XS)", "RTX 3090 · vs llama.cpp · provisional", "",
-     {ONE: (145.4, 3105), REF: (109.0, 2760)}),
+     {ONE: (151.4, 3121), REF: (109.0, 2760)}),
     ("Qwen4-35B-A3B + DFlash2 (UD-IQ4_XS)", "RTX 3090 · vs llama.cpp · provisional", "",
-     {ONE: (183.4, 3082), REF: (109.0, 2760)}),
+     {ONE: (189.7, 3088), REF: (109.0, 2760)}),
 ]
 # (model, sub-label, note, {series: wall seconds}); best of two runs where two were made
 AGENTIC = [

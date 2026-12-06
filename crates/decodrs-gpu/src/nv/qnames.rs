@@ -60,7 +60,22 @@ pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
 
 /// Every few-row entry that needs the large dynamic shared memory limit.
 pub(crate) fn mv_entries() -> Vec<&'static str> {
-    let mut v = vec!["qmix_mv_many_d"];
+    let mut v = vec![
+        "qmix_mv_many_d",
+        "q8_mv_r1",
+        "fp4_mv_r1",
+        "fp4_mv_situ_r1",
+        "fp4_mv_glu_r1",
+        "ride_fp4_glu_r1",
+        "ride_fp4_down_r1",
+        "q8_mv_sk",
+        "q4k_mv_sk",
+        "q5k_mv_sk",
+        "q6k_mv_sk",
+        "iq4xs_mv_sk",
+        "q8_mv_many_hclo_sk",
+        "q5k_mv_many_hclo_sk",
+    ];
     for f in crate::qmat::ALL {
         v.extend([ride_kernel(f, true), ride_kernel(f, false), hc_kernel(f, true), hc_kernel(f, false)].into_iter().flatten());
     }
@@ -141,6 +156,38 @@ fn wide_mma(fmt: QFmt) -> Option<&'static str> {
         QFmt::Iq4Nl => "iq4nl_mma_j8",
         _ => return None,
     })
+}
+
+/// Low-register streaming few-row entry for single-row decode (`rows == 1`).
+pub(crate) fn mv_r1_kernel(fmt: QFmt, var: QVar) -> Option<&'static str> {
+    match (fmt.image(), var) {
+        (QFmt::Q8_0, QVar::Mv) => Some("q8_mv_r1"),
+        (QFmt::Nvfp4, QVar::Mv) => Some("fp4_mv_r1"),
+        (QFmt::Nvfp4, QVar::MvSitu) => Some("fp4_mv_situ_r1"),
+        (QFmt::Nvfp4, QVar::MvGlu) => Some("fp4_mv_glu_r1"),
+        _ => None,
+    }
+}
+
+/// Single-launch split-K entry for skinny dense calls (`rows <= MV_CHUNK`).
+pub(crate) fn mv_sk_kernel(fmt: QFmt) -> Option<&'static str> {
+    match fmt.image() {
+        QFmt::Q8_0 => Some("q8_mv_sk"),
+        QFmt::Q4K => Some("q4k_mv_sk"),
+        QFmt::Q5K => Some("q5k_mv_sk"),
+        QFmt::Q6K => Some("q6k_mv_sk"),
+        QFmt::Iq4Xs => Some("iq4xs_mv_sk"),
+        _ => None,
+    }
+}
+
+/// Split-K entry of `qhc_mv.ptx` for `down` + `inject` with `q4_hc_lo`.
+pub(crate) fn hc_lo_sk_kernel(fmt: QFmt) -> Option<&'static str> {
+    match fmt {
+        QFmt::Q8_0 => Some("q8_mv_many_hclo_sk"),
+        QFmt::Q5K => Some("q5k_mv_many_hclo_sk"),
+        _ => None,
+    }
 }
 
 /// The entries of `qhc_mv.ptx` for `fmt`: the down / inject products with

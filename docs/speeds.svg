@@ -41,8 +41,8 @@
 <text class="ink val" x="565.2" y="169">91.7</text>
 <text class="ink" x="320" y="204.0" text-anchor="end">Inkling-2-Mini (UD-Q4_K_XL)</text>
 <text class="sub" x="320" y="219.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
-<path class="s-one" d="M330,192h278.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-278.0z"/>
-<text class="ink val" x="618.0" y="203">112.8</text>
+<path class="s-one" d="M330,192h285.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-285.0z"/>
+<text class="ink val" x="625.0" y="203">115.6</text>
 <path class="s-ref" d="M330,208h185.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-185.8z"/>
 <text class="ink val" x="525.8" y="219">75.9</text>
 <text class="ink" x="320" y="254.0" text-anchor="end">Qwen3.8-Flash-Next (GSQ-RCO Q2_0)</text>
@@ -59,14 +59,14 @@
 <text class="ink val" x="508.8" y="319">69.1</text>
 <text class="ink" x="320" y="354.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
 <text class="sub" x="320" y="369.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
-<path class="s-one" d="M330,342h359.5a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-359.5z"/>
-<text class="ink val" x="699.5" y="353">145.4</text>
+<path class="s-one" d="M330,342h374.5a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-374.5z"/>
+<text class="ink val" x="714.5" y="353">151.4</text>
 <path class="s-ref" d="M330,358h268.5a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-268.5z"/>
 <text class="ink val" x="608.5" y="369">109</text>
 <text class="ink" x="320" y="404.0" text-anchor="end">Qwen4-35B-A3B + DFlash2 (UD-IQ4_XS)</text>
 <text class="sub" x="320" y="419.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
-<path class="s-one" d="M330,392h454.5a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-454.5z"/>
-<text class="ink val" x="794.5" y="403">183.4</text>
+<path class="s-one" d="M330,392h470.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-470.2z"/>
+<text class="ink val" x="810.2" y="403">189.7</text>
 <path class="s-ref" d="M330,408h268.5a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-268.5z"/>
 <text class="ink val" x="608.5" y="419">109</text>
 <text class="ink title" x="16" y="468">Prefill, tok/s (higher is better)</text>
@@ -100,8 +100,8 @@
 <text class="ink val" x="506.4" y="559">1,193</text>
 <text class="ink" x="320" y="594.0" text-anchor="end">Inkling-2-Mini (UD-Q4_K_XL)</text>
 <text class="sub" x="320" y="609.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
-<path class="s-one" d="M330,582h290.9a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-290.9z"/>
-<text class="ink val" x="630.9" y="593">2,064</text>
+<path class="s-one" d="M330,582h288.9a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-288.9z"/>
+<text class="ink val" x="628.9" y="593">2,050</text>
 <path class="s-ref" d="M330,598h194.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-194.0z"/>
 <text class="ink val" x="534.0" y="609">1,386</text>
 <text class="ink" x="320" y="644.0" text-anchor="end">Qwen3.8-Flash-Next (GSQ-RCO Q2_0)</text>
@@ -118,14 +118,14 @@
 <text class="ink val" x="566.7" y="709">1,615</text>
 <text class="ink" x="320" y="744.0" text-anchor="end">Qwen4-35B-A3B (UD-IQ4_XS)</text>
 <text class="sub" x="320" y="759.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
-<path class="s-one" d="M330,732h439.6a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-439.6z"/>
-<text class="ink val" x="779.6" y="743">3,105</text>
+<path class="s-one" d="M330,732h441.9a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-441.9z"/>
+<text class="ink val" x="781.9" y="743">3,121</text>
 <path class="s-ref" d="M330,748h390.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-390.3z"/>
 <text class="ink val" x="730.3" y="759">2,760</text>
 <text class="ink" x="320" y="794.0" text-anchor="end">Qwen4-35B-A3B + DFlash2 (UD-IQ4_XS)</text>
 <text class="sub" x="320" y="809.0" text-anchor="end">RTX 3090 · vs llama.cpp · provisional</text>
-<path class="s-one" d="M330,782h436.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-436.3z"/>
-<text class="ink val" x="776.3" y="793">3,082</text>
+<path class="s-one" d="M330,782h437.1a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-437.1z"/>
+<text class="ink val" x="777.1" y="793">3,088</text>
 <path class="s-ref" d="M330,798h390.3a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-390.3z"/>
 <text class="ink val" x="730.3" y="809">2,760</text>
 </svg>

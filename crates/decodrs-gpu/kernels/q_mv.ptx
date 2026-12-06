@@ -100,3 +100,30 @@
 {
     #Q8_MV_BODY 0, 0, 1
 }
+
+#MV_PARAMS q8_mv_r1
+{
+    #Q8_MV_R1_BODY 0, 0
+}
+
+#MV_PARAMS fp4_mv_r1
+{
+    #FP4_MV_R1_BODY 0
+}
+
+#MV_SITU_PARAMS fp4_mv_situ_r1
+{
+    #FP4_MV_R1_BODY 2
+}
+
+#MV_PARAMS fp4_mv_glu_r1
+{
+    #FP4_MV_R1_BODY 3
+}
+
+#def SPLITK 1
+#MV_SK_PARAMS q8_mv_sk
+{
+    #Q8_MV_BODY 0, 0, 0
+}
+#def SPLITK 0

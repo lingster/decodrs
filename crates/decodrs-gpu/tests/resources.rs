@@ -265,6 +265,11 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // the decoded NVFP4 codes (32 words) are what costs registers
     ("q8_mv", 80, 0),
     ("fp4_mv", 80, 0),
+    ("q8_mv_r1", 64, 0),
+    ("q8_mv_sk", 80, 0),
+    ("fp4_mv_r1", 64, 0),
+    ("fp4_mv_situ_r1", 64, 0),
+    ("fp4_mv_glu_r1", 64, 0),
     // the same kernels taking up to five products from their parameters
     ("q8_mv_many", 80, 0),
     ("fp4_mv_many", 80, 0),
@@ -326,6 +331,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("iq4xs_mv", 80, 0),
     ("iq4xs_mv_many", 80, 0),
     ("iq4xs_mv_glu", 80, 0),
+    ("q4k_mv_sk", 80, 0),
+    ("q5k_mv_sk", 80, 0),
+    ("q6k_mv_sk", 80, 0),
+    ("iq4xs_mv_sk", 80, 0),
     ("q4_0_mv", 80, 0),
     ("q4_0_mv_many", 80, 0),
     ("q4_0_mv_glu", 80, 0),
@@ -412,6 +421,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // (kernels/qhc_mv.ptx): the few-row budget
     ("q8_mv_many_hclo", 80, 0),
     ("q5k_mv_many_hclo", 80, 0),
+    ("q8_mv_many_hclo_sk", 80, 0),
+    ("q5k_mv_many_hclo_sk", 80, 0),
     ("q8_mv_hcpost", 80, 0),
     ("q6k_mv_hcpost", 80, 0),
     ("q5k_mv_hcpost", 80, 0),
@@ -426,6 +437,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ride_q4k_down", 96, 0),
     ("ride_fp4_glu", 96, 0),
     ("ride_fp4_down", 96, 0),
+    ("ride_fp4_glu_r1", 64, 0),
+    ("ride_fp4_down_r1", 64, 0),
     ("q8_act_glu", 42, 0),
     // 64-pair tensor-core tiles (wide dense calls): 32 accumulators and
     // 32 partial sums per thread plus the decode: one or two 128-thread

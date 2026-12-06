@@ -56,11 +56,11 @@ and 6, and name the report the numbers come from:
 | | Bonsai, base (fork, MTP drafting) | Bonsai, decodrs (drafting) | Bonsai, decodrs `--no-draft` | Inkling, base (llama.cpp) | Inkling, decodrs |
 |---|---|---|---|---|---|
 | Prompt sizes (tokens) | 83 / 2,066 / 8,210 | same | same | 91 / 2,075 / 8,219 | same |
-| Prefill | 574 / 1,193 / 1,200 | 865 / 1,288 / 1,248 | 890 / 1,325 / 1,285 | 373 / 1,386 / 1,558 | 1,260 / 2,064 / 1,900 |
-| Decode | 95.8 / 91.7 / 87.5 | 101.5 / 100.5 / 97.2 | 76.6 / 74.8 / 70.5 | 78.4 / 75.9 / 74.2 | 115.8 / 112.8 / 111.0 |
+| Prefill | 574 / 1,193 / 1,200 | 865 / 1,288 / 1,248 | 890 / 1,325 / 1,285 | 373 / 1,386 / 1,558 | 1,259 / 2,050 / 1,892 |
+| Decode | 95.8 / 91.7 / 87.5 | 101.5 / 100.5 / 97.2 | 76.6 / 74.8 / 70.5 | 78.4 / 75.9 / 74.2 | 118.6 / 115.6 / 113.6 |
 | Decode ceiling from bandwidth | | not derived for 3090 | | | 220 tok/s (3.76 GB read per token) |
-| Share of ceiling reached | | not measured | | | about half |
-| Measured | 2026-12-02 | 2026-12-02 | 2026-12-02 | 2026-12-03 | 2026-12-03 |
+| Share of ceiling reached | | not measured | | | 54% (446 GB/s of 828 GB/s) |
+| Measured | 2026-12-02 | 2026-12-02 | 2026-12-02 | 2026-12-03 | 2026-12-06 |
 
 Bonsai through the scheduler path (`-np` above 1, no drafting) decodes one stream at 59-67 tok/s;
 Inkling's and Qwen4's single stream above already go through the scheduler path.
@@ -74,9 +74,9 @@ Inkling's and Qwen4's single stream above already go through the scheduler path.
 | Qwen3.8-Flash-Next Coder (2x 3090 split), llama.cpp | 128 / 2,111 / 8,255 | 368 / 1,615 / 2,029 | 70.4 / 69.1 / 68.4 | reference |
 | Qwen3.8-Flash-Next Coder (2x 3090 split), decodrs | same | 1,583 / 2,908 / 2,073 | 87.7 / 85.3 / 86.3 | quiet host |
 | Qwen4-35B-A3B UD-IQ4_XS (1x 3090), llama.cpp | 98 / 2,081 / 8,225 | 586 / 2,760 / 3,358 | 110.3 / 109.0 / 107.1 | reference |
-| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs | same | 2,048 / 3,105 / 2,942 | 148.4 / 145.4 / 144.8 | fused GDN + pass replay + q4_hc_epi + k=1 argmax |
-| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs + DFlash2 | same | 2,040 / 3,082 / 2,929 | 245.6 / 183.4 / 164.1 | exact match vs plain; unbroken CUDA graph + q4_hc_epi |
-| Qwen4-35B-A3B NVFP4 (1x 3090), decodrs + DFlash2 | same | 2,062 / 3,063 / 2,904 | 230.5 / 158.1 / 159.3 | `RadixArk/Qwen4-35B-A3B-NVFP4`; in-proc 214.4 tok/s (math 251.6) |
+| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs | same | 2,025 / 3,121 / 2,948 | 155.7 / 151.4 / 151.3 | fused GDN + pass replay + q4_hc_epi + Split-K + k=1 argmax (2026-12-06) |
+| Qwen4-35B-A3B UD-IQ4_XS (1x 3090), decodrs + DFlash2 | same | 2,053 / 3,088 / 2,936 | 257.8 / 189.7 / 169.4 | exact match vs plain; peak 278.1 tok/s; in-proc 209.2 tok/s (2026-12-06) |
+| Qwen4-35B-A3B NVFP4 (1x 3090), decodrs + DFlash2 | same | 2,038 / 3,062 / 2,907 | 242.3 / 163.3 / 164.7 | `RadixArk/Qwen4-35B-A3B-NVFP4`; in-proc 222.8 tok/s (math 260.4, plain 154.3; 2026-12-06) |
 | Qwen4-35B-A3B NVFP4 + DFlash2 (16 GB paged mode, 160/256) | in-proc | — | 122.1 avg (142.9 math) | `DECODRS_Q4_EXPERT_CACHE=160` (12.90 GiB GPU weights + 287 MiB draft) |
 
 ### Rows per pass, one card (summed tok/s)

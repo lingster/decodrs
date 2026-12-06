@@ -131,11 +131,22 @@ L_tok:
 #endmacro
 
 #macro TOK_TAIL
+#if SPLITK
+    mov.u32 %t, %ctaid.x;
+    mad.lo.u32 %t, %t, %nt, %tk;
+    mad.lo.u32 %t, %t, %ngl, %g;
+    mad.lo.u32 %t, %t, 32, %lane;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %sk_a, [p_sk_part];
+    add.u64 %sk_a, %sk_a, %off;
+    st.global.cg.f32 [%sk_a], %acc;
+#else
     mad.lo.u32 %t, %g, %nt, %tk;
     mad.lo.u32 %t, %t, 32, %lane;
     shl.b32 %t, %t, 2;
     add.u32 %t, %t, %part;
     st.shared.f32 [%t], %acc;
+#endif
     add.u32 %tk, %tk, 1;
     setp.lt.u32 %p, %tk, %L;
     @%p bra L_tok;
