@@ -2,22 +2,22 @@
 
 Read the code named here before writing; it changes, and this file may lag it.
 
-## What exists (first model: `qwen35`, ternary PTQ1_0)
+## What exists (`qwen35`, `inkling2_loop`, `qwen3`, `qwen4exp`)
 
 | Piece | Where | Reusable for another model? |
 |---|---|---|
-| GGUF reader | `crates/decodrs-gguf/src/lib.rs` | Yes |
-| Host dequantisers: F32, F16, BF16, PTQ1_0, PQ2_0, Q8_0, Q4_K, Q6_K | `crates/decodrs-gguf/src/quant.rs` | Yes; add other formats here first |
-| Hyper-parameters, rejects any `general.architecture` but `qwen35` | `crates/decodrs-model/src/hparams.rs` | Extend: one loader per architecture |
-| CPU reference forward pass | `crates/decodrs-model/src/cpu.rs`, `ops.rs` | Pattern to copy; ops are reusable |
-| Device forward pass | `crates/decodrs-model/src/gpu.rs`, `gpu/draft.rs` | Pattern to copy |
-| Device operations | `Backend` in `crates/decodrs-gpu/src/lib.rs` | Yes, see below |
-| NVIDIA backend: host wrappers | `crates/decodrs-gpu/src/nv/*.rs` | Yes |
-| Kernels | `crates/decodrs-gpu/kernels/*.ptx`, macro layer in `build.rs` | Per op, see below |
-| Tokenizer (gpt2-style BPE, verified on one vocabulary) | `crates/decodrs-tok` | Check against the reference on real text |
+| GGUF reader + 4 KiB host integrity sidecars (`DECODRS_VERIFY_HOST=1`) | `crates/decodrs-gguf/src/lib.rs`, `integrity.rs` | Yes |
+| Host dequantisers: F32, F16, BF16, PTQ1_0, PQ2_0, Q8_0, NVFP4, Q2_0, Q3_K–Q6_K, Q4_0/Q5_0, IQ4_XS/IQ4_NL, IQ2_S/IQ3_S/IQ3_XXS | `crates/decodrs-gguf/src/quant*.rs`, `nvfp4.rs` | Yes; add other formats here first |
+| Device quantized matrix packing (`32x128` lane-transposed cells) & arithmetic spec | `crates/decodrs-gpu/src/qmat/*.rs` | Yes — shared by Inkling, Qwen3 Q8_0, and Qwen4 |
+| Few-row GEMV (`q_mv`, `kq_mv`, `q2_mv`, `kg_mv`), low-reg `*_r1`, Split-K `*_sk`, MoE riding (`ride_mv`), HC epilogues (`qhc_mv`), tensor-core `*_mma` | `crates/decodrs-gpu/kernels/`, `src/nv/q*.rs` | Yes — wire directly via `QMat` / `linear_q*` |
+| CUDA-graph pass replay + direct greedy `k=1` argmax fast-path | `crates/decodrs-gpu/src/nv/replay.rs`, `spec.rs`, `rows_glue.rs` | Yes |
+| Multi-architecture loaders & forward passes (`qwen35`, `inkling2_loop`, `qwen3`, `qwen4exp` + DFlash2 + Paged Experts) | `crates/decodrs-model/src/` (`hparams.rs`, `inkling/`, `qwen3/`, `qwen4/`) | Pattern to copy; ops & paged/spec helpers are reusable |
+| Device operations (`Backend`, `Qwen3Ops`, `Qwen4Ops`, `InklingOps`) | `crates/decodrs-gpu/src/lib.rs`, `q3/`, `q4/` | Yes, see below |
+| Continuous-batching & prefix-caching scheduler (with prefill-first option) | `crates/decodrs-sched/src/` | Yes |
+| Tokenizer (BPE + pretokenizers) | `crates/decodrs-tok` | Check against the reference on real text |
 | Chat template (minijinja, template read from the file) | `crates/decodrs-chat` | Probably; the tool-call parser is model-specific |
-| Sampler, prompt cache, draft-and-verify loop | `crates/decodrs-engine` | Yes |
-| Server | `crates/decodrs-server` | Yes |
+| Sampler (greedy, top-k/p/min-p, exact speculative rejection sampling) | `crates/decodrs-engine` | Yes |
+| Server (OpenAI HTTP + SSE + metrics) | `crates/decodrs-server/src/` (`routes.rs`, `generate.rs`, `chat.rs`, `sched_*.rs`, `dflash_q4.rs`) | Yes |
 
 ## `Backend` operations by how general they are
 
@@ -37,8 +37,8 @@ Decide early whether the weights stay packed on the device. For the first model 
 
 Two regimes need two kernels, and they have different limits:
 
-- **Decode** (one or two tokens): limited by memory. What counts is bytes read and how much latency the resident threads hide.
-- **Prefill** (a 256-token batch): limited by arithmetic. The first model's prefill kernels use integer tensor cores with 4-bit activations. Whether that suits another format depends on its weight range; it is a design question for the loop, not a given.
+- **Decode** (one or a few tokens): limited by memory bandwidth and SM latency hiding. Use lane-transposed `32x128` cells (`qmat::to_device`) with coalesced `v4.u32` loads; use low-register `*_r1` streaming (`39–56` regs) for high-CTA batch-1 calls and single-launch self-resetting Split-K (`*_sk`, 8-way unrolled L2 reduction) for SM-starved skinny-`N` shapes (`tiles <= 24`, `ng >= 16`).
+- **Prefill** (a 256-token batch): limited by arithmetic. Use the `*_mma` tensor-core path (int8 `dp4a`/MMA for quantized formats, f16/bf16 `m16n8k16` for 16-bit, or 4-bit integer tensor cores for ternary). Whether that suits another format depends on its weight range; it is a design question for the loop, not a given.
 
 ## Adding an architecture
 

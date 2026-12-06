@@ -119,6 +119,20 @@ How to run the loop well:
 
 To split the work across subagents, give each one kernel family (its `.ptx` file, its host wrapper, its test) so no two edit the same file, and have each keep its own ledger directory. Only one may measure at a time on one GPU, so stagger the timing or let them tune for correctness and resource budgets in parallel and measure in turn.
 
+### Proven decode & GEMV techniques (bit-exact)
+
+Apply these in the tight loop once the plain packed kernel is verified against `CpuBackend`:
+
+- **32-row × 128-col lane-transposed cells (`qmat::to_device`).** Repack GGUF blocks on load into `[matrix][tile=32][group=128]` with 16-byte lane-contiguous code planes and 8-byte lane-contiguous scales (zero bit-width expansion). Every warp issues coalesced `ld.global.nc.v4.u32` (512 B/warp) weight loads and `ld.global.nc.v2.u32` scale loads into `dp4a.s32.s32`, with fused on-the-fly int8 activation rounding inside the kernel for `rows <= 2` (`MV_FUSED_MAX`).
+- **Low-register batch-1 streaming GEMV (`*_mv_r1`, `ride_*_r1`).** Multi-token kernels (`nt = 4..16`) preload/decode an entire 128-col group in registers (`72–86` regs/thread → capped at 42–50% occupancy on `sm_86`). For `rows == 1`, weights are consumed once: loop over one plane/block at a time (add `.pragma "nounroll";` if `ptxas -O3` re-unrolls a small constant-trip loop) and omit multi-format switches in specialized `ride_*_r1` entries to drop to **39–56 regs** (0 spills → 75–100% occupancy). *Dispatch rule (Little's Law):* enable low-reg streaming on high-CTA calls (routed experts, `tiles >= 160`, or decode-heavy formats like NVFP4); keep wider unrolled loads on medium-CTA dense calls (`32–128` tiles) where per-warp MLP matters more than occupancy.
+- **Single-launch self-resetting Split-K for skinny-`N` dense GEMV (`*_sk`).** When a dense GEMV starves SMs (`tiles <= 24`, `ng >= 16`, e.g. narrow projections or HC `down + inject` at 9 tiles on 82 SMs), split `K` across `grid.y` (`ks <= 8`, single-chunk `np <= nt`), write coalesced group partials (`st.global.cg.f32`) to L2-resident scratch, synchronize with `membar.gl` + `bar.sync 0` + `atom.global.add.u32` on a self-resetting counter (last CTA resets `cnt[tile] = 0` so it stays CUDA-graph safe), and reduce `g = 0..ng-1` in **exact group order** using an **8-way unrolled** L2 load loop (`L_sum_g8`) to hide L2 latency while staying 100% bit-identical. Do **not** split wide shapes (`tiles > 24`): `membar.gl` + atomic overhead outweighs occupancy gains once a shape already fills half a wave.
+- **Fused epilogues, riding MoE waves, and CUDA-graph pass replay.** Fold elementwise glue (`silu_mul`, `situ`, `hc_lo`, `hc_post`) into linear epilogues (`qhc_mv.ptx`), ride small shared-expert grids on routed-expert waves (`ride_mv.ptx` / `linear_q_moe`), fuse recurrent sequences (`q4_gdn_fused.ptx`), replay small-batch (`<= 16` rows) passes via CUDA graphs (`set_pass_replay(true)`), and use the direct 8 B/row `argmax` / `argmax_rows` readback inside the graph for greedy `k = 1`.
+- **Tight-VRAM & speculative serving.** For MoE models that exceed 16 GB VRAM, use host-backed LRU Paged Experts (`DECODRS_Q4_EXPERT_CACHE=<slots>`) streaming pre-packed device cells from host RAM. For block-speculative drafters (e.g. DFlash2), keep verification inside one unbroken CUDA graph with zero-copy rollback buffers, exact residual rejection sampling for `temperature > 0`, and O(1) prefix-cache snapshots.
+- **Notable pitfalls (already measured & reverted).**
+  - Unrolling shared-memory `L_sum_g` inside multi-format switch kernels (`ride_mv.ptx`) can push `ptxas` live ranges past the register budget (`82 → 100` regs).
+  - Lowering `MV_GROUPS_PER_WARP` from 2 → 1 on small-`K` MoE `down` slightly helps standalone `exp_down` but regresses fused `linear_q_moe` due to doubled activation staging.
+  - Format-branch ordering inside `ride_*` affects `ptxas` register allocation — always check `cargo test --release -p decodrs-gpu --test resources` after every PTX change.
+
 ## 7. Report
 
 Give the user one table and the caveats:
