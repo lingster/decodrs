@@ -42,6 +42,10 @@ struct Args {
     /// per line, `#` comments ignored). Add/revoke keys without restarting.
     #[arg(long, env = "DECODRS_API_KEY_FILE", value_name = "FILE")]
     api_key_file: Option<std::path::PathBuf>,
+    /// Generate a fresh 256-bit API key on startup and print it once to stderr
+    /// (can be combined with `--api-key` or `--api-key-file`).
+    #[arg(long)]
+    generate_api_key: bool,
     /// Allowed CORS origins (e.g. `*` or `https://chat.example.com`; repeat or
     /// comma-separate). Handles OPTIONS preflight before auth. Unset: no CORS.
     #[arg(long, env = "DECODRS_CORS_ORIGIN", value_delimiter = ',', value_name = "ORIGIN")]
@@ -435,13 +439,28 @@ async fn main() {
             .unwrap_or_else(|| p.clone()),
         None => "bonsai-mock".into(),
     });
+    let mut api_keys = args.api_key.clone();
+    let generated_key = if args.generate_api_key {
+        match decodrs_server::auth::generate_api_key() {
+            Ok(k) => {
+                api_keys.push(format!("generated:{k}"));
+                Some(k)
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     let cfg = ServerConfig {
         model_alias: alias,
         chat,
         log_requests: args.log_requests,
         default_params: default_params(&args),
         log_timings: true,
-        api_keys: args.api_key.clone(),
+        api_keys,
         api_key_file: args.api_key_file.clone(),
         cors_origins: args.cors_origin.clone(),
         rate_limit_rpm: args.rate_limit_rpm,
@@ -468,7 +487,12 @@ async fn main() {
     };
     eprintln!("srv  llama_server: model loaded");
     eprintln!("srv  llama_server: listening on http://{addr}");
-    let auth_on = args.api_key_file.is_some() || args.api_key.iter().any(|k| !k.trim().is_empty());
+    let auth_on = generated_key.is_some()
+        || args.api_key_file.is_some()
+        || args.api_key.iter().any(|k| !k.trim().is_empty());
+    if let Some(ref k) = generated_key {
+        eprintln!("srv  llama_server: generated API key: {k}");
+    }
     if auth_on {
         if let Some(ref f) = args.api_key_file {
             eprintln!("srv  llama_server: API key required on every route except /health (hot-reloading {})", f.display());
@@ -535,9 +559,10 @@ mod tests {
         assert_eq!(a.parallel, 2);
         assert_eq!(a.flash_attn, Some(None));
         assert_eq!(default_params(&a).min_p, 0.1);
-        let a = parse("-m m.gguf -fa=off --ctx-size 1024");
+        let a = parse("-m m.gguf -fa=off --ctx-size 1024 --generate-api-key");
         assert_eq!(a.flash_attn, Some(Some("off".into())));
         assert_eq!(a.ctx, 1024);
+        assert!(a.generate_api_key);
     }
 
     #[test]

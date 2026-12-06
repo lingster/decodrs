@@ -12,6 +12,7 @@ port: 8080
                          # accepts "label:secret" or bare secret; a list or "k1,k2" for several.
                          # Prefer DECODRS_API_KEY or api_key_file on shared machines.
 # api_key_file: ~/.config/decodrs/keys.txt  # hot-reloaded on edit (chmod 600; one label:secret per line)
+# generate_api_key: false  # true = generate a fresh 256-bit sk-... key on startup and print it once to stderr
 # cors_origin: ["https://chat.example.com"] # or "*" for browser UIs
 
 # --- limits ----------------------------------------------------------------

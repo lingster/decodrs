@@ -575,6 +575,38 @@ pub fn cors_layer(app: Router, origins: &[String]) -> Router {
     app.layer(middleware::from_fn_with_state(st, cors_mw))
 }
 
+/// Generate a fresh 256-bit cryptographically random API key (`sk-<43 base64url chars>`)
+/// from the OS CSPRNG (`/dev/urandom`).
+pub fn generate_api_key() -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    let mut f = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("cannot read /dev/urandom to generate API key: {e}"))?;
+    f.read_exact(&mut bytes)
+        .map_err(|e| format!("short read from /dev/urandom: {e}"))?;
+    Ok(format!("sk-{}", base64url_nopad(&bytes)))
+}
+
+fn base64url_nopad(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        }
+    }
+    out
+}
+
 /// True when `host` is a loopback address or `localhost`.
 pub fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
@@ -614,6 +646,19 @@ mod tests {
         assert_eq!(bearer("bearer  abc "), Some("abc"));
         assert_eq!(bearer("Basic abc"), None);
         assert_eq!(bearer("abc"), None);
+    }
+
+    #[test]
+    fn generated_api_keys_are_unique_and_well_formed() {
+        let k1 = generate_api_key().unwrap();
+        let k2 = generate_api_key().unwrap();
+        assert_ne!(k1, k2);
+        assert!(k1.starts_with("sk-"));
+        assert_eq!(k1.len(), 3 + 43);
+        assert!(k1[3..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        let store = KeyStore::new(&[format!("generated:{k1}")], None).unwrap();
+        assert_eq!(store.authenticate(&k1).as_deref(), Some("generated"));
+        assert_eq!(store.authenticate(&k2), None);
     }
 
     #[test]

@@ -29,6 +29,7 @@ Every option is a command-line flag and a config-file key of the same name (sect
 | `--request-timeout SECONDS` | none | Stop a generation after this long (section 6a). Fractions allowed. |
 | `--api-key KEY` | none | Require `Authorization: Bearer KEY` or `x-api-key: KEY` (section 4). Accepts `label:secret` or bare `secret`; repeat or comma-separate. Env `DECODRS_API_KEY`. |
 | `--api-key-file FILE` | none | Hot-reloadable file of API keys (one `label:secret` or bare `secret` per line, `#` comments ignored). Add or revoke keys without restarting. Env `DECODRS_API_KEY_FILE`. |
+| `--generate-api-key` | off | Generate a fresh 256-bit API key (`sk-...`) on startup and print it once to stderr. Can be combined with `--api-key` or `--api-key-file`. |
 | `--cors-origin ORIGIN` | none | Allowed CORS origins (`*` or exact origins; repeat or comma-separate). Handles `OPTIONS` preflight before auth. Env `DECODRS_CORS_ORIGIN`. |
 | `--rate-limit-rpm N` | none | Per-key sliding-window rate limit (requests per minute; `429` when exceeded). Env `DECODRS_RATE_LIMIT_RPM`. |
 | `--max-concurrent-per-key N` | none | Max concurrent in-flight requests per API key (`429` when exceeded; held across SSE streams). Env `DECODRS_MAX_CONCURRENT_PER_KEY`. |
@@ -128,6 +129,10 @@ every route except `/health` and `/v1/health` needs `Authorization: Bearer <key>
 {"error":{"message":"Missing API key: send 'Authorization: Bearer <key>' or 'x-api-key: <key>'.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}
 ```
 
+- **Ephemeral startup key (`--generate-api-key`):** Generates a fresh 256-bit `sk-...` key from
+  `/dev/urandom` on startup and prints it once to stderr (`srv  llama_server: generated API key: sk-...`).
+  Great for ad-hoc sharing sessions; tagged `key="generated"` in metrics/logs without ever logging the
+  secret on requests.
 - **Named keys & hot-reloadable key file (`--api-key-file` / `DECODRS_API_KEY_FILE`):** Put one
   `label:secret` (or bare `secret`) per line in a `chmod 600` file (blank lines and `#` comments
   are ignored). Edits are picked up automatically on the next request without restarting or
