@@ -79,6 +79,25 @@ Inkling's and Qwen4's single stream above already go through the scheduler path.
 | Qwen4-35B-A3B NVFP4 (1x 3090), decodrs + DFlash2 | same | 2,038 / 3,062 / 2,907 | 242.3 / 163.3 / 164.7 | `RadixArk/Qwen4-35B-A3B-NVFP4`; in-proc 222.8 tok/s (math 260.4, plain 154.3; 2026-12-06) |
 | Qwen4-35B-A3B NVFP4 + DFlash2 (16 GB paged mode, 160/256) | in-proc | — | 122.1 avg (142.9 math) | `DECODRS_Q4_EXPERT_CACHE=160` (12.90 GiB GPU weights + 287 MiB draft) |
 
+### Head-to-head vs. RustingStrata v1.6.1 (2026-12-06, quiet RTX 3090s, FP16 KV, `ctx=16384`)
+
+Same GGUF files and `bench_openai.py run --text bench/prompt.md` (100% VRAM expert residency on
+both servers; see [`docs/serving-engines-compared.md`](serving-engines-compared.md) for Basalt,
+Gufo, and Niko1221/Strata build/hardware findings):
+
+| Model & GPU | Server | Prompt sizes | Prefill tok/s | Decode tok/s | Notes |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B `UD-IQ4_XS` (1× 3090) | RustingStrata v1.6.1 | 98 / 2,081 / 8,225 | 669 / 3,320 / 3,528 | 125.4 / 118.8 / 122.0 | warm run (`--draft-model` registered as socket candidate only) |
+| Qwen4-35B-A3B `UD-IQ4_XS` (1× 3090) | decodrs (plain / DFlash2) | same | 2,025 / 3,121 / 2,948 | **155.7 / 151.4 / 151.3** (DFlash2: **257.8 / 189.7 / 169.4**) | +24%..+27% plain, +39%..+106% with DFlash2 |
+| Inkling-2-Mini `UD-Q4_K_XL` (1× 3090) | RustingStrata v1.6.1 | 91 / 2,075 / 8,219 | 565 / 1,322 / 1,102 | 84.5 / 83.2 / 77.4 | 100% GPU resident |
+| Inkling-2-Mini `UD-Q4_K_XL` (1× 3090) | decodrs | same | **1,259 / 2,050 / 1,892** | **118.6 / 115.6 / 113.6** | +39%..+47% decode, +55%..+123% prefill |
+| Qwen3.8-Flash-Next `Q2_0` (2× 3090) | RustingStrata v1.6.1 | 98 / 2,081 / 8,225 | 442 / 1,973 / 2,667 | 80.2 / 80.3 / 78.2 | `--device 0,1`, 100% GPU resident |
+| Qwen3.8-Flash-Next `Q2_0` (2× 3090) | decodrs | same | **1,699 / 3,239 / 2,254** | **104.2 / 102.5 / 102.8** | +28%..+31% decode |
+| Qwen3-0.6B `BF16` (1× 3090) | RustingStrata v1.6.1 | 84 / 2,068 / 8,211 | 2,894 / 11,768 / 9,422 | **460.4 / 385.8 / 291.7** | single-stream c=1 |
+| Qwen3-0.6B `BF16` (1× 3090) | decodrs | same | **8,137 / 21,984 / 13,078** | 437.2 / 374.2 / 288.9 | +39%..+181% prefill; c=1/8/32/64 chat: **448/3,221/8,153/12,091** vs RS 356/1,713/4,887/6,735 tok/s |
+| Qwen3-0.6B `Q8_0` (1× 3090) | RustingStrata v1.6.1 | 84 / 2,068 / 8,211 | 3,089 / 9,857 / 8,951 | **600.7 / 482.8 / 345.2** | single-stream c=1 |
+| Qwen3-0.6B `Q8_0` (1× 3090) | decodrs | same | **10,295 / 23,006 / 13,528** | 560.0 / 466.2 / 335.3 | +51%..+233% prefill |
+
 ### Rows per pass, one card (summed tok/s)
 
 | Rows | Bonsai, context 512 | Bonsai, context 12,600, shared attention | Inkling, depth 512 |
@@ -216,4 +235,5 @@ Reports: `docs/dual-3090.md`, `docs/agentic-serving.md` (sections 10 and 11),
   fork with `-np 6` on agentbench; Bonsai's decode ceiling on the 3090; Inkling at 16 rows per
   pass; a prefill ceiling for either model; device contexts past about 10,300 positions for
   Inkling; eviction and admission under pressure on the device; anything on the RTX 3080 for the
-  serving path; everything for Qwen3.8-Flash-Next.
+  serving path; Basalt (requires Blackwell `sm_120`/`sm_121`), Gufo (requires AMD Strix Halo
+  `gfx1151`), and Niko1221/Strata `Q2_0` (requires AVX-512-VNNI/VBMI).
