@@ -1,0 +1,319 @@
+// Qwen4 attention prep with planar Q4_0 K/V cache (Qwen4Ops::q4_attn_prep
+// when cache.kv_q4 = true): identical to q4_prep.ptx for Q, indexer Q, raw and
+// pooled indexer keys (all f16), while K and V rows are stored as planar Q4_0
+// (144 bytes per 256-dim head: 128 packed nibble bytes + 16 bytes of 8 f16 scales).
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+.shared .align 8 .b8 q4_prep_sm[32];
+
+// Quantize a 256-dim vector held across 128 threads (2 floats v0, v1 per thread)
+// in 8 groups of 32 dims (16 threads per group) and store planar Q4_0 at
+// [base_param] + row_off: 128 nibble bytes + 8 f16 scales at +128.
+#macro STORE_Q4 base_param, row_off, v0, v1
+    abs.f32 %q0, $(v0);
+    abs.f32 %q1, $(v1);
+    max.f32 %q0, %q0, %q1;
+    shfl.sync.bfly.b32 %q1, %q0, 8, 31, 0xffffffff;
+    max.f32 %q0, %q0, %q1;
+    shfl.sync.bfly.b32 %q1, %q0, 4, 31, 0xffffffff;
+    max.f32 %q0, %q0, %q1;
+    shfl.sync.bfly.b32 %q1, %q0, 2, 31, 0xffffffff;
+    max.f32 %q0, %q0, %q1;
+    shfl.sync.bfly.b32 %q1, %q0, 1, 31, 0xffffffff;
+    max.f32 %q0, %q0, %q1;
+    div.rn.f32 %q0, %q0, 0f40E00000;
+    cvt.rn.f16.f32 %h0, %q0;
+    cvt.f32.f16 %q0, %h0;
+    setp.gt.f32 %q, %q0, 0f00000000;
+    mov.f32 %q1, 0f00000000;
+    @%q div.rn.f32 %q1, 0f3F800000, %q0;
+    mul.rn.f32 %q0, $(v0), %q1;
+    cvt.rni.s32.f32 %qi0, %q0;
+    max.s32 %qi0, %qi0, -7;
+    min.s32 %qi0, %qi0, 7;
+    add.s32 %qi0, %qi0, 8;
+    mul.rn.f32 %q0, $(v1), %q1;
+    cvt.rni.s32.f32 %qi1, %q0;
+    max.s32 %qi1, %qi1, -7;
+    min.s32 %qi1, %qi1, 7;
+    add.s32 %qi1, %qi1, 8;
+    shl.b32 %qi1, %qi1, 4;
+    or.b32 %w, %qi0, %qi1;
+    ld.param.u64 %a, [$(base_param)];
+    add.u64 %a, %a, $(row_off);
+    cvt.u64.u32 %off, %me;
+    add.u64 %b, %a, %off;
+    st.global.u8 [%b], %w;
+    and.b32 %u, %me, 15;
+    setp.eq.u32 %q, %u, 0;
+    @!%q bra L_qs_done_$(UID);
+    shr.u32 %u, %me, 4;
+    shl.b32 %u, %u, 1;
+    add.u32 %u, %u, 128;
+    cvt.u64.u32 %off, %u;
+    add.u64 %b, %a, %off;
+    st.global.u16 [%b], %h0;
+L_qs_done_$(UID):
+#endmacro
+
+.visible .entry q4_prep_q4(
+    .param .u64 p_qg, .param .u64 p_k, .param .u64 p_v, .param .u64 p_qn, .param .u64 p_kn,
+    .param .u64 p_rope, .param .u64 p_q,
+    .param .u64 p_raw, .param .u64 p_qraw, .param .u64 p_ikn, .param .u64 p_iqn, .param .u64 p_iq,
+    .param .u64 p_kbase, .param .u64 p_vbase, .param .u64 p_rbase, .param .u64 p_obase,
+    .param .u64 p_table, .param .u32 p_tstride, .param .u32 p_prows, .param .u64 p_bb,
+    .param .u64 p_pos, .param .u64 p_seq, .param .u64 p_span,
+    .param .u32 p_nh, .param .u32 p_nkv, .param .u32 p_ih, .param .u32 p_ratio, .param .f32 p_eps)
+{
+    .reg .pred %p, %q, %half, %pool;
+    .reg .b32 %me, %lane, %warp, %t, %y, %s, %pos, %nh, %nkv, %ih, %ratio, %prows, %rowin, %mode;
+    .reg .b32 %li, %hh, %rp, %e, %u, %w, %f0, %i, %pp, %back, %blk;
+    .reg .s32 %qi0, %qi1;
+    .reg .b64 %a, %b, %off, %tbl, %bb, %blkoff, %koff;
+    .reg .f32 %x0, %x1, %g0, %g1, %y0, %y1, %z0, %z1, %c0, %s0, %c1, %s1, %f, %sc, %eps, %q0, %q1;
+    .reg .f64 %d0, %d1, %ss, %dt;
+    .reg .b32 %lo, %hi;
+    .reg .b16 %h0, %h1;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %t, %ctaid.x;
+    mov.u32 %y, %ctaid.y;
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %ih, [p_ih];
+    ld.param.u32 %ratio, [p_ratio];
+    ld.param.u32 %prows, [p_prows];
+    ld.param.u64 %bb, [p_bb];
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_seq];
+    add.u64 %a, %a, %off;
+    ld.global.u32 %s, [%a];
+    ld.param.u64 %a, [p_pos];
+    add.u64 %a, %a, %off;
+    ld.global.u32 %pos, [%a];
+    ld.param.u64 %tbl, [p_table];
+    ld.param.u32 %e, [p_tstride];
+    mul.lo.u32 %e, %e, %s;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %tbl, %tbl, %off;
+    div.u32 %e, %pos, %prows;
+    rem.u32 %rowin, %pos, %prows;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %tbl, %off;
+    ld.global.u32 %blk, [%a];
+    cvt.u64.u32 %blkoff, %blk;
+    mul.lo.u64 %blkoff, %blkoff, %bb;
+    mov.u32 %rp, %pos;
+    setp.ne.u32 %pool, %me, %me;
+
+    // Input stage (identical to q4_prep_in.inc, except mode 1 stores V as planar Q4_0)
+    setp.ne.u32 %half, %me, %me;
+    mov.u32 %li, %me;
+    mov.u32 %hh, %y;
+    setp.lt.u32 %p, %y, %nh;
+    @!%p bra L_in_k;
+    mov.u32 %mode, 0;
+    mad.lo.u32 %e, %t, %nh, %y;
+    shl.b32 %e, %e, 9;
+    shl.b32 %u, %me, 1;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_qg];
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%x0, %x1}, [%a];
+    ld.param.u64 %a, [p_qn];
+    bra L_in_g256;
+L_in_k:
+    sub.u32 %hh, %y, %nh;
+    setp.lt.u32 %p, %hh, %nkv;
+    @!%p bra L_in_i;
+    mov.u32 %mode, 1;
+    mad.lo.u32 %e, %t, %nkv, %hh;
+    shl.b32 %e, %e, 8;
+    shl.b32 %u, %me, 1;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_k];
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%x0, %x1}, [%a];
+    ld.param.u64 %a, [p_v];
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%y0, %y1}, [%a];
+    // planar Q4_0 head byte offset: blkoff + rowin * (nkv * 144) + hh * 144
+    mul.lo.u32 %e, %nkv, 144;
+    mul.wide.u32 %koff, %rowin, %e;
+    add.u64 %koff, %koff, %blkoff;
+    mul.wide.u32 %off, %hh, 144;
+    add.u64 %koff, %koff, %off;
+    #STORE_Q4 p_vbase, %koff, %y0, %y1
+    ld.param.u64 %a, [p_kn];
+L_in_g256:
+    mul.wide.u32 %off, %me, 8;
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%g0, %g1}, [%a];
+    bra L_in_done;
+L_in_i:
+    setp.eq.u32 %half, %me, %me;
+    and.b32 %li, %me, 63;
+    shr.u32 %u, %me, 6;
+    sub.u32 %e, %hh, %nkv;
+    shr.u32 %w, %ih, 1;
+    setp.lt.u32 %p, %e, %w;
+    @!%p bra L_in_pool;
+    mov.u32 %mode, 2;
+    shl.b32 %hh, %e, 1;
+    add.u32 %hh, %hh, %u;
+    mad.lo.u32 %e, %t, %ih, %hh;
+    shl.b32 %e, %e, 7;
+    shl.b32 %u, %li, 1;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_qraw];
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%x0, %x1}, [%a];
+    ld.param.u64 %a, [p_iqn];
+    bra L_in_g128;
+L_in_pool:
+    mov.u32 %mode, 3;
+    mov.f32 %x0, 0f00000000;
+    mov.f32 %x1, 0f00000000;
+    setp.ne.u32 %p, %u, 0;
+    @%p bra L_in_rawapp;
+    add.u32 %e, %pos, 1;
+    rem.u32 %e, %e, %ratio;
+    setp.eq.u32 %pool, %e, 0;
+    @!%pool bra L_in_g128k;
+    add.u32 %rp, %pos, 1;
+    sub.u32 %rp, %rp, %ratio;
+    ld.param.u64 %a, [p_span];
+    mul.wide.u32 %off, %s, 8;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %f0, [%a];
+    sub.u32 %f0, %t, %f0;
+    mov.u32 %i, 0;
+L_in_mean:
+    add.u32 %pp, %rp, %i;
+    sub.u32 %back, %pos, %pp;
+    setp.le.u32 %p, %back, %f0;
+    @!%p bra L_in_cache;
+    sub.u32 %e, %t, %back;
+    shl.b32 %e, %e, 7;
+    shl.b32 %u, %li, 1;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_raw];
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%y0, %y1}, [%a];
+    cvt.rn.f16.f32 %h0, %y0;
+    cvt.rn.f16.f32 %h1, %y1;
+    bra L_in_add;
+L_in_cache:
+    div.u32 %e, %pp, %prows;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %tbl, %off;
+    ld.global.u32 %e, [%a];
+    cvt.u64.u32 %b, %e;
+    mul.lo.u64 %b, %b, %bb;
+    rem.u32 %e, %pp, %prows;
+    shl.b32 %e, %e, 8;
+    shl.b32 %u, %li, 2;
+    add.u32 %e, %e, %u;
+    cvt.u64.u32 %off, %e;
+    add.u64 %b, %b, %off;
+    ld.param.u64 %a, [p_rbase];
+    add.u64 %a, %a, %b;
+    ld.global.u32 %w, [%a];
+    mov.b32 {%h0, %h1}, %w;
+L_in_add:
+    cvt.f32.f16 %y0, %h0;
+    cvt.f32.f16 %y1, %h1;
+    add.rn.f32 %x0, %x0, %y0;
+    add.rn.f32 %x1, %x1, %y1;
+    add.u32 %i, %i, 1;
+    setp.lt.u32 %p, %i, %ratio;
+    @%p bra L_in_mean;
+    cvt.rn.f32.u32 %f, %ratio;
+    div.rn.f32 %x0, %x0, %f;
+    div.rn.f32 %x1, %x1, %f;
+L_in_g128k:
+    ld.param.u64 %a, [p_ikn];
+    bra L_in_g128;
+L_in_rawapp:
+    shl.b32 %e, %t, 7;
+    shl.b32 %u, %li, 1;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_raw];
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%y0, %y1}, [%a];
+    cvt.rn.f16.f32 %h0, %y0;
+    cvt.rn.f16.f32 %h1, %y1;
+    mov.b32 %w, {%h0, %h1};
+    shl.b32 %e, %rowin, 8;
+    shl.b32 %u, %li, 2;
+    add.u32 %e, %e, %u;
+    cvt.u64.u32 %off, %e;
+    add.u64 %off, %off, %blkoff;
+    ld.param.u64 %a, [p_rbase];
+    add.u64 %a, %a, %off;
+    st.global.u32 [%a], %w;
+    ld.param.u64 %a, [p_ikn];
+L_in_g128:
+    mul.wide.u32 %off, %li, 8;
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%g0, %g1}, [%a];
+L_in_done:
+    // norm and rope (identical to q4_prep.ptx)
+#include "q4_prep_norm.inc"
+    // Output stage (identical to q4_prep_out.inc, except mode 1 stores K as planar Q4_0)
+    setp.eq.u32 %p, %mode, 0;
+    @!%p bra L_out_k;
+    mad.lo.u32 %e, %t, %nh, %hh;
+    shl.b32 %e, %e, 8;
+    shl.b32 %u, %me, 1;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_q];
+    add.u64 %a, %a, %off;
+    st.global.v2.f32 [%a], {%y0, %y1};
+    bra L_exit;
+L_out_k:
+    setp.eq.u32 %p, %mode, 1;
+    @!%p bra L_out_i;
+    #STORE_Q4 p_kbase, %koff, %y0, %y1
+    bra L_exit;
+L_out_i:
+    setp.eq.u32 %p, %mode, 2;
+    @!%p bra L_out_pool;
+    mad.lo.u32 %e, %t, %ih, %hh;
+    shl.b32 %e, %e, 7;
+    shl.b32 %u, %li, 1;
+    add.u32 %e, %e, %u;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %a, [p_iq];
+    add.u64 %a, %a, %off;
+    st.global.v2.f32 [%a], {%y0, %y1};
+    bra L_exit;
+L_out_pool:
+    @!%pool bra L_exit;
+    cvt.rn.f16.f32 %h0, %y0;
+    cvt.rn.f16.f32 %h1, %y1;
+    mov.b32 %w, {%h0, %h1};
+    div.u32 %e, %rowin, %ratio;
+    shl.b32 %e, %e, 8;
+    shl.b32 %u, %li, 2;
+    add.u32 %e, %e, %u;
+    cvt.u64.u32 %off, %e;
+    add.u64 %off, %off, %blkoff;
+    ld.param.u64 %a, [p_obase];
+    add.u64 %a, %a, %off;
+    st.global.u32 [%a], %w;
+L_exit:
+    ret;
+}

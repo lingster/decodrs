@@ -91,7 +91,7 @@ fn case(nv: &mut NvBackend, seqs: &[(usize, usize)], shared: bool) -> Case {
     bufs.push(rope_b);
     Case {
         rows,
-        cache: Q4Pages { kv, raw_off, pooled_off },
+        cache: Q4Pages { kv, raw_off, pooled_off, kv_q4: false },
         qg: f32s(nv, &mut bufs, &mut rng, nr * NH * 2 * HD, 1.0),
         k: f32s(nv, &mut bufs, &mut rng, nr * NKV * HD, 1.0),
         v: f32s(nv, &mut bufs, &mut rng, nr * NKV * HD, 1.0),

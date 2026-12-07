@@ -54,11 +54,17 @@ pub struct Q4Layout {
     pub blocks: Vec<BlockPlace>,
     /// `(part, unit, offset)` of the n-gram conv history.
     pub ple_at: Option<(usize, usize, usize)>,
+    /// Planar Q4_0 K/V rows (`144 B` per 256-dim head) instead of FP16 (`512 B`).
+    pub kv_q4: bool,
 }
 
 /// Bytes of the cache of one attention block per page: K, V, raw keys, pooled keys.
-fn attn_parts(hp: &Qwen4Hparams, il: usize, page_rows: usize) -> [usize; 4] {
-    let kv = page_rows * hp.n_head_kv * hp.head_dim * 2;
+fn attn_parts(hp: &Qwen4Hparams, il: usize, page_rows: usize, kv_q4: bool) -> [usize; 4] {
+    let kv = if kv_q4 {
+        page_rows * hp.n_head_kv * decodrs_gpu::q4::Q4_KV_HEAD_BYTES
+    } else {
+        page_rows * hp.n_head_kv * hp.head_dim * 2
+    };
     let r = hp.compress[il];
     let (raw, pooled) = if r > 0 { (page_rows * hp.idx_head_dim * 2, page_rows / r * hp.idx_head_dim * 2) } else { (0, 0) };
     [kv, kv, raw, pooled]
@@ -69,6 +75,24 @@ impl Q4Layout {
     /// pool gets this much).
     #[allow(clippy::too_many_arguments)]
     pub fn new(hp: &Qwen4Hparams, split: usize, n_ctx: usize, page_rows: usize, max_rows: usize, max_seq_rows: usize, max_seqs: usize, budget_bytes: usize) -> Result<Self, String> {
+        Self::new_with_kv(hp, split, n_ctx, page_rows, max_rows, max_seq_rows, max_seqs, budget_bytes, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_kv(
+        hp: &Qwen4Hparams,
+        split: usize,
+        n_ctx: usize,
+        page_rows: usize,
+        max_rows: usize,
+        max_seq_rows: usize,
+        max_seqs: usize,
+        budget_bytes: usize,
+        kv_q4: bool,
+    ) -> Result<Self, String> {
+        if kv_q4 && hp.head_dim != 256 {
+            return Err(format!("qwen4 batch: q4_0 KV requires head_dim 256 (got {})", hp.head_dim));
+        }
         if page_rows == 0 || max_rows == 0 || max_seq_rows == 0 || max_seqs == 0 || n_ctx == 0 || split > hp.n_layer {
             return Err("qwen4 batch: page_rows, rows, sequences, context must be at least 1 and the split a block".into());
         }
@@ -86,14 +110,15 @@ impl Q4Layout {
                 continue;
             }
             let p = part_of(il);
-            let [k, v, raw, pooled] = attn_parts(hp, il, page_rows);
+            let [k, v, raw, pooled] = attn_parts(hp, il, page_rows, kv_q4);
             let at = used[p];
             used[p] += k + v + raw + pooled;
             blocks.push(BlockPlace::Attn { part: p, k_off: at, v_off: at + k, raw_off: at + k + v, pooled_off: at + k + v + raw });
         }
+        let has_gdn = hp.recurrent.iter().any(|&r| r);
         let (d, c) = (hp.gdn_head_dim(), hp.gdn_conv_dim());
-        let s_bytes = hp.gdn_v_heads() * d * d * 4;
-        let conv_bytes = (hp.ssm_d_conv - 1) * c * 4;
+        let s_bytes = if has_gdn { hp.gdn_v_heads() * d * d * 4 } else { 0 };
+        let conv_bytes = if has_gdn { (hp.ssm_d_conv - 1) * c * 4 } else { 0 };
         let ple_bytes = hp.ple.as_ref().map_or(0, |p| p.conv_hist() * hp.hc_dim() * 4);
         let unit_bytes = used.into_iter().chain([s_bytes, conv_bytes, ple_bytes]).max().unwrap_or(0).max(256).next_multiple_of(256);
         // state pieces, first fit per part
@@ -125,7 +150,7 @@ impl Q4Layout {
         if n_units < units_per_slot + 1 {
             return Err(format!("qwen4 batch: {budget_bytes} bytes per part hold no sequence (unit {unit_bytes} bytes, state slot {units_per_slot} units)"));
         }
-        Ok(Q4Layout { n_ctx, page_rows, max_rows, max_seq_rows, max_seqs, split, parts, unit_bytes, units_per_slot, n_units, table_len: n_ctx.div_ceil(page_rows), blocks, ple_at })
+        Ok(Q4Layout { n_ctx, page_rows, max_rows, max_seq_rows, max_seqs, split, parts, unit_bytes, units_per_slot, n_units, table_len: n_ctx.div_ceil(page_rows), blocks, ple_at, kv_q4 })
     }
 
     pub fn part_of(&self, il: usize) -> usize {

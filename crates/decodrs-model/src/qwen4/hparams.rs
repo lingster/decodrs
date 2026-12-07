@@ -72,6 +72,10 @@ pub struct Qwen4Hparams {
     pub compress: Vec<usize>,
     pub recurrent: Vec<bool>,
     pub ple: Option<PleParams>,
+    /// Number of built-in NextN / MTP prediction layers (`blk.n_layer .. blk.n_layer + nextn`).
+    pub nextn_predict_layers: usize,
+    /// Indexer compress ratio for the built-in MTP layer (0 = dense attention).
+    pub mtp_compress: usize,
 }
 
 fn key<T>(v: Option<T>, k: &str) -> Result<T, ModelError> {
@@ -100,7 +104,8 @@ impl Qwen4Hparams {
             let k = format!("{ARCH}.{k}");
             key(g.meta_i64_array(&k), &k)
         };
-        let n_layer = u("block_count")?.saturating_sub(u_or("nextn_predict_layers", 0)); // MTP blocks: drafting only
+        let nextn_predict_layers = u_or("nextn_predict_layers", 0);
+        let n_layer = u("block_count")?.saturating_sub(nextn_predict_layers); // MTP blocks: drafting only
         let n_embd = u("embedding_length")?;
         let n_vocab = g
             .tensor("token_embd.weight")
@@ -116,12 +121,16 @@ impl Qwen4Hparams {
             *d = s as u32;
         }
 
-        let compress = match g.meta_i64_array(&format!("{ARCH}.attention.compress_ratios")) {
-            Some(v) if v.len() >= n_layer => v.iter().take(n_layer).map(|&x| x as usize).collect::<Vec<_>>(),
+        let (compress, mtp_compress) = match g.meta_i64_array(&format!("{ARCH}.attention.compress_ratios")) {
+            Some(v) if v.len() >= n_layer => {
+                let c: Vec<usize> = v.iter().take(n_layer).map(|&x| x as usize).collect();
+                let mc = v.get(n_layer).map(|&x| x as usize).unwrap_or_else(|| c.iter().copied().find(|&r| r != 0).unwrap_or(0));
+                (c, mc)
+            }
             Some(v) => return Err(ModelError::Unsupported(format!("compress_ratios has {} entries", v.len()))),
             None => match g.meta_u64(&format!("{ARCH}.attention.compress_ratios")) {
-                Some(r) => vec![r as usize; n_layer],
-                None => vec![0; n_layer],
+                Some(r) => (vec![r as usize; n_layer], r as usize),
+                None => (vec![0; n_layer], 0),
             },
         };
         let recurrent = match g.meta_i64_array(&format!("{ARCH}.attention.recurrent_layers")) {
@@ -161,6 +170,8 @@ impl Qwen4Hparams {
             compress,
             recurrent,
             ple: read_ple(g)?,
+            nextn_predict_layers,
+            mtp_compress,
         };
         hp.validate()?;
         Ok(hp)
@@ -295,6 +306,8 @@ impl Qwen4Hparams {
             compress: vec![0, 0, 0, 4],
             recurrent: vec![true, true, true, false],
             ple: None,
+            nextn_predict_layers: 0,
+            mtp_compress: 4,
         }
     }
 }

@@ -4,8 +4,46 @@
 
 use super::super::ink::math::{dot64, rms_inplace, sigmoid};
 use crate::cpu::CpuBackend;
-use crate::q4::{InkRows, Q4Attn, Q4AttnPrep, Q4Pages, Q4Select};
+use crate::host::{f16_to_f32, f32_to_f16};
+use crate::q4::{InkRows, Q4Attn, Q4AttnPrep, Q4Pages, Q4Select, Q4_KV_HEAD_BYTES};
 use crate::{Error, Result, View};
+
+/// Quantize a 256-dim head into planar Q4_0 (128 nibble bytes + 16 f16 scale bytes).
+/// Matches `kernels/q4_prep_q4.ptx` bit-for-bit.
+fn quant_q4_head(src: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), 256);
+    debug_assert_eq!(dst.len(), Q4_KV_HEAD_BYTES);
+    for g in 0..8 {
+        let slice = &src[g * 32..(g + 1) * 32];
+        let max_abs = slice.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        let d_bits = f32_to_f16(max_abs / 7.0);
+        let d = f16_to_f32(d_bits);
+        let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+        dst[128 + 2 * g..128 + 2 * g + 2].copy_from_slice(&d_bits.to_le_bytes());
+        for j in 0..16 {
+            let q0 = ((slice[2 * j] * inv).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8;
+            let q1 = ((slice[2 * j + 1] * inv).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8;
+            dst[g * 16 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+        }
+    }
+}
+
+/// Dequantize a planar Q4_0 256-dim head into `dst`.
+fn dequant_q4_head(src: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), Q4_KV_HEAD_BYTES);
+    debug_assert_eq!(dst.len(), 256);
+    for g in 0..8 {
+        let d_bits = u16::from_le_bytes([src[128 + 2 * g], src[128 + 2 * g + 1]]);
+        let d = f16_to_f32(d_bits);
+        for j in 0..16 {
+            let b = src[g * 16 + j];
+            let q0 = (b & 0x0F) as i32 - 8;
+            let q1 = (b >> 4) as i32 - 8;
+            dst[g * 32 + 2 * j] = (q0 as f32) * d;
+            dst[g * 32 + 2 * j + 1] = (q1 as f32) * d;
+        }
+    }
+}
 
 /// NeoX rotation of the first `cs.len()` dims (`cs`: `[n_rot / 2][2]`).
 fn rope(x: &mut [f32], cs: &[f32]) {
@@ -73,9 +111,25 @@ impl CpuBackend {
         self.wr(a.q, &q)?;
         let seq = self.rd_u32(a.rows.seq, nr)?;
         for t in 0..nr {
-            let (kr, vr) = Self::kv_rows(&a.cache.kv, &table, seq[t] as usize, rows.pos[t], kvw * 2);
-            self.wr_f16(kr, &k[t * kvw..(t + 1) * kvw])?;
-            self.wr_f16(vr, &v[t * kvw..(t + 1) * kvw])?;
+            if a.cache.kv_q4 {
+                if hd != 256 {
+                    return Err(Error::Shape(format!("q4_attn_prep kv_q4 requires head_dim 256, got {hd}")));
+                }
+                let row_bytes = nkv * Q4_KV_HEAD_BYTES;
+                let (kr, vr) = Self::kv_rows(&a.cache.kv, &table, seq[t] as usize, rows.pos[t], row_bytes);
+                let mut kb = vec![0u8; row_bytes];
+                let mut vb = vec![0u8; row_bytes];
+                for h in 0..nkv {
+                    quant_q4_head(&k[t * kvw + h * hd..][..hd], &mut kb[h * Q4_KV_HEAD_BYTES..][..Q4_KV_HEAD_BYTES]);
+                    quant_q4_head(&v[t * kvw + h * hd..][..hd], &mut vb[h * Q4_KV_HEAD_BYTES..][..Q4_KV_HEAD_BYTES]);
+                }
+                self.wr_bytes(kr, &kb)?;
+                self.wr_bytes(vr, &vb)?;
+            } else {
+                let (kr, vr) = Self::kv_rows(&a.cache.kv, &table, seq[t] as usize, rows.pos[t], kvw * 2);
+                self.wr_f16(kr, &k[t * kvw..(t + 1) * kvw])?;
+                self.wr_f16(vr, &v[t * kvw..(t + 1) * kvw])?;
+            }
         }
         let Some(ix) = a.idx else { return Ok(()) };
         let (id, ih) = (ix.idx_hd, ix.idx_heads);
@@ -154,9 +208,26 @@ impl CpuBackend {
             let last = rows.pos[f + cnt - 1];
             let (mut ks, mut vs) = (Vec::with_capacity((last + 1) * kvw), Vec::with_capacity((last + 1) * kvw));
             for p in 0..=last {
-                let (kr, vr) = Self::kv_rows(&a.cache.kv, &table, s, p, kvw * 2);
-                ks.extend(self.rd_f16(kr, kvw)?);
-                vs.extend(self.rd_f16(vr, kvw)?);
+                if a.cache.kv_q4 {
+                    if hd != 256 {
+                        return Err(Error::Shape(format!("q4_attention kv_q4 requires head_dim 256, got {hd}")));
+                    }
+                    let row_bytes = a.n_head_kv * Q4_KV_HEAD_BYTES;
+                    let (kr, vr) = Self::kv_rows(&a.cache.kv, &table, s, p, row_bytes);
+                    let kb = self.rd_bytes(kr, row_bytes)?;
+                    let vb = self.rd_bytes(vr, row_bytes)?;
+                    let mut tmp = vec![0.0f32; hd];
+                    for h in 0..a.n_head_kv {
+                        dequant_q4_head(&kb[h * Q4_KV_HEAD_BYTES..][..Q4_KV_HEAD_BYTES], &mut tmp);
+                        ks.extend_from_slice(&tmp);
+                        dequant_q4_head(&vb[h * Q4_KV_HEAD_BYTES..][..Q4_KV_HEAD_BYTES], &mut tmp);
+                        vs.extend_from_slice(&tmp);
+                    }
+                } else {
+                    let (kr, vr) = Self::kv_rows(&a.cache.kv, &table, s, p, kvw * 2);
+                    ks.extend(self.rd_f16(kr, kvw)?);
+                    vs.extend(self.rd_f16(vr, kvw)?);
+                }
             }
             for t in f..f + cnt {
                 let p = rows.pos[t];

@@ -33,7 +33,7 @@ fn device_top5_at_steps() {
     let steps: Vec<usize> = std::env::var("DECODRS_Q4_STEPS").expect("DECODRS_Q4_STEPS=a,b,c").split(',').map(|s| s.parse().unwrap()).collect();
     let c = case("a3b_greedy_300", &name);
     let (prompt, gen) = (ids(&c["prompt_ids"]), ids(&c["gen"]));
-    let opts = Q4BatchOptions { n_ctx: 4096, page_rows: 128, max_rows: 256, max_seq_rows: 256, max_seqs: 4, split: Some(usize::MAX), budget_bytes: 512 << 20, keep_free: 0 };
+    let opts = Q4BatchOptions { n_ctx: 4096, page_rows: 128, max_rows: 256, max_seq_rows: 256, max_seqs: 4, split: Some(usize::MAX), budget_bytes: 512 << 20, keep_free: 0, kv_q4: false };
     let be = Mixed::new(decodrs_gpu::nv::NvBackend::try_new().expect("NVIDIA backend"));
     let mut d = Driver::new(Qwen4Batch::new(be, m, &opts).unwrap());
     let mut s = d.open(1);

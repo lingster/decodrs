@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -141,6 +142,8 @@ pub fn router<E: Engine + ?Sized + 'static>(
         .route("/completions", post(completions::completions::<E>))
         .route("/v1/completions", post(completions::completions::<E>))
         .route("/metrics", get(routes::metrics_page::<E>))
+        // Allow 1M-token JSON prompts (Axum's default 2 MiB limit rejects >~650K-token payloads).
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state);
     let protected = auth::protect_with(app, &auth_cfg, metrics.clone())?;
     Ok(metrics::count_layer(protected, metrics))

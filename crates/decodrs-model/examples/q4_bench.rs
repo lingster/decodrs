@@ -69,7 +69,7 @@ fn main() {
     let max_seqs = *rows.iter().max().unwrap();
     let one_card = std::env::var("DECODRS_Q4_BENCH_ONE_CARD").is_ok_and(|v| v == "1");
     let (page_rows, split) = if one_card { (128, Some(usize::MAX)) } else { (256, None) };
-    let o = Q4BatchOptions { n_ctx: (depth + 512).next_multiple_of(256), page_rows, max_rows: 256, max_seq_rows: 256, max_seqs, split, budget_bytes: std::env::var("DECODRS_Q4_BUDGET_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |m| m << 20), keep_free: 768 << 20 };
+    let o = Q4BatchOptions { n_ctx: (depth + 512).next_multiple_of(256), page_rows, max_rows: 256, max_seq_rows: 256, max_seqs, split, budget_bytes: std::env::var("DECODRS_Q4_BUDGET_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |m| m << 20), keep_free: 768 << 20, kv_q4: false };
     let t0 = Instant::now();
     let replay = !std::env::var("DECODRS_Q4_REPLAY").is_ok_and(|v| v == "0");
     if one_card {

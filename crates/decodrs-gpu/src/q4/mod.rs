@@ -45,6 +45,11 @@ pub use ops::Qwen4Ops;
 pub use crate::ink::{ConvState, InkDense, InkRows, KvPages};
 use crate::{DType, View};
 
+/// Bytes per 256-dim KV head in planar Q4_0 format: 128 bytes of packed
+/// 4-bit unsigned-biased codes (`q = clamp(rni(x / d), -7, 7) + 8`, 2 per byte)
+/// followed by 16 bytes of 8 f16 scales (one per 32 dims).
+pub const Q4_KV_HEAD_BYTES: usize = 144;
+
 /// The full-attention cache of one block: K/V rows ([`KvPages`]) and, in
 /// the same blocks of the same pool, the indexer's raw and pooled keys.
 ///
@@ -54,11 +59,14 @@ use crate::{DType, View};
 /// (pool `j = p / ratio`, f16 `[idx_hd]`) at `pool + b * block_bytes +
 /// pooled_off + ((p % page_rows) / ratio) * idx_hd * 2`. `page_rows` is a
 /// multiple of `ratio`, so a pool never straddles two blocks.
+/// When `kv_q4` is true, K and V rows are stored in planar Q4_0 (`144 B` per
+/// 256-dim head) while indexer raw and pooled keys remain f16.
 #[derive(Clone, Copy, Debug)]
 pub struct Q4Pages {
     pub kv: KvPages,
     pub raw_off: usize,
     pub pooled_off: usize,
+    pub kv_q4: bool,
 }
 
 /// What a [`Q4Mix`] adds to the streams before mixing them.

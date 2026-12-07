@@ -35,6 +35,7 @@ pub mod hc;
 pub mod hparams;
 pub mod model;
 pub mod moe;
+pub mod mtp;
 pub mod norm;
 pub mod ple;
 pub mod qsa;

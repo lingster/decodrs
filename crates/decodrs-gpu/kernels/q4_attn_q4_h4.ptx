@@ -1,0 +1,7 @@
+.version 8.0
+.target sm_86
+.address_size 64
+#include "common.inc"
+#def G 4
+#def ENTRY q4_attn_q4_h4
+#include "q4_attn_q4_body.inc"

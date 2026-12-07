@@ -13,6 +13,7 @@ use decodrs_server::mock::MockEngine;
 use decodrs_server::{router, ServerConfig};
 
 mod dflash_q4;
+mod mtp_q4;
 mod sched_engine;
 mod sched_ink;
 mod sched_q3;
@@ -287,12 +288,20 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
     let Some(path) = &args.model else {
         return Err("--model <gguf> is required (or use --mock)".into());
     };
-    // Qwen3.8-Flash-Next: one replica over two cards, always through the scheduler
+    // Qwen4 / Qwen3.8-Flash-Next: scheduler, DFlash2, or built-in MTP (--spec-type draft-mtp)
     if sched_q4::is_qwen4(path) {
         let devices: &[i32] = if args.backend == "gpu2" { &[0, 1] } else { &[] };
         let route = if args.route == "affinity" { sched_engine::Route::Affinity } else { sched_engine::Route::Balance };
         let a = sched_engine::SchedArgs { path, n_ctx: args.ctx, parallel: args.parallel, snapshot_interval: args.snapshot_interval.unwrap_or(sched_q4::SNAPSHOT_INTERVAL), devices, route, mirror: !args.no_mirror, shared_attention: false, mixed_rows: args.mixed_rows };
-        return if args.backend == "cpu" { sched_q4::cpu_replica(&a) } else { sched_q4::load(&a, &args.placement) };
+        let mtp_n_max = if !args.no_draft && args.spec_type.as_deref() == Some("draft-mtp") {
+            let n = args.spec_draft_n_max.as_deref().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2);
+            (n > 0).then_some(n)
+        } else {
+            None
+        };
+        let kv_q4 = args.cache_type_k.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("q4_0"))
+            || args.cache_type_v.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("q4_0"));
+        return if args.backend == "cpu" { sched_q4::cpu_replica(&a, mtp_n_max, kv_q4) } else { sched_q4::load(&a, &args.placement, mtp_n_max, kv_q4) };
     }
     // Inkling-2 and Qwen3 have no single-request engine: every -np goes through the scheduler
     let inkling = sched_ink::is_inkling(path);
@@ -388,8 +397,11 @@ async fn main() {
         &args.cache_type_v,
         args.jinja,
     );
-    for note in want_draft(&args).1 {
-        eprintln!("srv  llama_server: warning: {note}");
+    let is_q4 = args.model.as_deref().is_some_and(sched_q4::is_qwen4);
+    if !is_q4 {
+        for note in want_draft(&args).1 {
+            eprintln!("srv  llama_server: warning: {note}");
+        }
     }
 
     let engine: Arc<dyn Engine> = if args.mock {

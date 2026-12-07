@@ -645,16 +645,27 @@ impl NvBackend {
         Ok(())
     }
 
-    /// Uninitialised buffer for a weight matrix: from the most recently
-    /// reserved pool while it has room, else its own allocation.
+    /// Uninitialised buffer for a weight matrix: from an existing weight pool
+    /// while one has room, else auto-carved from a 32 MiB slab for small/medium
+    /// weights (<= 16 MiB) to avoid CUDA's 2 MiB per-allocation rounding waste.
     pub(crate) fn alloc_weights(&mut self, bytes: usize) -> Result<Buf> {
         let size = bytes.max(4);
         let padded = (size + 255) & !255;
-        if let Some((i, pool)) = self.pools.iter_mut().enumerate().last() {
-            if pool.ptr != 0 && pool.used + padded <= pool.size {
-                let d = DevBuf { ptr: pool.ptr + pool.used as u64, size, pool: Some(i) };
-                pool.used += padded;
-                pool.live += 1;
+        if let Some((i, pool)) = self.pools.iter_mut().enumerate().rev().find(|(_, p)| p.ptr != 0 && p.used + padded <= p.size) {
+            let d = DevBuf { ptr: pool.ptr + pool.used as u64, size, pool: Some(i) };
+            pool.used += padded;
+            pool.live += 1;
+            return Ok(self.register(d));
+        }
+        const SLAB_LIMIT: usize = 16 << 20;
+        const SLAB_BYTES: usize = 32 << 20;
+        if padded <= SLAB_LIMIT {
+            self.enter()?;
+            let mut p: CUdeviceptr = 0;
+            if unsafe { (self.cu.mem_alloc)(&mut p, SLAB_BYTES) } == ffi::CUDA_SUCCESS {
+                let i = self.pools.len();
+                self.pools.push(Pool { ptr: p, size: SLAB_BYTES, used: padded, live: 1 });
+                let d = DevBuf { ptr: p, size, pool: Some(i) };
                 return Ok(self.register(d));
             }
         }

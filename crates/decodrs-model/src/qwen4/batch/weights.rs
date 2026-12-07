@@ -11,7 +11,7 @@ use decodrs_gpu::qmat::QFmt;
 use decodrs_gpu::{Buf, DType, QMat};
 
 use super::super::hparams::Qwen4Hparams;
-use super::super::weights::{Mixer, Qwen4Weights};
+use super::super::weights::{BlockWeights, Mixer, MtpWeights, Qwen4Weights};
 use super::memory::dev;
 use super::paged_exp::PagedExperts;
 use super::upload::Up;
@@ -172,6 +172,124 @@ impl DevWeights {
         })
     }
 
+    fn upload_block<B: Qwen4Ops>(
+        up: &mut Up<'_, B>,
+        hp: &Qwen4Hparams,
+        b: &BlockWeights,
+        expert_cache_slots: Option<usize>,
+    ) -> Result<DevBlock, String> {
+        let mixer = match &b.mixer {
+            Mixer::Gdn(g) => DevMixer::Gdn(DevGdn {
+                qkv: up.qmat(&g.qkv, 1)?,
+                gate: up.qmat(&g.gate, 1)?,
+                alpha: up.dense(&g.alpha)?,
+                beta: up.dense(&g.beta)?,
+                taps: up.vec(&g.conv)?,
+                dt_bias: up.vec(&g.dt_bias)?,
+                a: up.vec(&g.a)?,
+                norm: up.vec(&g.norm)?,
+                out: up.qmat(&g.out, 1)?,
+            }),
+            Mixer::Attn(a) => DevMixer::Attn(DevAttn {
+                wq: up.qmat(&a.wq, 1)?,
+                wk: up.qmat(&a.wk, 1)?,
+                wv: up.qmat(&a.wv, 1)?,
+                wo: up.qmat(&a.wo, 1)?,
+                q_norm: up.vec(&a.q_norm)?,
+                k_norm: up.vec(&a.k_norm)?,
+                idx: match &a.indexer {
+                    Some(i) => Some(DevIdx { q_proj: up.dense(&i.q_proj)?, k_proj: up.dense(&i.k_proj)?, q_norm: up.vec(&i.q_norm)?, k_norm: up.vec(&i.k_norm)? }),
+                    None => None,
+                },
+            }),
+        };
+        let ple = match &b.ple {
+            Some(p) => Some(DevPle {
+                key: up.proj(&p.key)?,
+                value: up.dense(&p.value)?,
+                norm_key: up.vec(&p.norm_key)?,
+                norm_query: up.vec(&p.norm_query)?,
+                norm_conv: up.vec(&p.norm_conv)?,
+                taps: up.vec(&p.conv)?,
+            }),
+            None => None,
+        };
+        let m = &b.moe;
+        let (router, shared_gate, dtype) = up.router(&m.gate_inp, &m.gate_inp_sh)?;
+        let can_page = m.gate.ggml_type() == m.up.ggml_type()
+            && match (&m.gate_scale, &m.up_scale) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                _ => false,
+            };
+        let (experts, down, paged) = if let (Some(slots), true) = (expert_cache_slots, can_page) {
+            let pe = PagedExperts::build(
+                up.be,
+                &m.gate,
+                &m.up,
+                &m.down,
+                hp.n_ff_exp,
+                hp.n_expert,
+                slots,
+                m.gate_scale.as_deref(),
+                m.up_scale.as_deref(),
+                m.down_scale.as_deref(),
+            )?;
+            up.bytes += pe.dev_bytes;
+            let (glu, down) = (Glu::Fused(pe.glu), pe.down);
+            (glu, down, Some(pe))
+        } else {
+            let experts = up.glu(&m.gate, &m.up, hp.n_ff_exp, hp.n_expert, m.gate_scale.as_deref(), m.up_scale.as_deref())?;
+            let down = up.qmat_scaled(&m.down, hp.n_expert, m.down_scale.as_deref())?;
+            (experts, down, None)
+        };
+        let moe = DevMoe {
+            router,
+            shared_gate,
+            dtype,
+            experts,
+            down,
+            paged,
+            sh_gate: up.qmat(&m.gate_sh, 1)?,
+            sh_up: up.qmat(&m.up_sh, 1)?,
+            shared_down: up.qmat(&m.down_sh, 1)?,
+        };
+        Ok(DevBlock { hc_attn: up.hc(&b.hc_attn)?, hc_ffn: up.hc(&b.hc_ffn)?, mixer, ple, moe })
+    }
+
+    /// Upload the built-in MTP block (`blk.{n_layer}.*`) onto `part`, reusing
+    /// the target's `output` head and `rope` table with zero duplicate VRAM.
+    pub fn upload_mtp<B: Qwen4Ops>(
+        be: &mut B,
+        hp: &Qwen4Hparams,
+        mtp: &MtpWeights,
+        part: usize,
+        output: QMat,
+        rope: Buf,
+        expert_cache_slots: Option<usize>,
+    ) -> Result<(DevWeights, Buf, Buf, QMat, usize), String> {
+        let verify = std::env::var("DECODRS_VERIFY_UPLOAD").map_or(true, |v| v != "0");
+        be.set_verify_uploads(verify);
+        let mut up = Up { be, bytes: 0, verify };
+        let cache = expert_cache_slots.filter(|&s| s >= hp.n_expert_used && s < hp.n_expert);
+        let res = (|| -> Result<(DevWeights, Buf, Buf, QMat), String> {
+            up.be.place_hint(part, 2).map_err(dev)?;
+            let enorm = up.vec(&mtp.enorm)?;
+            let hnorm = up.vec(&mtp.hnorm)?;
+            let eh_proj = up.qmat(&mtp.eh_proj, 1)?;
+            let block = Self::upload_block(&mut up, hp, &mtp.block, cache)?;
+            let hc_head = up.hc(&mtp.hc_head)?;
+            let has_paged_experts = block.moe.paged.is_some();
+            let dw = DevWeights { blocks: vec![block], hc_head, output, rope: vec![rope], bytes: up.bytes, has_paged_experts };
+            Ok((dw, enorm, hnorm, eh_proj))
+        })();
+        let bytes = up.bytes;
+        be.set_verify_uploads(false);
+        let (mut dw, enorm, hnorm, eh_proj) = res?;
+        dw.bytes = bytes;
+        Ok((dw, enorm, hnorm, eh_proj, bytes))
+    }
+
     fn upload_all<B: Qwen4Ops>(
         up: &mut Up<'_, B>,
         hp: &Qwen4Hparams,
@@ -190,83 +308,7 @@ impl DevWeights {
         let mut blocks = Vec::with_capacity(hp.n_layer);
         for (il, b) in w.blocks.iter().enumerate() {
             up.be.place_hint((il >= split) as usize, 2).map_err(dev)?;
-            let mixer = match &b.mixer {
-                Mixer::Gdn(g) => DevMixer::Gdn(DevGdn {
-                    qkv: up.qmat(&g.qkv, 1)?,
-                    gate: up.qmat(&g.gate, 1)?,
-                    alpha: up.dense(&g.alpha)?,
-                    beta: up.dense(&g.beta)?,
-                    taps: up.vec(&g.conv)?,
-                    dt_bias: up.vec(&g.dt_bias)?,
-                    a: up.vec(&g.a)?,
-                    norm: up.vec(&g.norm)?,
-                    out: up.qmat(&g.out, 1)?,
-                }),
-                Mixer::Attn(a) => DevMixer::Attn(DevAttn {
-                    wq: up.qmat(&a.wq, 1)?,
-                    wk: up.qmat(&a.wk, 1)?,
-                    wv: up.qmat(&a.wv, 1)?,
-                    wo: up.qmat(&a.wo, 1)?,
-                    q_norm: up.vec(&a.q_norm)?,
-                    k_norm: up.vec(&a.k_norm)?,
-                    idx: match &a.indexer {
-                        Some(i) => Some(DevIdx { q_proj: up.dense(&i.q_proj)?, k_proj: up.dense(&i.k_proj)?, q_norm: up.vec(&i.q_norm)?, k_norm: up.vec(&i.k_norm)? }),
-                        None => None,
-                    },
-                }),
-            };
-            let ple = match &b.ple {
-                Some(p) => Some(DevPle {
-                    key: up.proj(&p.key)?,
-                    value: up.dense(&p.value)?,
-                    norm_key: up.vec(&p.norm_key)?,
-                    norm_query: up.vec(&p.norm_query)?,
-                    norm_conv: up.vec(&p.norm_conv)?,
-                    taps: up.vec(&p.conv)?,
-                }),
-                None => None,
-            };
-            let m = &b.moe;
-            let (router, shared_gate, dtype) = up.router(&m.gate_inp, &m.gate_inp_sh)?;
-            let can_page = m.gate.ggml_type() == m.up.ggml_type()
-                && match (&m.gate_scale, &m.up_scale) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
-                    _ => false,
-                };
-            let (experts, down, paged) = if let (Some(slots), true) = (expert_cache_slots, can_page) {
-                let pe = PagedExperts::build(
-                    up.be,
-                    &m.gate,
-                    &m.up,
-                    &m.down,
-                    hp.n_ff_exp,
-                    hp.n_expert,
-                    slots,
-                    m.gate_scale.as_deref(),
-                    m.up_scale.as_deref(),
-                    m.down_scale.as_deref(),
-                )?;
-                up.bytes += pe.dev_bytes;
-                let (glu, down) = (Glu::Fused(pe.glu), pe.down);
-                (glu, down, Some(pe))
-            } else {
-                let experts = up.glu(&m.gate, &m.up, hp.n_ff_exp, hp.n_expert, m.gate_scale.as_deref(), m.up_scale.as_deref())?;
-                let down = up.qmat_scaled(&m.down, hp.n_expert, m.down_scale.as_deref())?;
-                (experts, down, None)
-            };
-            let moe = DevMoe {
-                router,
-                shared_gate,
-                dtype,
-                experts,
-                down,
-                paged,
-                sh_gate: up.qmat(&m.gate_sh, 1)?,
-                sh_up: up.qmat(&m.up_sh, 1)?,
-                shared_down: up.qmat(&m.down_sh, 1)?,
-            };
-            blocks.push(DevBlock { hc_attn: up.hc(&b.hc_attn)?, hc_ffn: up.hc(&b.hc_ffn)?, mixer, ple, moe });
+            blocks.push(Self::upload_block(up, hp, b, expert_cache_slots)?);
         }
         up.be.place_hint(parts - 1, 2).map_err(dev)?;
         let hc_head = up.hc(&w.hc_head)?;

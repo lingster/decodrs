@@ -47,7 +47,7 @@ fn model() -> Option<Arc<Qwen4Model>> {
 }
 
 fn opts() -> Q4BatchOptions {
-    Q4BatchOptions { n_ctx: 1024, page_rows: 128, max_rows: 256, max_seq_rows: 256, max_seqs: 4, split: Some(usize::MAX), budget_bytes: 512 << 20, keep_free: 0 }
+    Q4BatchOptions { n_ctx: 1024, page_rows: 128, max_rows: 256, max_seq_rows: 256, max_seqs: 4, split: Some(usize::MAX), budget_bytes: 512 << 20, keep_free: 0, kv_q4: false }
 }
 
 fn device(m: &Arc<Qwen4Model>) -> Driver<Mixed<decodrs_gpu::nv::NvBackend>> {

@@ -63,6 +63,9 @@ pub struct Q4BatchOptions {
     /// has free after the weights and activations, less `keep_free`.
     pub budget_bytes: usize,
     pub keep_free: usize,
+    /// Store attention K/V rows in planar Q4_0 (`144 B` / head, 3.56x smaller than FP16)
+    /// while keeping QSA sparse top-k selection active.
+    pub kv_q4: bool,
 }
 
 /// One entry of a pass: `tokens` appended to `seq` at `pos`.
@@ -118,7 +121,7 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
             0 => be.mem_info().map_err(dev)?.0.checked_sub(o.keep_free).ok_or("qwen4 batch: no device memory left for a sequence pool")?,
             b => b,
         };
-        let lay = Q4Layout::new(&hp, split, o.n_ctx, o.page_rows, o.max_rows, o.max_seq_rows.min(o.max_rows), o.max_seqs, budget)?;
+        let lay = Q4Layout::new_with_kv(&hp, split, o.n_ctx, o.page_rows, o.max_rows, o.max_seq_rows.min(o.max_rows), o.max_seqs, budget, o.kv_q4)?;
         let meta = be.alloc(lay.meta_words() * 4).map_err(dev)?;
         let pool = Pool::new(&mut be, &lay)?;
         Ok(Qwen4Batch { be, model, w, lay, pool, arena, meta, seqs: HashMap::new(), recent: HashMap::new(), prof: None, trace: None })
@@ -144,6 +147,10 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
     /// Safe split-borrow of backend, host model, and output head for DFlash2 drafting.
     pub fn dflash_parts(&mut self) -> (&mut B, &Qwen4Model, decodrs_gpu::QMat) {
         (&mut self.be, &self.model, self.w.output)
+    }
+    /// Safe split-borrow of backend, host model, arena, and output/rope handles for built-in MTP.
+    pub(crate) fn mtp_parts(&mut self) -> (&mut B, &Qwen4Model, &Arena, &DevWeights) {
+        (&mut self.be, &self.model, &self.arena, &self.w)
     }
     pub fn weight_bytes(&self) -> usize {
         self.w.bytes

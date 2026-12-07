@@ -105,6 +105,38 @@ pub struct Qwen4Weights {
     pub blocks: Vec<BlockWeights>,
 }
 
+/// Built-in Qwen4 NextN / MTP layer weights (`blk.{n_layer}.*`), loaded on demand
+/// when `--spec-type draft-mtp` is enabled.
+pub struct MtpWeights {
+    pub block: BlockWeights,
+    pub enorm: Vec<f32>,
+    pub hnorm: Vec<f32>,
+    pub eh_proj: Mat,
+    pub hc_head: HcWeights,
+}
+
+impl MtpWeights {
+    pub fn load(s: &Shards, hp: &Qwen4Hparams) -> Result<Option<Self>, ModelError> {
+        if hp.nextn_predict_layers == 0 {
+            return Ok(None);
+        }
+        let il = hp.n_layer;
+        let b = |name: &str| format!("blk.{il}.{name}");
+        if s.find(&b("nextn.eh_proj.weight")).is_none() {
+            return Ok(None);
+        }
+        let l = Loader { s };
+        let ne = hp.n_embd;
+        let hd = hp.hc_dim();
+        let block = load_block_with(&l, hp, il, false, hp.mtp_compress, false)?;
+        let enorm = l.vec(&b("nextn.enorm.weight"), ne)?;
+        let hnorm = l.vec(&b("nextn.hnorm.weight"), hd)?;
+        let eh_proj = l.mat(&b("nextn.eh_proj.weight"), 2 * ne, ne)?;
+        let hc_head = l.hc(&b("nextn.hc_head"), hp, false)?;
+        Ok(Some(Self { block, enorm, hnorm, eh_proj, hc_head }))
+    }
+}
+
 struct Loader<'a> {
     s: &'a Shards,
 }
@@ -179,9 +211,13 @@ impl Qwen4Weights {
 }
 
 fn load_block(l: &Loader<'_>, hp: &Qwen4Hparams, il: usize) -> Result<BlockWeights, ModelError> {
+    load_block_with(l, hp, il, hp.recurrent[il], hp.compress[il], hp.ple.as_ref().is_some_and(|p| p.layer == il))
+}
+
+fn load_block_with(l: &Loader<'_>, hp: &Qwen4Hparams, il: usize, is_recr: bool, compress: usize, has_ple: bool) -> Result<BlockWeights, ModelError> {
     let b = |s: &str| format!("blk.{il}.{s}");
     let ne = hp.n_embd;
-    let mixer = if hp.recurrent[il] {
+    let mixer = if is_recr {
         let (conv_dim, nv, inner) = (hp.gdn_conv_dim(), hp.gdn_v_heads(), hp.ssm_d_inner);
         let (qkv, gate) = l.pair(&b("attn_qkv_gate.weight"), &b("attn_qkv.weight"), &b("attn_gate.weight"), ne, conv_dim, inner)?;
         let (beta, alpha) = l.pair(&b("ssm_beta_alpha.weight"), &b("ssm_beta.weight"), &b("ssm_alpha.weight"), ne, nv, nv)?;
@@ -198,7 +234,7 @@ fn load_block(l: &Loader<'_>, hp: &Qwen4Hparams, il: usize) -> Result<BlockWeigh
         })
     } else {
         let (hd, nh, nkv) = (hp.head_dim, hp.n_head, hp.n_head_kv);
-        let indexer = if hp.compress[il] > 0 {
+        let indexer = if compress > 0 {
             let id = hp.idx_head_dim;
             Some(IndexerWeights {
                 q_proj: l.mat(&b("indexer.q_proj.weight"), ne, hp.idx_n_head * id)?,
@@ -220,7 +256,7 @@ fn load_block(l: &Loader<'_>, hp: &Qwen4Hparams, il: usize) -> Result<BlockWeigh
         })
     };
     let ple = match &hp.ple {
-        Some(p) if p.layer == il => Some(PleWeights {
+        Some(p) if has_ple => Some(PleWeights {
             key: l.mat(&b("ple_key.weight"), ne, hp.hc_dim())?,
             value: l.mat(&b("ple_value.weight"), ne, ne)?,
             norm_key: l.vec(&b("ple_norm_key.weight"), hp.hc_dim())?,

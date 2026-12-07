@@ -16,6 +16,8 @@ pub(crate) const Q4_IHD: usize = 128;
 /// of a Qwen3.8 KV head or half of them, all 8 of a Qwen4-35B-A3B KV head or
 /// half of them, the 2 of small test models.
 pub(crate) const Q4_GROUPS: [(usize, &str); 5] = [(12, "q4_attn"), (6, "q4_attn_h6"), (8, "q4_attn_g8"), (4, "q4_attn_h4"), (2, "q4_attn_g2")];
+/// Query heads per CTA with a planar Q4_0 KV kernel (`kv_q4 = true`).
+pub(crate) const Q4_Q4_GROUPS: [(usize, &str); 3] = [(6, "q4_attn_q4_h6"), (4, "q4_attn_q4_h4"), (2, "q4_attn_q4_g2")];
 /// Indexer heads with score kernels (`IH` in `kernels/q4_score*.ptx`): the
 /// entry for tiles of one row and the one for tiles of 8 rows.
 pub(crate) const Q4_IHEADS: [(usize, &str, &str); 2] = [(4, "q4_score", "q4_score_t8"), (2, "q4_score_h2", "q4_score_h2")];

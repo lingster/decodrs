@@ -9,8 +9,11 @@ server path on an RTX 3080 and was first called bonsai-rs after that model. Mode
 - Qwen3-0.6B, 16-bit and Q8_0 (arch `qwen3`); see [`docs/qwen3-port.md`](docs/qwen3-port.md)
 - Qwen3.8-Flash-Next, GSQ-RCO Q2_0 and Coder builds (arch `qwen4exp`; one copy split across two
   cards); see [`docs/qwen4exp-port.md`](docs/qwen4exp-port.md)
-- Qwen4-35B-A3B, UD-IQ4_XS and native NVFP4 with optional DFlash2 speculative decoding (arch
-  `qwen4exp`; one copy per card; provisional — see [`docs/qwen4-35b-accuracy.md`](docs/qwen4-35b-accuracy.md))
+- Qwen4-35B-A3B, UD-IQ4_XS and native NVFP4 with built-in NextN/MTP (`--spec-type draft-mtp`),
+  optional DFlash2 speculative decoding, and planar `q4_0` sparse QSA KV cache up to 1M context
+  on one RTX 3090 (arch `qwen4exp`; one copy per card; see
+  [`docs/qwen4-mtp-vs-sudoingx.md`](docs/qwen4-mtp-vs-sudoingx.md) and
+  [`docs/qwen4-35b-accuracy.md`](docs/qwen4-35b-accuracy.md))
 
 Crates (`crates/*`):
 - `decodrs-api`    shared `Engine` trait
@@ -43,7 +46,8 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | | | decodrs | 87.7 / 85.3 / 86.3 | +25% / +23% / +26% | 1583 / 2908 / 2073 | +330% / +80% / +2% |
 | Qwen4-35B-A3B (UD-IQ4_XS) | RTX 3090 | reference: llama.cpp | 110.3 / 109.0 / 107.1 | | 586 / 2760 / 3358 | |
 | | | decodrs (provisional) | 155.7 / 151.4 / 151.3 | +41% / +39% / +41% | 2025 / 3121 / 2948 | +246% / +13% / -12% |
-| | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 257.8 / 189.7 / 169.4 | +134% / +74% / +58% | 2053 / 3088 / 2936 | +250% / +12% / -13% |
+| | | decodrs + built-in MTP `n2` (`--spec-type draft-mtp`) | 257.7 *(probe.py)* / 201.2 *(49K)* / 196.7 *(122K q4_0)* | +38% / +48% / +46% vs llama.cpp MTP `n2` | 3015 / 2663 / 2684 | |
+| | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 257.8 / 189.7 / 169.4 *(439.5 on probe.py)* | +134% / +74% / +58% | 2053 / 3088 / 2936 | +250% / +12% / -13% |
 | Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 242.3 / 163.3 / 164.7 | +120% / +50% / +54% | 2038 / 3062 / 2907 | +248% / +11% / -13% |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
@@ -383,7 +387,9 @@ and `scripts/bench_openai.py` runs the same end-to-end benchmark on both servers
 
 Every model's measurements side by side, and how to add one: `docs/model-benchmarks.md`.
 
-See `docs/kernel-optimisation.md` and `docs/serving-engines-compared.md`.
+See `docs/kernel-optimisation.md`, `docs/serving-engines-compared.md`, and
+[`docs/qwen4-mtp-vs-sudoingx.md`](docs/qwen4-mtp-vs-sudoingx.md) (head-to-head Qwen4-35B-A3B MTP,
+planar `q4_0` sparse KV, and 1M context comparison against `sudoingX/qwen4-35b-mtp` on one RTX 3090).
 For a learner's reference to every PTX kernel and the decode and prefill flows, open
 `docs/ptx-kernels/decodrs-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).
 

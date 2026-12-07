@@ -136,7 +136,11 @@ impl<B: Qwen4Ops> Pass<'_, B> {
             add = Some(self.moe(il, &b.moe, a.inj[turn])?);
             turn ^= 1;
         }
-        self.mix(&w.hc_head, add, a.inj[turn])
+        self.mix(&w.hc_head, add, a.inj[turn])?;
+        if let Some(cap) = self.capture.as_mut() {
+            cap.maybe_record_nextn(self.be, a.res, self.n, hd)?;
+        }
+        Ok(())
     }
 
     /// Logits of rows `rows` of `a.cur`: for each, `k` = at least the `k`

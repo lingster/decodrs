@@ -44,6 +44,15 @@ impl Pool {
         Ok(Pool { bufs, free: (0..lay.n_units as u32).rev().collect(), pages: HashMap::new(), slots: HashMap::new(), units_per_slot: lay.units_per_slot })
     }
 
+    /// Allocate a 1-part pool placed on a specific device `part_hint` (used by
+    /// the built-in MTP layer so it sits on the last card alongside `hc_head`).
+    pub fn new_on_part<B: Qwen4Ops>(be: &mut B, lay: &Q4Layout, part_hint: usize) -> Result<Pool, String> {
+        assert_eq!(lay.parts, 1);
+        be.place_hint(part_hint, 2).map_err(dev)?;
+        let buf = be.q4_alloc_placed(lay.n_units * lay.unit_bytes).map_err(dev)?;
+        Ok(Pool { bufs: vec![buf], free: (0..lay.n_units as u32).rev().collect(), pages: HashMap::new(), slots: HashMap::new(), units_per_slot: lay.units_per_slot })
+    }
+
     pub fn free_units(&self) -> usize {
         self.free.len()
     }
@@ -181,7 +190,7 @@ impl RowTable {
     pub fn pages(&self, lay: &Q4Layout, pool: &Pool, il: usize) -> Q4Pages {
         let BlockPlace::Attn { part, k_off, v_off, raw_off, pooled_off } = lay.blocks[il] else { panic!("block {il} is not an attention block") };
         let kv = KvPages { pool: pool.bufs[part].into(), table: self.pages, table_stride: lay.table_len, wrap: 0, page_rows: lay.page_rows, block_bytes: lay.unit_bytes, k_off, v_off };
-        Q4Pages { kv, raw_off, pooled_off }
+        Q4Pages { kv, raw_off, pooled_off, kv_q4: lay.kv_q4 }
     }
 
     /// A state piece at `(unit, offset)` of part `part`.

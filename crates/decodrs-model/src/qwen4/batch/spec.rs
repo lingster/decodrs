@@ -13,11 +13,16 @@ use super::weights::DevMixer;
 use super::{Q4Entry, Qwen4Batch};
 
 /// Captures `a.cur` (`hc_mixed_attn`, `[n_rows, n_embd]`) at specified block indices
-/// into a contiguous `[n_rows, n_feat * n_embd]` device buffer.
+/// into a contiguous `[n_rows, n_feat * n_embd]` device buffer, OR captures the final
+/// wide residual `a.res` (`[n_rows, hc * n_embd]`, `t_h_nextn`) for built-in MTP.
 pub struct PassCapture {
-    /// Block indices to capture (for DFlash2: `[target_layer_id + 1]`).
+    /// Block indices to capture (for DFlash2: `[target_layer_id + 1]`; empty for MTP).
     pub layers: Vec<usize>,
-    /// Output buffer of at least `max_rows * layers.len() * n_embd` f32s.
+    /// When true, capture the final pre-head wide residual `a.res` (`[n_rows, hc_dim]`)
+    /// after block `n_layer - 1`'s MoE combine (`hc_head` updates `a.res` in place).
+    pub capture_h_nextn: bool,
+    /// Output buffer of at least `max_rows * layers.len() * n_embd` (DFlash2) or
+    /// `max_rows * hc_dim` (MTP) f32s.
     pub buf: Buf,
 }
 
@@ -28,6 +33,13 @@ impl PassCapture {
         };
         let nf = self.layers.len();
         be.dflash_cap_feat(&DFlashCapFeat { src: cur, dst: self.buf.into(), rows: n_rows, width: ne, n_feat: nf, feat_idx: k }).map_err(dev)
+    }
+
+    pub fn maybe_record_nextn<B: Qwen4Ops>(&mut self, be: &mut B, res: View, n_rows: usize, hd: usize) -> Result<(), String> {
+        if !self.capture_h_nextn {
+            return Ok(());
+        }
+        be.dflash_cap_feat(&DFlashCapFeat { src: res, dst: self.buf.into(), rows: n_rows, width: hd, n_feat: 1, feat_idx: 0 }).map_err(dev)
     }
 }
 

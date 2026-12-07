@@ -103,7 +103,7 @@ fn main() {
         be.set_pass_replay(true).unwrap();
     }
     // Leave 1200 MiB free for DFlash2 weights (277 MiB) + scratch (~120 MiB) + driver
-    let opts = Q4BatchOptions { n_ctx: 8192, page_rows: 128, max_rows: 256, max_seq_rows: 256, max_seqs: 8, split: Some(usize::MAX), budget_bytes: 0, keep_free: 1280 << 20 };
+    let opts = Q4BatchOptions { n_ctx: 8192, page_rows: 128, max_rows: 256, max_seq_rows: 256, max_seqs: 8, split: Some(usize::MAX), budget_bytes: 0, keep_free: 1280 << 20, kv_q4: false };
     let target = Qwen4Batch::load(target_path, be, &opts).unwrap();
     let draft_model = DFlashModel::load(draft_path).unwrap();
     let mut sess = DFlashSession::new(target, draft_model).unwrap();

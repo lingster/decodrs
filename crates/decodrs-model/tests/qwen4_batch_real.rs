@@ -55,11 +55,11 @@ fn on_cpu() -> bool {
 fn options(env: &str) -> Q4BatchOptions {
     let one_card = env == A3B;
     if on_cpu() {
-        Q4BatchOptions { n_ctx: 1024, page_rows: 256, max_rows: 64, max_seq_rows: 64, max_seqs: 8, split: None, budget_bytes: 512 << 20, keep_free: 0 }
+        Q4BatchOptions { n_ctx: 1024, page_rows: 256, max_rows: 64, max_seq_rows: 64, max_seqs: 8, split: None, budget_bytes: 512 << 20, keep_free: 0, kv_q4: false }
     } else {
         let budget = std::env::var("DECODRS_Q4_BUDGET_MIB").ok().and_then(|v| v.parse::<usize>().ok()).map_or(0, |m| m << 20);
         let (page_rows, split) = if one_card { (128, Some(usize::MAX)) } else { (256, None) };
-        Q4BatchOptions { n_ctx: 16384, page_rows, max_rows: 256, max_seq_rows: 256, max_seqs: 8, split, budget_bytes: budget, keep_free: 3 << 29 }
+        Q4BatchOptions { n_ctx: 16384, page_rows, max_rows: 256, max_seq_rows: 256, max_seqs: 8, split, budget_bytes: budget, keep_free: 3 << 29, kv_q4: false }
     }
 }
 

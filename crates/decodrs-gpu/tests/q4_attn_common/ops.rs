@@ -64,7 +64,7 @@ pub fn upload(be: &mut dyn Backend, h: &Host) -> Dev {
 
 pub fn pages(h: &Host, d: &Dev) -> Q4Pages {
     let kv = KvPages { pool: d.pool, table: d.table, table_stride: h.stride, wrap: 0, page_rows: h.cfg.page_rows, block_bytes: h.block_bytes, k_off: h.k_off, v_off: h.v_off };
-    Q4Pages { kv, raw_off: h.raw_off, pooled_off: h.pooled_off }
+    Q4Pages { kv, raw_off: h.raw_off, pooled_off: h.pooled_off, kv_q4: false }
 }
 
 pub fn prep<B: Qwen4Ops + ?Sized>(be: &mut B, h: &Host, d: &Dev) -> decodrs_gpu::Result<()> {

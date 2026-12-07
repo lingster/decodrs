@@ -51,8 +51,9 @@ impl NvBackend {
         let seq = self.ptr(a.rows.seq, nr * 4)?;
         let span = self.ptr(a.rows.span, a.rows.n_seqs * 8)?;
         let [tbl, stride, prows, bb] = c.args();
+        let entry = if a.cache.kv_q4 { "q4_prep_q4" } else { "q4_prep" };
         self.launch(
-            "q4_prep",
+            entry,
             (nr as u32, jobs as u32),
             128,
             0,

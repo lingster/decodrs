@@ -10,7 +10,7 @@
 //! its list and the cache only. How many consecutive records one CTA
 //! computes (`span`) is a choice per call that changes no bits.
 
-use super::q4_attn::{shape, Q4_GROUPS, Q4_HD};
+use super::q4_attn::{shape, Q4_GROUPS, Q4_HD, Q4_Q4_GROUPS};
 use super::{Arg, NvBackend};
 use crate::q4::Q4Attn;
 use crate::Result;
@@ -57,9 +57,10 @@ impl NvBackend {
         // when a kernel has it (6 of 12 measured faster than 12 at 1-16 decode
         // rows: half the serial work and registers per CTA; 4 of 8 by
         // analogy, not measured), else the whole group; DECODRS_Q4_HEADS overrides
-        let fits: Vec<(usize, &'static str)> = Q4_GROUPS.iter().copied().filter(|g| group > 0 && group % g.0 == 0).collect();
+        let groups: &[(usize, &'static str)] = if a.cache.kv_q4 { &Q4_Q4_GROUPS } else { &Q4_GROUPS };
+        let fits: Vec<(usize, &'static str)> = groups.iter().copied().filter(|g| group > 0 && group % g.0 == 0).collect();
         if fits.is_empty() || a.hd != Q4_HD {
-            return Err(shape(W, format!("the kernels serve head dim {Q4_HD} and query heads per KV head in multiples of {:?} (got {}, {nh} / {nkv})", Q4_GROUPS.map(|g| g.0), a.hd)));
+            return Err(shape(W, format!("the kernels serve head dim {Q4_HD} and query heads per KV head in multiples of {:?} (got {}, {nh} / {nkv})", groups.iter().map(|g| g.0).collect::<Vec<_>>(), a.hd)));
         }
         if a.sel.is_some() && (a.ratio == 0 || a.n_top == 0) {
             return Err(shape(W, "a selection needs ratio > 0 and n_top > 0".into()));
@@ -89,7 +90,7 @@ impl NvBackend {
             AttnTcMode::Always => true,
             AttnTcMode::Auto => nr >= 4 || a.rows.max_kv >= 8192,
         };
-        let use_tc = want.is_none() && tc_want && group > 0 && group <= 16;
+        let use_tc = !a.cache.kv_q4 && want.is_none() && tc_want && group > 0 && group <= 16;
         let chunk = Q4_CHUNK;
         // the longest list a row of the call can have
         let max_keys = if sel != 0 { a.rows.max_kv.min(ntop * ratio + ratio - 1) } else { a.rows.max_kv };

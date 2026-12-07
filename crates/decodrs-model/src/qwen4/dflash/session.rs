@@ -105,7 +105,7 @@ impl<B: Qwen4Ops> DFlashSession<B> {
             let rb = PassRollback::new(be, &hp, bs)?;
             (draft, cap_buf, rb)
         };
-        let cap = PassCapture { layers: draft_model.hp.capture_layers.clone(), buf: cap_buf };
+        let cap = PassCapture { layers: draft_model.hp.capture_layers.clone(), capture_h_nextn: false, buf: cap_buf };
         Ok(Self { target, draft_model, draft, cap, rb, pages: Vec::new(), next_page_id: 0, open: false, cache: None, snap_buf: None })
     }
 

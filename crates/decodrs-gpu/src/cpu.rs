@@ -63,6 +63,17 @@ impl CpuBackend {
         b[v.off..v.off + data.len() * 4].copy_from_slice(f32_bytes(data));
         Ok(())
     }
+    pub(crate) fn rd_bytes(&self, v: View, n: usize) -> Result<Vec<u8>> {
+        self.bytes(v, n).map(|s| s.to_vec())
+    }
+    pub(crate) fn wr_bytes(&mut self, v: View, data: &[u8]) -> Result<()> {
+        let b = self.buf_mut(v.buf)?;
+        if v.off + data.len() > b.len() {
+            return Err(Error::Shape(format!("write of {} bytes at {} exceeds buffer of {}", data.len(), v.off, b.len())));
+        }
+        b[v.off..v.off + data.len()].copy_from_slice(data);
+        Ok(())
+    }
     fn rd_f16(&self, v: View, n: usize) -> Result<Vec<f32>> {
         let b = self.bytes(v, n * 2)?;
         Ok(b.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect())

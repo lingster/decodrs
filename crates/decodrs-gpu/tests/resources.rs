@@ -150,6 +150,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_attn_h6", 255, 20 * 1024),
     ("q4_attn_g8", 255, 28 * 1024),
     ("q4_attn_h4", 255, 16 * 1024),
+    ("q4_attn_q4_g2", 255, 20 * 1024),
+    ("q4_attn_q4_h4", 255, 16 * 1024),
+    ("q4_attn_q4_h6", 255, 20 * 1024),
     ("q4_attn_tc", 168, 32 * 1024),
     // DFlash2 speculative drafter (kernels/dflash.ptx)
     ("dflash_rms_norm", 42, 64),
@@ -162,6 +165,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_attn_merge", 64, 0),
     // prep: a CTA per (row, head job), 4 f64 warp sums
     ("q4_prep", 64, 64),
+    ("q4_prep_q4", 64, 64),
     // indexer: a thread per pool (8 rows x 4 dots, a key half in registers) with the
     // tile's 8 x 4 x 128 queries in shared memory; top-k: 512 threads (32 keys each
     // in registers, <= 128 regs), 2048 bins

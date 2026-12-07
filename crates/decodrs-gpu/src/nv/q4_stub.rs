@@ -10,7 +10,7 @@ use crate::q4::{
     DFlashAttn, DFlashCapFeat, DFlashConv, DFlashKvWrite, DFlashQkvPrep, DFlashRmsNorm, DFlashTopk16, InkDense, Q4Attn, Q4AttnPrep, Q4Gdn, Q4HcLo, Q4HcPost, Q4HcPre, Q4Mix, Q4MixQ, Q4Ple,
     Q4Router, Q4Select, Qwen4Ops,
 };
-use crate::{QLinear, Result};
+use crate::{Backend, Buf, QLinear, Result};
 
 /// Row limit up to which `q4_begin_pass` keeps pass replay active.
 pub(crate) fn q4_replay_rows() -> usize {
@@ -19,6 +19,12 @@ pub(crate) fn q4_replay_rows() -> usize {
 }
 
 impl Qwen4Ops for NvBackend {
+    fn q4_load_dense(&mut self, data: &[u8]) -> Result<Buf> {
+        self.enter()?;
+        let b = self.alloc_weights(data.len())?;
+        self.upload_verified(b.into(), data, "q4 dense")?;
+        Ok(b)
+    }
     fn q4_begin_pass(&mut self, rows: usize) -> Result<()> {
         self.set_pass_replay_paused(rows > q4_replay_rows())
     }

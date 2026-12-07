@@ -101,5 +101,5 @@ impl<B: Qwen4Ops> Driver<B> {
 }
 
 pub fn tiny_options() -> Q4BatchOptions {
-    Q4BatchOptions { n_ctx: 256, page_rows: 8, max_rows: 40, max_seq_rows: 12, max_seqs: 4, split: None, budget_bytes: 64 << 20, keep_free: 0 }
+    Q4BatchOptions { n_ctx: 256, page_rows: 8, max_rows: 40, max_seq_rows: 12, max_seqs: 4, split: None, budget_bytes: 64 << 20, keep_free: 0, kv_q4: false }
 }
