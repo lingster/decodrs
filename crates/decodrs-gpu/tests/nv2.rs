@@ -107,9 +107,12 @@ fn weights_are_placed_by_the_split() {
         for (part, dev) in want.into_iter().enumerate() {
             nv.place_hint(part, 4).unwrap();
             let before = nv.allocated_bytes();
-            let _ = mats(&mut nv, &mut cpu, 256, 128, &mut seed);
+            let (m, _) = mats(&mut nv, &mut cpu, 256, 128, &mut seed);
             let after = nv.allocated_bytes();
-            assert!(after[dev] > before[dev] && after[1 - dev] == before[1 - dev], "split {split}: part {part} must be on device {dev}");
+            // small matrices share a slab per device, so the home device's own count
+            // need not grow; the other device must not have been touched
+            assert_eq!(nv.weight_device(m.buf), Some(dev), "split {split}: part {part} must be on device {dev}");
+            assert!(after[dev] >= before[dev] && after[1 - dev] == before[1 - dev], "split {split}: part {part} allocated on device {}: {before:?} -> {after:?}", 1 - dev);
         }
     }
 }

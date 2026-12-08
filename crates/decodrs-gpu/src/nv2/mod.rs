@@ -234,6 +234,12 @@ impl Nv2Backend {
     pub fn allocated_bytes(&self) -> [usize; 2] {
         [self.nv[0].allocated_bytes(), self.nv[1].allocated_bytes()]
     }
+    /// The device a weight matrix was loaded on (its home), or `None` for a
+    /// buffer that is not a weight matrix of this backend. Small matrices
+    /// share a slab, so [`Self::allocated_bytes`] does not show placement.
+    pub fn weight_device(&self, b: Buf) -> Option<usize> {
+        self.entry(b).ok().and_then(|e| e.home)
+    }
 
     pub(crate) fn entry(&self, b: Buf) -> Result<&Entry> {
         self.bufs.get(b.0 as usize).and_then(|o| o.as_ref()).ok_or_else(|| Error::Shape(format!("unknown buffer {:?}", b)))

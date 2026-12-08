@@ -243,8 +243,8 @@ fn stacked_matrix_split_outputs() {
 }
 
 /// Matrices carved from a reserved pool behave like individually allocated
-/// ones, the pool overflows into ordinary allocations, and freeing the last
-/// pooled matrix returns the pool's memory.
+/// ones, the pool overflows into one shared slab, and freeing the last
+/// pooled matrix returns the pool's (and the slab's) memory.
 #[test]
 fn reserved_weight_pool() {
     let Some(mut nv) = NvBackend::try_new() else { return };
@@ -262,9 +262,11 @@ fn reserved_weight_pool() {
     cpu.reserve_weights(30 * bytes).unwrap(); // a no-op by default
     let datas: Vec<Vec<u8>> = (0..n_mat).map(|_| ptq::random_matrix(&mut rng, rows, cols, 0.3)).collect();
     let mats: Vec<_> = datas.iter().map(|d| nv.load_ptq1_0(d, rows, cols).unwrap()).collect();
-    // one allocation for the first 30 (+ slack), 10 on their own
+    // one allocation for the first 30 (+ slack); the 10 that overflow share one
+    // 32 MiB slab (`alloc_weights`) instead of taking a 2 MiB driver allocation each
     let used = nv.allocated_bytes() - held0;
-    assert!(used >= n_mat * bytes && used < n_mat * bytes + (2 << 20), "{} KiB held for {} KiB of matrices", used >> 10, (n_mat * bytes) >> 10);
+    let (pool, slab) = (30 * bytes + (2 << 20), 32 << 20);
+    assert!(used >= n_mat * bytes && used < pool + slab, "{} KiB held for {} KiB of matrices", used >> 10, (n_mat * bytes) >> 10);
     let bx = nv.alloc_f32(&x).unwrap();
     let by = nv.alloc(rows * 4).unwrap();
     let cx = cpu.alloc_f32(&x).unwrap();
