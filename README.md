@@ -1,15 +1,39 @@
 # decodrs
 
-Rust inference server(OpenAI compatible) for GGUF models on NVIDIA cards, with hand-written PTX kernels and no CUDA runtime libraries. 
+Rust inference server (OpenAI-compatible) for GGUF models on NVIDIA cards, with hand-written PTX kernels and no CUDA runtime libraries.
+
+You point it at a model file, and it serves `/v1/chat/completions` to any OpenAI client (opencode,
+the OpenAI SDKs, curl). It is built for speed on consumer cards: on one RTX 3090 it decodes
+Qwen4-35B-A3B at about 155 tokens per second where llama.cpp reaches 110, and at up to 258 with
+speculative drafting ([Measured speed](#measured-speed)).
+
+What to know before you start:
+
+- **It runs a fixed list of models**, not any GGUF: each architecture has its own forward pass and
+  kernels. The list is under [Serve a model](#serve-a-model); adding one is a port
+  ([Customise for your GPU/model](#customise-for-your-gpumodel)).
+- **It targets Linux and NVIDIA RTX 30-series cards** (RTX 3060 / 3080 / 3090). Other cards are untested.
+- **Reading order:** Installation to get a model serving, then Measured speed for what to expect.
+  [The gory details](#the-gory-details), Further reading and the Development notes are for people
+  working on the engine.
+
+Terms used below: **GGUF** is llama.cpp's model file format. **PTX** is NVIDIA's GPU assembly
+language, which the kernels (the GPU routines) are written in. **`sm_86`** is NVIDIA's name for the
+RTX 30-series architecture. **Prefill** is reading the prompt and **decode** is generating the
+answer, both in tokens per second. **Drafting** (MTP, DFlash2) guesses several tokens ahead and
+has the model check them in one pass, which is faster without changing the result.
 
 ## Installation
 
-Needs Rust (stable), an NVIDIA driver (`libcuda.so.1`), and an `sm_86` card (RTX 3060 / 3080 /
-3090). For pre-compiled kernels also install the CUDA toolkit's `ptxas`. The build looks for it in
-`$PTXAS`, then in `/opt/cuda/bin/ptxas`, then on your `PATH`. With `ptxas`, every hand-written PTX
-kernel in `crates/decodrs-gpu/kernels/` is assembled with `-arch=sm_86 -O3` into a SASS cubin at build time.
-Without it, the PTX text is embedded and the driver JIT-compiles it at startup (same kernels;
-start-up was within a second of the `ptxas` build when checked, speed was not compared).
+You need:
+
+- Linux with an NVIDIA driver (`libcuda.so.1`) and an `sm_86` card (RTX 3060 / 3080 / 3090).
+- Rust (stable).
+- Optionally `ptxas`, the PTX assembler from NVIDIA's CUDA toolkit. With it, the kernels in
+  `crates/decodrs-gpu/kernels/` are compiled to machine code at build time (`-arch=sm_86 -O3`).
+  Without it, the driver compiles them when the server starts (same kernels; start-up was within a
+  second of the `ptxas` build when checked, speed was not compared). The build looks for `ptxas`
+  in `$PTXAS`, then `/opt/cuda/bin/ptxas`, then your `PATH`.
 
 ```bash
 # 1. Rust (skip if `cargo --version` already works)
@@ -24,7 +48,7 @@ export PATH="$PWD/target/release:$PATH"
 # 3. Check the binary without a GPU or a model
 decodrs-server --mock --port 8080
 
-# 4. Serve a model (see the table below); it loads in 3 to 80 s, then listens
+# 4. Serve a model you have downloaded ("Get a model" below); it loads in 3 to 80 s, then listens
 decodrs-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --port 8080
 
 # 5. From a second terminal
@@ -34,7 +58,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 
 Set `PTXAS` to wherever your CUDA toolkit put `ptxas` (`which ptxas`); `PTXAS=none` forces the
 driver-JIT build. Stop the `--mock` server (Ctrl-C) before step 4: both use port 8080.
-`--print-config` prints the effective settings as YAML.
+`--print-config` prints the effective settings as YAML. `--backend cpu` runs the slow CPU
+reference, and the llama-server flags used by the original launch scripts are accepted.
 
 ### Get a model
 
@@ -49,11 +74,13 @@ hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include 'Q2_0/*' --loc
 Qwen3-0.6B has no GGUF in its repository: download `Qwen/Qwen3-0.6B` and convert it with llama.cpp's
 `convert_hf_to_gguf.py <dir> --outtype q8_0` (or `bf16`). `hf download` keeps the repository's
 folders (`models/UD-IQ4_XS/...`), so give `-m` the full path or run from the folder holding the files.
+The Ternary-Bonsai-2-27B file is not on this list: its download location is not recorded here.
 
 ### Serve a model
 
 One command per measured setup. Each row matches a row in the speed tables below. For split GGUFs,
-pass the first shard.
+pass the first shard. `-c` is the context size in tokens, `-np` the number of requests served at
+once, and `--backend gpu2` uses two cards. Add `--port 8080` (the default) or another port.
 
 | Model | Cards | Command |
 |---|---|---|
@@ -83,13 +110,45 @@ python3 tools/convert_qwen4_nvfp4_gguf.py --hf-dir hf/nvfp4 \
 
 All flags: [`docs/serving.md`](docs/serving.md). Running as a systemd service: [Run as a service](#run-as-a-service).
 
+## Run as a service
+
+`decodrs-server` takes its settings from flags (`--host`, `--port`, `-m/--model`, `-a/--alias`, `-c`,
+`--backend`, `--parallel`, an optional `--api-key`, and more) or from a `config.yaml` in which every
+option is a key of the same name; the command line, then the environment, win over the file. Minimal
+`~/.config/decodrs/config.yaml`:
+
+```yaml
+host: 127.0.0.1
+port: 8080
+model: /models/model.gguf
+alias: decodrs
+ctx: 65536
+backend: gpu2
+parallel: 8
+```
+
+```bash
+cargo build --release -p decodrs-server && install -Dm755 target/release/decodrs-server ~/.local/bin/decodrs-server
+install -Dm644 contrib/decodrs.service ~/.config/systemd/user/decodrs.service && systemctl --user enable --now decodrs
+```
+
+Clients (opencode, the OpenAI SDKs, curl) use `http://127.0.0.1:8080/v1`; `contrib/opencode.example.json`
+has the opencode entry. All options, the API key, a connection checklist and troubleshooting:
+[`docs/serving.md`](docs/serving.md).
+
 ## Customise for your GPU/model
-You can use this prompt with Claude Opus 5.5 or Gemini Neon. Smarter models like Fable, or open-weight
-models, should work but I've not tested them yet. PRs welcome!
+A model that is not in the table above does not load yet: it needs a forward pass for its
+architecture and kernels for its weight formats. A coding agent can do that port with the
+`gguf-port` skill in this repository. Open a coding agent such as Claude Code in the repository
+and give it this prompt (tested with Claude Opus 5.5 and Gemini Neon; smarter models like Fable, or
+open-weight models, should work but I've not tested them yet; PRs welcome!):
 
 ```
 From this Hugging Face URL <insert model URL>, please use the skill /gguf-port and find the best quantised model to use with my NVIDIA GPU setup. Build optimised kernels, update the status tables below, then output the decodrs command line to start serving this model. Open a PR when ready.
 ```
+
+If you already have the GGUF, run the skill directly: `/gguf-port path/to/model.gguf llama.cpp`
+(or `vllm`).
 
 ### What the `gguf-port` skill does
 
@@ -118,11 +177,11 @@ Prerequisites:
   if the model is given as a URL.
 - Disk space for the GGUF, and time: a new architecture is hours of agent work, not minutes.
 
-# Contribute to this repo
+## Contribute to this repo
 If you have a GPU other than a 3090/3080/3060, it would be great to get a PR and see what kind of performance you can get from your rig!
 
-# The gory details
-It began as a from-scratch replacement for the `bonsai2` llama.cpp fork's
+## The gory details
+decodrs began as a from-scratch replacement for the `bonsai2` llama.cpp fork's
 server path on an RTX 3080 and was first called bonsai-rs after that model. Models it runs:
 
 - Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights)
@@ -137,10 +196,13 @@ server path on an RTX 3080 and was first called bonsai-rs after that model. Mode
   [`docs/qwen4-35b-accuracy.md`](docs/qwen4-35b-accuracy.md))
 
 Crates (`crates/*`):
-- `decodrs-api`    shared `Engine` trait
-- `decodrs-gguf`   GGUF reader, dequantisers, tokenizer
-- `decodrs-gpu`    thin GPU adapter trait + NVIDIA sm_86 backend (PTX -> SASS cubin, driver API only)
-- `decodrs-model`  qwen35 forward pass (CPU reference + GPU)
+- `decodrs-api`    shared `Engine` and `Forward` traits
+- `decodrs-gguf`   GGUF reader and host dequantisers
+- `decodrs-tok`    byte-level BPE tokenizer, bit-exact with llama.cpp
+- `decodrs-gpu`    thin GPU adapter trait, CPU oracle, and the NVIDIA `sm_86` backend (PTX kernels, driver API only)
+- `decodrs-model`  forward passes for `qwen35`, `qwen3`, `qwen4exp` and `inkling2_loop` (CPU reference + GPU), MTP and DFlash2 drafting
+- `decodrs-engine` single-request engine: prompt cache, sampling
+- `decodrs-sched`  agentic serving: page allocator, prefix cache, batch scheduler
 - `decodrs-chat`   chat template, tool-call/reasoning parsing
 - `decodrs-server` OpenAI-compatible HTTP server
 
@@ -416,20 +478,24 @@ Multi-concurrency throughput on Qwen3-0.6B (`BF16`, 1× RTX 3090, `/v1/chat/comp
 
 Notes: on Qwen4-35B-A3B, RustingStrata accepted `--draft-model Qwen4-35B-A3B-Dflash2.gguf` as a registered socket candidate without active DFlash2 drafting, so its warm `125.4 / 118.8 / 122.0` row is shown as its baseline (its cold first-run plain row was `112.7 / 108.9 / 119.0`). RustingStrata slightly edges `decodrs` on single-stream Qwen3-0.6B decode (`+1%` to `+7%`), while `decodrs` leads by **`+24%` to `+47%`** across all large MoE/hybrid models (up to **`2.06×`** with DFlash2), **`1.4×` to `3.8×`** on short/2K prefill, and **`+67%` to `+88%`** under concurrent batching.
 
-## Build and run
+## Further reading
 
-Needs Rust, an NVIDIA driver (`libcuda.so.1`), and optionally `ptxas` (set `PTXAS`, default
-`/opt/cuda/bin/ptxas`; without it the driver JIT-compiles the PTX). No CUDA runtime libraries are used.
+- Every model's measurements side by side, and how to add one: [`docs/model-benchmarks.md`](docs/model-benchmarks.md).
+- All server options, API keys and troubleshooting: [`docs/serving.md`](docs/serving.md).
+- How the kernels were tuned: [`docs/kernel-optimisation.md`](docs/kernel-optimisation.md). A learner's
+  reference to every PTX kernel and the decode and prefill flows: open
+  `docs/ptx-kernels/decodrs-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).
+- Agentic serving design: [`docs/agentic-serving.md`](docs/agentic-serving.md). Two cards: [`docs/dual-3090.md`](docs/dual-3090.md).
+- Comparisons: [`docs/serving-engines-compared.md`](docs/serving-engines-compared.md) and
+  [`docs/qwen4-mtp-vs-sudoingx.md`](docs/qwen4-mtp-vs-sudoingx.md) (Qwen4-35B-A3B MTP, planar `q4_0`
+  sparse KV, and 1M context against `sudoingX/qwen4-35b-mtp` on one RTX 3090).
 
-```bash
-cargo build --release -p decodrs-server
-./target/release/decodrs-server -m MODEL.gguf -c 28672 --snapshots 4 --host 127.0.0.1 --port 8899
-```
+## Development notes (dated snapshots)
 
-The llama-server flags used by the original launch scripts are accepted. `--backend cpu` runs the
-slow CPU reference; `--mock` runs without a model.
+These are notes written as each milestone landed, oldest first. They record what was true on the
+date in the heading; where they disagree with the sections above, the sections above are current.
 
-## Status (RTX 3080 10 GB, 2026-12-01)
+### First milestone: RTX 3080 10 GB (2026-12-01)
 
 - Greedy output matches the original llama.cpp fork token for token on the prompts tested.
 - Measured through the server: decode 62–70 tok/s, prefill about 530–700 tok/s
@@ -440,14 +506,14 @@ slow CPU reference; `--mock` runs without a model.
   Decode with it, 200 tokens after prompts of 83 / 2066 / 8210 tokens: 93 / 92 / 89 tok/s greedy
   (original fork with `--spec-draft-n-max 1`: 91 / 89 / 86).
 
-## Agentic serving (in progress, branch `serving/agentic`)
+### Agentic serving as it was built (since merged into `main`)
 
 Serving a coding harness that runs subagents: several sequences per GPU pass, a scheduler, and a
 prefix cache shared between requests. Design: `docs/agentic-serving.md`.
 
 - `crates/decodrs-sched`: page allocator, prefix tree of checkpoints, scheduler, and the
   `BatchForward` trait they sit on, tested against a fake model (every request must produce the
-  tokens it produces alone, under any interleaving). Not wired to the GPU model or the server yet.
+  tokens it produces alone, under any interleaving).
 - `bench/agentbench.py`: replays a lead agent and a burst of subagents against any
   OpenAI-compatible server and reports the wall time of the whole session.
 - Kernels: an exact multi-row ternary mat-vec (`ptq_rows3`..`16`), bit-identical per row to the
@@ -460,9 +526,9 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
   same token at all 5,481 teacher-forced steps tested (greedy, contexts up to about 3,400 tokens),
   and it is as close to the original server's outputs as exact decode is. Single stream: about 4%
   slower without drafting, about 11% faster with it.
-- On the RTX 3090s (branch `serving/agentic-3090`): attention through a page table (reading a
+- On the RTX 3090s: attention through a page table (reading a
   prefix that sequences share once per pass), the GPU model behind `BatchForward`, and
-  `decodrs-server -np N` on the scheduler (`--backend gpu2`, a replica per card, is wired but not yet measured). A lead agent and
+  `decodrs-server -np N` on the scheduler (`--backend gpu2` runs a replica per card). A lead agent and
   six subagents on a 12.6K-token shared prefix: 76.5 s on the single-request server, 53 s on one
   card, 44 s on two. Greedy output matched the single-request server token for token
   on the 16 prompts tried. No drafting in this path yet, so `-np 1` keeps the single-request
@@ -472,7 +538,7 @@ prefix cache shared between requests. Design: `docs/agentic-serving.md`.
   a 4K one; 67% of that time had one request in flight, at 50-58 tok/s. One run per setting;
   section 11 has the numbers, the bug in the result and what was not checked.
 
-## Inkling-2-Mini (2026-12-03)
+### Inkling-2-Mini (2026-12-03)
 
 `decodrs-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -np 8 -c 65536` serves Inkling-2-Mini
 (`inkling2_loop`: an NVFP4 / Q8_0 MoE with a looped core of 48 layer visits) through the agentic
@@ -489,56 +555,12 @@ scheduler on one RTX 3090. `--backend gpu2` runs one replica per card.
 * Built, checked and measured: `docs/inkling2-port.md`. The model itself:
   `docs/inkling2-architecture.md`. No vision input, no drafting.
 
-## Porting another GGUF
-
-Other models do not load yet: each needs a forward pass for its architecture and kernels for its
-weight formats. The `gguf-port` skill in `.claude/skills/` walks Claude Code through that. Open
-Claude Code in this repo and run `/gguf-port path/to/model.gguf llama.cpp` (or `vllm`). It
-inspects the file and sizes the job, records the reference server's speed and outputs, builds the
-CPU and GPU forward passes with plain kernels checked against that reference, then tunes one
-kernel at a time: `scripts/kloop.py` runs the tests, measures, and logs keep / revert in a ledger,
-and `scripts/bench_openai.py` runs the same end-to-end benchmark on both servers.
-
-## RTX 3090s (2026-12-02)
+### RTX 3090s (2026-12-02)
 
 - One 3090 uses its own measured launch geometries: decode 101 / 100 / 97 tok/s with drafting.
 - Two 3090s: `--backend gpu2` splits the layers between the cards. Prefill of long prompts runs at
   about 2,300 tok/s (1.8x one card); decode is the same as on one card.
 - Details, the comparison table and what was not measured: `docs/dual-3090.md`.
-
-Every model's measurements side by side, and how to add one: `docs/model-benchmarks.md`.
-
-See `docs/kernel-optimisation.md`, `docs/serving-engines-compared.md`, and
-[`docs/qwen4-mtp-vs-sudoingx.md`](docs/qwen4-mtp-vs-sudoingx.md) (head-to-head Qwen4-35B-A3B MTP,
-planar `q4_0` sparse KV, and 1M context comparison against `sudoingX/qwen4-35b-mtp` on one RTX 3090).
-For a learner's reference to every PTX kernel and the decode and prefill flows, open
-`docs/ptx-kernels/decodrs-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).
-
-## Run as a service
-
-`decodrs-server` takes its settings from flags (`--host`, `--port`, `-m/--model`, `-a/--alias`, `-c`,
-`--backend`, `--parallel`, an optional `--api-key`, and more) or from a `config.yaml` in which every
-option is a key of the same name; the command line, then the environment, win over the file. Minimal
-`~/.config/decodrs/config.yaml`:
-
-```yaml
-host: 127.0.0.1
-port: 8080
-model: /models/model.gguf
-alias: decodrs
-ctx: 65536
-backend: gpu2
-parallel: 8
-```
-
-```bash
-cargo build --release -p decodrs-server && install -Dm755 target/release/decodrs-server ~/.local/bin/decodrs-server
-install -Dm644 contrib/decodrs.service ~/.config/systemd/user/decodrs.service && systemctl --user enable --now decodrs
-```
-
-Clients (opencode, the OpenAI SDKs, curl) use `http://127.0.0.1:8080/v1`; `contrib/opencode.example.json`
-has the opencode entry. All options, the API key, a connection checklist and troubleshooting:
-[`docs/serving.md`](docs/serving.md).
 
 ## License
 
