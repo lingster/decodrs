@@ -148,6 +148,7 @@ fn scenario(seed: u64) -> Scenario {
         decode_reserve: r.pick(&[0usize, 2, 8, 64]),
         boundary: vec![EOG, BND],
         check_invariants: true,
+        prefill_first: false,
     };
     Scenario { fake, cfg, specs }
 }

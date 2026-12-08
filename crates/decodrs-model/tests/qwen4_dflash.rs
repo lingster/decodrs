@@ -38,7 +38,7 @@ fn check_rollback<B: Qwen4Ops>(be: B) {
         let rb = PassRollback::new(be, &hp, 8).unwrap();
         (cap_buf, rb)
     };
-    let mut cap = PassCapture { layers: cap_layers, buf: cap_buf };
+    let mut cap = PassCapture { layers: cap_layers, capture_h_nextn: false, buf: cap_buf };
 
     let prompt = [3u32, 7, 1, 9, 4, 2, 5];
     let verify = [8u32, 6, 0, 11, 2, 3, 10, 1];

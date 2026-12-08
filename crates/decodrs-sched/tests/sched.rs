@@ -41,6 +41,7 @@ fn sched_cfg() -> SchedConfig {
         decode_reserve: 32,
         boundary: vec![EOG, BND],
         check_invariants: true,
+        prefill_first: false,
     }
 }
 

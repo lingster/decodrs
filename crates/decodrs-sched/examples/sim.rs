@@ -194,6 +194,7 @@ fn main() {
         decode_reserve: a.output.max(1),
         boundary: vec![EOG, BND],
         check_invariants: false,
+        prefill_first: false,
     };
     let mut s = Scheduler::new(fake.caps(), cfg, Arc::new(is_eog), clock.clone());
     let mut shared = toks(1, a.prefix.saturating_sub(1));
