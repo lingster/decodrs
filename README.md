@@ -17,7 +17,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 
 # 2. Build with optimised (ptxas-assembled) kernels: about 40 s on a 32-thread machine
-git clone https://github.com/lingster/decodr.git && cd decodr
+git clone https://github.com/lingster/decodrs.git && cd decodrs
 PTXAS=/opt/cuda/bin/ptxas cargo build --release -p decodrs-server
 export PATH="$PWD/target/release:$PATH"
 
