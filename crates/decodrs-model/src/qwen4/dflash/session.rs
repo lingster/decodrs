@@ -291,6 +291,7 @@ impl<B: Qwen4Ops> DFlashSession<B> {
         let t_dec = Instant::now();
         let bs = self.draft.hp.block_size;
         let mut anchor = first_tok;
+        let mut finished = false;
         while out_tokens.len() < max_tokens && pos + bs <= n_ctx {
             let td = Instant::now();
             let drafts = {
@@ -352,19 +353,25 @@ impl<B: Qwen4Ops> DFlashSession<B> {
             pos += m;
 
             if stopped || out_tokens.len() >= max_tokens {
+                finished = true;
                 break;
             }
             if is_stop(next_anchor) {
+                finished = true;
                 break;
             }
             out_tokens.push(next_anchor);
             if !on_token(next_anchor) || out_tokens.len() >= max_tokens {
+                finished = true;
                 break;
             }
             anchor = next_anchor;
         }
-        // Handle tail tokens if pos + bs > n_ctx
-        while out_tokens.len() < max_tokens && pos < n_ctx {
+        // Tail tokens, one per pass, only when the loop above ran out of room for a
+        // whole block (pos + bs > n_ctx). After a stop token, a cancel or max_tokens
+        // the generation is over: `anchor` is then a token that is already in the
+        // sequence, and evaluating it again would generate past the end.
+        while !finished && out_tokens.len() < max_tokens && pos < n_ctx {
             self.ensure_pages(pos + 1);
             let entry = Q4Entry { seq: SEQ_ID, pos, tokens: &[anchor], pages: &self.pages, logits: Some(top_k) };
             let logits = self.target.eval(&[entry])?[0].clone().unwrap();
