@@ -1,4 +1,4 @@
-# decodrs
+# decodrs - probably the fastest inference engine in town!
 
 Rust inference server (OpenAI-compatible) for GGUF models on NVIDIA cards, with hand-written PTX kernels and no CUDA runtime libraries.
 
@@ -12,7 +12,7 @@ What to know before you start:
 - **It runs a fixed list of models**, not any GGUF: each architecture has its own forward pass and
   kernels. The list is under [Serve a model](#serve-a-model); adding one is a port
   ([Customise for your GPU/model](#customise-for-your-gpumodel)).
-- **It targets Linux and NVIDIA RTX 30-series cards** (RTX 3060 / 3080 / 3090). Other cards are untested.
+- **It targets Linux and NVIDIA RTX 30-series cards** (RTX 3060 / 3080 / 3090). Other cards are not yet ported since I don't have access - but PRs welcome, see below for how to generate your own custom kernels for the gguf/gpu you have!
 - **Reading order:** Installation to get a model serving, then Measured speed for what to expect.
   [The gory details](#the-gory-details), Further reading and the Development notes are for people
   working on the engine.
