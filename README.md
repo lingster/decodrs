@@ -1,7 +1,128 @@
 # decodrs
 
-Rust inference server for GGUF models on NVIDIA cards, with hand-written PTX kernels and no CUDA
-runtime libraries. It began as a from-scratch replacement for the `bonsai2` llama.cpp fork's
+Rust inference server(OpenAI compatible) for GGUF models on NVIDIA cards, with hand-written PTX kernels and no CUDA runtime libraries. 
+
+## Installation
+
+Needs Rust (stable), an NVIDIA driver (`libcuda.so.1`), and an `sm_86` card (RTX 3060 / 3080 /
+3090). For pre-compiled kernels also install the CUDA toolkit's `ptxas`. The build looks for it in
+`$PTXAS`, then in `/opt/cuda/bin/ptxas`, then on your `PATH`. With `ptxas`, every hand-written PTX
+kernel in `crates/decodrs-gpu/kernels/` is assembled with `-arch=sm_86 -O3` into a SASS cubin at build time.
+Without it, the PTX text is embedded and the driver JIT-compiles it at startup (same kernels;
+start-up was within a second of the `ptxas` build when checked, speed was not compared).
+
+```bash
+# 1. Rust (skip if `cargo --version` already works)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+
+# 2. Build with optimised (ptxas-assembled) kernels: about 40 s on a 32-thread machine
+git clone https://github.com/lingster/decodr.git && cd decodr
+PTXAS=/opt/cuda/bin/ptxas cargo build --release -p decodrs-server
+export PATH="$PWD/target/release:$PATH"
+
+# 3. Check the binary without a GPU or a model
+decodrs-server --mock --port 8080
+
+# 4. Serve a model (see the table below); it loads in 3 to 80 s, then listens
+decodrs-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --port 8080
+
+# 5. From a second terminal
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"decodrs","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Set `PTXAS` to wherever your CUDA toolkit put `ptxas` (`which ptxas`); `PTXAS=none` forces the
+driver-JIT build. Stop the `--mock` server (Ctrl-C) before step 4: both use port 8080.
+`--print-config` prints the effective settings as YAML.
+
+### Get a model
+
+The GGUFs come from Hugging Face (`pip install -U huggingface_hub` gives the `hf` command):
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-IQ4_XS/*' --local-dir models             # 32 GB
+hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf --local-dir models      # 18 GB
+hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include 'Q2_0/*' --local-dir models  # 66 GB, two cards
+```
+
+Qwen3-0.6B has no GGUF in its repository: download `Qwen/Qwen3-0.6B` and convert it with llama.cpp's
+`convert_hf_to_gguf.py <dir> --outtype q8_0` (or `bf16`). `hf download` keeps the repository's
+folders (`models/UD-IQ4_XS/...`), so give `-m` the full path or run from the folder holding the files.
+
+### Serve a model
+
+One command per measured setup. Each row matches a row in the speed tables below. For split GGUFs,
+pass the first shard.
+
+| Model | Cards | Command |
+|---|---|---|
+| Qwen4-35B-A3B, built-in MTP (fastest at medium context) | 1x 3090 | `decodrs-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 2` |
+| Qwen4-35B-A3B + DFlash2 (fastest short-context coding) | 1x 3090 | `DECODRS_Q4_DFLASH=Qwen4-35B-A3B-Dflash2.gguf decodrs-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 65536` |
+| Qwen4-35B-A3B, 200K context, `q4_0` KV | 1x 3090 | `decodrs-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 200704 -ctk q4_0 -ctv q4_0 --spec-type draft-mtp --spec-draft-n-max 2` |
+| Qwen4-35B-A3B, 1M context, paged experts | 1x 3090 | `DECODRS_Q4_EXPERT_CACHE=160 decodrs-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 1048576 -ctk q4_0 -ctv q4_0 --placement replica` |
+| Qwen4-35B-A3B NVFP4 + DFlash2, paged experts | 1x 16 GB | `DECODRS_Q4_EXPERT_CACHE=160 DECODRS_Q4_DFLASH=Qwen4-35B-A3B-Dflash2.gguf decodrs-server -m Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf -c 32768` |
+| Inkling-2-Mini, agentic (8 slots) | 1x 3090 | `decodrs-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -np 8 -c 65536` |
+| Qwen3.8-Flash-Next, layers split | 2x 3090 | `decodrs-server -m Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf --backend gpu2 -np 4 -c 65536` |
+| Ternary Bonsai 2 27B, MTP drafting | 1x 3080 / 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf -c 28672 --snapshots 4` |
+| Ternary Bonsai 2 27B, a replica per card | 2x 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf --backend gpu2 -np 8 -c 32768` |
+| Qwen3-0.6B, many short requests | 1x 3090 | `decodrs-server -m qwen3-0.6b-q8_0.gguf -np 64 -c 4096` |
+
+The DFlash2 drafter and the NVFP4 weights are converted from their Hugging Face repositories first
+(3 s and 2 minutes). The NVFP4 build reuses shard 2 of the UD-IQ4_XS GGUF through a symlink:
+
+```bash
+pip install torch safetensors numpy        # in a virtual environment
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir hf/dflash2
+hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir hf/nvfp4                               # 6.4 GB
+python3 tools/convert_dflash2_gguf.py --hf-dir hf/dflash2 --out Qwen4-35B-A3B-Dflash2.gguf
+python3 tools/convert_qwen4_nvfp4_gguf.py --hf-dir hf/nvfp4 \
+  --meta-gguf Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --ple-shard2 Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf --out-dir .                      # writes 21 GB
+```
+
+All flags: [`docs/serving.md`](docs/serving.md). Running as a systemd service: [Run as a service](#run-as-a-service).
+
+## Customise for your GPU/model
+You can use this prompt with Claude Opus 5.5 or Gemini Neon. Smarter models like Fable, or open-weight
+models, should work but I've not tested them yet. PRs welcome!
+
+```
+From this Hugging Face URL <insert model URL>, please use the skill /gguf-port and find the best quantised model to use with my NVIDIA GPU setup. Build optimised kernels, update the status tables below, then output the decodrs command line to start serving this model. Open a PR when ready.
+```
+
+### What the `gguf-port` skill does
+
+The skill (`.claude/skills/gguf-port/`) walks the agent through a port in a fixed order, so every
+step is checked against the one before it:
+
+1. **Checks the machine**: your GPUs (model, VRAM, what is already running on them), the build
+   tools, and whether llama.cpp or vLLM is installed. If one is missing, it asks before installing.
+2. **Picks and inspects the GGUF**: the largest quantisation that fits your VRAM with room for a
+   cache, the weight formats that need kernels, and a speed ceiling from memory bandwidth.
+3. **Benchmarks the reference server** (llama.cpp or vLLM) and records its outputs as test fixtures.
+4. **Builds the forward pass**, on the CPU first and then on the GPU with plain PTX kernels, each
+   checked against the reference.
+5. **Benchmarks decodrs** with the same script and compares speed and generated text.
+6. **Tunes one kernel at a time**: test, measure, keep or revert, logged in a ledger.
+7. **Reports** one table: reference, first correct version, tuned version, ceiling.
+
+Prerequisites:
+
+- An NVIDIA GPU and driver. `sm_86` cards (RTX 3060 / 3080 / 3090) are the tested path; later
+  cards are untested and the skill says what to expect on them.
+- Rust, and the CUDA toolkit's `ptxas` (see [Installation](#installation)).
+- A reference server: llama.cpp built with CUDA (preferred, it runs the same GGUF) or vLLM. The
+  skill offers to install one into a directory you choose.
+- Python 3 (the skill's scripts use only the standard library) and the Hugging Face CLI (`hf`)
+  if the model is given as a URL.
+- Disk space for the GGUF, and time: a new architecture is hours of agent work, not minutes.
+
+# Contribute to this repo
+If you have a GPU other than a 3090/3080/3060, it would be great to get a PR and see what kind of performance you can get from your rig!
+
+# The gory details
+It began as a from-scratch replacement for the `bonsai2` llama.cpp fork's
 server path on an RTX 3080 and was first called bonsai-rs after that model. Models it runs:
 
 - Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights)

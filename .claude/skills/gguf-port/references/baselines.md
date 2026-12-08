@@ -32,6 +32,30 @@ vllm serve <hf-model-or-path> --port 8898 --max-model-len <ctx> --gpu-memory-uti
 - It caches prompt prefixes by default. The benchmark script tags every prompt to defeat that inside one invocation; restart vLLM, or pass a new `--salt`, between invocations.
 - This path of `bench_openai.py` (no `/tokenize`, prompt cut by a calibrated characters-per-token ratio) has not been exercised against a real vLLM server. Check the reported prompt token counts are close to the requested sizes the first time.
 
+## Installing a reference
+
+Only after the user has said yes (phase 0). Check first that the machine does not already have a build somewhere off `PATH`. Never `sudo`; never system-wide.
+
+llama.cpp, CUDA build (needs `git`, `cmake`, a C++ compiler and the CUDA toolkit; about 1 GB and 5-15 minutes):
+
+```bash
+git clone --depth 1 https://github.com/ggml-org/llama.cpp <dir>/llama.cpp
+cmake -S <dir>/llama.cpp -B <dir>/llama.cpp/build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build <dir>/llama.cpp/build --target llama-server -j
+```
+
+A model in a fork-only format needs that fork instead: find it from the model card. The login shell may export `LLAMA_ARG_*` variables that change how the server runs; unset them for a benchmark.
+
+vLLM, in its own virtual environment (about 10 GB with PyTorch):
+
+```bash
+uv venv <dir>/vllm-venv && uv pip install --python <dir>/vllm-venv/bin/python vllm
+```
+
+(`python3 -m venv` and `pip` do the same without `uv`.) It also downloads the original weights from Hugging Face on first start, often several times the GGUF's size: include that in what you ask the user.
+
+Afterwards run `env_check.py --llama-server <path>` (or `--vllm <path>`) to confirm, and record in the report which commit or version was benchmarked.
+
 ## Fairness checklist
 
 - Same machine, same card, nothing else on the GPU (`nvidia-smi`), one server at a time.

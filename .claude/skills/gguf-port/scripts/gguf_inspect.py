@@ -19,14 +19,43 @@ TYPE_NAMES = {
     10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K",
     16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S",
     22: "IQ2_S", 23: "IQ4_XS", 24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64",
-    29: "IQ1_M", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 143: "PTQ1_0",
+    29: "IQ1_M", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 40: "NVFP4", 42: "Q2_0",
+    142: "PQ2_0", 143: "PTQ1_0",
 }
-# What decodrs can run on the device today (crates/decodrs-gpu/src/lib.rs).
-DEVICE_MATRIX_TUNED = {"PTQ1_0"}            # linear_ptq1_0: decode and prefill kernels, tuned
-DEVICE_MATRIX_UNTUNED = {"F32", "F16", "BF16"}  # linear_dense: correct, never a hot path
-DEVICE_DRAFT_ONLY = {"Q6_K"}                # q6_matvec*: one to eight columns, draft head only
-HOST_DEQUANT = {"F32", "F16", "BF16", "PTQ1_0", "Q8_0", "Q4_K", "Q6_K"}  # decodrs-gguf quant.rs
-ARCH_IMPLEMENTED = {"qwen35"}
+# What decodrs runs today. Keep in step with the code when a port lands:
+#   architectures  crates/decodrs-model/src/{hparams.rs, qwen3/, qwen4/, inkling/}
+#   device formats crates/decodrs-gpu/src/qmat/fmt.rs (QFmt), plus PTQ1_0 and the dense paths
+#   host formats   crates/decodrs-gguf/src/dequant.rs
+#   tokenizers     crates/decodrs-tok/src/lib.rs (PreType::from_gguf)
+ARCH_IMPLEMENTED = {"qwen35", "qwen3", "qwen4exp", "inkling2_loop"}
+# Format -> architectures whose forward pass runs it through a device kernel. A kernel
+# is wired per architecture: one that exists for another architecture is reuse, not a gap
+# in kernels, but the new forward pass still has to call it.
+DEVICE_KERNELS = {
+    "PTQ1_0": {"qwen35"},
+    "NVFP4": {"inkling2_loop", "qwen4exp"},
+    "Q8_0": {"inkling2_loop", "qwen4exp", "qwen3"},
+    "Q2_0": {"qwen4exp"},
+    "IQ4_XS": {"qwen4exp"}, "Q4_K": {"qwen4exp"}, "Q5_K": {"qwen4exp"}, "Q6_K": {"qwen4exp"},
+    "IQ4_NL": {"qwen4exp"}, "IQ3_XXS": {"qwen4exp"}, "IQ2_S": {"qwen4exp"}, "IQ3_S": {"qwen4exp"},
+    "Q3_K": {"qwen4exp"}, "Q4_0": {"qwen4exp"}, "Q5_0": {"qwen4exp"},
+    "BF16": {"qwen3"}, "F16": {"qwen3"},
+}
+# Kernel exists but the format never carried more than a few percent of a benchmarked
+# model's bytes, so it was never tuned as the hot path.
+DEVICE_MINOR = {"Q3_K", "Q4_0", "Q5_0"}
+# Formats an architecture runs in one place only, as (where, what is missing elsewhere).
+# "draft" is the last block (the MTP draft block); anything else means the token embedding.
+DEVICE_PARTIAL = {"qwen35": {
+    "Q6_K": ("draft", "only the draft block's single-column q6_matvec* kernels exist; no batched (prefill) kernel"),
+    "Q8_0": ("draft", "only the draft block's attention uses it; no batched kernel in this architecture"),
+    "Q4_K": ("draft", "only the draft block's embedding (a gather) uses it; no matrix kernel in this architecture"),
+}}
+DENSE = {"F32", "F16", "BF16"}  # every implemented architecture runs these through its own dense kernels
+HOST_DEQUANT = {"F32", "F16", "BF16", "Q8_0", "Q4_K", "Q6_K", "NVFP4", "PQ2_0", "PTQ1_0", "Q2_0", "Q4_0",
+                "Q5_0", "IQ4_NL", "Q3_K", "Q5_K", "IQ4_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"}
+PRE_IMPLEMENTED = {"qwen35", "qwen2", "qwen4", "inkling2"}
+MINOR_SHARE = 1.0  # percent of the file's bytes below which a format is not worth a gap line
 
 SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 
@@ -105,6 +134,43 @@ def read(path):
     return version, meta, tensors
 
 
+def outside(tensors, fmt, where):
+    """Matrices of `fmt` that are not where a partly supported format is handled."""
+    blocks = [int(m.group(1)) for t in tensors if (m := re.match(r"blk\.(\d+)\.", t["name"]))]
+    ok = f"blk.{max(blocks)}." if where == "draft" and blocks else "token_embd."
+    return [t for t in tensors if t["type_name"] == fmt and len(t["dims"]) >= 2 and not t["name"].startswith(ok)]
+
+
+def format_gaps(arch, by_type, total, tensors):
+    """One line per weight format the device cannot yet run well for this architecture."""
+    gaps = []
+    for (tn, mat), (n, b, _) in sorted(by_type.items(), key=lambda x: -x[1][1]):
+        if not mat:
+            if tn not in DENSE:
+                gaps.append(f"{tn} vectors ({n}): dequantise on the host at load")
+            continue
+        share = b / total * 100
+        what = f"{tn} matrices ({n}, {share:.0f}% of bytes)"
+        wired = DEVICE_KERNELS.get(tn, set())
+        if arch in wired:
+            if tn in DEVICE_MINOR and share >= 5:
+                gaps.append(f"{what}: kernel exists but was never tuned as a hot path; measure it")
+        elif tn in DEVICE_PARTIAL.get(arch, {}):
+            where, why = DEVICE_PARTIAL[arch][tn]
+            bad = outside(tensors, tn, where)
+            if bad:
+                gaps.append(f"{what}: {len(bad)} outside the {where} block (e.g. {bad[0]['name']}); {why}")
+        elif tn in DENSE:
+            if arch not in ARCH_IMPLEMENTED and share >= MINOR_SHARE:
+                gaps.append(f"{what}: linear_dense runs them but was never tuned as a hot path")
+        elif wired:
+            gaps.append(f"{what}: device kernel exists (used by {', '.join(sorted(wired))}) but this architecture's forward pass does not call it")
+        else:
+            host = "host dequantiser exists" if tn in HOST_DEQUANT else "no host dequantiser either"
+            gaps.append(f"{what}: no device kernel ({host}); new Backend method + PTX")
+    return gaps
+
+
 def main():
     args = sys.argv[1:]
     if not args or args[0].startswith("-"):
@@ -168,27 +234,16 @@ def main():
     fits = total / 2**30 < vram * 0.9
     print(f"  weights {total / 2**30:.2f} GiB vs {vram:.0f} GiB of VRAM: {'fits' if fits else 'DOES NOT FIT with room for a cache'}")
 
-    gaps = []
+    gaps = format_gaps(arch, by_type, total, tensors)
     if arch not in ARCH_IMPLEMENTED:
-        gaps.append(f"architecture '{arch}': no forward pass (decodrs-model implements {sorted(ARCH_IMPLEMENTED)}); write a new Forward")
-    for (tn, mat), (n, b, e) in sorted(by_type.items(), key=lambda x: -x[1][1]):
-        if not mat:
-            if tn not in ("F32", "F16", "BF16"):
-                gaps.append(f"{tn} vectors ({n}): dequantise on the host at load")
-            continue
-        share = b / total * 100
-        if tn in DEVICE_MATRIX_TUNED:
-            continue
-        if tn in DEVICE_MATRIX_UNTUNED:
-            gaps.append(f"{tn} matrices ({n}, {share:.0f}% of bytes): linear_dense runs them but was never tuned as a hot path")
-        elif tn in DEVICE_DRAFT_ONLY:
-            gaps.append(f"{tn} matrices ({n}, {share:.0f}% of bytes): only single-column q6_matvec* kernels exist; no batched (prefill) kernel")
-        else:
-            host = "host dequantiser exists" if tn in HOST_DEQUANT else "no host dequantiser either"
-            gaps.append(f"{tn} matrices ({n}, {share:.0f}% of bytes): no device kernel ({host}); new Backend method + PTX")
+        gaps.insert(0, f"architecture '{arch}': no forward pass (decodrs-model implements {sorted(ARCH_IMPLEMENTED)}); write a new Forward")
     if meta.get("tokenizer.ggml.model") not in ("gpt2",):
-        gaps.append(f"tokenizer model '{meta.get('tokenizer.ggml.model')}': decodrs-tok was only verified on a gpt2-style BPE vocabulary")
+        gaps.append(f"tokenizer model '{meta.get('tokenizer.ggml.model')}': decodrs-tok only implements gpt2-style BPE")
+    elif meta.get("tokenizer.ggml.pre") not in PRE_IMPLEMENTED:
+        gaps.append(f"pre-tokenizer '{meta.get('tokenizer.ggml.pre')}': not implemented (decodrs-tok has {sorted(PRE_IMPLEMENTED)})")
     print("\n== gaps against decodrs today ==")
+    if arch in ARCH_IMPLEMENTED:
+        print(f"  (architecture '{arch}' has a forward pass; a new variant can still differ in ops or hyper-parameters)")
     for g in gaps or ["none found by this script (it does not check ops; compare the layer layout with decodrs-model)"]:
         print(f"  - {g}")
 

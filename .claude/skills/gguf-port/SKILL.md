@@ -1,7 +1,7 @@
 ---
 name: gguf-port
 description: Port a new GGUF model to decodrs and tune its GPU kernels against a reference server. Given a GGUF file, inspect it, build the missing code (forward pass, Backend methods, hand-written PTX kernels for its weight formats), benchmark against llama.cpp or vLLM with one shared script, then optimise the kernels in a measure / change one thing / re-measure loop with a ledger. Use this whenever the user wants decodrs to run a different model or GGUF, asks whether a GGUF is supported, wants a kernel for a new quantisation format (Q4_K, Q8_0, ...), wants to compare decodrs with llama.cpp or vLLM, or wants to tune or re-tune a PTX kernel, even if they do not say "port".
-argument-hint: <path/to/model.gguf> [reference: llama.cpp | vllm]
+argument-hint: <path/to/model.gguf | Hugging Face URL> [reference: llama.cpp | vllm]
 ---
 
 # Port a GGUF to decodrs and tune its kernels
@@ -20,6 +20,7 @@ The scripts are in this skill's `scripts/` directory; run them by absolute path.
 
 Each phase produces the thing the next phase is checked against. Skipping ahead is how a port ends up fast and wrong, with nothing to tell you which kernel is at fault.
 
+0. **Check the machine**: the GPUs, the build tools and the reference servers, before anything is downloaded or built.
 1. **Inspect** the file, so the work is sized before any code is written.
 2. **Reference first**: get the reference server running and record its speed and its outputs. That is both the target and the oracle.
 3. **CPU forward pass**, slow and obviously correct, matched against the reference's log-probabilities.
@@ -29,6 +30,21 @@ Each phase produces the thing the next phase is checked against. Skipping ahead 
 7. **Report**.
 
 Work in the repo's usual way: a feature branch (a worktree if other work is in flight), tests green before merging, and no push unless the user asks. `source ~/.cargo/env` first in a non-interactive shell.
+
+## 0. Check the machine
+
+```bash
+python3 <skill>/scripts/env_check.py --json target/port/env.json
+```
+
+It lists every NVIDIA card (name, compute capability, total and free VRAM, anything already running on it), the build tools (`cargo`, `ptxas`, `libcuda.so.1`, the Hugging Face CLI) and the reference servers (`llama-server`, `vllm`), and ends with what is missing. It installs nothing and touches no GPU. A reference that is not on `PATH` is passed with `--llama-server` / `--vllm`.
+
+Use the result for the rest of the port; do not assume an RTX 3090:
+
+- **Cards.** Take `--vram` for the inspect step from the card (or the sum of the cards for a split with `--backend gpu2`), and measure `--bandwidth` on it. `kernels: native` is `sm_86`. `untuned` (a later `sm_8x` card) should load the same cubins, but every launch geometry was measured on 68 or 82 SMs: re-measure before trusting one. `jit` (newer than `sm_8x`) needs a build with `PTXAS=none`. Neither is tested: say so in the report, and gate anything you tune for the new card so the `sm_86` path does not change. `unsupported`: stop and tell the user.
+- **A card in use.** Do not stop what you did not start. Ask the user, or work on the other card.
+- **Model given as a Hugging Face URL.** List the repository's GGUF files (`hf download <repo> --include '*.gguf' --dry-run`, or the repository's file page) and pick the largest quantisation whose file is at most about 85% of the VRAM it will run on, so a cache for the context fits; prefer a format decodrs already has a tuned kernel for when two are close. Tell the user the choice and the size, then download it. A download of tens of GB is disk and network the user may care about: say where it goes.
+- **Missing tools or references. Ask before installing anything.** Name what is missing, what you would install, where, and roughly how large it is and how long it takes (`references/baselines.md`, "Installing a reference", has the commands), then wait for a yes. One question covering everything missing is better than several. Install into a directory of the user's choosing or a virtual environment, never system-wide and never with `sudo`. If the user declines every reference, stop: without one there is no oracle and no speed target. llama.cpp is the one to have, since only it runs the same GGUF; vLLM is a second speed target where the model fits.
 
 ## 1. Inspect
 
