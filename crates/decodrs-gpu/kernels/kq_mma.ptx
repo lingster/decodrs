@@ -103,20 +103,21 @@
 
 #macro KQ_MMA_BODY NJ, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
 #def USE_SSM $(MIN && (NJ >= 3))
-    .reg .b32 %c<4>, %a<4>, %b<2>, %m<2>, %dd, %ra<2>, %qoff, %slo, %shi, %R<2>;
+    .reg .b32 %c<4>, %m<2>, %dd, %ra<2>, %qoff, %slo, %shi, %R<2>;
+#if USE_SSM
+    .reg .b32 %a<16>, %b<4>, %abm, %adx, %assm;
+    .reg .f32 %tot<$(4 * NJ)>, %acc<4>, %ws<8>, %wo<4>, %rs<16>, %ro<8>, %dx0_<4>, %dx1_<4>, %ef0_<4>, %ef1_<4>, %kd, %kdm;
+#else
+    .reg .b32 %a<4>, %b<2>;
 #if NJ >= 4
     .reg .b32 %ab, %adx;
 #endif
-    .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb;
-#if USE_SSM
-    .reg .b32 %assm;
-    .reg .f32 %ef<2>;
-#else
 #if MIN
     .reg .b32 %e<4>;
 #endif
-#endif
     .reg .f32 %tot<$(4 * NJ)>, %acc<$(4 * NJ)>, %ws<8>, %wo<4>, %rs<16>, %ro<8>, %dx<2>, %kd, %kdm;
+#endif
+    .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb;
     .reg .b16 %h<2>;
 #if TABLE
     #IQ4_TABLE
@@ -156,10 +157,10 @@
         dp4a.s32.s32 %sum, %one, %s1, %sum;
         dp4a.s32.s32 %sum, %one, %s2, %sum;
         dp4a.s32.s32 %sum, %one, %s3, %sum;
-        cvt.rn.f32.s32 %ef0, %sum;
+        cvt.rn.f32.s32 %ef0_0, %sum;
         shl.b32 %t, %idx, 2;
         add.u32 %t, %t, %ssm;
-        st.shared.f32 [%t], %ef0;
+        st.shared.f32 [%t], %ef0_0;
 L_sskip$(UID)_$(k):
 #endrep
     }
@@ -187,6 +188,48 @@ L_sskip$(UID)_$(k):
     mad.lo.u32 %ra1, %R1, 16, %bsm;
     #KQ_ROW_SCALES 0, %R0, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
     #KQ_ROW_SCALES 1, %R1, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
+#if USE_SSM
+    // ldmatrix.m8n8.x4 address: lane&7 = token 0..7, lane>>3 = 16B chunk 0..3
+    and.b32 %t, %lane, 7;
+    mad.lo.u32 %abm, %t, 144, %asm;
+    shr.u32 %u, %lane, 3;
+    shl.b32 %u, %u, 4;
+    add.u32 %abm, %abm, %u;
+    shl.b32 %t, %q4, 1;
+    mad.lo.u32 %adx, %t, 144, %asm;
+    // decode all 4 units of A once per group, then loop j outer / b inner
+    // so only %acc<4> stay live and dx/ef/B use 128-bit & ldmatrix.x4 loads
+#rep b 0 4
+#rep i 0 4
+    #KQ_A %a$(4 * b + i), %ra$(i % 2), $(b * 512 + 8 * (i / 2)), $(LO * 512 + 4 * b), $(4 * (i / 2)), $(LO), $(HI), $(BIAS), $(TABLE)
+#endrep
+#endrep
+#rep j 0 NJ
+#rep i 0 4
+    mov.f32 %acc$(i), 0f00000000;
+#endrep
+    ld.shared.v4.f32 {%dx0_0, %dx0_1, %dx0_2, %dx0_3}, [%adx + $(j * 8 * 144 + 128)];
+    ld.shared.v4.f32 {%dx1_0, %dx1_1, %dx1_2, %dx1_3}, [%adx + $(j * 8 * 144 + 144 + 128)];
+    ld.shared.v4.f32 {%ef0_0, %ef0_1, %ef0_2, %ef0_3}, [%assm + $(j * 128)];
+    ld.shared.v4.f32 {%ef1_0, %ef1_1, %ef1_2, %ef1_3}, [%assm + $(j * 128 + 16)];
+#rep b2 0 2
+    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0, %b1, %b2, %b3}, [%abm + $(j * 8 * 144 + 64 * b2)];
+#rep bh 0 2
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a$(8 * b2 + 4 * bh), %a$(8 * b2 + 4 * bh + 1), %a$(8 * b2 + 4 * bh + 2), %a$(8 * b2 + 4 * bh + 3)}, {%b$(2 * bh), %b$(2 * bh + 1)}, {0, 0, 0, 0};
+#rep i 0 4
+    mul.rn.f32 %pr, %rs$(8 * (i / 2) + 2 * b2 + bh), %dx$(i % 2)_$(2 * b2 + bh);
+    cvt.rn.f32.s32 %fi, %c$(i);
+    fma.rn.f32 %acc$(i), %fi, %pr, %acc$(i);
+    mul.rn.f32 %pr, %ro$(4 * (i / 2) + 2 * b2 + bh), %dx$(i % 2)_$(2 * b2 + bh);
+    fma.rn.f32 %acc$(i), %ef$(i % 2)_$(2 * b2 + bh), %pr, %acc$(i);
+#endrep
+#endrep
+#endrep
+#rep i 0 4
+    add.rn.f32 %tot$(j * 4 + i), %tot$(j * 4 + i), %acc$(i);
+#endrep
+#endrep
+#else
 #if NJ >= 4
     mad.lo.u32 %ab, %r4, 144, %asm;
     shl.b32 %u, %q4, 2;
@@ -219,7 +262,7 @@ L_sskip$(UID)_$(k):
     ld.shared.u32 %b1, [%t + $(j * 8 * 144 + 32 * b + 16)];
 #endif
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {0, 0, 0, 0};
-#if MIN && (USE_SSM == 0)
+#if MIN
     mov.b32 %u, 0x01010101;
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%e0, %e1, %e2, %e3}, {%u, %u, %u, %u}, {%b0, %b1}, {0, 0, 0, 0};
 #endif
@@ -232,23 +275,14 @@ L_sskip$(UID)_$(k):
     ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * b)];
     ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * b)];
 #endif
-#if USE_SSM
-    ld.shared.f32 %ef0, [%assm + $(j * 128 + 4 * b)];
-    ld.shared.f32 %ef1, [%assm + $(j * 128 + 16 + 4 * b)];
-#endif
 #rep i 0 4
     mul.rn.f32 %pr, %rs$(8 * (i / 2) + b), %dx$(i % 2);
     cvt.rn.f32.s32 %fi, %c$(i);
     fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
-#if USE_SSM
-    mul.rn.f32 %pr, %ro$(4 * (i / 2) + b), %dx$(i % 2);
-    fma.rn.f32 %acc$(j * 4 + i), %ef$(i % 2), %pr, %acc$(j * 4 + i);
-#else
 #if MIN
     mul.rn.f32 %pr, %ro$(4 * (i / 2) + b), %dx$(i % 2);
     cvt.rn.f32.s32 %fi, %e$(i);
     fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
-#endif
 #endif
 #endrep
 #endrep
@@ -300,6 +334,7 @@ L_sskip$(UID)_$(k):
     add.rn.f32 %tot$(j * 4 + i), %tot$(j * 4 + i), %acc$(j * 4 + i);
 #endrep
 #endrep
+#endif
     #MMA_EPILOGUE $(NJ)
 #endmacro
 
