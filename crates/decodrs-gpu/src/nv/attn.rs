@@ -165,6 +165,28 @@ impl NvBackend {
         let po = self.ptr_f32(a.out, nt * nh * hd)?;
         // Grouped-query Tensor-Core flash attention for HD = 128, G <= 16 (Muse-Glimmer: G = 16).
         if hd == 128 && group <= 16 && (pq | pk | pv | po) % 16 == 0 {
+            if nt >= 8 {
+                let tiles = nt.div_ceil(4);
+                return self.launch(
+                    "muse_attn_pf_tc",
+                    (tiles as u32, nkv as u32),
+                    128,
+                    0,
+                    &[
+                        Arg::Ptr(pq),
+                        Arg::Ptr(pk),
+                        Arg::Ptr(pv),
+                        Arg::Ptr(po),
+                        Arg::U32(nt as u32),
+                        Arg::U32(a.n_kv as u32),
+                        Arg::U32(nh as u32),
+                        Arg::U32(nkv as u32),
+                        Arg::F32(a.scale),
+                        Arg::U32(swa as u32),
+                        Arg::U32(group as u32),
+                    ],
+                );
+            }
             let win = if swa > 0 { a.n_kv.min(swa) } else { a.n_kv };
             let ctas_no_split = nt * nkv;
             let nsplit = if ctas_no_split >= self.info.sm_count as usize {
