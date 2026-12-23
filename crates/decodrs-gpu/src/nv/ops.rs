@@ -561,7 +561,99 @@ impl Backend for NvBackend {
 
     fn attention_swa(&mut self, a: &AttnArgs, swa: usize) -> Result<()> {
         self.enter()?;
-        self.attention_swa_impl(a, swa)
+        self.attention_swa_impl(a, swa, None)
+    }
+
+    fn attention_swa_gated(&mut self, a: &AttnArgs, swa: usize, gate: Option<View>) -> Result<()> {
+        self.enter()?;
+        self.attention_swa_impl(a, swa, gate)
+    }
+
+    fn muse_attn_prep(
+        &mut self,
+        q: View,
+        k: View,
+        v: View,
+        q_norm: View,
+        k_norm: View,
+        cs: View,
+        k_dst: View,
+        v_dst: View,
+        n_tok: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        hd: usize,
+        eps: f32,
+        do_rope: bool,
+    ) -> Result<()> {
+        self.enter()?;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if hd != 128 {
+            let nkv = n_head_kv * hd;
+            self.norm(NormKind::Rms, q, hd, q, n_tok * n_head, hd, Some(q_norm), eps)?;
+            self.norm(NormKind::Rms, k, hd, k, n_tok * n_head_kv, hd, Some(k_norm), eps)?;
+            if do_rope {
+                self.rope_norm(q, cs, n_tok, n_head, hd, hd)?;
+                self.rope_norm(k, cs, n_tok, n_head_kv, hd, hd)?;
+            }
+            self.store_f16(k, k_dst, n_tok * nkv)?;
+            return self.store_f16(v, v_dst, n_tok * nkv);
+        }
+        let pq = self.ptr_f32(q, n_tok * n_head * hd)?;
+        let pk = self.ptr_f32(k, n_tok * n_head_kv * hd)?;
+        let pv = self.ptr_f32(v, n_tok * n_head_kv * hd)?;
+        let pqn = self.ptr_f32(q_norm, hd)?;
+        let pkn = self.ptr_f32(k_norm, hd)?;
+        let pcs = if do_rope { self.ptr_f32(cs, n_tok * hd)? } else { 0 };
+        let pkd = self.ptr(k_dst, n_tok * n_head_kv * hd * 2)?;
+        let pvd = self.ptr(v_dst, n_tok * n_head_kv * hd * 2)?;
+        self.launch(
+            "muse_attn_prep",
+            ((n_head + 2 * n_head_kv) as u32, n_tok as u32),
+            32,
+            0,
+            &[
+                Arg::Ptr(pq),
+                Arg::Ptr(pk),
+                Arg::Ptr(pv),
+                Arg::Ptr(pqn),
+                Arg::Ptr(pkn),
+                Arg::Ptr(pcs),
+                Arg::Ptr(pkd),
+                Arg::Ptr(pvd),
+                Arg::U32(n_head as u32),
+                Arg::U32(n_head_kv as u32),
+                Arg::F32(eps),
+                Arg::U32(do_rope as u32),
+            ],
+        )
+    }
+
+    fn muse_rms_add(&mut self, o: View, w: View, x: View, n_tok: usize, dim: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let po = self.ptr_f32(o, n_tok * dim)?;
+        let pw = self.ptr_f32(w, dim)?;
+        let px = self.ptr_f32(x, n_tok * dim)?;
+        if dim % 4 != 0 || (po | pw | px) % 16 != 0 {
+            self.norm(NormKind::Rms, o, dim, o, n_tok, dim, Some(w), eps)?;
+            return self.add(x, o, x, n_tok * dim);
+        }
+        self.launch(
+            "muse_rms_add",
+            (n_tok as u32, 1),
+            256,
+            0,
+            &[Arg::Ptr(po), Arg::Ptr(pw), Arg::Ptr(px), Arg::U32(dim as u32), Arg::F32(eps)],
+        )
+    }
+
+    fn set_replay_paused(&mut self, paused: bool) -> Result<()> {
+        self.set_pass_replay_paused(paused)
     }
 
     // ---------------------------------------------------- gated delta net

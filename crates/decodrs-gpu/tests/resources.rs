@@ -56,6 +56,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("attention_swa", 42, 2048),
     ("muse_attn_tc", 128, 16 * 1024),
     ("muse_attn_pf_tc", 168, 16 * 1024),
+    ("muse_attn_prep", 42, 0),
+    ("muse_rms_add", 42, 128),
+    ("attn_merge_gate", 42, 0),
     // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;
     // full occupancy (6 CTAs x 256 threads per SM) needs <= 42 regs and
     // <= 16 KiB shared each (6 x 14.3 KiB < 100 KiB)

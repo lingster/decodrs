@@ -581,6 +581,58 @@ pub trait Backend {
         }
     }
 
+    /// Fused `attention_swa` + optional `sigmoid(gate)` epilogue (`gate: [n_tok, n_head * hd]`).
+    fn attention_swa_gated(&mut self, a: &AttnArgs, swa: usize, gate: Option<View>) -> Result<()> {
+        self.attention_swa(a, swa)?;
+        if let Some(g) = gate {
+            let nq = a.n_head * a.hd;
+            self.sigmoid_mul(g, nq, a.out, a.out, a.n_tok, nq)?;
+        }
+        Ok(())
+    }
+
+    /// Fused Muse-Glimmer attention prep: QK-RMSNorm + optional adjacent-pair RoPE
+    /// + f16 K/V cache append. Bit-equivalent to the primitive sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn muse_attn_prep(
+        &mut self,
+        q: View,
+        k: View,
+        v: View,
+        q_norm: View,
+        k_norm: View,
+        cs: View,
+        k_dst: View,
+        v_dst: View,
+        n_tok: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        hd: usize,
+        eps: f32,
+        do_rope: bool,
+    ) -> Result<()> {
+        let nkv = n_head_kv * hd;
+        self.norm(NormKind::Rms, q, hd, q, n_tok * n_head, hd, Some(q_norm), eps)?;
+        self.norm(NormKind::Rms, k, hd, k, n_tok * n_head_kv, hd, Some(k_norm), eps)?;
+        if do_rope {
+            self.rope_norm(q, cs, n_tok, n_head, hd, hd)?;
+            self.rope_norm(k, cs, n_tok, n_head_kv, hd, hd)?;
+        }
+        self.store_f16(k, k_dst, n_tok * nkv)?;
+        self.store_f16(v, v_dst, n_tok * nkv)
+    }
+
+    /// Fused post-RMSNorm + residual add: `x[t, i] += rms_norm(o[t], w, eps)[i]`.
+    fn muse_rms_add(&mut self, o: View, w: View, x: View, n_tok: usize, dim: usize, eps: f32) -> Result<()> {
+        self.norm(NormKind::Rms, o, dim, o, n_tok, dim, Some(w), eps)?;
+        self.add(x, o, x, n_tok * dim)
+    }
+
+    /// Pause/resume CUDA-graph pass replay when supported (no-op on CPU).
+    fn set_replay_paused(&mut self, _paused: bool) -> Result<()> {
+        Ok(())
+    }
+
     // ---------------------------------------------------- gated delta net
 
     /// Causal depthwise conv1d with carried state, then SiLU.

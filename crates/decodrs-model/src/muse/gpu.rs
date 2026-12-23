@@ -254,9 +254,8 @@ impl<B: Backend> MuseGpu<B> {
     /// and `logit_softcap` for the last token into `self.a.logits`.
     fn run_chunk(&mut self, tokens: &[u32], want_logits: bool) -> Result<(), String> {
         let nt = tokens.len();
-        let (ne, nq, nkv, nh, nkv_h, hd) = (
+        let (ne, nkv, nh, nkv_h, hd) = (
             self.hp.n_embd,
-            self.hp.n_embd_q(),
             self.hp.n_embd_kv(),
             self.hp.n_head,
             self.hp.n_head_kv,
@@ -282,6 +281,8 @@ impl<B: Backend> MuseGpu<B> {
         let kv_off = self.n_past * kv_row_bytes;
         let new_n_kv = self.n_past + nt;
         let cs = self.w.rope_swa.at_f32(self.n_past * hd);
+        // Pause CUDA graph replay for multi-token prefill chunks; keep it active for decode (nt == 1).
+        self.be.set_replay_paused(nt > 1).map_err(de)?;
 
         for il in 0..self.hp.n_layer {
             let lw = &self.w.layers[il];
@@ -301,29 +302,31 @@ impl<B: Backend> MuseGpu<B> {
             ];
             self.be.linear_q_many(&ops, nt).map_err(de)?;
 
-            // QK-norm
-            self.be
-                .norm(NormKind::Rms, self.a.q.into(), hd, self.a.q.into(), nt * nh, hd, Some(lw.q_norm.into()), eps)
-                .map_err(de)?;
-            self.be
-                .norm(NormKind::Rms, self.a.k.into(), hd, self.a.k.into(), nt * nkv_h, hd, Some(lw.k_norm.into()), eps)
-                .map_err(de)?;
-
-            // RoPE (NORM adjacent pairs) on SWA layers only; full-attention layers are NoPE
+            // Fused QK-norm + optional NORM RoPE + f16 K/V cache append (1 launch instead of 6)
             let is_swa = self.hp.is_swa[il];
-            if is_swa {
-                self.be.rope_norm(self.a.q.into(), cs, nt, nh, hd, hd).map_err(de)?;
-                self.be.rope_norm(self.a.k.into(), cs, nt, nkv_h, hd, hd).map_err(de)?;
-            }
+            self.be
+                .muse_attn_prep(
+                    self.a.q.into(),
+                    self.a.k.into(),
+                    self.a.v.into(),
+                    lw.q_norm.into(),
+                    lw.k_norm.into(),
+                    cs,
+                    kc.at(kv_off),
+                    vc.at(kv_off),
+                    nt,
+                    nh,
+                    nkv_h,
+                    hd,
+                    eps,
+                    is_swa,
+                )
+                .map_err(de)?;
 
-            // Append K, V to f16 cache
-            self.be.store_f16(self.a.k.into(), kc.at(kv_off), nt * nkv).map_err(de)?;
-            self.be.store_f16(self.a.v.into(), vc.at(kv_off), nt * nkv).map_err(de)?;
-
-            // SDPA (causal + optional SWA)
+            // SDPA (causal + optional SWA) + fused sigmoid(gate)
             let swa = if is_swa { self.hp.n_swa } else { 0 };
             self.be
-                .attention_swa(
+                .attention_swa_gated(
                     &AttnArgs {
                         q: self.a.q.into(),
                         k_cache: kc.into(),
@@ -337,20 +340,15 @@ impl<B: Backend> MuseGpu<B> {
                         scale,
                     },
                     swa,
+                    Some(self.a.gate.into()),
                 )
                 .map_err(de)?;
 
-            // Attention output gate: attn_out *= sigmoid(gate)
-            self.be
-                .sigmoid_mul(self.a.gate.into(), nq, self.a.attn_out.into(), self.a.attn_out.into(), nt, nq)
-                .map_err(de)?;
-
-            // Output projection + post-attention norm (1e-8) + residual add
+            // Output projection + fused post-attention RMSNorm (1e-8) + residual add
             self.be.linear_q(&lw.wo, self.a.attn_out.into(), self.a.o.into(), nt).map_err(de)?;
             self.be
-                .norm(NormKind::Rms, self.a.o.into(), ne, self.a.o.into(), nt, ne, Some(lw.attn_post_norm.into()), post_eps)
+                .muse_rms_add(self.a.o.into(), lw.attn_post_norm.into(), self.a.x.into(), nt, ne, post_eps)
                 .map_err(de)?;
-            self.be.add(self.a.x.into(), self.a.o.into(), self.a.x.into(), nt * ne).map_err(de)?;
 
             // Pre-FFN RMSNorm
             self.be
@@ -370,11 +368,10 @@ impl<B: Backend> MuseGpu<B> {
                 }
             }
 
-            // Post-FFN norm (1e-8) + residual add
+            // Fused post-FFN RMSNorm (1e-8) + residual add
             self.be
-                .norm(NormKind::Rms, self.a.o.into(), ne, self.a.o.into(), nt, ne, Some(lw.ffn_post_norm.into()), post_eps)
+                .muse_rms_add(self.a.o.into(), lw.ffn_post_norm.into(), self.a.x.into(), nt, ne, post_eps)
                 .map_err(de)?;
-            self.be.add(self.a.x.into(), self.a.o.into(), self.a.x.into(), nt * ne).map_err(de)?;
         }
 
         self.n_past = new_n_kv;

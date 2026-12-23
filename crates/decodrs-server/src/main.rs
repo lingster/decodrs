@@ -313,7 +313,10 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
                 Box::new(decodrs_model::MuseForward::new(m, args.ctx))
             }
             _ => {
-                let be = decodrs_gpu::nv::NvBackend::new().map_err(|e| e.to_string())?;
+                let mut be = decodrs_gpu::nv::NvBackend::new().map_err(|e| e.to_string())?;
+                if !std::env::var("DECODRS_MUSE_REPLAY").is_ok_and(|v| v == "0") {
+                    be.set_pass_replay(true).map_err(|e| e.to_string())?;
+                }
                 let m = decodrs_model::MuseGpu::load(path, be, args.ctx).map_err(|e| e.to_string())?;
                 eprintln!(
                     "srv    load_model: muse-glimmer, weights {} MiB, kv {} MiB (ctx {})",

@@ -1,6 +1,6 @@
 //! Attention and gated-delta-net launch logic.
 use super::{Arg, NvBackend};
-use crate::{AttnArgs, Error, GdnArgs, Result};
+use crate::{AttnArgs, Error, GdnArgs, Result, View};
 
 /// Most query heads per KV head the K/V-sharing kernel `attention_g` is
 /// unrolled for (`GMAX` in `kernels/attn.ptx`); wider groups use `attention`.
@@ -147,7 +147,7 @@ impl NvBackend {
         )
     }
 
-    pub(crate) fn attention_swa_impl(&mut self, a: &AttnArgs, swa: usize) -> Result<()> {
+    pub(crate) fn attention_swa_impl(&mut self, a: &AttnArgs, swa: usize, gate: Option<View>) -> Result<()> {
         let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
         if nt == 0 {
             return Ok(());
@@ -163,11 +163,15 @@ impl NvBackend {
         let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
         let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
         let po = self.ptr_f32(a.out, nt * nh * hd)?;
+        let pg = match gate {
+            Some(g) => self.ptr_f32(g, nt * nh * hd)?,
+            None => 0,
+        };
         // Grouped-query Tensor-Core flash attention for HD = 128, G <= 16 (Muse-Glimmer: G = 16).
         if hd == 128 && group <= 16 && (pq | pk | pv | po) % 16 == 0 {
             if nt >= 8 {
                 let tiles = nt.div_ceil(4);
-                return self.launch(
+                self.launch(
                     "muse_attn_pf_tc",
                     (tiles as u32, nkv as u32),
                     128,
@@ -185,7 +189,12 @@ impl NvBackend {
                         Arg::U32(swa as u32),
                         Arg::U32(group as u32),
                     ],
-                );
+                )?;
+                if let Some(g) = gate {
+                    let nq = nh * hd;
+                    crate::Backend::sigmoid_mul(self, g, nq, a.out, a.out, nt, nq)?;
+                }
+                return Ok(());
             }
             let win = if swa > 0 { a.n_kv.min(swa) } else { a.n_kv };
             let ctas_no_split = nt * nkv;
@@ -227,18 +236,36 @@ impl NvBackend {
                 ],
             )?;
             if nsplit > 1 {
-                self.launch(
-                    "attn_merge",
-                    (nh as u32, nt as u32),
-                    256,
-                    0,
-                    &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
-                )?;
+                if pg != 0 {
+                    self.launch(
+                        "attn_merge_gate",
+                        (nh as u32, nt as u32),
+                        256,
+                        0,
+                        &[Arg::Ptr(pp), Arg::Ptr(pg), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
+                    )?;
+                } else {
+                    self.launch(
+                        "attn_merge",
+                        (nh as u32, nt as u32),
+                        256,
+                        0,
+                        &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
+                    )?;
+                }
+            } else if let Some(g) = gate {
+                let nq = nh * hd;
+                crate::Backend::sigmoid_mul(self, g, nq, a.out, a.out, nt, nq)?;
             }
             return Ok(());
         }
         if swa == 0 || a.n_kv <= swa {
-            return self.attention_impl(a);
+            self.attention_impl(a)?;
+            if let Some(g) = gate {
+                let nq = nh * hd;
+                crate::Backend::sigmoid_mul(self, g, nq, a.out, a.out, nt, nq)?;
+            }
+            return Ok(());
         }
         let win = a.n_kv.min(swa);
         let want = (6 * self.info.sm_count as usize).div_ceil(nh * nt);
@@ -268,13 +295,23 @@ impl NvBackend {
                 Arg::U32(swa as u32),
             ],
         )?;
-        self.launch(
-            "attn_merge",
-            (nh as u32, nt as u32),
-            256,
-            0,
-            &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
-        )
+        if pg != 0 {
+            self.launch(
+                "attn_merge_gate",
+                (nh as u32, nt as u32),
+                256,
+                0,
+                &[Arg::Ptr(pp), Arg::Ptr(pg), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
+            )
+        } else {
+            self.launch(
+                "attn_merge",
+                (nh as u32, nt as u32),
+                256,
+                0,
+                &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
+            )
+        }
     }
 
     pub(crate) fn gdn_delta_impl(&mut self, a: &GdnArgs) -> Result<()> {
