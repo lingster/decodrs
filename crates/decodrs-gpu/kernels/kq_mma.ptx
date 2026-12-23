@@ -102,8 +102,20 @@
 #endmacro
 
 #macro KQ_MMA_BODY NJ, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
-    .reg .b32 %c<4>, %e<4>, %a<4>, %b<2>, %m<2>, %dd, %ra<2>, %qoff, %slo, %shi, %R<2>;
+#def USE_SSM $(MIN && (NJ >= 3))
+    .reg .b32 %c<4>, %a<4>, %b<2>, %m<2>, %dd, %ra<2>, %qoff, %slo, %shi, %R<2>;
+#if NJ >= 4
+    .reg .b32 %ab, %adx;
+#endif
     .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb;
+#if USE_SSM
+    .reg .b32 %assm;
+    .reg .f32 %ef<2>;
+#else
+#if MIN
+    .reg .b32 %e<4>;
+#endif
+#endif
     .reg .f32 %tot<$(4 * NJ)>, %acc<$(4 * NJ)>, %ws<8>, %wo<4>, %rs<16>, %ro<8>, %dx<2>, %kd, %kdm;
     .reg .b16 %h<2>;
 #if TABLE
@@ -115,6 +127,44 @@
 #endrep
 #endrep
     #MMA_PROLOGUE $(32 * (16 * (LO + HI) + 8 + 4 * DSEC)), $((2 * 32 * (16 * (LO + HI) + 8 + 4 * DSEC) / 16 + 127) / 128), $(8 * NJ)
+#if USE_SSM
+    // CTA-wide precompute of S_f32[tok, b] = float(sum_{k=0..31} x_q[tok, 32*b+k])
+    // BEFORE decoding row scales so %rs/%ro/%acc are not yet live.
+    {
+        .reg .b32 %ssm, %one, %sum, %s<4>, %idx, %ptr;
+        add.u32 %ssm, %xo, $(128 + (8 * NJ > 32) * (32 * NJ - 128));
+        shl.b32 %t, %q4, 5;
+        add.u32 %assm, %ssm, %t;
+        mov.b32 %one, 0x01010101;
+#rep k 0 $((32 * NJ + 127) / 128)
+        add.u32 %idx, %th, $(128 * k);
+        shr.u32 %t, %idx, 2;
+        setp.lt.u32 %p, %t, %ntok;
+        @!%p bra L_sskip$(UID)_$(k);
+        and.b32 %u, %idx, 3;
+        shl.b32 %u, %u, 5;
+        mad.lo.u32 %ptr, %t, 144, %asm;
+        add.u32 %ptr, %ptr, %u;
+        ld.shared.v4.u32 {%s0, %s1, %s2, %s3}, [%ptr];
+        mov.u32 %sum, 0;
+        dp4a.s32.s32 %sum, %one, %s0, %sum;
+        dp4a.s32.s32 %sum, %one, %s1, %sum;
+        dp4a.s32.s32 %sum, %one, %s2, %sum;
+        dp4a.s32.s32 %sum, %one, %s3, %sum;
+        ld.shared.v4.u32 {%s0, %s1, %s2, %s3}, [%ptr + 16];
+        dp4a.s32.s32 %sum, %one, %s0, %sum;
+        dp4a.s32.s32 %sum, %one, %s1, %sum;
+        dp4a.s32.s32 %sum, %one, %s2, %sum;
+        dp4a.s32.s32 %sum, %one, %s3, %sum;
+        cvt.rn.f32.s32 %ef0, %sum;
+        shl.b32 %t, %idx, 2;
+        add.u32 %t, %t, %ssm;
+        st.shared.f32 [%t], %ef0;
+L_sskip$(UID)_$(k):
+#endrep
+    }
+    bar.sync 0;
+#endif
     // per-thread decode offsets and shifts (q4)
 #if LO == 4
     shr.u32 %qoff, %q4, 1;
@@ -137,6 +187,13 @@
     mad.lo.u32 %ra1, %R1, 16, %bsm;
     #KQ_ROW_SCALES 0, %R0, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
     #KQ_ROW_SCALES 1, %R1, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
+#if NJ >= 4
+    mad.lo.u32 %ab, %r4, 144, %asm;
+    shl.b32 %u, %q4, 2;
+    add.u32 %ab, %ab, %u;
+    shl.b32 %t, %q4, 1;
+    mad.lo.u32 %adx, %t, 144, %asm;
+#endif
 #rep j 0 NJ
 #rep i 0 4
     mov.f32 %acc$(j * 4 + i), 0f00000000;
@@ -151,28 +208,47 @@
     #KQ_A %a$(i), %ra$(i % 2), $(b * 512 + 8 * (i / 2)), $(LO * 512 + 4 * b), $(4 * (i / 2)), $(LO), $(HI), $(BIAS), $(TABLE)
 #endrep
 #rep j 0 NJ
+#if NJ >= 4
+    ld.shared.u32 %b0, [%ab + $(j * 8 * 144 + 32 * b)];
+    ld.shared.u32 %b1, [%ab + $(j * 8 * 144 + 32 * b + 16)];
+#else
     mad.lo.u32 %t, %r4, 144, %asm;
     shl.b32 %u, %q4, 2;
     add.u32 %t, %t, %u;
     ld.shared.u32 %b0, [%t + $(j * 8 * 144 + 32 * b)];
     ld.shared.u32 %b1, [%t + $(j * 8 * 144 + 32 * b + 16)];
+#endif
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {0, 0, 0, 0};
-#if MIN
+#if MIN && (USE_SSM == 0)
     mov.b32 %u, 0x01010101;
     mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%e0, %e1, %e2, %e3}, {%u, %u, %u, %u}, {%b0, %b1}, {0, 0, 0, 0};
 #endif
+#if NJ >= 4
+    ld.shared.f32 %dx0, [%adx + $(j * 8 * 144 + 128 + 4 * b)];
+    ld.shared.f32 %dx1, [%adx + $(j * 8 * 144 + 144 + 128 + 4 * b)];
+#else
     shl.b32 %t, %q4, 1;
     mad.lo.u32 %t, %t, 144, %asm;
     ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * b)];
     ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * b)];
+#endif
+#if USE_SSM
+    ld.shared.f32 %ef0, [%assm + $(j * 128 + 4 * b)];
+    ld.shared.f32 %ef1, [%assm + $(j * 128 + 16 + 4 * b)];
+#endif
 #rep i 0 4
     mul.rn.f32 %pr, %rs$(8 * (i / 2) + b), %dx$(i % 2);
     cvt.rn.f32.s32 %fi, %c$(i);
     fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#if USE_SSM
+    mul.rn.f32 %pr, %ro$(4 * (i / 2) + b), %dx$(i % 2);
+    fma.rn.f32 %acc$(j * 4 + i), %ef$(i % 2), %pr, %acc$(j * 4 + i);
+#else
 #if MIN
     mul.rn.f32 %pr, %ro$(4 * (i / 2) + b), %dx$(i % 2);
     cvt.rn.f32.s32 %fi, %e$(i);
     fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#endif
 #endif
 #endrep
 #endrep
@@ -193,15 +269,24 @@
 #endrep
 #endif
 #rep j 0 NJ
+#if NJ >= 4
+    ld.shared.u32 %b0, [%ab + $(j * 8 * 144 + 16 * u)];
+#else
     mad.lo.u32 %t, %r4, 144, %asm;
     shl.b32 %u, %q4, 2;
     add.u32 %t, %t, %u;
     ld.shared.u32 %b0, [%t + $(j * 8 * 144 + 16 * u)];
+#endif
     mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1}, {%b0}, {0, 0, 0, 0};
+#if NJ >= 4
+    ld.shared.f32 %dx0, [%adx + $(j * 8 * 144 + 128 + 4 * (u / 2))];
+    ld.shared.f32 %dx1, [%adx + $(j * 8 * 144 + 144 + 128 + 4 * (u / 2))];
+#else
     shl.b32 %t, %q4, 1;
     mad.lo.u32 %t, %t, 144, %asm;
     ld.shared.f32 %dx0, [%t + $(j * 8 * 144 + 128 + 4 * (u / 2))];
     ld.shared.f32 %dx1, [%t + $(j * 8 * 144 + 144 + 128 + 4 * (u / 2))];
+#endif
 #rep i 0 4
     mul.rn.f32 %pr, %rs$(8 * (i / 2) + u), %dx$(i % 2);
     cvt.rn.f32.s32 %fi, %c$(i);

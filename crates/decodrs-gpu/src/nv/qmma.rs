@@ -113,9 +113,10 @@ impl NvBackend {
         let tn = 8 * nj;
         let name = kernel(w.fmt, QVar::Mma(nj)).ok_or_else(|| crate::Error::Unavailable(format!("{:?}: no tensor-core kernel", w.fmt)))?;
         // two stages of (two weight cells, tn x 144 activation bytes), the
-        // pair ids and x offsets
+        // pair ids and x offsets, plus tn x 4 f32 activation sums for MIN formats
         // (NVFP4: + the 256-entry ue4m3 table)
-        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256.max(8 * tn) + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 } + table_bytes(w.fmt);
+        let min_smem = if nj >= 3 && matches!(w.fmt.image(), crate::qmat::QFmt::Q4K | crate::qmat::QFmt::Q5K) { 16 * tn } else { 0 };
+        let smem = 2 * (2 * w.fmt.cell_bytes() + tn * 144) + 256.max(8 * tn) + min_smem + if w.fmt.image() == crate::qmat::QFmt::Nvfp4 { 1024 } else { 0 } + table_bytes(w.fmt);
         if smem > 48 * 1024 {
             self.set_max_smem(name, 96 * 1024)?;
         }
