@@ -54,6 +54,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
     ("attention", 42, 2048),
     ("attention_swa", 42, 2048),
+    ("muse_attn_tc", 128, 16 * 1024),
     // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;
     // full occupancy (6 CTAs x 256 threads per SM) needs <= 42 regs and
     // <= 16 KiB shared each (6 x 14.3 KiB < 100 KiB)

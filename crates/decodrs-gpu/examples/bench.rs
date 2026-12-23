@@ -1031,7 +1031,7 @@ fn main() {
         attn_pair();
         return;
     }
-    if has("attn") {
+    if has("attn") && !has("muse") {
         attn_depths();
         return;
     }
@@ -1057,6 +1057,15 @@ fn main() {
     let mut rep = Report { recs: Vec::new(), quick: has("--quick") };
     // ---- multi-sequence serving: `bench -- rows [--only SUBSTR] [--json F]`
     // times only the rows-per-pass entries whose name contains SUBSTR
+    if has("muse") {
+        // bench -- muse [--only SUBSTR] [--rs 1,256] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        serving_muse::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs);
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
     if has("fxprof") {
         serving_fx::profile(&mut nv, &rep, val("--only").as_deref());
         return;
@@ -1107,15 +1116,6 @@ fn main() {
         use decodrs_gpu::nv::qmat::QKernels;
         let k = if has("--plain") { QKernels::Plain } else if has("--mv") { QKernels::Mv } else if has("--mma") { QKernels::Mma } else { QKernels::Auto };
         serving_qmat::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, k);
-        if let Some(path) = val("--json") {
-            serving_rows::write_json(&path, &rep.recs);
-        }
-        return;
-    }
-    if has("muse") {
-        // bench -- muse [--only SUBSTR] [--rs 1,256] [--json F]
-        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
-        serving_muse::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs);
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
         }
