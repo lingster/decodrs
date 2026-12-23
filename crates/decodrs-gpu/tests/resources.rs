@@ -53,6 +53,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("select_ge", 42, 0),
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
     ("attention", 42, 2048),
+    ("attention_swa", 42, 2048),
     // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;
     // full occupancy (6 CTAs x 256 threads per SM) needs <= 42 regs and
     // <= 16 KiB shared each (6 x 14.3 KiB < 100 KiB)
@@ -214,6 +215,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("store_f16", 42, 0),
     ("regroup_heads", 42, 0),
     ("rope", 42, 0),
+    ("rope_norm", 42, 0),
+    ("logit_softcap", 42, 0),
     // --- multi-sequence serving ---
     // exact multi-row mat-vec, one entry per column count (shared memory is
     // dynamic, 14.6 KiB per four columns): a matrix row's NC partial sums,

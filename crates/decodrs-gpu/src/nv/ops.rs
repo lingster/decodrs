@@ -498,6 +498,37 @@ impl Backend for NvBackend {
         self.launch_1d("rope", n, 256, &args)
     }
 
+    fn rope_norm(&mut self, x: View, cs: View, n_tok: usize, n_head: usize, hd: usize, n_rot: usize) -> Result<()> {
+        self.enter()?;
+        if n_rot % 2 != 0 || n_rot > hd {
+            return Err(shape("rope_norm: n_rot must be even and <= hd"));
+        }
+        let n = n_tok * n_head * (n_rot / 2);
+        let args = [
+            Arg::Ptr(self.ptr_f32(x, n_tok * n_head * hd)?),
+            Arg::Ptr(self.ptr_f32(cs, n_tok * n_rot)?),
+            Arg::U32(n_tok as u32),
+            Arg::U32(n_head as u32),
+            Arg::U32(hd as u32),
+            Arg::U32(n_rot as u32),
+        ];
+        self.launch_1d("rope_norm", n, 256, &args)
+    }
+
+    fn logit_softcap(&mut self, x: View, n: usize, scale: f32, softcap: f32) -> Result<()> {
+        self.enter()?;
+        if n == 0 {
+            return Ok(());
+        }
+        let args = [
+            Arg::Ptr(self.ptr_f32(x, n)?),
+            Arg::U32(n as u32),
+            Arg::F32(scale),
+            Arg::F32(softcap),
+        ];
+        self.launch_1d("logit_softcap", n, 256, &args)
+    }
+
     fn store_f16(&mut self, x: View, dst: View, n: usize) -> Result<()> {
         self.enter()?;
         if dst.off % 2 != 0 {
@@ -526,6 +557,11 @@ impl Backend for NvBackend {
     fn attention(&mut self, a: &AttnArgs) -> Result<()> {
         self.enter()?;
         self.attention_impl(a)
+    }
+
+    fn attention_swa(&mut self, a: &AttnArgs, swa: usize) -> Result<()> {
+        self.enter()?;
+        self.attention_swa_impl(a, swa)
     }
 
     // ---------------------------------------------------- gated delta net

@@ -62,6 +62,9 @@ mod serving_ink_attn;
 // Qwen3.8-Flash-Next's attention ops (`bench -- q4-attn`)
 #[path = "serving/q4_attn.rs"]
 mod serving_q4_attn;
+// Muse-Glimmer-1.5-30B's real shapes (`bench -- muse`)
+#[path = "serving/muse.rs"]
+mod serving_muse;
 
 const N_EMBD: usize = 5120;
 const N_FF: usize = 17408;
@@ -1104,6 +1107,15 @@ fn main() {
         use decodrs_gpu::nv::qmat::QKernels;
         let k = if has("--plain") { QKernels::Plain } else if has("--mv") { QKernels::Mv } else if has("--mma") { QKernels::Mma } else { QKernels::Auto };
         serving_qmat::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs, k);
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
+    if has("muse") {
+        // bench -- muse [--only SUBSTR] [--rs 1,256] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        serving_muse::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs);
         if let Some(path) = val("--json") {
             serving_rows::write_json(&path, &rep.recs);
         }

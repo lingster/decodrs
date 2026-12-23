@@ -306,6 +306,40 @@ impl Backend for CpuBackend {
         self.wr(x, &v)
     }
 
+    fn rope_norm(&mut self, x: View, cs: View, n_tok: usize, n_head: usize, hd: usize, n_rot: usize) -> Result<()> {
+        let half = n_rot / 2;
+        let mut v = self.rd(x, n_tok * n_head * hd)?;
+        let c = self.rd(cs, n_tok * half * 2)?;
+        for t in 0..n_tok {
+            for h in 0..n_head {
+                let base = (t * n_head + h) * hd;
+                for i in 0..half {
+                    let (co, si) = (c[(t * half + i) * 2], c[(t * half + i) * 2 + 1]);
+                    let x0 = v[base + 2 * i];
+                    let x1 = v[base + 2 * i + 1];
+                    v[base + 2 * i] = x0 * co - x1 * si;
+                    v[base + 2 * i + 1] = x0 * si + x1 * co;
+                }
+            }
+        }
+        self.wr(x, &v)
+    }
+
+    fn logit_softcap(&mut self, x: View, n: usize, scale: f32, softcap: f32) -> Result<()> {
+        let mut v = self.rd(x, n)?;
+        if softcap > 0.0 {
+            let inv = 1.0 / softcap;
+            for f in &mut v {
+                *f = softcap * (*f * scale * inv).tanh();
+            }
+        } else {
+            for f in &mut v {
+                *f *= scale;
+            }
+        }
+        self.wr(x, &v)
+    }
+
     fn store_f16(&mut self, x: View, dst: View, n: usize) -> Result<()> {
         let v = self.rd(x, n)?;
         let mut b = Vec::with_capacity(n * 2);
@@ -332,6 +366,10 @@ impl Backend for CpuBackend {
     }
 
     fn attention(&mut self, a: &AttnArgs) -> Result<()> {
+        self.attention_swa(a, 0)
+    }
+
+    fn attention_swa(&mut self, a: &AttnArgs, swa: usize) -> Result<()> {
         let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
         if nkv == 0 || nh % nkv != 0 || a.n_kv < nt {
             return Err(Error::Shape("attention: bad head counts / n_kv".into()));
@@ -344,11 +382,12 @@ impl Backend for CpuBackend {
         let mut scores = vec![0f32; a.n_kv];
         for t in 0..nt {
             let last = a.n_kv - nt + t; // inclusive
+            let j0 = if swa > 0 { (last + 1).saturating_sub(swa) } else { 0 };
             for h in 0..nh {
                 let kvh = h / group;
                 let qv = &q[(t * nh + h) * hd..(t * nh + h + 1) * hd];
                 let mut mx = f32::NEG_INFINITY;
-                for j in 0..=last {
+                for j in j0..=last {
                     let kv = &kc[(j * nkv + kvh) * hd..(j * nkv + kvh + 1) * hd];
                     let mut s = 0f64;
                     for i in 0..hd {
@@ -359,7 +398,7 @@ impl Backend for CpuBackend {
                 }
                 let mut den = 0f64;
                 let mut acc = vec![0f64; hd];
-                for j in 0..=last {
+                for j in j0..=last {
                     let p = ((scores[j] - mx) as f64).exp();
                     den += p;
                     let vv = &vc[(j * nkv + kvh) * hd..(j * nkv + kvh + 1) * hd];

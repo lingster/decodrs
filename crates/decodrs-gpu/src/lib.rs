@@ -538,6 +538,20 @@ pub trait Backend {
     /// (see [`host::mrope_table`]).
     fn rope(&mut self, x: View, cs: View, n_tok: usize, n_head: usize, hd: usize, n_rot: usize) -> Result<()>;
 
+    /// Rotary embedding, in place, NORM (adjacent) pairing (`LLAMA_ROPE_TYPE_NORM`):
+    /// `(x[2*i], x[2*i + 1]) -> (x0*cos - x1*sin, x0*sin + x1*cos)`.
+    fn rope_norm(&mut self, x: View, cs: View, n_tok: usize, n_head: usize, hd: usize, n_rot: usize) -> Result<()> {
+        let _ = (x, cs, n_tok, n_head, hd, n_rot);
+        Err(Error::Unavailable(format!("{}: rope_norm not implemented", self.name())))
+    }
+
+    /// In-place logit scaling and optional tanh softcap:
+    /// `x[i] = softcap > 0 ? softcap * tanh(x[i] * scale / softcap) : x[i] * scale`.
+    fn logit_softcap(&mut self, x: View, n: usize, scale: f32, softcap: f32) -> Result<()> {
+        let _ = (x, n, scale, softcap);
+        Err(Error::Unavailable(format!("{}: logit_softcap not implemented", self.name())))
+    }
+
     /// Convert `n` f32 at `x` to IEEE f16 (round to nearest even) at `dst`.
     /// This is how K/V rows are appended to a KV cache.
     fn store_f16(&mut self, x: View, dst: View, n: usize) -> Result<()>;
@@ -556,6 +570,16 @@ pub trait Backend {
     ///
     /// `out[t, h, :] = sum_j softmax_j(scale * <q[t,h], K[j,kvh]>) * V[j,kvh]`
     fn attention(&mut self, a: &AttnArgs) -> Result<()>;
+
+    /// Causal attention with an optional sliding window `swa` (`swa == 0` means full causal).
+    /// Query `t` at position `p = n_kv - n_tok + t` attends `max(0, p + 1 - swa) ..= p`.
+    fn attention_swa(&mut self, a: &AttnArgs, swa: usize) -> Result<()> {
+        if swa == 0 || a.n_kv <= swa {
+            self.attention(a)
+        } else {
+            Err(Error::Unavailable(format!("{}: attention_swa not implemented", self.name())))
+        }
+    }
 
     // ---------------------------------------------------- gated delta net
 
