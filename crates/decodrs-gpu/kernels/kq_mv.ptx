@@ -72,3 +72,18 @@
     #KQ_MV_BODY 0, 4, 0, 32, 0, 0, 1, 1, 0, 0
 }
 #def SPLITK 0
+
+#MV_PARAMS q4k_mv_r1
+{
+    #Q4K_MV_R1_BODY 0
+}
+
+#MV_MANY_PARAMS q4k_mv_many_r1
+{
+    #Q4K_MV_R1_BODY 1
+}
+
+#MV_PARAMS q4k_mv_glu_r1
+{
+    #Q4K_MV_R1_BODY 3
+}
