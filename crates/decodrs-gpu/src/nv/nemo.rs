@@ -518,6 +518,30 @@ impl NvBackend {
         let pst = self.ptr_f32(a.state, a.h * a.v * a.d)?;
         let po = self.ptr_f32(a.out, a.n_tok * hv)?;
         if a.d == 128 && a.v == 64 && a.r == 3 {
+            if a.n_tok == 1 {
+                return self.launch(
+                    "nemo_gdp_r1",
+                    (a.h as u32, 1),
+                    512,
+                    0,
+                    &[
+                        Arg::Ptr(pqkv),
+                        Arg::Ptr(pgate),
+                        Arg::Ptr(palpha),
+                        Arg::Ptr(pbeta),
+                        Arg::Ptr(pdt),
+                        Arg::Ptr(pa),
+                        Arg::Ptr(pn),
+                        Arg::Ptr(pst),
+                        Arg::Ptr(po),
+                        Arg::U32(a.h as u32),
+                        Arg::F32(a.decay_min),
+                        Arg::F32(a.eps_l2),
+                        Arg::F32(a.eps_norm),
+                        Arg::F32(1.0 / (a.d as f32).sqrt()),
+                    ],
+                );
+            }
             let units = a.n_tok * a.h;
             let kq = self.scratch("nemo_gdp_kq", units * 512 * 4)?;
             let sc = self.scratch("nemo_gdp_sc", units * 4 * 4)?;
