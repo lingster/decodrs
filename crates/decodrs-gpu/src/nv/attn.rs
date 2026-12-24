@@ -195,12 +195,9 @@ impl NvBackend {
                         Arg::F32(a.scale),
                         Arg::U32(swa as u32),
                         Arg::U32(group as u32),
+                        Arg::Ptr(pg),
                     ],
                 )?;
-                if let Some(g) = gate {
-                    let nq = nh * hd;
-                    crate::Backend::sigmoid_mul(self, g, nq, a.out, a.out, nt, nq)?;
-                }
                 return Ok(());
             }
             let win = if swa > 0 { a.n_kv.min(swa) } else { a.n_kv };
@@ -240,6 +237,7 @@ impl NvBackend {
                     Arg::U32(klen as u32),
                     Arg::U32(swa as u32),
                     Arg::U32(group as u32),
+                    Arg::Ptr(pg),
                 ],
             )?;
             if nsplit > 1 {
@@ -260,9 +258,6 @@ impl NvBackend {
                         &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
                     )?;
                 }
-            } else if let Some(g) = gate {
-                let nq = nh * hd;
-                crate::Backend::sigmoid_mul(self, g, nq, a.out, a.out, nt, nq)?;
             }
             return Ok(());
         }

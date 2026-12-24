@@ -754,6 +754,25 @@ pub trait Backend {
         self.add(x, o, x, n_tok * dim)
     }
 
+    /// Fused post-RMSNorm + residual add + next pre-RMSNorm:
+    /// `x[t] += rms(o[t], post_eps) * post_w; h[t] = rms(x[t], next_eps) * next_w`.
+    #[allow(clippy::too_many_arguments)]
+    fn muse_rms_add_norm(
+        &mut self,
+        o: View,
+        post_w: View,
+        x: View,
+        next_w: View,
+        h: View,
+        n_tok: usize,
+        dim: usize,
+        post_eps: f32,
+        next_eps: f32,
+    ) -> Result<()> {
+        self.muse_rms_add(o, post_w, x, n_tok, dim, post_eps)?;
+        self.norm(NormKind::Rms, x, dim, h, n_tok, dim, Some(next_w), next_eps)
+    }
+
     /// Pause/resume CUDA-graph pass replay when supported (no-op on CPU).
     fn set_replay_paused(&mut self, _paused: bool) -> Result<()> {
         Ok(())

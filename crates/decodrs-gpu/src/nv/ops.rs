@@ -737,6 +737,49 @@ impl Backend for NvBackend {
         )
     }
 
+    fn muse_rms_add_norm(
+        &mut self,
+        o: View,
+        post_w: View,
+        x: View,
+        next_w: View,
+        h: View,
+        n_tok: usize,
+        dim: usize,
+        post_eps: f32,
+        next_eps: f32,
+    ) -> Result<()> {
+        self.enter()?;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let po = self.ptr_f32(o, n_tok * dim)?;
+        let ppw = self.ptr_f32(post_w, dim)?;
+        let px = self.ptr_f32(x, n_tok * dim)?;
+        let pnw = self.ptr_f32(next_w, dim)?;
+        let ph = self.ptr_f32(h, n_tok * dim)?;
+        if dim % 4 != 0 || (po | ppw | px | pnw | ph) % 16 != 0 {
+            self.muse_rms_add(o, post_w, x, n_tok, dim, post_eps)?;
+            return self.norm(NormKind::Rms, x, dim, h, n_tok, dim, Some(next_w), next_eps);
+        }
+        self.launch(
+            "muse_rms_add_norm",
+            (n_tok as u32, 1),
+            256,
+            0,
+            &[
+                Arg::Ptr(po),
+                Arg::Ptr(ppw),
+                Arg::Ptr(px),
+                Arg::Ptr(pnw),
+                Arg::Ptr(ph),
+                Arg::U32(dim as u32),
+                Arg::F32(post_eps),
+                Arg::F32(next_eps),
+            ],
+        )
+    }
+
     fn set_replay_paused(&mut self, paused: bool) -> Result<()> {
         self.set_pass_replay_paused(paused)
     }

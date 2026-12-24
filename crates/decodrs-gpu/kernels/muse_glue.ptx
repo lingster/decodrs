@@ -486,3 +486,157 @@ L_st:
 L_done:
     ret;
 }
+
+// ---------------------------------------------------------------------
+// muse_rms_add_norm(o, post_w, x, next_w, h, dim, post_eps, next_eps):
+//   grid = (n_tok, 1), block = 256.
+//   Fuses: x[t] += rms(o[t], post_eps) * post_w;
+//          h[t]  = rms(x[t], next_eps) * next_w;
+//   Eliminates 104 launches/pass and keeps x hot in L1 cache.
+// ---------------------------------------------------------------------
+.visible .entry muse_rms_add_norm(
+    .param .u64 p_o, .param .u64 p_pw, .param .u64 p_x,
+    .param .u64 p_nw, .param .u64 p_h,
+    .param .u32 p_dim, .param .f32 p_peps, .param .f32 p_neps)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %me, %dim, %g, %i, %r, %t, %dim4;
+    .reg .b64 %o, %pw, %x, %nw, %h, %off, %a, %b, %c, %step;
+    .reg .f32 %ss, %f0, %f1, %f2, %f3, %w0, %w1, %w2, %w3, %x0, %x1, %x2, %x3, %ft, %eps, %sc;
+
+    ld.param.u64 %o, [p_o];
+    ld.param.u64 %pw, [p_pw];
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %nw, [p_nw];
+    ld.param.u64 %h, [p_h];
+    ld.param.u32 %dim, [p_dim];
+    mov.u32 %me, %tid.x;
+    mov.u32 %g, %ctaid.x;
+    mul.lo.u32 %t, %g, %dim;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %o, %o, %off;
+    add.u64 %x, %x, %off;
+    add.u64 %h, %h, %off;
+
+    shr.u32 %dim4, %dim, 2;
+    mov.u64 %step, 4096;
+    // Pass 1: RMS of o
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %me;
+    mul.wide.u32 %off, %me, 16;
+    add.u64 %a, %o, %off;
+    setp.ge.u32 %p, %i, %dim4;
+    @%p bra L_n1_done;
+L_n1:
+    ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%a];
+    fma.rn.f32 %ss, %f0, %f0, %ss;
+    fma.rn.f32 %ss, %f1, %f1, %ss;
+    fma.rn.f32 %ss, %f2, %f2, %ss;
+    fma.rn.f32 %ss, %f3, %f3, %ss;
+    add.u64 %a, %a, %step;
+    add.u32 %i, %i, 256;
+    setp.lt.u32 %p, %i, %dim4;
+    @%p bra L_n1;
+L_n1_done:
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, mg_sm;
+    add.u32 %t, %t, %r;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+#rep wi 0 8
+    ld.shared.f32 %f0, [%r + $(4 * wi)];
+    add.f32 %ss, %ss, %f0;
+#endrep
+    ld.param.f32 %eps, [p_peps];
+    cvt.rn.f32.u32 %f0, %dim;
+    div.rn.f32 %ss, %ss, %f0;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+
+    // Pass 2: x += o * sc * post_w, and accumulate sum(x^2) in the same loop
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %me;
+    mul.wide.u32 %off, %me, 16;
+    add.u64 %a, %o, %off;
+    add.u64 %b, %pw, %off;
+    add.u64 %c, %x, %off;
+    setp.ge.u32 %p, %i, %dim4;
+    @%p bra L_n2_done;
+L_n2:
+    ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%a];
+    ld.global.nc.v4.f32 {%w0, %w1, %w2, %w3}, [%b];
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%c];
+    mul.f32 %f0, %f0, %sc;
+    mul.f32 %f1, %f1, %sc;
+    mul.f32 %f2, %f2, %sc;
+    mul.f32 %f3, %f3, %sc;
+    fma.rn.f32 %x0, %f0, %w0, %x0;
+    fma.rn.f32 %x1, %f1, %w1, %x1;
+    fma.rn.f32 %x2, %f2, %w2, %x2;
+    fma.rn.f32 %x3, %f3, %w3, %x3;
+    st.global.v4.f32 [%c], {%x0, %x1, %x2, %x3};
+    fma.rn.f32 %ss, %x0, %x0, %ss;
+    fma.rn.f32 %ss, %x1, %x1, %ss;
+    fma.rn.f32 %ss, %x2, %x2, %ss;
+    fma.rn.f32 %ss, %x3, %x3, %ss;
+    add.u64 %a, %a, %step;
+    add.u64 %b, %b, %step;
+    add.u64 %c, %c, %step;
+    add.u32 %i, %i, 256;
+    setp.lt.u32 %p, %i, %dim4;
+    @%p bra L_n2;
+L_n2_done:
+    #WARPSUM %ss, %r, %ft
+    shr.u32 %t, %me, 5;
+    shl.b32 %t, %t, 2;
+    mov.u32 %r, mg_sm;
+    add.u32 %t, %t, %r;
+    bar.sync 0;
+    st.shared.f32 [%t], %ss;
+    bar.sync 0;
+    mov.f32 %ss, 0f00000000;
+#rep wi 0 8
+    ld.shared.f32 %f0, [%r + $(4 * wi)];
+    add.f32 %ss, %ss, %f0;
+#endrep
+    ld.param.f32 %eps, [p_neps];
+    cvt.rn.f32.u32 %f0, %dim;
+    div.rn.f32 %ss, %ss, %f0;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+
+    // Pass 3: h = x * sc * next_w (x is hot in L1)
+    mov.u32 %i, %me;
+    mul.wide.u32 %off, %me, 16;
+    add.u64 %a, %x, %off;
+    add.u64 %b, %nw, %off;
+    add.u64 %c, %h, %off;
+    setp.ge.u32 %p, %i, %dim4;
+    @%p bra L_done;
+L_n3:
+    ld.global.v4.f32 {%x0, %x1, %x2, %x3}, [%a];
+    ld.global.nc.v4.f32 {%w0, %w1, %w2, %w3}, [%b];
+    mul.f32 %x0, %x0, %sc;
+    mul.f32 %x1, %x1, %sc;
+    mul.f32 %x2, %x2, %sc;
+    mul.f32 %x3, %x3, %sc;
+    mul.f32 %x0, %x0, %w0;
+    mul.f32 %x1, %x1, %w1;
+    mul.f32 %x2, %x2, %w2;
+    mul.f32 %x3, %x3, %w3;
+    st.global.v4.f32 [%c], {%x0, %x1, %x2, %x3};
+    add.u64 %a, %a, %step;
+    add.u64 %b, %b, %step;
+    add.u64 %c, %c, %step;
+    add.u32 %i, %i, 256;
+    setp.lt.u32 %p, %i, %dim4;
+    @%p bra L_n3;
+L_done:
+    ret;
+}

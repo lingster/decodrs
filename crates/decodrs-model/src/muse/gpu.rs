@@ -323,14 +323,16 @@ impl<B: Backend> MuseGpu<B> {
         // Pause CUDA graph replay for multi-token prefill chunks; keep it active for decode (nt == 1).
         self.be.set_replay_paused(nt > 1).map_err(de)?;
 
+        // Initial pre-attention RMSNorm for layer 0 (subsequent layers fuse into previous muse_rms_add_norm)
+        if !self.w.layers.is_empty() {
+            self.be
+                .norm(NormKind::Rms, self.a.x.into(), ne, self.a.h.into(), nt, ne, Some(self.w.layers[0].attn_norm.into()), eps)
+                .map_err(de)?;
+        }
+
         for il in 0..self.hp.n_layer {
             let lw = &self.w.layers[il];
             let (kc, vc) = self.kv[il];
-
-            // Pre-attention RMSNorm
-            self.be
-                .norm(NormKind::Rms, self.a.x.into(), ne, self.a.h.into(), nt, ne, Some(lw.attn_norm.into()), eps)
-                .map_err(de)?;
 
             // Q, K, V, Gate projections + fused QK-norm + optional NORM RoPE + f16 K/V cache append
             let is_swa = self.hp.is_swa[il];
@@ -438,15 +440,20 @@ impl<B: Backend> MuseGpu<B> {
                 )
                 .map_err(de)?;
 
-            // Output projection + fused post-attention RMSNorm (1e-8) + residual add
+            // Output projection + fused post-attention RMSNorm (1e-8) + residual add + pre-FFN RMSNorm
             self.be.linear_q(&lw.wo, self.a.attn_out.into(), self.a.o.into(), nt).map_err(de)?;
             self.be
-                .muse_rms_add(self.a.o.into(), lw.attn_post_norm.into(), self.a.x.into(), nt, ne, post_eps)
-                .map_err(de)?;
-
-            // Pre-FFN RMSNorm
-            self.be
-                .norm(NormKind::Rms, self.a.x.into(), ne, self.a.h.into(), nt, ne, Some(lw.ffn_norm.into()), eps)
+                .muse_rms_add_norm(
+                    self.a.o.into(),
+                    lw.attn_post_norm.into(),
+                    self.a.x.into(),
+                    lw.ffn_norm.into(),
+                    self.a.h.into(),
+                    nt,
+                    ne,
+                    post_eps,
+                    eps,
+                )
                 .map_err(de)?;
 
             // SwiGLU FFN
@@ -462,19 +469,52 @@ impl<B: Backend> MuseGpu<B> {
                 }
             }
 
-            // Fused post-FFN RMSNorm (1e-8) + residual add
-            self.be
-                .muse_rms_add(self.a.o.into(), lw.ffn_post_norm.into(), self.a.x.into(), nt, ne, post_eps)
-                .map_err(de)?;
+            // Fused post-FFN RMSNorm (1e-8) + residual add (+ next layer's attn_norm or output_norm)
+            if il + 1 < self.hp.n_layer {
+                let next_w = self.w.layers[il + 1].attn_norm;
+                self.be
+                    .muse_rms_add_norm(
+                        self.a.o.into(),
+                        lw.ffn_post_norm.into(),
+                        self.a.x.into(),
+                        next_w.into(),
+                        self.a.h.into(),
+                        nt,
+                        ne,
+                        post_eps,
+                        eps,
+                    )
+                    .map_err(de)?;
+            } else if want_logits && nt == 1 {
+                self.be
+                    .muse_rms_add_norm(
+                        self.a.o.into(),
+                        lw.ffn_post_norm.into(),
+                        self.a.x.into(),
+                        self.w.output_norm.into(),
+                        self.a.h.into(),
+                        1,
+                        ne,
+                        post_eps,
+                        eps,
+                    )
+                    .map_err(de)?;
+            } else {
+                self.be
+                    .muse_rms_add(self.a.o.into(), lw.ffn_post_norm.into(), self.a.x.into(), nt, ne, post_eps)
+                    .map_err(de)?;
+            }
         }
 
         self.n_past = new_n_kv;
 
         if want_logits {
-            let last_x = self.a.x.at_f32((nt - 1) * ne);
-            self.be
-                .norm(NormKind::Rms, last_x, ne, self.a.h.into(), 1, ne, Some(self.w.output_norm.into()), eps)
-                .map_err(de)?;
+            if nt > 1 || self.w.layers.is_empty() {
+                let last_x = self.a.x.at_f32((nt - 1) * ne);
+                self.be
+                    .norm(NormKind::Rms, last_x, ne, self.a.h.into(), 1, ne, Some(self.w.output_norm.into()), eps)
+                    .map_err(de)?;
+            }
             self.be.linear_q(&self.w.output, self.a.h.into(), self.a.logits.into(), 1).map_err(de)?;
             self.be
                 .logit_softcap(

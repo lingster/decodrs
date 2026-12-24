@@ -30,7 +30,7 @@
     .param .u64 p_out,
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
     .param .f32 p_scale, .param .u32 p_nsplit, .param .u32 p_klen, .param .u32 p_swa,
-    .param .u32 p_group)
+    .param .u32 p_group, .param .u64 p_gate)
 .maxntid 128, 1, 1
 {
     .reg .pred %p, %ok, %vlo, %vhi, %w0t0, %direct;
@@ -457,10 +457,12 @@ L_st_hi:
     bra L_exit;
 
 L_direct:
-    // nsplit == 1: normalize by 1/l and write directly to out[tk][head][dim]
+    // nsplit == 1: normalize by 1/l, optional sigmoid(gate), write directly to out[tk][head][dim]
     rcp.rn.f32 %alo, %llo;
     rcp.rn.f32 %ahi, %lhi;
     ld.param.u64 %a, [p_out];
+    ld.param.u64 %vb, [p_gate];
+    setp.ne.u64 %ok, %vb, 0;
     shl.b32 %e, %warp, 5;             // 32 * warp
     shl.b32 %c, %t, 1;
     add.u32 %e, %e, %c;
@@ -471,17 +473,37 @@ L_direct:
     mul.wide.u32 %off, %c, 4;
     add.u64 %src, %a, %off;           // out[tk][h0 + g][32w + 2t]
     add.u64 %kb, %src, $(8 * HD * 4); // out[tk][h0 + g + 8][32w + 2t]
+    add.u64 %vb, %vb, %off;           // gate[tk][h0 + g][32w + 2t]
     @!%vlo bra L_dir_hi;
 #rep nd 0 4
     mul.f32 %O$(4 * nd), %O$(4 * nd), %alo;
     mul.f32 %O$(4 * nd + 1), %O$(4 * nd + 1), %alo;
+    @!%ok bra L_dg_lo$(nd);
+    ld.global.v2.f32 {%x, %y2}, [%vb + $(32 * nd)];
+    #EXPNEG %hx, %x
+    add.f32 %hx, %hx, $(f32 1.0);
+    div.rn.f32 %O$(4 * nd), %O$(4 * nd), %hx;
+    #EXPNEG %hy, %y2
+    add.f32 %hy, %hy, $(f32 1.0);
+    div.rn.f32 %O$(4 * nd + 1), %O$(4 * nd + 1), %hy;
+L_dg_lo$(nd):
     st.global.v2.f32 [%src + $(32 * nd)], {%O$(4 * nd), %O$(4 * nd + 1)};
 #endrep
 L_dir_hi:
     @!%vhi bra L_exit;
+    add.u64 %vb, %vb, $(8 * HD * 4);
 #rep nd 0 4
     mul.f32 %O$(4 * nd + 2), %O$(4 * nd + 2), %ahi;
     mul.f32 %O$(4 * nd + 3), %O$(4 * nd + 3), %ahi;
+    @!%ok bra L_dg_hi$(nd);
+    ld.global.v2.f32 {%x, %y2}, [%vb + $(32 * nd)];
+    #EXPNEG %hx, %x
+    add.f32 %hx, %hx, $(f32 1.0);
+    div.rn.f32 %O$(4 * nd + 2), %O$(4 * nd + 2), %hx;
+    #EXPNEG %hy, %y2
+    add.f32 %hy, %hy, $(f32 1.0);
+    div.rn.f32 %O$(4 * nd + 3), %O$(4 * nd + 3), %hy;
+L_dg_hi$(nd):
     st.global.v2.f32 [%kb + $(32 * nd)], {%O$(4 * nd + 2), %O$(4 * nd + 3)};
 #endrep
 
@@ -504,7 +526,7 @@ L_exit:
 .visible .entry muse_attn_pf_tc(
     .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_out,
     .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_nheadkv,
-    .param .f32 p_scale, .param .u32 p_swa, .param .u32 p_group)
+    .param .f32 p_scale, .param .u32 p_swa, .param .u32 p_group, .param .u64 p_gate)
 .maxntid 128, 1, 1
 {
     .reg .pred %p, %ok, %ok2, %vlo, %vhi, %valid_tk, %has_lo, %has_hi;
@@ -808,6 +830,8 @@ L_pf_store:
     rcp.rn.f32 %alo, %llo;
     rcp.rn.f32 %ahi, %lhi;
     ld.param.u64 %a, [p_out];
+    ld.param.u64 %vb, [p_gate];
+    setp.ne.u64 %ok, %vb, 0;
     shl.b32 %e, %t, 1;
     mad.lo.u32 %c, %tk, %nh, %h0;
     add.u32 %c, %c, %g;
@@ -816,17 +840,37 @@ L_pf_store:
     mul.wide.u32 %off, %c, 4;
     add.u64 %src, %a, %off;
     add.u64 %kb, %src, $(8 * HD * 4);
+    add.u64 %vb, %vb, %off;
     @!%vlo bra L_pf_hi;
 #rep nd 0 16
     mul.f32 %O$(4 * nd), %O$(4 * nd), %alo;
     mul.f32 %O$(4 * nd + 1), %O$(4 * nd + 1), %alo;
+    @!%ok bra L_pfg_lo$(nd);
+    ld.global.v2.f32 {%x, %y2}, [%vb + $(32 * nd)];
+    #EXPNEG %rs0, %x
+    add.f32 %rs0, %rs0, $(f32 1.0);
+    div.rn.f32 %O$(4 * nd), %O$(4 * nd), %rs0;
+    #EXPNEG %rs1, %y2
+    add.f32 %rs1, %rs1, $(f32 1.0);
+    div.rn.f32 %O$(4 * nd + 1), %O$(4 * nd + 1), %rs1;
+L_pfg_lo$(nd):
     st.global.v2.f32 [%src + $(32 * nd)], {%O$(4 * nd), %O$(4 * nd + 1)};
 #endrep
 L_pf_hi:
     @!%vhi bra L_pf_exit;
+    add.u64 %vb, %vb, $(8 * HD * 4);
 #rep nd 0 16
     mul.f32 %O$(4 * nd + 2), %O$(4 * nd + 2), %ahi;
     mul.f32 %O$(4 * nd + 3), %O$(4 * nd + 3), %ahi;
+    @!%ok bra L_pfg_hi$(nd);
+    ld.global.v2.f32 {%x, %y2}, [%vb + $(32 * nd)];
+    #EXPNEG %rs0, %x
+    add.f32 %rs0, %rs0, $(f32 1.0);
+    div.rn.f32 %O$(4 * nd + 2), %O$(4 * nd + 2), %rs0;
+    #EXPNEG %rs1, %y2
+    add.f32 %rs1, %rs1, $(f32 1.0);
+    div.rn.f32 %O$(4 * nd + 3), %O$(4 * nd + 3), %rs1;
+L_pfg_hi$(nd):
     st.global.v2.f32 [%kb + $(32 * nd)], {%O$(4 * nd + 2), %O$(4 * nd + 3)};
 #endrep
 
