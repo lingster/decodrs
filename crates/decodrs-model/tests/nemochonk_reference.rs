@@ -197,6 +197,43 @@ fn check_top20(label: &str, logits: &[f32], top20: &[(u32, f64)]) {
 }
 
 #[test]
+fn cpu_matches_reference_top20() {
+    let Some((model_path, fx)) = load_fixture() else {
+        eprintln!("DECODRS_NEMOCHONK_MODEL / DECODRS_NEMOCHONK_FIXTURE not set; skipping");
+        return;
+    };
+    let max_ctx = fx["n_ctx"].as_u64().unwrap_or(512) as usize;
+    let mut model = NemoChonkModel::load(&model_path, max_ctx).expect("load NemoChonkModel");
+    for case in fx["top20_cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let prompt_ids: Vec<u32> = case["prompt_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u32)
+            .collect();
+        if prompt_ids.len() > 32 {
+            continue;
+        }
+        let top20: Vec<(u32, f64)> = case["top20"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p[0].as_u64().unwrap() as u32, p[1].as_f64().unwrap()))
+            .collect();
+        model.reset();
+        let t0 = Instant::now();
+        let logits = model.eval(&prompt_ids).unwrap();
+        eprintln!(
+            "CPU {name} ({} tok) in {:.2}s",
+            prompt_ids.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        check_top20(&format!("CPU/{name}"), &logits, &top20);
+    }
+}
+
+#[test]
 fn gpu2_matches_reference_top20_and_greedy() {
     let Some((model_path, fx)) = load_fixture() else {
         eprintln!("DECODRS_NEMOCHONK_MODEL / DECODRS_NEMOCHONK_FIXTURE not set; skipping");

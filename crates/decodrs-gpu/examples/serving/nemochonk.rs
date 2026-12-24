@@ -1,9 +1,12 @@
 //! `bench -- nemochonk [--only SUBSTR] [--rs 1,256] [--json F]`:
-//! NemoChonk-Nano-95B-A7B-Preview's real kernel shapes on RTX 3090:
-//!   - Householder-3 GDP recurrence (`h=24, d=128, v=64, r=3`)
-//!   - Lightning Indexer selection (`idx_h=4, idx_d=128, depth=8192, top_k=2048`)
+//! NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS real kernel shapes on RTX 3090:
+//!   - Householder-3 GDP recurrence (`h=24, d=128, v=64, r=3`, 32 layers)
+//!   - GDP QKV projection (`16896 x 3072` `Q6_K`, 32 layers — 32.5% of decode bytes)
+//!   - Shared expert up/down (`4096 x 3072` & `3072 x 4096` `Q6_K`, 28 layers — 14% of decode)
+//!   - Output head (`262144 x 3072` `Q5_K` — 13% of decode)
+//!   - Lightning Indexer selection (`idx_h=4, idx_d=128, depth=8192, top_k=2048`, 8 layers)
 //!   - MQA dense (`depth=2048`) & sparse (`depth=8192, top_k=2048`) at `nh=16, nkv=1, hd=256`
-//!   - 512-expert `IQ3_XXS` latent MoE (`k=10, 768x768`, up + relu_clamp_sqr + down + combine)
+//!   - 512-expert latent MoE (`768 -> 4096 -> 768`, `k=10`) in `IQ3_XXS`, `MXFP4`, `IQ3_S`, `Q2_K`
 //!   - 3-stream mHC (`hc_read_norm` + `hc_write`) and MoE router (`512 -> 10`)
 use super::{Rec, Report};
 use decodrs_gpu::host::Rng;
@@ -17,6 +20,7 @@ const CEILING: f64 = 828.0;
 
 const NE: usize = 3072;
 const NS: usize = 3;
+const VOCAB: usize = 262_144;
 const SSM_H: usize = 24;
 const SSM_D: usize = 128;
 const SSM_V: usize = 64;
@@ -28,8 +32,107 @@ const IDX_H: usize = 4;
 const IDX_D: usize = 128;
 const TOP_K: usize = 2048;
 const LAT: usize = 768;
+const NFF_EXP: usize = 4096;
 const N_EXP: usize = 512;
 const K_EXP: usize = 10;
+
+fn bench_linear(
+    nv: &mut NvBackend,
+    rep: &mut Report,
+    rng: &mut Rng,
+    name: &str,
+    fmt: QFmt,
+    m: usize,
+    k: usize,
+    rs: &[usize],
+) {
+    let max_r = rs.iter().copied().max().unwrap_or(1);
+    let x = nv.alloc_f32(&rng.normals(max_r * k, 0.5)).unwrap();
+    let y = nv.alloc(max_r * m * 4).unwrap();
+    let w = nv
+        .load_qmat(fmt, &random_matrix(fmt, rng, m, k, 1), m, k, 1, None)
+        .unwrap();
+    let bytes = fmt.device_mat_bytes(m, k) as f64;
+    for &r in rs {
+        let reps = if r <= 4 { 40 } else { 8 };
+        let s = rep.time(nv, reps, |nv| nv.linear_q(&w, x.into(), y.into(), r).unwrap());
+        let gbs = bytes / s / 1e9;
+        println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
+        rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+    }
+    nv.free(w.buf).unwrap();
+    nv.free(x).unwrap();
+    nv.free(y).unwrap();
+}
+
+fn bench_moe(
+    nv: &mut NvBackend,
+    rep: &mut Report,
+    rng: &mut Rng,
+    name: &str,
+    up_fmt: QFmt,
+    dn_fmt: QFmt,
+    rs: &[usize],
+) {
+    let max_r = rs.iter().copied().max().unwrap_or(1);
+    let up = nv
+        .load_qmat(
+            up_fmt,
+            &random_matrix(up_fmt, rng, NFF_EXP, LAT, N_EXP),
+            NFF_EXP,
+            LAT,
+            N_EXP,
+            None,
+        )
+        .unwrap();
+    let dn = nv
+        .load_qmat(
+            dn_fmt,
+            &random_matrix(dn_fmt, rng, LAT, NFF_EXP, N_EXP),
+            LAT,
+            NFF_EXP,
+            N_EXP,
+            None,
+        )
+        .unwrap();
+    let lat_in = nv.alloc_f32(&rng.normals(max_r * LAT, 0.5)).unwrap();
+    let act = nv.alloc(max_r * K_EXP * NFF_EXP * 4).unwrap();
+    let ey = nv.alloc(max_r * K_EXP * LAT * 4).unwrap();
+    let out = nv.alloc(max_r * LAT * 4).unwrap();
+    let mut ids_host = Vec::with_capacity(max_r * K_EXP);
+    for t in 0..max_r {
+        for j in 0..K_EXP {
+            ids_host.push(((t * 17 + j * 43) % N_EXP) as u32);
+        }
+    }
+    let ids = nv.alloc(max_r * K_EXP * 4).unwrap();
+    nv.upload(ids.into(), decodrs_gpu::host::u32_bytes(&ids_host))
+        .unwrap();
+    let wts = nv.alloc_f32(&vec![0.1f32; max_r * K_EXP]).unwrap();
+    let one_up = up_fmt.device_mat_bytes(NFF_EXP, LAT) as f64;
+    let one_dn = dn_fmt.device_mat_bytes(LAT, NFF_EXP) as f64;
+    for &r in rs {
+        let reps = if r <= 4 { 40 } else { 8 };
+        let s = rep.time(nv, reps, |nv| {
+            nv.linear_q_experts(&up, lat_in.into(), false, ids.into(), K_EXP, act.into(), r)
+                .unwrap();
+            nv.nemo_relu_clamp_sqr(act.into(), r * K_EXP * NFF_EXP, 16.0)
+                .unwrap();
+            nv.linear_q_experts(&dn, act.into(), true, ids.into(), K_EXP, ey.into(), r)
+                .unwrap();
+            nv.nemo_moe_combine(ey.into(), wts.into(), out.into(), r, K_EXP, LAT)
+                .unwrap();
+        });
+        let active = if r == 1 { K_EXP } else { (r * K_EXP).min(N_EXP) };
+        let bytes = active as f64 * (one_up + one_dn);
+        let gbs = bytes / s / 1e9;
+        println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
+        rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+    }
+    for b in [up.buf, dn.buf, lat_in, act, ey, out, ids, wts] {
+        nv.free(b).unwrap();
+    }
+}
 
 pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usize]) {
     let want = |name: &str| only.is_none_or(|f| name.contains(f));
@@ -83,23 +186,21 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
         }
     }
 
-    // 2. GDP QKV projection (16896 x 3072 Q4_K, 32 layers)
-    let name = "nemo/gdp_qkv_q4k";
-    if want(name) {
-        let x = nv.alloc_f32(&rng.normals(max_r * NE, 0.5)).unwrap();
-        let y = nv.alloc(max_r * SSM_CH * 4).unwrap();
-        let w = nv.load_qmat(QFmt::Q4K, &random_matrix(QFmt::Q4K, &mut rng, SSM_CH, NE, 1), SSM_CH, NE, 1, None).unwrap();
-        let bytes = QFmt::Q4K.device_mat_bytes(SSM_CH, NE) as f64;
-        for &r in rs {
-            let reps = if r <= 4 { 40 } else { 8 };
-            let s = rep.time(nv, reps, |nv| nv.linear_q(&w, x.into(), y.into(), r).unwrap());
-            let gbs = bytes / s / 1e9;
-            println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
-            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
-        }
-        nv.free(w.buf).unwrap();
-        nv.free(x).unwrap();
-        nv.free(y).unwrap();
+    // 2. Real-GGUF dominant dense linear projections (Q6_K = 51.7%, Q5_K = 15.5%, Q8_0 = 11.0% of decode bytes)
+    if want("nemo/gdp_qkv_q6k") {
+        bench_linear(nv, rep, &mut rng, "nemo/gdp_qkv_q6k", QFmt::Q6K, SSM_CH, NE, rs);
+    }
+    if want("nemo/shexp_up_q6k") {
+        bench_linear(nv, rep, &mut rng, "nemo/shexp_up_q6k", QFmt::Q6K, NFF_EXP, NE, rs);
+    }
+    if want("nemo/shexp_dn_q6k") {
+        bench_linear(nv, rep, &mut rng, "nemo/shexp_dn_q6k", QFmt::Q6K, NE, NFF_EXP, rs);
+    }
+    if want("nemo/lm_head_q5k") {
+        bench_linear(nv, rep, &mut rng, "nemo/lm_head_q5k", QFmt::Q5K, VOCAB, NE, rs);
+    }
+    if want("nemo/gdp_out_q8") {
+        bench_linear(nv, rep, &mut rng, "nemo/gdp_out_q8", QFmt::Q8_0, NE, SSM_H * SSM_V, rs);
     }
 
     // 3. Lightning Indexer select (depth=8192, top_k=2048, 8 layers)
@@ -218,42 +319,15 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
         }
     }
 
-    // 5. 512-expert IQ3_XXS latent MoE (768x768, k=10, up + relu_clamp_sqr + down + combine)
-    let name = "nemo/moe_iq3xxs_up_down";
-    if want(name) {
-        let up = nv.load_qmat(QFmt::Iq3Xxs, &random_matrix(QFmt::Iq3Xxs, &mut rng, LAT, LAT, N_EXP), LAT, LAT, N_EXP, None).unwrap();
-        let dn = nv.load_qmat(QFmt::Iq3Xxs, &random_matrix(QFmt::Iq3Xxs, &mut rng, LAT, LAT, N_EXP), LAT, LAT, N_EXP, None).unwrap();
-        let lat_in = nv.alloc_f32(&rng.normals(max_r * LAT, 0.5)).unwrap();
-        let act = nv.alloc(max_r * K_EXP * LAT * 4).unwrap();
-        let ey = nv.alloc(max_r * K_EXP * LAT * 4).unwrap();
-        let out = nv.alloc(max_r * LAT * 4).unwrap();
-        let mut ids_host = Vec::with_capacity(max_r * K_EXP);
-        for t in 0..max_r {
-            for j in 0..K_EXP {
-                ids_host.push(((t * 17 + j * 43) % N_EXP) as u32);
-            }
-        }
-        let ids = nv.alloc(max_r * K_EXP * 4).unwrap();
-        nv.upload(ids.into(), decodrs_gpu::host::u32_bytes(&ids_host)).unwrap();
-        let wts = nv.alloc_f32(&vec![0.1f32; max_r * K_EXP]).unwrap();
-        let one_mat = QFmt::Iq3Xxs.device_mat_bytes(LAT, LAT) as f64;
-        for &r in rs {
-            let reps = if r <= 4 { 40 } else { 8 };
-            let s = rep.time(nv, reps, |nv| {
-                nv.linear_q_experts(&up, lat_in.into(), false, ids.into(), K_EXP, act.into(), r).unwrap();
-                nv.nemo_relu_clamp_sqr(act.into(), r * K_EXP * LAT, 16.0).unwrap();
-                nv.linear_q_experts(&dn, act.into(), true, ids.into(), K_EXP, ey.into(), r).unwrap();
-                nv.nemo_moe_combine(ey.into(), wts.into(), out.into(), r, K_EXP, LAT).unwrap();
-            });
-            let active_mats = if r == 1 { 2 * K_EXP } else { (2 * r * K_EXP).min(2 * N_EXP) };
-            let bytes = active_mats as f64 * one_mat;
-            let gbs = bytes / s / 1e9;
-            println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
-            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
-        }
-        for b in [up.buf, dn.buf, lat_in, act, ey, out, ids, wts] {
-            nv.free(b).unwrap();
-        }
+    // 5. Real 512-expert latent MoE (768 -> 4096 -> 768, k=10) in real UD-IQ3_XXS quant pairs
+    if want("nemo/moe_iq3xxs") {
+        bench_moe(nv, rep, &mut rng, "nemo/moe_iq3xxs", QFmt::Iq3Xxs, QFmt::Iq3Xxs, rs);
+    }
+    if want("nemo/moe_mxfp4_iq3s") {
+        bench_moe(nv, rep, &mut rng, "nemo/moe_mxfp4_iq3s", QFmt::Mxfp4, QFmt::Iq3S, rs);
+    }
+    if want("nemo/moe_q3k_q2k") {
+        bench_moe(nv, rep, &mut rng, "nemo/moe_q3k_q2k", QFmt::Q3K, QFmt::Q2K, rs);
     }
 
     // 6. mHC read_norm + write & MoE router
