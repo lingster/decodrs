@@ -71,6 +71,9 @@ pub(crate) fn mv_entries() -> Vec<&'static str> {
         "q4k_mv_r1",
         "q4k_mv_many_r1",
         "q4k_mv_glu_r1",
+        "q6k_mv_r1",
+        "q6k_mv_many_r1",
+        "q6k_mv_glu_r1",
         "ride_fp4_glu_r1",
         "ride_fp4_down_r1",
         "q8_mv_sk",
@@ -177,6 +180,9 @@ pub(crate) fn mv_r1_kernel(fmt: QFmt, var: QVar) -> Option<&'static str> {
         (QFmt::Q4K, QVar::Mv) => Some("q4k_mv_r1"),
         (QFmt::Q4K, QVar::MvMany) => Some("q4k_mv_many_r1"),
         (QFmt::Q4K, QVar::MvGlu) => Some("q4k_mv_glu_r1"),
+        (QFmt::Q6K, QVar::Mv) => Some("q6k_mv_r1"),
+        (QFmt::Q6K, QVar::MvMany) => Some("q6k_mv_many_r1"),
+        (QFmt::Q6K, QVar::MvGlu) => Some("q6k_mv_glu_r1"),
         _ => None,
     }
 }

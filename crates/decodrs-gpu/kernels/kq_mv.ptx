@@ -89,3 +89,18 @@
 {
     #Q4K_MV_R1_BODY 3
 }
+
+#MV_PARAMS q6k_mv_r1
+{
+    #Q6K_MV_R1_BODY 0
+}
+
+#MV_MANY_PARAMS q6k_mv_many_r1
+{
+    #Q6K_MV_R1_BODY 1
+}
+
+#MV_PARAMS q6k_mv_glu_r1
+{
+    #Q6K_MV_R1_BODY 3
+}

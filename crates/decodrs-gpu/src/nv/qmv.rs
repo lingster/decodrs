@@ -143,12 +143,16 @@ impl NvBackend {
         }
         let r1_on = pairs.rows == 1
             && !std::env::var("DECODRS_QMV_R1").is_ok_and(|v| v == "0")
-            && (w.fmt.image() == QFmt::Nvfp4 || pairs.ids != 0 || sh.tiles >= 160);
+            && (w.fmt.image() == QFmt::Nvfp4
+                || pairs.ids != 0
+                || (w.fmt.image() == QFmt::Q4K && sh.tiles >= 160)
+                || (w.fmt.image() == QFmt::Q8_0 && sh.tiles >= 160)
+                || (w.fmt.image() == QFmt::Q6K && sh.tiles > 82 && sh.tiles <= 164 && sh.ngl >= 28));
         let r1_name = if r1_on { mv_r1_kernel(w.fmt, var) } else { None };
         let name = r1_name
             .or_else(|| kernel(w.fmt, var))
             .ok_or_else(|| Error::Unavailable(format!("{:?}: no few-row kernel {:?}", w.fmt, var)))?;
-        let sh = if r1_name.is_some() && w.fmt.image() == QFmt::Q4K {
+        let sh = if r1_name.is_some() && matches!(w.fmt.image(), QFmt::Q4K | QFmt::Q6K) {
             let warps = sh.ngl.div_ceil(4).clamp(1, 8);
             MvShape { warps, ..sh }
         } else {
