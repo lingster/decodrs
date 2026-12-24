@@ -617,6 +617,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("nemo_hc_write_3", 42, 0),
     ("nemo_layer_norm", 42, 128),
     ("nemo_relu_clamp_sqr", 32, 0),
+    ("nemo_q8_act_rcsqr", 32, 0),
     ("nemo_moe_route", 42, 8352),
     ("nemo_moe_combine", 32, 0),
     ("nemo_gdp", 64, 0),

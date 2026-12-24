@@ -116,9 +116,7 @@ fn bench_moe(
         let s = rep.time(nv, reps, |nv| {
             nv.linear_q_experts(&up, lat_in.into(), false, ids.into(), K_EXP, act.into(), r)
                 .unwrap();
-            nv.nemo_relu_clamp_sqr(act.into(), r * K_EXP * NFF_EXP, 16.0)
-                .unwrap();
-            nv.linear_q_experts(&dn, act.into(), true, ids.into(), K_EXP, ey.into(), r)
+            nv.nemo_experts_rcsqr_down(&dn, act.into(), ids.into(), K_EXP, ey.into(), r, 16.0)
                 .unwrap();
             nv.nemo_moe_combine(ey.into(), wts.into(), out.into(), r, K_EXP, LAT)
                 .unwrap();

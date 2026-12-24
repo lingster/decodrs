@@ -149,6 +149,60 @@ impl NvBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nemo_experts_rcsqr_down_impl(
+        &mut self,
+        w: &crate::QMat,
+        x: View,
+        ids: View,
+        k: usize,
+        y: View,
+        n_rows: usize,
+        cap: f32,
+    ) -> Result<()> {
+        if n_rows == 0 || k == 0 {
+            return Ok(());
+        }
+        let n = n_rows * k;
+        // When n_rows <= MV_FUSED_MAX, q_mv rounds f32 activations in-kernel (no q8_act),
+        // so apply in-place relu_clamp_sqr first; for larger batches fuse directly into q8_act.
+        if n_rows <= super::qmat::MV_FUSED_MAX {
+            self.nemo_relu_clamp_sqr_impl(x, n * w.cols, cap)?;
+            return self.linear_q_experts_impl(w, x, true, ids, k, y, n_rows);
+        }
+        let px = self.ptr_f32(x, n * w.cols)?;
+        let bq = self.scratch("q_act_q", n * w.cols)?;
+        let bd = self.scratch("q_act_d", n * w.cols / 8)?;
+        let (pq, pd) = (self.ptr(bq.into(), n * w.cols)?, self.ptr(bd.into(), n * w.cols / 8)?);
+        let nblk = n * w.cols / 32;
+        let inv_cap = if cap > 0.0 { 1.0 / cap } else { 0.0 };
+        self.launch_1d(
+            "nemo_q8_act_rcsqr",
+            nblk * 32,
+            256,
+            &[
+                Arg::Ptr(px),
+                Arg::Ptr(pq),
+                Arg::Ptr(pd),
+                Arg::U32(nblk as u32),
+                Arg::F32(cap),
+                Arg::F32(inv_cap),
+            ],
+        )?;
+        let pid = self.ptr(ids, n * 4)?;
+        let py = self.ptr_f32(y, n * w.rows)?;
+        let pairs = super::qmat::Pairs {
+            ids: pid,
+            n,
+            xdiv: 1,
+            rows: n_rows,
+            epi: super::qmat::Epi::None,
+            gin: false,
+            act: Some((pq, pd)),
+        };
+        self.q_run(w, x, n, &pairs, py)
+    }
+
     pub(crate) fn nemo_moe_route_impl(&mut self, a: &NemoMoeRouteArgs) -> Result<()> {
         if a.n_tok == 0 {
             return Ok(());

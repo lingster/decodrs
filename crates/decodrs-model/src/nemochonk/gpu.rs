@@ -695,24 +695,30 @@ impl<B: Backend> NemoChonkGpu<B> {
                     let ih = self.hp.indexer_n_head;
                     let top_k = self.hp.indexer_top_k;
 
-                    // Q, K, V projections
-                    match (&m.wq, &m.wk, &m.wv) {
-                        (DevMat::Q(wq), DevMat::Q(wk), DevMat::Q(wv)) => {
+                    // Q, K, V, indexer K projections (batch matching Q8_0 K/V/idx_k into one launch!)
+                    m.wq.linear(&mut self.be, self.a.x.into(), self.a.mqa_q.into(), nt)?;
+                    match (&m.wk, &m.wv, &m.indexer_attn_k) {
+                        (DevMat::Q(wk), DevMat::Q(wv), DevMat::Q(wik)) => {
                             self.be
                                 .linear_q_many(
                                     &[
-                                        QLinear { w: *wq, x: self.a.x.into(), y: self.a.mqa_q.into() },
                                         QLinear { w: *wk, x: self.a.x.into(), y: self.a.mqa_k.into() },
                                         QLinear { w: *wv, x: self.a.x.into(), y: self.a.mqa_v.into() },
+                                        QLinear { w: *wik, x: self.a.x.into(), y: self.a.idx_k_raw.into() },
                                     ],
                                     nt,
                                 )
                                 .map_err(|e| e.to_string())?;
                         }
                         _ => {
-                            m.wq.linear(&mut self.be, self.a.x.into(), self.a.mqa_q.into(), nt)?;
                             m.wk.linear(&mut self.be, self.a.x.into(), self.a.mqa_k.into(), nt)?;
                             m.wv.linear(&mut self.be, self.a.x.into(), self.a.mqa_v.into(), nt)?;
+                            m.indexer_attn_k.linear(
+                                &mut self.be,
+                                self.a.x.into(),
+                                self.a.idx_k_raw.into(),
+                                nt,
+                            )?;
                         }
                     }
 
@@ -724,13 +730,7 @@ impl<B: Backend> NemoChonkGpu<B> {
                         .store_f16(self.a.mqa_v.into(), v_cache.at(n_past * hd * 2), nt * hd)
                         .map_err(|e| e.to_string())?;
 
-                    // Always compute & append indexer K
-                    m.indexer_attn_k.linear(
-                        &mut self.be,
-                        self.a.x.into(),
-                        self.a.idx_k_raw.into(),
-                        nt,
-                    )?;
+                    // Always normalize & append indexer K
                     self.be
                         .nemo_layer_norm(
                             self.a.idx_k_raw.into(),
@@ -904,22 +904,16 @@ impl<B: Backend> NemoChonkGpu<B> {
                                 nt,
                             )
                             .map_err(|e| e.to_string())?;
+                        let _ = nff_exp;
                         self.be
-                            .nemo_relu_clamp_sqr(
-                                self.a.moe_exp_act.into(),
-                                nt * k * nff_exp,
-                                self.hp.relu_clamp,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        self.be
-                            .linear_q_experts(
+                            .nemo_experts_rcsqr_down(
                                 &moe.ffn_down_exps,
                                 self.a.moe_exp_act.into(),
-                                true,
                                 self.a.moe_ids.into(),
                                 k,
                                 self.a.moe_exp_out.into(),
                                 nt,
+                                self.hp.relu_clamp,
                             )
                             .map_err(|e| e.to_string())?;
                         self.be

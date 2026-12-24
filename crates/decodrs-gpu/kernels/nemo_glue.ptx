@@ -10,6 +10,7 @@
 .address_size 64
 
 #include "common.inc"
+#include "qmat.inc"
 
 .shared .align 16 .b8 ng_sm[128];
 // nemo_moe_route shared: sel[1024] | prob[1024] | wmax[4] | widx[4] | topw[32]
@@ -786,5 +787,77 @@ L_exit:
     st.global.v4.f32 [%s$(j)p], {%o0, %o1, %o2, %o3};
 #endrep
 L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_q8_act_rcsqr(x, q, d, nblk, cap, inv_cap)
+//   Fused softcapped ReLU^2 + Q8_0 activation quantizer:
+//     v = max(0, cap > 0 ? cap * tanh(x[i] * inv_cap) : x[i])^2
+//     q[i] = round(v / (max_blk(|v|) / 127)), d[blk] = max_blk(|v|) / 127
+//   Eliminates the full-tensor global read+write of nemo_relu_clamp_sqr
+//   ahead of expert/dense down-projection when n_rows > MV_FUSED_MAX.
+//   Bit-identical to nemo_relu_clamp_sqr + q8_act.
+// ---------------------------------------------------------------------
+.visible .entry nemo_q8_act_rcsqr(
+    .param .u64 p_x, .param .u64 p_q, .param .u64 p_d,
+    .param .u32 p_nblk, .param .f32 p_cap, .param .f32 p_inv_cap)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %blk, %n, %lane, %q, %r;
+    .reg .b64 %a, %off;
+    .reg .f32 %v, %cap, %icap, %z, %e, %num, %den, %amax, %ft, %d, %vf;
+
+    #GIDX %i, %t
+    shr.u32 %blk, %i, 5;
+    ld.param.u32 %n, [p_nblk];
+    setp.ge.u32 %p, %blk, %n;
+    @%p bra L_done;
+
+    ld.param.u64 %a, [p_x];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %v, [%a];
+    setp.le.f32 %p, %v, 0f00000000;
+    @!%p bra L_pos;
+    mov.f32 %v, 0f00000000;
+    bra L_q8;
+L_pos:
+    ld.param.f32 %cap, [p_cap];
+    setp.le.f32 %p, %cap, 0f00000000;
+    @%p bra L_sqr;
+    ld.param.f32 %icap, [p_inv_cap];
+    mul.f32 %z, %v, %icap;
+    mul.f32 %z, %z, $(f32 2.0);
+    #EXPNEG %e, %z
+    sub.f32 %num, $(f32 1.0), %e;
+    add.f32 %den, $(f32 1.0), %e;
+    div.rn.f32 %v, %num, %den;
+    mul.f32 %v, %v, %cap;
+L_sqr:
+    mul.f32 %v, %v, %v;
+L_q8:
+    abs.f32 %amax, %v;
+    #WARPMAX %amax, %r, %ft
+    div.rn.f32 %d, %amax, $(ACT_QMAX_F32);
+    div.rn.f32 %vf, %v, %d;
+    cvt.rni.s32.f32 %q, %vf;
+    setp.gt.f32 %p, %amax, 0f00000000;
+    selp.b32 %q, %q, 0, %p;
+
+    ld.param.u64 %a, [p_q];
+    cvt.u64.u32 %off, %i;
+    add.u64 %a, %a, %off;
+    st.global.u8 [%a], %q;
+
+    and.b32 %lane, %i, 31;
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    ld.param.u64 %a, [p_d];
+    mul.wide.u32 %off, %blk, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %d;
+L_done:
     ret;
 }

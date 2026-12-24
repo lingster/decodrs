@@ -1438,6 +1438,17 @@ pub trait Backend {
         Err(Error::Unavailable(format!("{}: nemo_relu_clamp_sqr not implemented", self.name())))
     }
 
+    /// Fused softcapped ReLU² + expert down-projection (`x_per_slot = true`).
+    /// Note: may leave `x` unmodified on backends that fuse activation into `q8_act`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_experts_rcsqr_down(&mut self, w: &QMat, x: View, ids: View, k: usize, y: View, n_rows: usize, cap: f32) -> Result<()> {
+        if n_rows == 0 || k == 0 {
+            return Ok(());
+        }
+        self.nemo_relu_clamp_sqr(x, n_rows * k * w.cols, cap)?;
+        self.linear_q_experts(w, x, true, ids, k, y, n_rows)
+    }
+
     /// Sigmoid + bias top-k MoE routing (`ids: [n_tok, k] u32`, `wts: [n_tok, k] f32`).
     fn nemo_moe_route(&mut self, a: &NemoMoeRouteArgs) -> Result<()> {
         let _ = a;
