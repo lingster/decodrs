@@ -457,6 +457,14 @@ impl Backend for Nv2Backend {
         self.nv[d].nemo_relu_clamp_sqr(x, n, cap)
     }
 
+    fn nemo_linear_q_rcsqr_down(&mut self, w: &crate::QMat, x: View, y: View, n_rows: usize, cap: f32) -> Result<()> {
+        let (d, wi) = self.qmat_on(w)?;
+        let x = self.rw(d, x, n_rows * w.cols * 4)?;
+        let y = self.wr(d, y, n_rows * w.rows * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_linear_q_rcsqr_down(&wi, x, y, n_rows, cap)
+    }
+
     fn nemo_experts_rcsqr_down(&mut self, w: &crate::QMat, x: View, ids: View, k: usize, y: View, n_rows: usize, cap: f32) -> Result<()> {
         let (d, wi) = self.qmat_on(w)?;
         let x = self.rw(d, x, n_rows * k * w.cols * 4)?;

@@ -12,7 +12,7 @@ use decodrs_gguf::{ggml_type, GgufFile};
 use decodrs_gpu::qmat::QFmt;
 use decodrs_gpu::{
     AttnArgs, Backend, Buf, DType, NemoGdpArgs, NemoIdxSelectArgs, NemoMoeRouteArgs,
-    NemoSparseAttnArgs, NormKind, QLinear, QMat, View,
+    NemoSparseAttnArgs, QLinear, QMat, View,
 };
 
 use super::hparams::{NemoChonkHparams, GDN_L2_EPS};
@@ -862,11 +862,29 @@ impl<B: Backend> NemoChonkGpu<B> {
                         let nf = self.hp.n_ff[il];
                         df.up
                             .linear(&mut self.be, self.a.x.into(), self.a.ffn_act.into(), nt)?;
-                        self.be
-                            .nemo_relu_clamp_sqr(self.a.ffn_act.into(), nt * nf, self.hp.relu_clamp)
-                            .map_err(|e| e.to_string())?;
-                        df.down
-                            .linear(&mut self.be, self.a.ffn_act.into(), self.a.u.into(), nt)?;
+                        match &df.down {
+                            DevMat::Q(q) => {
+                                self.be
+                                    .nemo_linear_q_rcsqr_down(
+                                        q,
+                                        self.a.ffn_act.into(),
+                                        self.a.u.into(),
+                                        nt,
+                                        self.hp.relu_clamp,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            _ => {
+                                self.be
+                                    .nemo_relu_clamp_sqr(
+                                        self.a.ffn_act.into(),
+                                        nt * nf,
+                                        self.hp.relu_clamp,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                df.down.linear(&mut self.be, self.a.ffn_act.into(), self.a.u.into(), nt)?;
+                            }
+                        }
                     }
                     DevFfn::Moe(moe) => {
                         let k = self.hp.n_expert_used[il];
@@ -951,19 +969,34 @@ impl<B: Backend> NemoChonkGpu<B> {
                             self.a.moe_sh_act.into(),
                             nt,
                         )?;
-                        self.be
-                            .nemo_relu_clamp_sqr(
-                                self.a.moe_sh_act.into(),
-                                nt * nff_exp,
-                                self.hp.relu_clamp,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        moe.ffn_down_shexp.linear(
-                            &mut self.be,
-                            self.a.moe_sh_act.into(),
-                            self.a.moe_sh_out.into(),
-                            nt,
-                        )?;
+                        match &moe.ffn_down_shexp {
+                            DevMat::Q(q) => {
+                                self.be
+                                    .nemo_linear_q_rcsqr_down(
+                                        q,
+                                        self.a.moe_sh_act.into(),
+                                        self.a.moe_sh_out.into(),
+                                        nt,
+                                        self.hp.relu_clamp,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            _ => {
+                                self.be
+                                    .nemo_relu_clamp_sqr(
+                                        self.a.moe_sh_act.into(),
+                                        nt * nff_exp,
+                                        self.hp.relu_clamp,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                moe.ffn_down_shexp.linear(
+                                    &mut self.be,
+                                    self.a.moe_sh_act.into(),
+                                    self.a.moe_sh_out.into(),
+                                    nt,
+                                )?;
+                            }
+                        }
                         self.be
                             .nemo_hc_write_add(
                                 self.a.streams.into(),

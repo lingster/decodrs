@@ -1485,6 +1485,16 @@ pub trait Backend {
         Err(Error::Unavailable(format!("{}: nemo_relu_clamp_sqr not implemented", self.name())))
     }
 
+    /// Fused softcapped ReLU² + dense quantized down-projection.
+    /// Note: may leave `x` unmodified on backends that fuse activation into `q8_act`.
+    fn nemo_linear_q_rcsqr_down(&mut self, w: &QMat, x: View, y: View, n_rows: usize, cap: f32) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        self.nemo_relu_clamp_sqr(x, n_rows * w.cols, cap)?;
+        self.linear_q(w, x, y, n_rows)
+    }
+
     /// Fused softcapped ReLU² + expert down-projection (`x_per_slot = true`).
     /// Note: may leave `x` unmodified on backends that fuse activation into `q8_act`.
     #[allow(clippy::too_many_arguments)]

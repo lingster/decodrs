@@ -990,6 +990,11 @@ impl Backend for NvBackend {
         self.nemo_relu_clamp_sqr_impl(x, n, cap)
     }
 
+    fn nemo_linear_q_rcsqr_down(&mut self, w: &QMat, x: View, y: View, n_rows: usize, cap: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_linear_q_rcsqr_down_impl(w, x, y, n_rows, cap)
+    }
+
     fn nemo_experts_rcsqr_down(&mut self, w: &QMat, x: View, ids: View, k: usize, y: View, n_rows: usize, cap: f32) -> Result<()> {
         self.enter()?;
         self.nemo_experts_rcsqr_down_impl(w, x, ids, k, y, n_rows, cap)

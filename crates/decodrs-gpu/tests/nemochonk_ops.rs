@@ -309,5 +309,37 @@ fn nemochonk_gpu_ops_match_cpu() {
         assert!(max_abs(&c3, &g3) < 1e-5, "wrn out diff={}", max_abs(&c3, &g3));
         assert!(max_abs(&cs2, &gs2) < 1e-5, "write_add streams diff={}", max_abs(&cs2, &gs2));
         assert!(max_abs(&clo, &glo) < 1e-5, "combine_norm diff={}", max_abs(&clo, &glo));
+
+        // Real 512-expert top-10 single-warp router (nemo_moe_route_512)
+        let r_logits = rng.normals(nt * 512, 1.0);
+        let r_bias = rng.normals(512, 0.2);
+        let run_r = |be: &mut dyn Backend| -> (Vec<u32>, Vec<f32>) {
+            let bl = be.alloc_f32(&r_logits).unwrap();
+            let bb = be.alloc_f32(&r_bias).unwrap();
+            let bi = be.alloc(nt * k * 4).unwrap();
+            let bw = be.alloc(nt * k * 4).unwrap();
+            be.nemo_moe_route(&NemoMoeRouteArgs {
+                logits: bl.into(),
+                bias: Some(bb.into()),
+                ids: bi.into(),
+                wts: bw.into(),
+                n_tok: nt,
+                n_exp: 512,
+                k,
+                scale: 3.16,
+                norm: true,
+                bias_on_logits: false,
+            })
+            .unwrap();
+            let mut ib = vec![0u8; nt * k * 4];
+            be.download(bi.into(), &mut ib).unwrap();
+            let ids: Vec<u32> = ib.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let wts = be.download_f32(bw.into(), nt * k).unwrap();
+            (ids, wts)
+        };
+        let (ci, cw) = run_r(&mut cpu);
+        let (gi, gw) = run_r(&mut gpu);
+        assert_eq!(ci, gi, "nemo_moe_route_512 ids mismatch");
+        assert!(max_abs(&cw, &gw) < 1e-5, "nemo_moe_route_512 wts diff={}", max_abs(&cw, &gw));
     }
 }
