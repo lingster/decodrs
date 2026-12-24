@@ -338,7 +338,25 @@ impl NvBackend {
         let sc_stride = a.n_kv.div_ceil(32) * 32;
         let sc_buf = self.scratch("nemo_idx_sc", a.n_tok * sc_stride * 4)?;
         let psc = self.ptr(sc_buf.into(), a.n_tok * sc_stride * 4)?;
-        if a.idx_h == 4 && a.idx_d == 128 {
+        if a.idx_h == 4 && a.idx_d == 128 && a.n_tok >= 4 {
+            self.launch(
+                "nemo_idx_score_t16",
+                (a.n_kv.div_ceil(32) as u32, a.n_tok.div_ceil(16) as u32),
+                128,
+                0,
+                &[
+                    Arg::Ptr(pq),
+                    Arg::Ptr(pk),
+                    Arg::Ptr(pw),
+                    Arg::Ptr(psc),
+                    Arg::U32(a.n_tok as u32),
+                    Arg::U32(a.n_kv as u32),
+                    Arg::U32(a.top_k as u32),
+                    Arg::F32(a.w_scale),
+                    Arg::U32(sc_stride as u32),
+                ],
+            )?;
+        } else if a.idx_h == 4 && a.idx_d == 128 {
             self.launch(
                 "nemo_idx_score_t8",
                 (a.n_kv.div_ceil(16) as u32, a.n_tok.div_ceil(8) as u32),

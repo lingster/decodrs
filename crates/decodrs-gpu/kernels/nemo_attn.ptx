@@ -312,6 +312,225 @@ L_exit:
 }
 
 // ---------------------------------------------------------------------
+// nemo_idx_score_t16(q_idx, k_cache, w_idx, sc_u32, n_tok, n_kv, top_k,
+//                    w_scale, sc_stride)
+//   Register-tiled FP32 scorer for idx_h == 4, idx_d == 128, n_tok >= 4.
+//   Zero warp shuffles, 100% coalesced global K loads & score stores.
+//   One CTA (128 threads = 4 warps) handles 32 consecutive keys (tx=lane)
+//   and 16 query tokens (4 per warp, 4 heads -> 16 FP32 accumulators/thread).
+//   Streams d in 4 chunks of 32 through 12.7 KiB bank-conflict-free smem.
+//   grid = (ceil(n_kv / 32), ceil(n_tok / 16)), block = 128
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 nis16_sm[12672];  // smk[32][33] (4224 B) | smq[16][4][32] (8192 B) | smw[16][4] (256 B)
+
+.visible .entry nemo_idx_score_t16(
+    .param .u64 p_q, .param .u64 p_k, .param .u64 p_w, .param .u64 p_sc,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_topk,
+    .param .f32 p_wscale, .param .u32 p_scs)
+.maxntid 128, 1, 1
+{
+    .reg .pred %p, %p_k, %p_q;
+    .reg .b32 %me, %tx, %ty, %t0, %cnt, %ntok, %nkv, %topk, %scs, %nvis_max, %nvis;
+    .reg .b32 %ik0, %ik, %lk, %ld, %qh, %qd, %dk0, %di, %r_loc, %h_loc, %rt;
+    .reg .b32 %smk, %smq, %smw, %s, %pk_s, %pq_s, %t, %u, %bits, %mask;
+    .reg .b64 %qbase, %kbase, %scbase, %a, %off;
+    .reg .f32 %wscale, %d<16>, %v<8>, %kv, %qv, %acc, %ft, %wv;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %tx, %me, 31;
+    shr.u32 %ty, %me, 5;
+
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %topk, [p_topk];
+    ld.param.u32 %scs, [p_scs];
+    ld.param.f32 %wscale, [p_wscale];
+
+    mov.u32 %t0, %ctaid.y;
+    shl.b32 %t0, %t0, 4;                // t0 = ctaid.y * 16
+    sub.u32 %cnt, %ntok, %t0;
+    min.u32 %cnt, %cnt, 16;
+
+    sub.u32 %nvis_max, %nkv, %ntok;
+    add.u32 %nvis_max, %nvis_max, %t0;
+    add.u32 %nvis_max, %nvis_max, %cnt;
+    setp.le.u32 %p, %nvis_max, %topk;
+    @%p bra L16_exit;
+
+    mov.u32 %ik0, %ctaid.x;
+    shl.b32 %ik0, %ik0, 5;              // ik0 = ctaid.x * 32
+    setp.ge.u32 %p, %ik0, %nvis_max;
+    @%p bra L16_exit;
+
+    mov.u32 %smk, nis16_sm;
+    add.u32 %smq, %smk, 4224;
+    add.u32 %smw, %smk, 12416;
+
+    // Load w_idx[t0..t0+cnt][4] * wscale -> smw (up to 64 floats)
+    shl.b32 %t, %cnt, 2;
+    setp.ge.u32 %p, %me, %t;
+    @%p bra L16_init;
+    shl.b32 %u, %t0, 2;
+    add.u32 %u, %u, %me;
+    mul.wide.u32 %off, %u, 4;
+    ld.param.u64 %a, [p_w];
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %wv, [%a];
+    mul.f32 %wv, %wv, %wscale;
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %smw;
+    st.shared.f32 [%t], %wv;
+
+L16_init:
+    ld.param.u64 %qbase, [p_q];
+    ld.param.u64 %kbase, [p_k];
+    ld.param.u64 %scbase, [p_sc];
+
+#rep i 0 16
+    mov.f32 %d$(i), 0f00000000;
+#endrep
+
+    shr.u32 %lk, %me, 2;                // 0..31 key within tile
+    and.b32 %ld, %me, 3;
+    shl.b32 %ld, %ld, 3;                // 0, 8, 16, 24 dim within 32-chunk
+    add.u32 %t, %ik0, %lk;
+    setp.lt.u32 %p_k, %t, %nvis_max;
+
+    shr.u32 %qh, %me, 3;                // 0..15 (4 toks x 4 heads)
+    and.b32 %qd, %me, 7;
+    shl.b32 %qd, %qd, 2;                // 0, 4, ..., 28
+
+    mov.u32 %dk0, 0;
+L16_d0:
+    .pragma "nounroll";
+    // 1. Cooperative coalesced K[32][32] -> transposed smk[d_sub][k_sub] (stride 33)
+    @!%p_k bra L16_kzero;
+    add.u32 %t, %ik0, %lk;
+    shl.b32 %t, %t, 7;                  // (ik0 + lk) * 128
+    add.u32 %t, %t, %dk0;
+    add.u32 %t, %t, %ld;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %kbase, %off;
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    ld.global.nc.v4.f32 {%v4, %v5, %v6, %v7}, [%a + 16];
+    bra L16_kst;
+L16_kzero:
+    mov.f32 %v0, 0f00000000; mov.f32 %v1, 0f00000000;
+    mov.f32 %v2, 0f00000000; mov.f32 %v3, 0f00000000;
+    mov.f32 %v4, 0f00000000; mov.f32 %v5, 0f00000000;
+    mov.f32 %v6, 0f00000000; mov.f32 %v7, 0f00000000;
+L16_kst:
+    mul.lo.u32 %s, %ld, 132;
+    shl.b32 %t, %lk, 2;
+    add.u32 %s, %s, %t;
+    add.u32 %s, %s, %smk;
+#rep i 0 8
+    st.shared.f32 [%s + $(i * 132)], %v$(i);
+#endrep
+
+    // 2. Cooperative coalesced Q[16][4][32] -> smq[rt][h][d_sub]
+    shr.u32 %r_loc, %qh, 2;             // 0..3
+    and.b32 %h_loc, %qh, 3;             // 0..3
+#rep qb 0 4
+    add.u32 %rt, %r_loc, $(qb * 4);
+    setp.lt.u32 %p_q, %rt, %cnt;
+    @!%p_q bra L16_qz$(qb);
+    add.u32 %t, %t0, %rt;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %h_loc;
+    shl.b32 %t, %t, 7;                  // ((t0+rt)*4 + h_loc) * 128
+    add.u32 %t, %t, %dk0;
+    add.u32 %t, %t, %qd;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %qbase, %off;
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    bra L16_qst$(qb);
+L16_qz$(qb):
+    mov.f32 %v0, 0f00000000; mov.f32 %v1, 0f00000000;
+    mov.f32 %v2, 0f00000000; mov.f32 %v3, 0f00000000;
+L16_qst$(qb):
+    shl.b32 %s, %rt, 2;
+    add.u32 %s, %s, %h_loc;
+    shl.b32 %s, %s, 7;                  // (rt*4 + h_loc) * 128 B
+    shl.b32 %t, %qd, 2;
+    add.u32 %s, %s, %t;
+    add.u32 %s, %s, %smq;
+    st.shared.v4.f32 [%s], {%v0, %v1, %v2, %v3};
+#endrep
+
+    bar.sync 0;
+
+    // 3. 32-dim dot products: 0 warp shuffles, uniform warp-broadcast Q reads
+    shl.b32 %t, %tx, 2;
+    add.u32 %pk_s, %smk, %t;
+    shl.b32 %t, %ty, 11;                // ty * 2048 B (4 tokens * 512 B)
+    add.u32 %pq_s, %smq, %t;
+
+    mov.u32 %di, 0;
+L16_di:
+    .pragma "nounroll";
+#rep u 0 4
+    ld.shared.f32 %kv, [%pk_s + $(u * 132)];
+#rep r 0 4
+#rep h 0 4
+    ld.shared.f32 %qv, [%pq_s + $(r * 512 + h * 128 + u * 4)];
+    fma.rn.f32 %d$(r * 4 + h), %qv, %kv, %d$(r * 4 + h);
+#endrep
+#endrep
+#endrep
+    add.u32 %pk_s, %pk_s, 528;          // 4 * 132 B
+    add.u32 %pq_s, %pq_s, 16;           // 4 * 4 B
+    add.u32 %di, %di, 4;
+    setp.lt.u32 %p, %di, 32;
+    @%p bra L16_di;
+
+    bar.sync 0;
+    add.u32 %dk0, %dk0, 32;
+    setp.lt.u32 %p, %dk0, 128;
+    @%p bra L16_d0;
+
+    // 4. Coalesced epilogue: 32 lanes write 32 consecutive keys
+    add.u32 %ik, %ik0, %tx;
+#rep r 0 4
+    shl.b32 %rt, %ty, 2;
+    add.u32 %rt, %rt, $(r);
+    setp.ge.u32 %p, %rt, %cnt;
+    @%p bra L16_ep$(r);
+    sub.u32 %nvis, %nkv, %ntok;
+    add.u32 %nvis, %nvis, %t0;
+    add.u32 %nvis, %nvis, %rt;
+    add.u32 %nvis, %nvis, 1;
+    setp.le.u32 %p, %nvis, %topk;
+    @%p bra L16_ep$(r);
+    setp.ge.u32 %p, %ik, %nvis;
+    @%p bra L16_ep$(r);
+
+    shl.b32 %s, %rt, 4;                 // rt * 16 B in smw
+    add.u32 %s, %s, %smw;
+    mov.f32 %acc, 0f00000000;
+#rep h 0 4
+    max.f32 %ft, %d$(r * 4 + h), 0f00000000;
+    ld.shared.f32 %wv, [%s + $(h * 4)];
+    fma.rn.f32 %acc, %ft, %wv, %acc;
+#endrep
+    mov.b32 %bits, %acc;
+    shr.s32 %mask, %bits, 31;
+    or.b32 %mask, %mask, 0x80000000;
+    xor.b32 %bits, %bits, %mask;
+
+    add.u32 %t, %t0, %rt;
+    mad.lo.u32 %t, %t, %scs, %ik;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %scbase, %off;
+    st.global.u32 [%a], %bits;
+L16_ep$(r):
+#endrep
+
+L16_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
 // nemo_idx_topk(sc, scs, n_kv, n_tok, ntop, sel)
 //   Exact radix top-k over u32-encoded scores, writing top ntop indices
 //   in ascending order (ties -> lower key index).
