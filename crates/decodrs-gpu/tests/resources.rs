@@ -591,7 +591,9 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("bench_mma_s4", 64, 0),
     // NemoChonk-Nano-95B-A7B-Preview kernels (nemo_glue, nemo_gdp, nemo_attn)
     ("nemo_hc_read_norm", 42, 128),
+    ("nemo_hc_read_norm_3k", 42, 128),
     ("nemo_hc_write", 42, 0),
+    ("nemo_hc_write_3", 42, 0),
     ("nemo_layer_norm", 42, 128),
     ("nemo_relu_clamp_sqr", 32, 0),
     ("nemo_moe_route", 42, 8352),

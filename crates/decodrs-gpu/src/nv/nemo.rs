@@ -26,6 +26,15 @@ impl NvBackend {
         let ph = self.ptr_f32(hc_w, n_streams)?;
         let pn = self.ptr_f32(norm_w, n_embd)?;
         let po = self.ptr_f32(out, n_tok * n_embd)?;
+        if n_streams == 3 && n_embd == 3072 && ps % 16 == 0 && pn % 16 == 0 && po % 16 == 0 {
+            return self.launch(
+                "nemo_hc_read_norm_3k",
+                (n_tok as u32, 1),
+                256,
+                0,
+                &[Arg::Ptr(ps), Arg::Ptr(ph), Arg::Ptr(pn), Arg::Ptr(po), Arg::F32(eps)],
+            );
+        }
         self.launch(
             "nemo_hc_read_norm",
             (n_tok as u32, 1),
@@ -64,6 +73,15 @@ impl NvBackend {
         let pm = self.ptr_f32(mix, n_streams * n_streams)?;
         let pw = self.ptr_f32(write_w, n_streams)?;
         let pu = self.ptr_f32(u, n_tok * n_embd)?;
+        if n_streams == 3 && n_embd % 4 == 0 && ps % 16 == 0 && pu % 16 == 0 {
+            return self.launch(
+                "nemo_hc_write_3",
+                ((n_embd / 4).div_ceil(256) as u32, n_tok as u32),
+                256,
+                0,
+                &[Arg::Ptr(ps), Arg::Ptr(pm), Arg::Ptr(pw), Arg::Ptr(pu), Arg::U32(n_embd as u32)],
+            );
+        }
         self.launch(
             "nemo_hc_write",
             (n_embd.div_ceil(256) as u32, n_tok as u32),
