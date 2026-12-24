@@ -5,7 +5,7 @@ use super::{Rec, Report};
 use decodrs_gpu::host::Rng;
 use decodrs_gpu::nv::NvBackend;
 use decodrs_gpu::qmat::{random_matrix, QFmt};
-use decodrs_gpu::{AttnArgs, Backend, NormKind, QLinear};
+use decodrs_gpu::{AttnArgs, Backend, NormKind};
 
 const CEILING: f64 = 828.0;
 
@@ -34,28 +34,20 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
 
     println!("{:<36} {:>4} {:>10} {:>8} {:>7}", "kernel", "rows", "us", "GB/s", "%ceil");
 
-    // 1. qkv_gate via linear_q_many (4096 + 256 + 256 + 4096 = 8640 x 6656)
+    // 1. qkv_gate fused [wq; wk; wv; wgate] (4096 + 256 + 256 + 4096 = 8704 x 6656)
     let name = "muse/q4k_qkv_gate";
     if want(name) {
-        let wq = nv.load_qmat(QFmt::Q4K, &random_matrix(QFmt::Q4K, &mut rng, NQ, NE, 1), NQ, NE, 1, None).unwrap();
-        let wk = nv.load_qmat(QFmt::Q4K, &random_matrix(QFmt::Q4K, &mut rng, NKV, NE, 1), NKV, NE, 1, None).unwrap();
-        let wv = nv.load_qmat(QFmt::Q4K, &random_matrix(QFmt::Q4K, &mut rng, NKV, NE, 1), NKV, NE, 1, None).unwrap();
-        let wg = nv.load_qmat(QFmt::Q4K, &random_matrix(QFmt::Q4K, &mut rng, NQ, NE, 1), NQ, NE, 1, None).unwrap();
-        let bytes = (QFmt::Q4K.device_mat_bytes(NQ, NE) * 2 + QFmt::Q4K.device_mat_bytes(NKV, NE) * 2) as f64;
-        let ops = [
-            QLinear { w: wq, x: x_ne.into(), y: y_q.into() },
-            QLinear { w: wk, x: x_ne.into(), y: y_k.into() },
-            QLinear { w: wv, x: x_ne.into(), y: y_v.into() },
-            QLinear { w: wg, x: x_ne.into(), y: y_g.into() },
-        ];
+        let n_qkvg = 2 * NQ + 2 * NKV;
+        let wqkvg = nv.load_qmat(QFmt::Q4K, &random_matrix(QFmt::Q4K, &mut rng, n_qkvg, NE, 1), n_qkvg, NE, 1, None).unwrap();
+        let bytes = QFmt::Q4K.device_mat_bytes(n_qkvg, NE) as f64;
         for &r in rs {
             let reps = if r <= 4 { 40 } else { 8 };
-            let s = rep.time(nv, reps, |nv| nv.linear_q_many(&ops, r).unwrap());
+            let s = rep.time(nv, reps, |nv| nv.linear_q(&wqkvg, x_ne.into(), y_buf.into(), r).unwrap());
             let gbs = bytes / s / 1e9;
             println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
             rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
         }
-        for w in [wq, wk, wv, wg] { nv.free(w.buf).unwrap(); }
+        nv.free(wqkvg.buf).unwrap();
     }
 
     // 2. attn_output wo (6656 x 4096)

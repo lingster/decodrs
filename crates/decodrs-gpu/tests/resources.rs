@@ -57,6 +57,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("muse_attn_tc", 128, 16 * 1024),
     ("muse_attn_pf_tc", 168, 16 * 1024),
     ("muse_attn_prep", 42, 0),
+    ("muse_qkvg_prep", 42, 0),
     ("muse_rms_add", 42, 128),
     ("attn_merge_gate", 42, 0),
     // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;

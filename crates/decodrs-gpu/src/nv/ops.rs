@@ -631,6 +631,72 @@ impl Backend for NvBackend {
         )
     }
 
+    fn muse_qkvg_prep(
+        &mut self,
+        qkvg: View,
+        q_out: View,
+        k_tmp: View,
+        v_tmp: View,
+        g_out: View,
+        q_norm: View,
+        k_norm: View,
+        cs: View,
+        k_dst: View,
+        v_dst: View,
+        n_tok: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        hd: usize,
+        eps: f32,
+        do_rope: bool,
+    ) -> Result<()> {
+        self.enter()?;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let nq = n_head * hd;
+        let nkv = n_head_kv * hd;
+        let stride = 2 * nq + 2 * nkv;
+        if hd != 128 {
+            for t in 0..n_tok {
+                let base = qkvg.add_f32(t * stride);
+                self.copy(base, q_out.add_f32(t * nq), nq * 4)?;
+                self.copy(base.add_f32(nq), k_tmp.add_f32(t * nkv), nkv * 4)?;
+                self.copy(base.add_f32(nq + nkv), v_tmp.add_f32(t * nkv), nkv * 4)?;
+                self.copy(base.add_f32(nq + 2 * nkv), g_out.add_f32(t * nq), nq * 4)?;
+            }
+            return self.muse_attn_prep(q_out, k_tmp, v_tmp, q_norm, k_norm, cs, k_dst, v_dst, n_tok, n_head, n_head_kv, hd, eps, do_rope);
+        }
+        let pqkvg = self.ptr_f32(qkvg, n_tok * stride)?;
+        let pqout = self.ptr_f32(q_out, n_tok * nq)?;
+        let pgout = self.ptr_f32(g_out, n_tok * nq)?;
+        let pqn = self.ptr_f32(q_norm, hd)?;
+        let pkn = self.ptr_f32(k_norm, hd)?;
+        let pcs = if do_rope { self.ptr_f32(cs, n_tok * hd)? } else { 0 };
+        let pkd = self.ptr(k_dst, n_tok * nkv * 2)?;
+        let pvd = self.ptr(v_dst, n_tok * nkv * 2)?;
+        self.launch(
+            "muse_qkvg_prep",
+            ((2 * n_head + 2 * n_head_kv) as u32, n_tok as u32),
+            32,
+            0,
+            &[
+                Arg::Ptr(pqkvg),
+                Arg::Ptr(pqout),
+                Arg::Ptr(pgout),
+                Arg::Ptr(pqn),
+                Arg::Ptr(pkn),
+                Arg::Ptr(pcs),
+                Arg::Ptr(pkd),
+                Arg::Ptr(pvd),
+                Arg::U32(n_head as u32),
+                Arg::U32(n_head_kv as u32),
+                Arg::F32(eps),
+                Arg::U32(do_rope as u32),
+            ],
+        )
+    }
+
     fn muse_rms_add(&mut self, o: View, w: View, x: View, n_tok: usize, dim: usize, eps: f32) -> Result<()> {
         self.enter()?;
         if n_tok == 0 {

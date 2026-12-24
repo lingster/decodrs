@@ -622,6 +622,42 @@ pub trait Backend {
         self.store_f16(v, v_dst, n_tok * nkv)
     }
 
+    /// Fused Muse-Glimmer unpack + attention prep from packed `[n_tok, 2*nq + 2*nkv]`
+    /// `qkvg` buffer: writes normed/roped Q to `q_out`, f16 K/V to `k_dst`/`v_dst`,
+    /// and contiguous Gate to `g_out`.
+    #[allow(clippy::too_many_arguments)]
+    fn muse_qkvg_prep(
+        &mut self,
+        qkvg: View,
+        q_out: View,
+        k_tmp: View,
+        v_tmp: View,
+        g_out: View,
+        q_norm: View,
+        k_norm: View,
+        cs: View,
+        k_dst: View,
+        v_dst: View,
+        n_tok: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        hd: usize,
+        eps: f32,
+        do_rope: bool,
+    ) -> Result<()> {
+        let nq = n_head * hd;
+        let nkv = n_head_kv * hd;
+        let stride = 2 * nq + 2 * nkv;
+        for t in 0..n_tok {
+            let base = qkvg.add_f32(t * stride);
+            self.copy(base, q_out.add_f32(t * nq), nq * 4)?;
+            self.copy(base.add_f32(nq), k_tmp.add_f32(t * nkv), nkv * 4)?;
+            self.copy(base.add_f32(nq + nkv), v_tmp.add_f32(t * nkv), nkv * 4)?;
+            self.copy(base.add_f32(nq + 2 * nkv), g_out.add_f32(t * nq), nq * 4)?;
+        }
+        self.muse_attn_prep(q_out, k_tmp, v_tmp, q_norm, k_norm, cs, k_dst, v_dst, n_tok, n_head, n_head_kv, hd, eps, do_rope)
+    }
+
     /// Fused post-RMSNorm + residual add: `x[t, i] += rms_norm(o[t], w, eps)[i]`.
     fn muse_rms_add(&mut self, o: View, w: View, x: View, n_tok: usize, dim: usize, eps: f32) -> Result<()> {
         self.norm(NormKind::Rms, o, dim, o, n_tok, dim, Some(w), eps)?;

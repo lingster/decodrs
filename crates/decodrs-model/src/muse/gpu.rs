@@ -25,13 +25,17 @@ enum GateUp {
     Split(QMat, QMat),
 }
 
+enum QkvGate {
+    /// Q, K, V, Gate share format and scale: fused `[wq; wk; wv; wgate]` `QMat`.
+    Fused(QMat),
+    /// Mixed formats or scales: separate projections.
+    Split(QMat, QMat, QMat, QMat),
+}
+
 struct DevLayer {
     attn_norm: Buf,
     attn_post_norm: Buf,
-    wq: QMat,
-    wk: QMat,
-    wv: QMat,
-    wgate: QMat,
+    qkv_gate: QkvGate,
     q_norm: Buf,
     k_norm: Buf,
     wo: QMat,
@@ -55,6 +59,7 @@ struct DevWeights {
 struct Scratch {
     x: Buf,
     h: Buf,
+    qkvg: Buf,
     q: Buf,
     k: Buf,
     v: Buf,
@@ -125,13 +130,46 @@ fn load_layer<B: Backend>(
     } else {
         GateUp::Split(load_qmat(be, &l.gate)?, load_qmat(be, &l.up)?)
     };
+    let qkv_gate = if l.wq.ggml_type() == l.wk.ggml_type()
+        && l.wq.ggml_type() == l.wv.ggml_type()
+        && l.wq.ggml_type() == l.wgate.ggml_type()
+        && l.wq.scale == l.wk.scale
+        && l.wq.scale == l.wv.scale
+        && l.wq.scale == l.wgate.scale
+    {
+        let fmt = QFmt::from_ggml(l.wq.ggml_type()).ok_or_else(|| {
+            ModelError::Unsupported(format!(
+                "{}: ggml type {} has no QMat kernel",
+                l.wq.name(),
+                l.wq.ggml_type()
+            ))
+        })?;
+        let mut cat = Vec::with_capacity(
+            l.wq.tensor_bytes().len()
+                + l.wk.tensor_bytes().len()
+                + l.wv.tensor_bytes().len()
+                + l.wgate.tensor_bytes().len(),
+        );
+        cat.extend_from_slice(l.wq.tensor_bytes());
+        cat.extend_from_slice(l.wk.tensor_bytes());
+        cat.extend_from_slice(l.wv.tensor_bytes());
+        cat.extend_from_slice(l.wgate.tensor_bytes());
+        let rows = l.wq.n_out + l.wk.n_out + l.wv.n_out + l.wgate.n_out;
+        let sc = (l.wq.scale != 1.0).then_some(l.wq.scale);
+        let sc_slice = sc.as_ref().map(std::slice::from_ref);
+        QkvGate::Fused(be.load_qmat(fmt, &cat, rows, l.wq.n_in, 1, sc_slice).map_err(dev)?)
+    } else {
+        QkvGate::Split(
+            load_qmat(be, &l.wq)?,
+            load_qmat(be, &l.wk)?,
+            load_qmat(be, &l.wv)?,
+            load_qmat(be, &l.wgate)?,
+        )
+    };
     Ok(DevLayer {
         attn_norm: be.alloc_f32(&l.attn_norm).map_err(dev)?,
         attn_post_norm: be.alloc_f32(&l.attn_post_norm).map_err(dev)?,
-        wq: load_qmat(be, &l.wq)?,
-        wk: load_qmat(be, &l.wk)?,
-        wv: load_qmat(be, &l.wv)?,
-        wgate: load_qmat(be, &l.wgate)?,
+        qkv_gate,
         q_norm: be.alloc_f32(&l.q_norm).map_err(dev)?,
         k_norm: be.alloc_f32(&l.k_norm).map_err(dev)?,
         wo: load_qmat(be, &l.wo)?,
@@ -201,6 +239,7 @@ impl<B: Backend> MuseGpu<B> {
         let a = Scratch {
             x: be.alloc(chunk * ne * 4).map_err(dev)?,
             h: be.alloc(chunk * ne * 4).map_err(dev)?,
+            qkvg: be.alloc(chunk * (2 * nq + 2 * nkv) * 4).map_err(dev)?,
             q: be.alloc(chunk * nq * 4).map_err(dev)?,
             k: be.alloc(chunk * nkv * 4).map_err(dev)?,
             v: be.alloc(chunk * nkv * 4).map_err(dev)?,
@@ -293,42 +332,97 @@ impl<B: Backend> MuseGpu<B> {
                 .norm(NormKind::Rms, self.a.x.into(), ne, self.a.h.into(), nt, ne, Some(lw.attn_norm.into()), eps)
                 .map_err(de)?;
 
-            // Q, K, V, Gate projections sharing input `a.h`
-            let ops = [
-                QLinear { w: lw.wq, x: self.a.h.into(), y: self.a.q.into() },
-                QLinear { w: lw.wk, x: self.a.h.into(), y: self.a.k.into() },
-                QLinear { w: lw.wv, x: self.a.h.into(), y: self.a.v.into() },
-                QLinear { w: lw.wgate, x: self.a.h.into(), y: self.a.gate.into() },
-            ];
-            self.be.linear_q_many(&ops, nt).map_err(de)?;
-
-            // Fused QK-norm + optional NORM RoPE + f16 K/V cache append (1 launch instead of 6)
+            // Q, K, V, Gate projections + fused QK-norm + optional NORM RoPE + f16 K/V cache append
             let is_swa = self.hp.is_swa[il];
-            self.be
-                .muse_attn_prep(
-                    self.a.q.into(),
-                    self.a.k.into(),
-                    self.a.v.into(),
-                    lw.q_norm.into(),
-                    lw.k_norm.into(),
-                    cs,
-                    kc.at(kv_off),
-                    vc.at(kv_off),
-                    nt,
-                    nh,
-                    nkv_h,
-                    hd,
-                    eps,
-                    is_swa,
-                )
-                .map_err(de)?;
+            let nq = self.hp.n_embd_q();
+            let (q_view, g_view) = match &lw.qkv_gate {
+                QkvGate::Fused(qkvg) => {
+                    self.be.linear_q(qkvg, self.a.h.into(), self.a.qkvg.into(), nt).map_err(de)?;
+                    if nt == 1 {
+                        // nt == 1: [q, k, v, gate] is already contiguous in a.qkvg (zero copy)
+                        let qv = self.a.qkvg.at_f32(0);
+                        let kv = self.a.qkvg.at_f32(nq);
+                        let vv = self.a.qkvg.at_f32(nq + nkv);
+                        let gv = self.a.qkvg.at_f32(nq + 2 * nkv);
+                        self.be
+                            .muse_attn_prep(
+                                qv,
+                                kv,
+                                vv,
+                                lw.q_norm.into(),
+                                lw.k_norm.into(),
+                                cs,
+                                kc.at(kv_off),
+                                vc.at(kv_off),
+                                1,
+                                nh,
+                                nkv_h,
+                                hd,
+                                eps,
+                                is_swa,
+                            )
+                            .map_err(de)?;
+                        (qv, gv)
+                    } else {
+                        self.be
+                            .muse_qkvg_prep(
+                                self.a.qkvg.into(),
+                                self.a.q.into(),
+                                self.a.k.into(),
+                                self.a.v.into(),
+                                self.a.gate.into(),
+                                lw.q_norm.into(),
+                                lw.k_norm.into(),
+                                cs,
+                                kc.at(kv_off),
+                                vc.at(kv_off),
+                                nt,
+                                nh,
+                                nkv_h,
+                                hd,
+                                eps,
+                                is_swa,
+                            )
+                            .map_err(de)?;
+                        (self.a.q.into(), self.a.gate.into())
+                    }
+                }
+                QkvGate::Split(wq, wk, wv, wgate) => {
+                    let ops = [
+                        QLinear { w: *wq, x: self.a.h.into(), y: self.a.q.into() },
+                        QLinear { w: *wk, x: self.a.h.into(), y: self.a.k.into() },
+                        QLinear { w: *wv, x: self.a.h.into(), y: self.a.v.into() },
+                        QLinear { w: *wgate, x: self.a.h.into(), y: self.a.gate.into() },
+                    ];
+                    self.be.linear_q_many(&ops, nt).map_err(de)?;
+                    self.be
+                        .muse_attn_prep(
+                            self.a.q.into(),
+                            self.a.k.into(),
+                            self.a.v.into(),
+                            lw.q_norm.into(),
+                            lw.k_norm.into(),
+                            cs,
+                            kc.at(kv_off),
+                            vc.at(kv_off),
+                            nt,
+                            nh,
+                            nkv_h,
+                            hd,
+                            eps,
+                            is_swa,
+                        )
+                        .map_err(de)?;
+                    (self.a.q.into(), self.a.gate.into())
+                }
+            };
 
             // SDPA (causal + optional SWA) + fused sigmoid(gate)
             let swa = if is_swa { self.hp.n_swa } else { 0 };
             self.be
                 .attention_swa_gated(
                     &AttnArgs {
-                        q: self.a.q.into(),
+                        q: q_view,
                         k_cache: kc.into(),
                         v_cache: vc.into(),
                         out: self.a.attn_out.into(),
@@ -340,7 +434,7 @@ impl<B: Backend> MuseGpu<B> {
                         scale,
                     },
                     swa,
-                    Some(self.a.gate.into()),
+                    Some(g_view),
                 )
                 .map_err(de)?;
 

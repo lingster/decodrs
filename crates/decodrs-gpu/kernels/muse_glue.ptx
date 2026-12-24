@@ -155,6 +155,161 @@ L_store_q:
 }
 
 // ---------------------------------------------------------------------
+// muse_qkvg_prep(qkvg, q_out, g_out, qn, kn, cs, k_dst, v_dst,
+//                n_head, n_head_kv, eps, do_rope)
+//   grid = (2 * n_head + 2 * n_head_kv, n_tok), block = 32 (1 warp/head).
+//   Reads packed [n_tok, (2*nh + 2*nkv)*128] qkvg row-major; writes normed/roped
+//   Q -> q_out, f16 K/V -> k_dst/v_dst, and contiguous Gate -> g_out.
+// ---------------------------------------------------------------------
+.visible .entry muse_qkvg_prep(
+    .param .u64 p_qkvg, .param .u64 p_qout, .param .u64 p_gout,
+    .param .u64 p_qn, .param .u64 p_kn, .param .u64 p_cs,
+    .param .u64 p_kd, .param .u64 p_vd,
+    .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_eps, .param .u32 p_rope)
+.maxntid 32, 1, 1
+{
+    .reg .pred %p, %is_q, %is_k, %is_v, %rope;
+    .reg .b32 %lane, %bid, %tk, %nh, %nkv, %sh, %h, %t, %r, %p0, %p1;
+    .reg .b64 %a, %w, %cs, %dst, %off;
+    .reg .f32 %x0, %x1, %x2, %x3, %w0, %w1, %w2, %w3;
+    .reg .f32 %c0, %s0, %c1, %s1, %ss, %ft, %eps, %sc, %o0, %o1;
+
+    mov.u32 %lane, %tid.x;
+    mov.u32 %bid, %ctaid.x;
+    mov.u32 %tk, %ctaid.y;
+    ld.param.u32 %nh, [p_nh];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.f32 %eps, [p_eps];
+    ld.param.u32 %t, [p_rope];
+    setp.ne.u32 %rope, %t, 0;
+
+    // Source pointer in packed qkvg: ((tk * (2*nh + 2*nkv) + bid) * 128 + 2*lane) * 4
+    add.u32 %sh, %nh, %nkv;
+    shl.b32 %sh, %sh, 1;
+    mad.lo.u32 %t, %tk, %sh, %bid;
+    shl.b32 %t, %t, 7;
+    shl.b32 %r, %lane, 1;
+    add.u32 %t, %t, %r;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_qkvg];
+    add.u64 %a, %a, %off;
+    ld.global.v2.f32 {%x0, %x1}, [%a];
+    ld.global.v2.f32 {%x2, %x3}, [%a + 256];
+
+    setp.lt.u32 %is_q, %bid, %nh;
+    @%is_q bra L_p_q;
+    add.u32 %t, %nh, %nkv;
+    setp.lt.u32 %is_k, %bid, %t;
+    @%is_k bra L_p_k;
+    add.u32 %t, %t, %nkv;
+    setp.lt.u32 %is_v, %bid, %t;
+    @%is_v bra L_p_v;
+
+    // ---- Gate head: copy to contiguous g_out ----
+    sub.u32 %h, %bid, %t;
+    mad.lo.u32 %t, %tk, %nh, %h;
+    shl.b32 %t, %t, 7;
+    add.u32 %t, %t, %r;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %dst, [p_gout];
+    add.u64 %dst, %dst, %off;
+    st.global.v2.f32 [%dst], {%x0, %x1};
+    st.global.v2.f32 [%dst + 256], {%x2, %x3};
+    ret;
+
+L_p_v:
+    sub.u32 %t, %t, %nkv;
+    sub.u32 %h, %bid, %t;
+    mad.lo.u32 %t, %tk, %nkv, %h;
+    shl.b32 %t, %t, 7;
+    add.u32 %t, %t, %r;
+    cvt.rn.f16x2.f32 %p0, %x1, %x0;
+    cvt.rn.f16x2.f32 %p1, %x3, %x2;
+    mul.wide.u32 %off, %t, 2;
+    ld.param.u64 %dst, [p_vd];
+    add.u64 %dst, %dst, %off;
+    st.global.u32 [%dst], %p0;
+    st.global.u32 [%dst + 128], %p1;
+    ret;
+
+L_p_q:
+    mad.lo.u32 %t, %tk, %nh, %bid;
+    shl.b32 %t, %t, 7;
+    add.u32 %t, %t, %r;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %dst, [p_qout];
+    add.u64 %dst, %dst, %off;
+    ld.param.u64 %w, [p_qn];
+    bra L_p_nr;
+
+L_p_k:
+    sub.u32 %h, %bid, %nh;
+    mad.lo.u32 %t, %tk, %nkv, %h;
+    shl.b32 %t, %t, 7;
+    add.u32 %t, %t, %r;
+    mul.wide.u32 %off, %t, 2;
+    ld.param.u64 %dst, [p_kd];
+    add.u64 %dst, %dst, %off;
+    ld.param.u64 %w, [p_kn];
+
+L_p_nr:
+    mul.wide.u32 %off, %r, 4;
+    add.u64 %w, %w, %off;
+    ld.global.nc.v2.f32 {%w0, %w1}, [%w];
+    ld.global.nc.v2.f32 {%w2, %w3}, [%w + 256];
+
+    mul.f32 %ss, %x0, %x0;
+    fma.rn.f32 %ss, %x1, %x1, %ss;
+    fma.rn.f32 %ss, %x2, %x2, %ss;
+    fma.rn.f32 %ss, %x3, %x3, %ss;
+    #WARPSUM %ss, %t, %ft
+    mul.f32 %ss, %ss, $(f32 0.0078125);
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %sc, %ss;
+
+    mul.f32 %x0, %x0, %sc;
+    mul.f32 %x0, %x0, %w0;
+    mul.f32 %x1, %x1, %sc;
+    mul.f32 %x1, %x1, %w1;
+    mul.f32 %x2, %x2, %sc;
+    mul.f32 %x2, %x2, %w2;
+    mul.f32 %x3, %x3, %sc;
+    mul.f32 %x3, %x3, %w3;
+
+    @!%rope bra L_p_after;
+    shl.b32 %t, %tk, 6;
+    add.u32 %t, %t, %lane;
+    mul.wide.u32 %off, %t, 8;
+    ld.param.u64 %cs, [p_cs];
+    add.u64 %cs, %cs, %off;
+    ld.global.nc.v2.f32 {%c0, %s0}, [%cs];
+    ld.global.nc.v2.f32 {%c1, %s1}, [%cs + 256];
+    mul.f32 %o0, %x0, %c0;
+    mul.f32 %o1, %x0, %s0;
+    mul.f32 %ft, %x1, %s0;
+    sub.f32 %x0, %o0, %ft;
+    fma.rn.f32 %x1, %x1, %c0, %o1;
+    mul.f32 %o0, %x2, %c1;
+    mul.f32 %o1, %x2, %s1;
+    mul.f32 %ft, %x3, %s1;
+    sub.f32 %x2, %o0, %ft;
+    fma.rn.f32 %x3, %x3, %c1, %o1;
+
+L_p_after:
+    @%is_q bra L_p_stq;
+    cvt.rn.f16x2.f32 %p0, %x1, %x0;
+    cvt.rn.f16x2.f32 %p1, %x3, %x2;
+    st.global.u32 [%dst], %p0;
+    st.global.u32 [%dst + 128], %p1;
+    ret;
+L_p_stq:
+    st.global.v2.f32 [%dst], {%x0, %x1};
+    st.global.v2.f32 [%dst + 256], {%x2, %x3};
+    ret;
+}
+
+// ---------------------------------------------------------------------
 // muse_rms_add(o, w, x, dim, eps):
 //   grid = (n_tok, 1), block = 256.
 //   x[t, i] += o[t, i] / sqrt(mean(o[t]^2) + eps) * w[i]
