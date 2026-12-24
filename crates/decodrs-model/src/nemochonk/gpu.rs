@@ -24,7 +24,7 @@ use crate::hparams::ModelError;
 use crate::inkling::mat::Mat;
 
 /// Maximum tokens per forward chunk (keeps scratch VRAM bounded).
-const MAX_CHUNK: usize = 512;
+const MAX_CHUNK: usize = 256;
 
 fn dev(e: decodrs_gpu::Error) -> ModelError {
     ModelError::Device(e.to_string())
