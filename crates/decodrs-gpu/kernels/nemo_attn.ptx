@@ -139,6 +139,179 @@ L_exit:
 }
 
 // ---------------------------------------------------------------------
+// nemo_idx_score_t8(q_idx, k_cache, w_idx, sc_u32, n_tok, n_kv, top_k,
+//                   w_scale, sc_stride)
+//   Fast tiled scorer for idx_h == 4, idx_d == 128.
+//   One CTA (128 threads = 4 warps) handles RT = 8 query tokens and
+//   16 keys (4 keys per warp). Each warp loads k_cache[ik, 0..128] via
+//   100%-coalesced v4.f32 (lane l owns dims 4l..4l+3), dots against
+//   q_idx[0..8][0..4][0..128] in 16 KiB shared memory (0 bank conflicts).
+//   grid = (ceil(n_kv / 16), ceil(n_tok / 8)), block = 128
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 nis8_sm[16512];   // q[8][4][128] (16384 B) | w[8][4] (128 B)
+
+.visible .entry nemo_idx_score_t8(
+    .param .u64 p_q, .param .u64 p_k, .param .u64 p_w, .param .u64 p_sc,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_topk,
+    .param .f32 p_wscale, .param .u32 p_scs)
+.maxntid 128, 1, 1
+{
+    .reg .pred %p, %lane0;
+    .reg .b32 %me, %lane, %warp, %t0, %cnt, %ntok, %nkv, %topk, %scs, %nvis_max, %nvis;
+    .reg .b32 %ik0, %ik, %ki, %rt, %i, %t, %u, %smq, %smw, %bits, %mask;
+    .reg .b64 %a, %kbase, %scbase, %off;
+    .reg .f32 %wscale, %k<4>, %q<4>, %acc, %dot, %ft, %wv;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    setp.eq.u32 %lane0, %lane, 0;
+
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %topk, [p_topk];
+    ld.param.u32 %scs, [p_scs];
+    ld.param.f32 %wscale, [p_wscale];
+
+    mov.u32 %t0, %ctaid.y;
+    shl.b32 %t0, %t0, 3;               // t0 = ctaid.y * 8
+    sub.u32 %cnt, %ntok, %t0;
+    min.u32 %cnt, %cnt, 8;
+
+    // Max visible key across the cnt tokens in this tile
+    sub.u32 %nvis_max, %nkv, %ntok;
+    add.u32 %nvis_max, %nvis_max, %t0;
+    add.u32 %nvis_max, %nvis_max, %cnt;
+    setp.le.u32 %p, %nvis_max, %topk;
+    @%p bra L_exit;
+
+    // First key owned by this CTA: ctaid.x * 16
+    mov.u32 %ik0, %ctaid.x;
+    shl.b32 %ik0, %ik0, 4;
+    setp.ge.u32 %p, %ik0, %nvis_max;
+    @%p bra L_exit;
+
+    mov.u32 %smq, nis8_sm;
+    add.u32 %smw, %smq, 16384;
+
+    // Load q_idx[t0..t0+cnt][4][128] -> smq (128 threads x v4.f32 = 512 f32 = 1 token per iter)
+    ld.param.u64 %a, [p_q];
+    shl.b32 %t, %t0, 9;                // t0 * 512
+    shl.b32 %u, %me, 2;
+    add.u32 %t, %t, %u;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    mov.u32 %rt, 0;
+L_lq:
+    setp.ge.u32 %p, %rt, %cnt;
+    @%p bra L_lw;
+    ld.global.nc.v4.f32 {%q0, %q1, %q2, %q3}, [%a];
+    shl.b32 %u, %rt, 11;               // rt * 2048 B
+    shl.b32 %t, %me, 4;
+    add.u32 %u, %u, %t;
+    add.u32 %u, %u, %smq;
+    st.shared.v4.f32 [%u], {%q0, %q1, %q2, %q3};
+    add.u64 %a, %a, 2048;
+    add.u32 %rt, %rt, 1;
+    bra L_lq;
+
+L_lw:
+    // Load w_idx[t0..t0+cnt][4] * wscale -> smw (up to 32 floats)
+    shl.b32 %t, %cnt, 2;
+    setp.ge.u32 %p, %me, %t;
+    @%p bra L_sync;
+    shl.b32 %u, %t0, 2;
+    add.u32 %u, %u, %me;
+    mul.wide.u32 %off, %u, 4;
+    ld.param.u64 %a, [p_w];
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %wv, [%a];
+    mul.f32 %wv, %wv, %wscale;
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %smw;
+    st.shared.f32 [%t], %wv;
+L_sync:
+    bar.sync 0;
+
+    ld.param.u64 %kbase, [p_k];
+    ld.param.u64 %scbase, [p_sc];
+
+    // Each warp handles 4 keys: ik = ik0 + warp + 4*ki (ki = 0..3)
+    mov.u32 %ki, 0;
+L_ki:
+    setp.ge.u32 %p, %ki, 4;
+    @%p bra L_exit;
+    shl.b32 %ik, %ki, 2;
+    add.u32 %ik, %ik, %warp;
+    add.u32 %ik, %ik, %ik0;
+    setp.ge.u32 %p, %ik, %nvis_max;
+    @%p bra L_exit;
+
+    // 100%-coalesced v4 load of k_cache[ik, 4*lane .. 4*lane+3]
+    shl.b32 %t, %ik, 7;                // ik * 128
+    shl.b32 %u, %lane, 2;
+    add.u32 %t, %t, %u;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %kbase, %off;
+    ld.global.nc.v4.f32 {%k0, %k1, %k2, %k3}, [%a];
+
+    // Loop over the cnt query tokens
+    mov.u32 %rt, 0;
+L_rt:
+    setp.ge.u32 %p, %rt, %cnt;
+    @%p bra L_ki_next;
+    sub.u32 %nvis, %nkv, %ntok;
+    add.u32 %nvis, %nvis, %t0;
+    add.u32 %nvis, %nvis, %rt;
+    add.u32 %nvis, %nvis, 1;
+    setp.le.u32 %p, %nvis, %topk;
+    @%p bra L_rt_next;
+    setp.ge.u32 %p, %ik, %nvis;
+    @%p bra L_rt_next;
+
+    shl.b32 %u, %rt, 11;               // rt * 2048 B
+    shl.b32 %t, %lane, 4;              // lane * 16 B
+    add.u32 %u, %u, %t;
+    add.u32 %u, %u, %smq;
+    shl.b32 %i, %rt, 4;                // rt * 16 B in smw
+    add.u32 %i, %i, %smw;
+
+    mov.f32 %acc, 0f00000000;
+#rep h 0 4
+    ld.shared.v4.f32 {%q0, %q1, %q2, %q3}, [%u + $(h * 512)];
+    mul.f32 %dot, %k0, %q0;
+    fma.rn.f32 %dot, %k1, %q1, %dot;
+    fma.rn.f32 %dot, %k2, %q2, %dot;
+    fma.rn.f32 %dot, %k3, %q3, %dot;
+    #WARPSUM %dot, %t, %ft
+    max.f32 %dot, %dot, 0f00000000;
+    ld.shared.f32 %wv, [%i + $(h * 4)];
+    fma.rn.f32 %acc, %dot, %wv, %acc;
+#endrep
+
+    @!%lane0 bra L_rt_next;
+    mov.b32 %bits, %acc;
+    shr.s32 %mask, %bits, 31;
+    or.b32 %mask, %mask, 0x80000000;
+    xor.b32 %bits, %bits, %mask;
+
+    add.u32 %t, %t0, %rt;
+    mad.lo.u32 %t, %t, %scs, %ik;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %scbase, %off;
+    st.global.u32 [%a], %bits;
+
+L_rt_next:
+    add.u32 %rt, %rt, 1;
+    bra L_rt;
+L_ki_next:
+    add.u32 %ki, %ki, 1;
+    bra L_ki;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
 // nemo_idx_topk(sc, scs, n_kv, n_tok, ntop, sel)
 //   Exact radix top-k over u32-encoded scores, writing top ntop indices
 //   in ascending order (ties -> lower key index).

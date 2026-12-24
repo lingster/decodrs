@@ -601,6 +601,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("nemo_gdp_rows", 80, 18048),
     ("nemo_gdp_gate_norm", 32, 0),
     ("nemo_idx_score", 42, 4128),
+    ("nemo_idx_score_t8", 42, 16512),
     ("nemo_idx_topk", 128, 9 * 1024),
     ("nemo_mqa_sparse", 42, 1088),
 ];
