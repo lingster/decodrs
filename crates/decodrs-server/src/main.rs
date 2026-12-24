@@ -374,8 +374,9 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
         let cache = CacheConfig {
             max_snapshots: args.snapshots,
             snapshot_interval: args.snapshot_interval.unwrap_or(4096),
-            // 256 * 10 = 2560 <= sort_max(512) = 2848 (single-pass MoE sort + better 2x3090 pipelining)
-            prefill_chunk: args.prefill_chunk.unwrap_or(256),
+            // On gpu2 both cards overlap sub-chunks inside one eval call (4096);
+            // single GPU stays at 512.
+            prefill_chunk: args.prefill_chunk.unwrap_or(if args.backend == "gpu2" { 4096 } else { 512 }),
             verbose: true,
             ..CacheConfig::default()
         };

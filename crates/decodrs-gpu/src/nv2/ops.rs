@@ -384,7 +384,7 @@ impl Backend for Nv2Backend {
     }
 
     fn nemo_hc_read_norm(&mut self, streams: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
-        let d = self.pick(streams)?;
+        let d = self.hint.unwrap_or(self.place);
         let streams = self.rd(d, streams, n_tok * n_streams * n_embd * 4)?;
         let hc_w = self.rd(d, hc_w, n_streams * 4)?;
         let norm_w = self.rd(d, norm_w, n_embd * 4)?;
@@ -394,7 +394,7 @@ impl Backend for Nv2Backend {
     }
 
     fn nemo_hc_read_norm_dual(&mut self, streams: View, hc_w1: View, norm_w1: View, out1: View, hc_w2: View, norm_w2: View, out2: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
-        let d = self.pick(streams)?;
+        let d = self.hint.unwrap_or(self.place);
         let streams = self.rd(d, streams, n_tok * n_streams * n_embd * 4)?;
         let hc_w1 = self.rd(d, hc_w1, n_streams * 4)?;
         let norm_w1 = self.rd(d, norm_w1, n_embd * 4)?;
