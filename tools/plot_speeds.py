@@ -29,7 +29,7 @@ SINGLE = [
     ("Qwen4-35B-A3B + DFlash2 (UD-IQ4_XS)", "RTX 3090 · vs llama.cpp · provisional", "",
      {ONE: (189.7, 3088), REF: (109.0, 2760)}),
     ("Muse-Glimmer-1.5-30B (INT4-Q4_K)", "RTX 3090 · vs llama.cpp", "",
-     {ONE: (45.9, 1039), REF: (46.5, 1313)}),
+     {ONE: (48.4, 1466), REF: (46.5, 1313)}),
     ("NemoChonk-Nano-95B-A7B (UD-IQ3_XXS)", "2x RTX 3090, split · vs llama.cpp", "",
      {ONE: (125.0, 3921), REF: (97.8, 1791)}),
 ]

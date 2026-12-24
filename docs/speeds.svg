@@ -71,8 +71,8 @@
 <text class="ink val" x="608.5" y="419">109</text>
 <text class="ink" x="320" y="454.0" text-anchor="end">Muse-Glimmer-1.5-30B (INT4-Q4_K)</text>
 <text class="sub" x="320" y="469.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
-<path class="s-one" d="M330,442h110.8a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-110.8z"/>
-<text class="ink val" x="450.8" y="453">45.9</text>
+<path class="s-one" d="M330,442h117.0a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-117.0z"/>
+<text class="ink val" x="457.0" y="453">48.4</text>
 <path class="s-ref" d="M330,458h112.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-112.2z"/>
 <text class="ink val" x="452.2" y="469">46.5</text>
 <text class="ink" x="320" y="504.0" text-anchor="end">NemoChonk-Nano-95B-A7B (UD-IQ3_XXS)</text>
@@ -144,8 +144,8 @@
 <text class="ink val" x="681.0" y="909">2,760</text>
 <text class="ink" x="320" y="944.0" text-anchor="end">Muse-Glimmer-1.5-30B (INT4-Q4_K)</text>
 <text class="sub" x="320" y="959.0" text-anchor="end">RTX 3090 · vs llama.cpp</text>
-<path class="s-one" d="M330,932h125.9a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-125.9z"/>
-<text class="ink val" x="465.9" y="943">1,039</text>
+<path class="s-one" d="M330,932h179.2a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-179.2z"/>
+<text class="ink val" x="519.2" y="943">1,466</text>
 <path class="s-ref" d="M330,948h160.1a4,4 0 0 1 4,4v6a4,4 0 0 1 -4,4h-160.1z"/>
 <text class="ink val" x="500.1" y="959">1,313</text>
 <text class="ink" x="320" y="994.0" text-anchor="end">NemoChonk-Nano-95B-A7B (UD-IQ3_XXS)</text>

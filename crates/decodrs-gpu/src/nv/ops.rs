@@ -762,6 +762,15 @@ impl Backend for NvBackend {
             self.muse_rms_add(o, post_w, x, n_tok, dim, post_eps)?;
             return self.norm(NormKind::Rms, x, dim, h, n_tok, dim, Some(next_w), next_eps);
         }
+        let fuse_q8 = n_tok == 1 && dim % 32 == 0;
+        let (oq, od, os) = if fuse_q8 {
+            let bq = self.scratch("q_act_q", dim)?;
+            let bd = self.scratch("q_act_d", dim / 8)?;
+            let bs = self.scratch("q_act_s", dim / 8)?;
+            (self.ptr(bq.into(), dim)?, self.ptr(bd.into(), dim / 8)?, self.ptr(bs.into(), dim / 8)?)
+        } else {
+            (0, 0, 0)
+        };
         self.launch(
             "muse_rms_add_norm",
             (n_tok as u32, 1),
@@ -776,8 +785,15 @@ impl Backend for NvBackend {
                 Arg::U32(dim as u32),
                 Arg::F32(post_eps),
                 Arg::F32(next_eps),
+                Arg::Ptr(oq),
+                Arg::Ptr(od),
+                Arg::Ptr(os),
             ],
-        )
+        )?;
+        if fuse_q8 {
+            self.q8_carry = Some((ph, dim, oq, od, os));
+        }
+        Ok(())
     }
 
     fn set_replay_paused(&mut self, paused: bool) -> Result<()> {

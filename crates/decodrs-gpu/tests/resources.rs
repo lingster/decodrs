@@ -272,6 +272,14 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // linears (one thread per output, the correctness baseline) at 64, two
     // 1024-thread CTAs' worth of warps per SM ---
     ("q8_act", 42, 0),
+    ("q8_act_s", 42, 0),
+    ("q8_act_sx", 42, 0),
+    ("q4k_mma_128x64", 128, 0),
+    ("q4k_mma_128x64_glu", 128, 0),
+    ("q4k_mma_128x128", 255, 0),
+    ("q4k_mma_128x128_glu", 255, 0),
+    ("q4k_mv1_s", 64, 0),
+    ("q4k_mv1_glu_s", 64, 0),
     ("q8_embed", 42, 0),
     ("q8_plain", 64, 0),
     ("fp4_plain", 64, 0),

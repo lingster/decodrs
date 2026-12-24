@@ -15,8 +15,9 @@ use crate::hparams::ModelError;
 use crate::inkling::mat::Mat;
 use crate::ops::rope_table;
 
-/// Maximum tokens per single forward chunk (keeps scratch VRAM bounded).
-const MAX_CHUNK: usize = 512;
+/// Maximum tokens per single forward chunk (768 = 6 x 128 tokens gives 95%+
+/// wave efficiency across all Muse-Glimmer matrices on 82-SM GPUs).
+const MAX_CHUNK: usize = 768;
 
 enum GateUp {
     /// Gate and up share the same format and scale: fused `[gate; up]` `QMat` for `linear_q_glu`.

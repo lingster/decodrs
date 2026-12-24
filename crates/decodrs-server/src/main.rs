@@ -330,7 +330,9 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
         let cache = CacheConfig {
             max_snapshots: args.snapshots,
             snapshot_interval: args.snapshot_interval.unwrap_or(4096),
-            prefill_chunk: args.prefill_chunk.unwrap_or(512),
+            // 768 = 6 x 128-token MMA tiles gives 95%+ wave efficiency across all
+            // Muse-Glimmer projections on 82-SM RTX 3090 GPUs.
+            prefill_chunk: args.prefill_chunk.unwrap_or(768),
             verbose: true,
             ..CacheConfig::default()
         };

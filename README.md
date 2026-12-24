@@ -239,7 +239,7 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | | | decodrs + DFlash2 (`DECODRS_Q4_DFLASH`, provisional) | 257.8 / 189.7 / 169.4 *(439.5 on probe.py)* | +134% / +74% / +58% | 2053 / 3088 / 2936 | +250% / +12% / -13% |
 | Qwen4-35B-A3B (NVFP4) | RTX 3090 | decodrs + DFlash2 (`RadixArk/Qwen4-35B-A3B-NVFP4`, provisional) | 242.3 / 163.3 / 164.7 | +120% / +50% / +54% | 2038 / 3062 / 2907 | +248% / +11% / -13% |
 | Muse-Glimmer-1.5-30B (INT4-Q4_K) | RTX 3090 | reference: llama.cpp (`b12843`) | 47.2 / 46.5 / 46.1 | | 787.6 / 1312.9 / 1381.6 | |
-| | | decodrs (measured 2026-12-24) | 46.5 / 45.9 / 45.3 | -1% / -1% / -2% | 980.0 / 1038.6 / 994.3 | +24% / -21% / -28% |
+| | | decodrs (measured 2026-12-24) | 49.1 / 48.4 / 48.0 | +4% / +4% / +4% | 1280.6 / 1465.7 / 1448.1 | +63% / +12% / +5% |
 | NemoChonk-Nano-95B-A7B-Preview (UD-IQ3_XXS) | 2x RTX 3090, layers split | reference: llama.cpp (`b12843`) | 101.0 / 97.8 / 96.3 | | 626.5 / 1791.3 / 1858.1 | |
 | | | decodrs `--backend gpu2` (measured 2026-12-24) | 130.4 / 125.0 / 124.3 | +29% / +28% / +29% | 1402.7 / 3920.6 / 4052.3 | +124% / +119% / +118% |
 

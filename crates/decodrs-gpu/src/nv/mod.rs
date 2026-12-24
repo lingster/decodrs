@@ -377,6 +377,10 @@ pub struct NvBackend {
     pub(crate) stage: stage::Stage,
     /// per-kernel wall-time profiler (`set_kernel_prof`, off by default)
     pub(crate) kernel_prof: Option<HashMap<&'static str, (u64, u64)>>,
+    /// Single-row Q8_1 `(f32_ptr, cols, pq, pd, ps)` carried from a fused producer
+    /// (`muse_rms_add_norm`, `q4k_mv1_glu_s`) to the immediately following matvec.
+    /// Cleared on every kernel launch so stale values can never be read.
+    pub(crate) q8_carry: Option<(u64, usize, u64, u64, u64)>,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -543,6 +547,7 @@ impl NvBackend {
                 attn_mma_ck_smem_set: false,
                 stage: Default::default(),
                 kernel_prof: None,
+                q8_carry: None,
             })
         }
     }
@@ -746,8 +751,17 @@ impl NvBackend {
         Ok(())
     }
 
+    /// Set preferred L1/shared memory carveout percentage (e.g. 100 for 100 KiB SMEM on sm_86).
+    pub(crate) fn set_smem_carveout(&mut self, name: &'static str, pct: i32) -> Result<()> {
+        const CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT: i32 = 9;
+        let f = self.func(name)?;
+        cu!(self, (self.cu.func_set_attribute)(f, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, pct));
+        Ok(())
+    }
+
     /// Queue one kernel launch on the default stream (asynchronous).
     pub(crate) fn launch(&mut self, name: &'static str, grid: (u32, u32), block: u32, smem: u32, args: &[Arg]) -> Result<()> {
+        self.q8_carry = None;
         if grid.0 == 0 || grid.1 == 0 {
             return Ok(());
         }

@@ -164,6 +164,22 @@ impl NvBackend {
         Ok((pq, pd))
     }
 
+    /// Round `n` rows of `cols` f32 at `x` to int8 + scales + block sums: `(q, d, s)`.
+    /// When `mul_d` is true (`q8_act_sx`), `s = d * float(sum(q))` (Q8_1 format).
+    pub(crate) fn q_act_s(&mut self, x: View, n: usize, cols: usize, mul_d: bool) -> Result<(u64, u64, u64)> {
+        let px = self.ptr_f32(x, n * cols)?;
+        let bq = self.scratch("q_act_q", n * cols)?;
+        let bd = self.scratch("q_act_d", n * cols / 8)?;
+        let bs = self.scratch("q_act_s", n * cols / 8)?;
+        let pq = self.ptr(bq.into(), n * cols)?;
+        let pd = self.ptr(bd.into(), n * cols / 8)?;
+        let ps = self.ptr(bs.into(), n * cols / 8)?;
+        let nblk = n * cols / 32;
+        let name = if mul_d { "q8_act_sx" } else { "q8_act_s" };
+        self.launch_1d(name, nblk * 8, 256, &[Arg::Ptr(px), Arg::Ptr(pq), Arg::Ptr(pd), Arg::Ptr(ps), Arg::U32(nblk as u32)])?;
+        Ok((pq, pd, ps))
+    }
+
     /// `y[p] = scale[m_p] * W[m_p] x[p / xdiv]` for the pairs; `x` holds
     /// `n_x` rows.
     pub(crate) fn q_run(&mut self, w: &QMat, x: View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
@@ -172,6 +188,35 @@ impl NvBackend {
             QKernels::Plain if kernel(w.fmt, QVar::Plain).is_none() => QKernels::Mv,
             k => k,
         };
+        if kind == QKernels::Mv
+            && pairs.ids == 0
+            && pairs.rows == 1
+            && pairs.epi == Epi::None
+            && !pairs.gin
+            && pairs.act.is_none()
+            && pairs.xdiv == 1
+            && w.fmt.image() == QFmt::Q4K
+            && w.scale.is_none()
+            && w.rows >= 2560
+            && w.cols >= 2560
+        {
+            return self.q4k_mv1_fast(w, x, py, false);
+        }
+        if kind == QKernels::Mma
+            && pairs.ids == 0
+            && w.fmt.image() == QFmt::Q4K
+            && w.scale.is_none()
+            && pairs.xdiv == 1
+            && pairs.act.is_none()
+            && !pairs.gin
+            && pairs.rows >= 32
+        {
+            let mb = w.fmt.device_mat_bytes(w.rows, w.cols);
+            let pw = self.ptr(w.buf.into(), w.n_mat * mb)?;
+            let wide128 = self.q4k_use_128x128(w, pairs.rows, false);
+            let (xq, xd, xs) = self.q_act_s(x, n_x, w.cols, wide128)?;
+            return self.q4k_mma_fast(w, pw, xq, xd, xs, py, pairs.rows, false, wide128);
+        }
         // few rows: the kernel rounds the activations itself (no launch)
         let fused = kind == QKernels::Mv && pairs.rows <= MV_FUSED_MAX;
         let fused = fused && pairs.act.is_none();

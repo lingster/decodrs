@@ -108,6 +108,133 @@ impl NvBackend {
         self.launch(name, (1, 1), 1024, smem as u32, &args)
     }
 
+    /// Dense batch-1 Q4_K matvec (or fused GLU) using pre-quantized Q8_1 `(q, d, s)`.
+    /// Reuses `self.q8_carry` when the immediately preceding kernel (`muse_rms_add_norm`
+    /// or `q4k_mv1_glu_s`) already produced exact Q8_1 for `x`, and for GLU emits
+    /// Q8_1 of `act` into a second scratch bank so `ffn_down` skips `q8_act_s` too.
+    pub(crate) fn q4k_mv1_fast(&mut self, w: &QMat, x: crate::View, py: u64, glu: bool) -> Result<()> {
+        let mb = w.fmt.device_mat_bytes(w.rows, w.cols);
+        let pw = self.ptr(w.buf.into(), w.n_mat * mb)?;
+        let px = self.ptr_f32(x, w.cols)?;
+        let (xq, xd, xs) = match self.q8_carry.take() {
+            Some((cpx, ccols, pq, pd, ps)) if cpx == px && ccols == w.cols => (pq, pd, ps),
+            _ => self.q_act_s(x, 1, w.cols, false)?,
+        };
+        let ng = w.cols / crate::qmat::GROUP;
+        let tiles = if glu { w.rows / 64 } else { w.rows.div_ceil(32) };
+        let warps = if tiles <= 256 && ng >= 32 { 16 } else { 8 }.min(ng).max(1);
+        let smem = (if glu { 2 * ng } else { ng } * 128) as u32;
+        if glu {
+            let nff = w.rows / 2;
+            let (oq, od, os) = if nff % 32 == 0 {
+                let bq = self.scratch("q_act_q2", nff)?;
+                let bd = self.scratch("q_act_d2", nff / 8)?;
+                let bs = self.scratch("q_act_s2", nff / 8)?;
+                (self.ptr(bq.into(), nff)?, self.ptr(bd.into(), nff / 8)?, self.ptr(bs.into(), nff / 8)?)
+            } else {
+                (0, 0, 0)
+            };
+            if smem > 48 * 1024 {
+                self.set_max_smem("q4k_mv1_glu_s", smem)?;
+            }
+            self.launch(
+                "q4k_mv1_glu_s",
+                (tiles as u32, 1),
+                (warps * 32) as u32,
+                smem,
+                &[
+                    Arg::Ptr(pw),
+                    Arg::Ptr(xq),
+                    Arg::Ptr(xd),
+                    Arg::Ptr(xs),
+                    Arg::Ptr(py),
+                    Arg::U32(w.rows as u32),
+                    Arg::U32(w.cols as u32),
+                    Arg::Ptr(oq),
+                    Arg::Ptr(od),
+                    Arg::Ptr(os),
+                ],
+            )?;
+            if oq != 0 {
+                self.q8_carry = Some((py, nff, oq, od, os));
+            }
+            Ok(())
+        } else {
+            if smem > 48 * 1024 {
+                self.set_max_smem("q4k_mv1_s", smem)?;
+            }
+            self.launch(
+                "q4k_mv1_s",
+                (tiles as u32, 1),
+                (warps * 32) as u32,
+                smem,
+                &[
+                    Arg::Ptr(pw),
+                    Arg::Ptr(xq),
+                    Arg::Ptr(xd),
+                    Arg::Ptr(xs),
+                    Arg::Ptr(py),
+                    Arg::U32(w.rows as u32),
+                    Arg::U32(w.cols as u32),
+                ],
+            )
+        }
+    }
+
+    pub(crate) fn q4k_use_128x128(&self, w: &QMat, n: usize, glu: bool) -> bool {
+        let gx = if glu { w.rows / 128 } else { w.rows.div_ceil(128) };
+        let ctas = gx * n.div_ceil(128);
+        let sm = (self.info.sm_count as usize).max(1);
+        // Only take 128x128 (1 CTA/SM) when wave efficiency >= 75% (e.g. avoids
+        // 104-CTA / 1.27-wave stalls on M=6656 at N=256 while taking it on
+        // qkvg/ffn_glu and wide 512/768 chunks).
+        let waves = ctas.div_ceil(sm);
+        n >= 80 && ctas >= sm && ctas * 4 >= waves * sm * 3
+    }
+
+    /// Dense Q4_K fast tensor-core kernels (`q4k_fast.ptx`): 128x128 for wide
+    /// chunks (`n >= 80`, half the weight DRAM traffic + ntx=2 + Q8_1 `sx`) and
+    /// 128x64 otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn q4k_mma_fast(&mut self, w: &QMat, pw: u64, xq: u64, xd: u64, xs: u64, py: u64, n: usize, glu: bool, wide128: bool) -> Result<()> {
+        let gx = if glu { w.rows / 128 } else { w.rows.div_ceil(128) } as u32;
+        let (name, block, smem, gy) = if wide128 {
+            (
+                if glu { "q4k_mma_128x128_glu" } else { "q4k_mma_128x128" },
+                256u32,
+                2 * 30_208u32,
+                n.div_ceil(128) as u32,
+            )
+        } else {
+            (
+                if glu { "q4k_mma_128x64_glu" } else { "q4k_mma_128x64" },
+                256u32,
+                2 * 19_968u32,
+                n.div_ceil(64) as u32,
+            )
+        };
+        if smem > 48 * 1024 {
+            self.set_max_smem(name, smem)?;
+        }
+        self.set_smem_carveout(name, 100)?;
+        self.launch(
+            name,
+            (gx, gy),
+            block,
+            smem,
+            &[
+                Arg::Ptr(pw),
+                Arg::Ptr(xq),
+                Arg::Ptr(xd),
+                Arg::Ptr(xs),
+                Arg::Ptr(py),
+                Arg::U32(w.rows as u32),
+                Arg::U32(w.cols as u32),
+                Arg::U32(n as u32),
+            ],
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mma_launch(&mut self, w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, pairs: &Pairs, py: u64, nj: usize, plist: u64, ptiles: u64, grid_y: usize) -> Result<()> {
         let tn = 8 * nj;
