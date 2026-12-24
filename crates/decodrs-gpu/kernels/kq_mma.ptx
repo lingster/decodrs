@@ -74,8 +74,8 @@
 #endmacro
 
 // scales of row R (meta at META + R * 8, d at D + R * 4 of the cell): into
-// %ws$(8 r + u) / %wo$(4 r + u)
-#macro KQ_ROW_SCALES r, R, UNIT, MIN, META, DSEC
+// %ws$(8 r + u) / %wo$(...)
+#macro KQ_ROW_SCALES r, R, UNIT, MIN, META, DSEC, TABLE
     shl.b32 %t, $(R), 3;
     add.u32 %t, %t, %bsm;
     ld.shared.v2.u32 {%m0, %m1}, [%t + $(META)];
@@ -84,29 +84,34 @@
     add.u32 %t, %t, %bsm;
     ld.shared.u32 %dd, [%t + $(META + 256)];
 #endif
-    #KQ_SCALES $(UNIT), $(MIN), $(DSEC)
+    #KQ_SCALES $(UNIT), $(MIN), $(DSEC), $(TABLE)
 #if UNIT == 16
 #rep u 0 8
     mov.f32 %rs$(8 * r + u), %ws$(u);
 #endrep
+#if MIN
+#rep u 0 8
+    mov.f32 %ro$(8 * r + u), %wo$(u);
+#endrep
+#endif
 #else
 #rep u 0 4
     mov.f32 %rs$(8 * r + u), %ws$(u);
 #endrep
-#endif
 #if MIN
 #rep u 0 4
     mov.f32 %ro$(4 * r + u), %wo$(u);
 #endrep
 #endif
+#endif
 #endmacro
 
 #macro KQ_MMA_BODY NJ, LO, HI, UNIT, MIN, BIAS, TABLE, DSEC
-#def USE_SSM $(MIN && (NJ >= 3))
+#def USE_SSM $(MIN && (UNIT == 32) && (NJ >= 3))
     .reg .b32 %c<4>, %m<2>, %dd, %ra<2>, %qoff, %slo, %shi, %R<2>;
 #if USE_SSM
     .reg .b32 %a<16>, %b<4>, %abm, %adx, %assm;
-    .reg .f32 %tot<$(4 * NJ)>, %acc<4>, %ws<8>, %wo<4>, %rs<16>, %ro<8>, %dx0_<4>, %dx1_<4>, %ef0_<4>, %ef1_<4>, %kd, %kdm;
+    .reg .f32 %tot<$(4 * NJ)>, %acc<4>, %ws<8>, %wo<8>, %rs<16>, %ro<16>, %dx0_<4>, %dx1_<4>, %ef0_<4>, %ef1_<4>, %kd, %kdm;
 #else
     .reg .b32 %a<4>, %b<2>;
 #if NJ >= 4
@@ -115,12 +120,15 @@
 #if MIN
     .reg .b32 %e<4>;
 #endif
-    .reg .f32 %tot<$(4 * NJ)>, %acc<$(4 * NJ)>, %ws<8>, %wo<4>, %rs<16>, %ro<8>, %dx<2>, %kd, %kdm;
+    .reg .f32 %tot<$(4 * NJ)>, %acc<$(4 * NJ)>, %ws<8>, %wo<8>, %rs<16>, %ro<16>, %dx<2>, %kd, %kdm;
 #endif
     .reg .b32 %tb<4>, %sel, %hs, %ta, %tbb;
     .reg .b16 %h<2>;
-#if TABLE
+#if TABLE == 1
     #IQ4_TABLE
+#endif
+#if TABLE == 2
+    #FP4_TABLE
 #endif
 #rep j 0 NJ
 #rep i 0 4
@@ -186,8 +194,8 @@ L_sskip$(UID)_$(k):
     add.u32 %R1, %R0, 8;
     mad.lo.u32 %ra0, %R0, 16, %bsm;
     mad.lo.u32 %ra1, %R1, 16, %bsm;
-    #KQ_ROW_SCALES 0, %R0, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
-    #KQ_ROW_SCALES 1, %R1, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC)
+    #KQ_ROW_SCALES 0, %R0, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC), $(TABLE)
+    #KQ_ROW_SCALES 1, %R1, $(UNIT), $(MIN), $(512 * (LO + HI)), $(DSEC), $(TABLE)
 #if USE_SSM
     // ldmatrix.m8n8.x4 address: lane&7 = token 0..7, lane>>3 = 16B chunk 0..3
     and.b32 %t, %lane, 7;
@@ -312,6 +320,10 @@ L_sskip$(UID)_$(k):
     ld.shared.u32 %b0, [%t + $(j * 8 * 144 + 16 * u)];
 #endif
     mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%c0, %c1, %c2, %c3}, {%a0, %a1}, {%b0}, {0, 0, 0, 0};
+#if MIN
+    mov.b32 %u, 0x01010101;
+    mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%e0, %e1, %e2, %e3}, {%u, %u}, {%b0}, {0, 0, 0, 0};
+#endif
 #if NJ >= 4
     ld.shared.f32 %dx0, [%adx + $(j * 8 * 144 + 128 + 4 * (u / 2))];
     ld.shared.f32 %dx1, [%adx + $(j * 8 * 144 + 144 + 128 + 4 * (u / 2))];
@@ -325,6 +337,11 @@ L_sskip$(UID)_$(k):
     mul.rn.f32 %pr, %rs$(8 * (i / 2) + u), %dx$(i % 2);
     cvt.rn.f32.s32 %fi, %c$(i);
     fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#if MIN
+    mul.rn.f32 %pr, %ro$(8 * (i / 2) + u), %dx$(i % 2);
+    cvt.rn.f32.s32 %fi, %e$(i);
+    fma.rn.f32 %acc$(j * 4 + i), %fi, %pr, %acc$(j * 4 + i);
+#endif
 #endrep
 #endrep
 #endrep
@@ -354,6 +371,7 @@ L_sskip$(UID)_$(k):
 
 #endmacro
 
+#KQ_MMA_ENTRIES q2k, 2, 0, 16, 1, 0, 0, 1
 #KQ_MMA_ENTRIES q3k, 2, 1, 16, 0, 4, 0, 1
 #KQ_MMA_ENTRIES q4k, 4, 0, 32, 1, 0, 0, 1
 #KQ_MMA_ENTRIES q5k, 4, 1, 32, 1, 0, 0, 1
@@ -362,3 +380,4 @@ L_sskip$(UID)_$(k):
 #KQ_MMA_ENTRIES q4_0, 4, 0, 32, 0, 8, 0, 0
 #KQ_MMA_ENTRIES q5_0, 4, 1, 32, 0, 16, 0, 0
 #KQ_MMA_ENTRIES iq4nl, 4, 0, 32, 0, 0, 1, 0
+#KQ_MMA_ENTRIES mxfp4, 4, 0, 32, 0, 0, 2, 0

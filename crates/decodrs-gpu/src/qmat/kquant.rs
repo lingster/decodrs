@@ -80,6 +80,19 @@ pub fn unpack(fmt: QFmt, row: &[u8]) -> KRow {
     for (s, b) in row.chunks_exact(fmt.block_bytes()).enumerate() {
         let (idx, c0) = (&mut k.idx[s * bw..(s + 1) * bw], s * bw / fmt.unit());
         match fmt {
+            QFmt::Q2K => {
+                let (scales, qs) = (&b[..16], &b[16..80]);
+                k.d[s] = f16_at(b, 80);
+                k.dmin[s] = f16_at(b, 82);
+                for u in 0..16 {
+                    k.sc[c0 + u] = (scales[u] & 0xF) as i8;
+                    k.m[c0 + u] = scales[u] >> 4;
+                }
+                for c in 0..256 {
+                    let (n, j, h, l) = (c / 128, (c / 32) % 4, (c / 16) % 2, c % 16);
+                    idx[c] = (qs[n * 32 + h * 16 + l] >> (2 * j)) & 3;
+                }
+            }
             QFmt::Q3K => {
                 let (hm, qs) = (&b[..32], &b[32..96]);
                 let sc = q3k_scales(&b[96..108]);
@@ -145,6 +158,14 @@ pub fn unpack(fmt: QFmt, row: &[u8]) -> KRow {
                     idx[c] = lo | hb << 4;
                 }
             }
+            QFmt::Mxfp4 => {
+                k.d[s] = b[0] as u16;
+                k.sc[c0] = 1;
+                let qs = &b[1..17];
+                for c in 0..32 {
+                    idx[c] = (qs[c % 16] >> (4 * (c / 16))) & 0xF;
+                }
+            }
             _ => unreachable!("not a code-plane format: {fmt:?}"),
         }
     }
@@ -159,6 +180,7 @@ pub fn code(fmt: QFmt, i: u8) -> i8 {
         QFmt::Q4_0 => i as i8 - 8,
         QFmt::Q5_0 => i as i8 - 16,
         QFmt::Iq4Xs | QFmt::Iq4Nl => IQ4_VALUES[i as usize],
+        QFmt::Mxfp4 => super::FP4_VALUES[i as usize],
         _ => i as i8,
     }
 }
@@ -172,7 +194,11 @@ pub fn decode(fmt: QFmt, row: &[u8], codes: &mut [i8], scales: &mut [f32], offs:
     }
     for u in 0..scales.len() {
         let s = u / upb;
-        scales[u] = f16_to_f32(k.d[s]) * k.sc[u] as f32;
+        scales[u] = if fmt == QFmt::Mxfp4 {
+            super::e8m0_half(k.d[s] as u8)
+        } else {
+            f16_to_f32(k.d[s]) * k.sc[u] as f32
+        };
         offs[u] = -(f16_to_f32(k.dmin[s]) * k.m[u] as f32);
     }
 }
@@ -217,15 +243,27 @@ pub fn write_row(fmt: QFmt, row: &[u8], r: usize, cols: usize, out: &mut [u8]) {
         let meta = &mut c[kc.meta_off() + l * 8..][..8];
         let u0 = g * GROUP / unit;
         if !kc.dsec {
-            // the four 32-column blocks' d
-            for i in 0..4 {
-                meta[2 * i..2 * i + 2].copy_from_slice(&k.d[u0 + i].to_le_bytes());
+            if fmt == QFmt::Mxfp4 {
+                for i in 0..4 {
+                    meta[i] = k.d[u0 + i] as u8;
+                }
+            } else {
+                // the four 32-column blocks' d
+                for i in 0..4 {
+                    meta[2 * i..2 * i + 2].copy_from_slice(&k.d[u0 + i].to_le_bytes());
+                }
             }
             continue;
         }
         if unit == 16 {
-            for i in 0..8 {
-                meta[i] = k.sc[u0 + i] as u8;
+            if fmt == QFmt::Q2K {
+                for i in 0..8 {
+                    meta[i] = (k.m[u0 + i] << 4) | (k.sc[u0 + i] as u8 & 0xF);
+                }
+            } else {
+                for i in 0..8 {
+                    meta[i] = k.sc[u0 + i] as u8;
+                }
             }
         } else {
             for i in 0..4 {

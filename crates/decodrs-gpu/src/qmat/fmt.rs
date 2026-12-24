@@ -20,6 +20,10 @@ pub enum QFmt {
     Q5_0,
     /// ggml type 20
     Iq4Nl,
+    /// ggml type 39 (MXFP4: 32 weights, 1B E8M0 exp + 16B E2M1 nibbles)
+    Mxfp4,
+    /// ggml type 10
+    Q2K,
     /// ggml type 11
     Q3K,
     /// ggml type 12
@@ -39,7 +43,7 @@ pub enum QFmt {
 }
 
 /// Every format, for tests and tables.
-pub const ALL: [QFmt; 14] = [QFmt::Q8_0, QFmt::Nvfp4, QFmt::Q2_0, QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl, QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs, QFmt::Iq3Xxs, QFmt::Iq2S, QFmt::Iq3S];
+pub const ALL: [QFmt; 16] = [QFmt::Q8_0, QFmt::Nvfp4, QFmt::Q2_0, QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl, QFmt::Mxfp4, QFmt::Q2K, QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs, QFmt::Iq3Xxs, QFmt::Iq2S, QFmt::Iq3S];
 
 /// Section sizes of a code-plane cell ([`super::kquant`]), per lane (row):
 /// code planes of 16 bytes (low bits, then high bits), then 8 bytes of
@@ -90,6 +94,8 @@ impl QFmt {
             QFmt::Q4_0 => 2,
             QFmt::Q5_0 => 6,
             QFmt::Iq4Nl => 20,
+            QFmt::Mxfp4 => 39,
+            QFmt::Q2K => 10,
             QFmt::Q3K => 11,
             QFmt::Q4K => 12,
             QFmt::Q5K => 13,
@@ -104,9 +110,9 @@ impl QFmt {
     /// Weights per on-disk block.
     pub fn block(self) -> usize {
         match self {
-            QFmt::Q8_0 | QFmt::Q4_0 | QFmt::Q5_0 | QFmt::Iq4Nl => 32,
+            QFmt::Q8_0 | QFmt::Q4_0 | QFmt::Q5_0 | QFmt::Iq4Nl | QFmt::Mxfp4 => 32,
             QFmt::Nvfp4 | QFmt::Q2_0 => 64,
-            QFmt::Q3K | QFmt::Q4K | QFmt::Q5K | QFmt::Q6K | QFmt::Iq4Xs | QFmt::Iq3Xxs | QFmt::Iq2S | QFmt::Iq3S => 256,
+            QFmt::Q2K | QFmt::Q3K | QFmt::Q4K | QFmt::Q5K | QFmt::Q6K | QFmt::Iq4Xs | QFmt::Iq3Xxs | QFmt::Iq2S | QFmt::Iq3S => 256,
         }
     }
 
@@ -116,7 +122,9 @@ impl QFmt {
             QFmt::Q8_0 => 34,
             QFmt::Nvfp4 => 36,
             QFmt::Q2_0 | QFmt::Q4_0 | QFmt::Iq4Nl => 18,
+            QFmt::Mxfp4 => 17,
             QFmt::Q5_0 => 22,
+            QFmt::Q2K => 84,
             QFmt::Q3K => 110,
             QFmt::Q4K => 144,
             QFmt::Q5K => 176,
@@ -131,14 +139,14 @@ impl QFmt {
     /// Columns per weight scale (the unit of the integer dot).
     pub fn unit(self) -> usize {
         match self {
-            QFmt::Nvfp4 | QFmt::Q3K | QFmt::Q6K | QFmt::Iq2S => 16,
+            QFmt::Nvfp4 | QFmt::Q2K | QFmt::Q3K | QFmt::Q6K | QFmt::Iq2S => 16,
             _ => 32,
         }
     }
 
     /// The format subtracts a per-unit minimum (`w = scale * code - min`).
     pub fn has_min(self) -> bool {
-        matches!(self, QFmt::Q4K | QFmt::Q5K)
+        matches!(self, QFmt::Q2K | QFmt::Q4K | QFmt::Q5K)
     }
 
     /// The device image the NVIDIA backend keeps (every format has its own
@@ -150,11 +158,12 @@ impl QFmt {
     /// Sections of a code-plane cell (`None`: another image).
     pub fn kcell(self) -> Option<KCell> {
         let (lo, hi, dsec) = match self {
+            QFmt::Q2K => (2, 0, true),
             QFmt::Q3K => (2, 1, true),
             QFmt::Q4K | QFmt::Iq4Xs => (4, 0, true),
             QFmt::Q5K => (4, 1, true),
             QFmt::Q6K => (4, 2, true),
-            QFmt::Q4_0 | QFmt::Iq4Nl => (4, 0, false),
+            QFmt::Q4_0 | QFmt::Iq4Nl | QFmt::Mxfp4 => (4, 0, false),
             QFmt::Q5_0 => (4, 1, false),
             _ => return None,
         };

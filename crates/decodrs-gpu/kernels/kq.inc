@@ -49,11 +49,23 @@
 #endmacro
 
 // unit scales %ws (d * sc) and, MIN, offsets %wo (-(dmin * m)) from the
-// meta words %m0, %m1 and the d word %dd. Scratch %t, %h0, %h1, %kd, %kdm.
-#macro KQ_SCALES UNIT, MIN, DSEC
+// meta words %m0, %m1 and the d word %dd. Scratch %t, %u, %p, %h0, %h1, %kd, %kdm.
+#macro KQ_SCALES UNIT, MIN, DSEC, TABLE
 #if DSEC
     mov.b32 {%h0, %h1}, %dd;
     cvt.f32.f16 %kd, %h0;
+#else
+#if TABLE == 2
+    // MXFP4: 4 E8M0 exponent bytes packed in %m0 -> ggml_e8m0_to_fp32_half
+#rep u 0 4
+    bfe.u32 %t, %m0, $(8 * u), 8;
+    setp.lt.u32 %p, %t, 2;
+    shl.b32 %u, 0x00200000, %t;
+    add.u32 %t, %t, -1;
+    shl.b32 %t, %t, 23;
+    selp.b32 %t, %u, %t, %p;
+    mov.b32 %ws$(u), %t;
+#endrep
 #else
     // the 32-weight formats: the four blocks' d as f16 in the meta words
 #rep u 0 4
@@ -61,13 +73,27 @@
     cvt.f32.f16 %ws$(u), %h$(u % 2);
 #endrep
 #endif
+#endif
 #if DSEC
 #if UNIT == 16
+#if MIN
+    cvt.f32.f16 %kdm, %h1;
+#rep u 0 8
+    bfe.u32 %t, %m$(u / 4), $(8 * (u % 4)), 4;
+    cvt.rn.f32.u32 %ws$(u), %t;
+    mul.rn.f32 %ws$(u), %kd, %ws$(u);
+    bfe.u32 %t, %m$(u / 4), $(8 * (u % 4) + 4), 4;
+    cvt.rn.f32.u32 %wo$(u), %t;
+    mul.rn.f32 %wo$(u), %kdm, %wo$(u);
+    neg.f32 %wo$(u), %wo$(u);
+#endrep
+#else
 #rep u 0 8
     bfe.s32 %t, %m$(u / 4), $(8 * (u % 4)), 8;
     cvt.rn.f32.s32 %ws$(u), %t;
     mul.rn.f32 %ws$(u), %kd, %ws$(u);
 #endrep
+#endif
 #else
 #rep u 0 4
     bfe.s32 %t, %m0, $(8 * u), 8;
@@ -118,6 +144,57 @@
 #endif
 #endrep
 #else
+#if MIN
+    // Q2_K: 2-plane nounroll streaming loop (4 units of 16 per plane) so only
+    // %c0..%c3, %m0, %m1, %kd, %kdm are live across #TOK_LOOP (<= 64 regs).
+    {
+        .reg .u64 %q2wp;
+        .reg .u32 %q2xs, %q2dx, %q2m, %q2i;
+        .reg .pred %q2p;
+        mov.u64 %q2wp, %wp;
+        mov.u32 %q2xs, %xs;
+        add.u32 %q2dx, %xs, 128;
+        mov.u32 %q2m, %m0;
+        mov.u32 %q2i, 0;
+    L_q2k_pl$(UID):
+        .pragma "nounroll";
+        ld.global.nc.v4.u32 {%c0, %c1, %c2, %c3}, [%q2wp];
+        ld.shared.v2.f32 {%dx0, %dx1}, [%q2dx];
+#rep b 0 2
+#rep s 0 2
+        mov.u32 %I, 0;
+        mov.u32 %SQ, 0;
+        ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%q2xs + $((2 * b + s) * 16)];
+#rep j 0 4
+        shr.u32 %t, %c$(2 * b + s), $(2 * j);
+        and.b32 %t, %t, 0x03030303;
+        dp4a.s32.s32 %I, %t, %x$(j), %I;
+        dp4a.s32.s32 %SQ, %one, %x$(j), %SQ;
+#endrep
+        bfe.u32 %t, %q2m, $(8 * (2 * b + s)), 4;
+        cvt.rn.f32.u32 %pr, %t;
+        mul.rn.f32 %pr, %kd, %pr;
+        mul.rn.f32 %pr, %pr, %dx$(b);
+        cvt.rn.f32.s32 %fi, %I;
+        fma.rn.f32 %acc, %fi, %pr, %acc;
+        bfe.u32 %t, %q2m, $(8 * (2 * b + s) + 4), 4;
+        cvt.rn.f32.u32 %pr, %t;
+        mul.rn.f32 %pr, %kdm, %pr;
+        neg.f32 %pr, %pr;
+        mul.rn.f32 %pr, %pr, %dx$(b);
+        cvt.rn.f32.s32 %fi, %SQ;
+        fma.rn.f32 %acc, %fi, %pr, %acc;
+#endrep
+#endrep
+        add.u64 %q2wp, %q2wp, 512;
+        add.u32 %q2xs, %q2xs, 64;
+        add.u32 %q2dx, %q2dx, 8;
+        mov.u32 %q2m, %m1;
+        add.u32 %q2i, %q2i, 1;
+        setp.lt.u32 %q2p, %q2i, 2;
+        @%q2p bra L_q2k_pl$(UID);
+    }
+#else
 #rep u 0 8
     mov.u32 %I, 0;
     ld.shared.v4.u32 {%x0, %x1, %x2, %x3}, [%xs + $(u * 16)];
@@ -128,6 +205,7 @@
     cvt.rn.f32.s32 %fi, %I;
     fma.rn.f32 %acc, %fi, %pr, %acc;
 #endrep
+#endif
 #endif
     #TOK_TAIL
 #endmacro

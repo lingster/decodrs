@@ -74,6 +74,32 @@ pub fn dequantize_iq4_nl(data: &[u8], out: &mut [f32]) {
     }
 }
 
+/// `ggml_e8m0_to_fp32_half`: `0.5 * 2^(x - 127)` matching `kvalues_mxfp4` (2 * E2M1).
+#[inline]
+pub fn e8m0_to_fp32_half(x: u8) -> f32 {
+    let bits: u32 = if x < 2 {
+        0x0020_0000u32 << x
+    } else {
+        ((x - 1) as u32) << 23
+    };
+    f32::from_bits(bits)
+}
+
+/// `kvalues_mxfp4`: twice E2M1 values.
+const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// MXFP4: 32 weights, 1 byte E8M0 exponent `e` + 16 bytes of E2M1 nibbles (nibble layout as Q4_0).
+pub fn dequantize_mxfp4(data: &[u8], out: &mut [f32]) {
+    check(data, out, 32, 17);
+    for (b, o) in data.chunks_exact(17).zip(out.chunks_exact_mut(32)) {
+        let d = e8m0_to_fp32_half(b[0]);
+        for j in 0..16 {
+            o[j] = d * KVALUES_MXFP4[(b[1 + j] & 0xF) as usize] as f32;
+            o[j + 16] = d * KVALUES_MXFP4[(b[1 + j] >> 4) as usize] as f32;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

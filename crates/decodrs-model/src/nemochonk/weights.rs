@@ -153,7 +153,8 @@ impl NemoChonkWeights {
                     ssm_conv1d: load_vec(g, &tn("ssm_conv1d.weight"), k * ch)?,
                     ssm_alpha: Mat::load(g, &tn("ssm_alpha.weight"), ne, h)?,
                     ssm_beta: Mat::load(g, &tn("ssm_beta.weight"), ne, h * r)?,
-                    ssm_a: load_vec(g, &tn("ssm_a"), h)?,
+                    ssm_a: load_vec(g, &tn("ssm_a.weight"), h)
+                        .or_else(|_| load_vec(g, &tn("ssm_a"), h))?,
                     ssm_dt_b: load_vec(g, &tn("ssm_dt.bias"), h)?,
                     ssm_norm: load_vec(g, &tn("ssm_norm.weight"), v)?,
                 })
