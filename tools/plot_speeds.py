@@ -28,6 +28,10 @@ SINGLE = [
      {ONE: (151.4, 3121), REF: (109.0, 2760)}),
     ("Qwen4-35B-A3B + DFlash2 (UD-IQ4_XS)", "RTX 3090 · vs llama.cpp · provisional", "",
      {ONE: (189.7, 3088), REF: (109.0, 2760)}),
+    ("Muse-Glimmer-1.5-30B (INT4-Q4_K)", "RTX 3090 · vs llama.cpp", "",
+     {ONE: (45.9, 1039), REF: (46.5, 1313)}),
+    ("NemoChonk-Nano-95B-A7B (UD-IQ3_XXS)", "2x RTX 3090, split · vs llama.cpp", "",
+     {ONE: (125.0, 3921), REF: (97.8, 1791)}),
 ]
 # (model, sub-label, note, {series: wall seconds}); best of two runs where two were made
 AGENTIC = [
@@ -122,8 +126,8 @@ def main(out_dir):
     write(f"{out_dir}/speeds.svg", "Single-stream speed at a 2K-token prompt",
           "Decode and prefill tokens per second for each model, decodrs against its reference server", both,
           [("Decode, tok/s (higher is better)", SINGLE, both, lambda v: v and v[0], 200, [0, 50, 100, 150, 200]),
-           ("Prefill, tok/s (higher is better)", SINGLE, both, lambda v: v and v[1], 3500,
-            [0, 500, 1000, 1500, 2000, 2500, 3000, 3500])])
+           ("Prefill, tok/s (higher is better)", SINGLE, both, lambda v: v and v[1], 4000,
+            [0, 500, 1000, 1500, 2000, 2500, 3000, 3500, 4000])])
     four = [REF, ONE, AG1, AG2]
     write(f"{out_dir}/agentic.svg", "Agent benchmark: a lead agent and six subagents, 34 requests",
           "Wall time of the agent benchmark for each model and server", four,
