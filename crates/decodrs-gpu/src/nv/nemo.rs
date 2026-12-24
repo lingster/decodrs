@@ -300,10 +300,6 @@ impl NvBackend {
         if n_rows == 0 {
             return Ok(());
         }
-        if n_rows <= super::qmat::MV_FUSED_MAX {
-            self.nemo_relu_clamp_sqr_impl(x, n_rows * w.cols, cap)?;
-            return self.linear_q_impl(w, x, y, n_rows);
-        }
         let px = self.ptr_f32(x, n_rows * w.cols)?;
         let bq = self.scratch("q_act_q", n_rows * w.cols)?;
         let bd = self.scratch("q_act_d", n_rows * w.cols / 8)?;
@@ -351,12 +347,6 @@ impl NvBackend {
             return Ok(());
         }
         let n = n_rows * k;
-        // When n_rows <= MV_FUSED_MAX, q_mv rounds f32 activations in-kernel (no q8_act),
-        // so apply in-place relu_clamp_sqr first; for larger batches fuse directly into q8_act.
-        if n_rows <= super::qmat::MV_FUSED_MAX {
-            self.nemo_relu_clamp_sqr_impl(x, n * w.cols, cap)?;
-            return self.linear_q_experts_impl(w, x, true, ids, k, y, n_rows);
-        }
         let px = self.ptr_f32(x, n * w.cols)?;
         let bq = self.scratch("q_act_q", n * w.cols)?;
         let bd = self.scratch("q_act_d", n * w.cols / 8)?;
