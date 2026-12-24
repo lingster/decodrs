@@ -413,7 +413,9 @@ impl<B: Backend> NemoChonkGpu<B> {
             return Err(ModelError::Unsupported("n_ctx must be >= 1".into()));
         }
         let mut weight_bytes = 0usize;
-        let parts = hp.n_layer + 1;
+        // Split across layers (0..n_layer/2 on dev 0, n_layer/2..n_layer + head on dev 1).
+        // For NemoChonk-95B UD-IQ3_XXS this balances 20.27 GiB (dev 0) vs 19.65 GiB (dev 1).
+        let parts = hp.n_layer;
 
         let mut layers = Vec::with_capacity(hp.n_layer);
         for (il, l) in w.layers.iter().enumerate() {
