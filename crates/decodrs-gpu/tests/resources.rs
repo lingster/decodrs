@@ -604,6 +604,7 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("nemo_idx_score_t8", 42, 16512),
     ("nemo_idx_topk", 128, 9 * 1024),
     ("nemo_mqa_sparse", 42, 1088),
+    ("nemo_mqa_tc", 168, 16448),
 ];
 
 fn embedded() -> Option<Vec<(String, Vec<KernelRes>)>> {

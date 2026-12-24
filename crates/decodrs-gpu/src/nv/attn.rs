@@ -105,6 +105,13 @@ impl NvBackend {
         if self.attention_mma(a)? {
             return Ok(());
         }
+        if nh == 16 && nkv == 1 && hd == 256 {
+            let pq = self.ptr_f32(a.q, nt * nh * hd)?;
+            let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
+            let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
+            let po = self.ptr_f32(a.out, nt * nh * hd)?;
+            return self.nemo_mqa_tc_launch(pq, pk, pv, 0, po, nt, a.n_kv, 0, a.scale, a.n_kv);
+        }
         let pq = self.ptr_f32(a.q, nt * nh * hd)?;
         let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
         let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;

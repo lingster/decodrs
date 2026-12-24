@@ -391,6 +391,9 @@ impl NvBackend {
         let psel = self.ptr(a.sel, a.n_tok * a.top_k * 4)?;
         let po = self.ptr_f32(a.out, a.n_tok * a.n_head * a.hd)?;
         let max_keys = a.n_kv.min(a.top_k);
+        if a.n_head == 16 && a.hd == 256 {
+            return self.nemo_mqa_tc_launch(pq, pk, pv, psel, po, a.n_tok, a.n_kv, a.top_k, a.scale, max_keys);
+        }
         let want = (6 * self.info.sm_count as usize).div_ceil(a.n_head * a.n_tok);
         let nsplit = want.clamp(1, (max_keys / 64).max(1));
         let klen = max_keys.div_ceil(nsplit).div_ceil(8) * 8;
@@ -431,5 +434,68 @@ impl NvBackend {
                 Arg::U32(nsplit as u32),
             ],
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nemo_mqa_tc_launch(
+        &mut self,
+        pq: u64,
+        pk: u64,
+        pv: u64,
+        psel: u64,
+        po: u64,
+        n_tok: usize,
+        n_kv: usize,
+        top_k: usize,
+        scale: f32,
+        max_keys: usize,
+    ) -> Result<()> {
+        // 3 CTAs/SM -> ~246 CTAs saturates 82 SMs; cap splits at max_keys / 32
+        let want = (3 * self.info.sm_count as usize).div_ceil(n_tok);
+        let nsplit = want.clamp(1, (max_keys / 32).max(1));
+        let klen = max_keys.div_ceil(nsplit).div_ceil(16) * 16;
+        let pp = if nsplit > 1 {
+            let rec = 256 + 2;
+            let part = self.scratch("attn_part", n_tok * 16 * nsplit * rec * 4)?;
+            self.ptr(part.into(), n_tok * 16 * nsplit * rec * 4)?
+        } else {
+            0
+        };
+        self.launch(
+            "nemo_mqa_tc",
+            (nsplit as u32, n_tok as u32),
+            128,
+            0,
+            &[
+                Arg::Ptr(pq),
+                Arg::Ptr(pk),
+                Arg::Ptr(pv),
+                Arg::Ptr(psel),
+                Arg::Ptr(pp),
+                Arg::Ptr(po),
+                Arg::U32(n_tok as u32),
+                Arg::U32(n_kv as u32),
+                Arg::U32(top_k as u32),
+                Arg::F32(scale),
+                Arg::U32(nsplit as u32),
+                Arg::U32(klen as u32),
+            ],
+        )?;
+        if nsplit > 1 {
+            self.launch(
+                "attn_merge",
+                (16u32, n_tok as u32),
+                256,
+                0,
+                &[
+                    Arg::Ptr(pp),
+                    Arg::Ptr(po),
+                    Arg::U32(16),
+                    Arg::U32(256),
+                    Arg::U32(nsplit as u32),
+                ],
+            )?;
+        }
+        Ok(())
     }
 }
