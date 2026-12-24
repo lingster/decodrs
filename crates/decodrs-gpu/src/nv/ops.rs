@@ -193,6 +193,25 @@ impl Backend for NvBackend {
                 &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind), Arg::U32(n_tok as u32)],
             );
         }
+        if exact && cols % 256 == 0 && pw % 16 == 0 && px % 16 == 0 {
+            if rows >= 128 {
+                return self.launch(
+                    "linear_dense_v4_w",
+                    (rows.div_ceil(4) as u32, n_tok as u32),
+                    128,
+                    0,
+                    &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind)],
+                );
+            }
+            let block_c = if kind == 0 { 256 } else { 128 };
+            return self.launch(
+                "linear_dense_v4_c",
+                (rows as u32, n_tok as u32),
+                block_c,
+                0,
+                &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind)],
+            );
+        }
         self.launch(
             "linear_dense",
             (rows as u32, n_tok as u32),

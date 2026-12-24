@@ -203,6 +203,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("gated_fold", 42, 4224),
     ("embed_ptq1_0", 42, 0),
     ("linear_dense", 42, 128),
+    ("linear_dense_v4_w", 48, 0),
+    ("linear_dense_v4_c", 48, 64),
     ("linear_dense_b", 42, 1024),
     ("conv_silu", 42, 0),
     // batch glue: no shared memory; conv_silu_b keeps 23 inputs and 8 taps

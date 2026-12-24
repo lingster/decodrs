@@ -120,13 +120,25 @@ enum GdpQkv {
     Split(DevMat, DevMat, DevMat),
 }
 
+enum GdpAlphaBeta {
+    /// Fused `[ssm_alpha; ssm_beta]` dense buffer (same dtype): 1 launch on `nt == 1`,
+    /// 2 slice views on `nt > 1` with zero extra VRAM.
+    Fused {
+        buf: Buf,
+        dtype: DType,
+        alpha_rows: usize,
+        beta_rows: usize,
+        cols: usize,
+    },
+    Split(DevMat, DevMat),
+}
+
 struct DevGdp {
     qkv: GdpQkv,
     wg: DevMat,
     wo: DevMat,
     ssm_conv1d: Buf,
-    ssm_alpha: DevMat,
-    ssm_beta: DevMat,
+    ssm_ab: GdpAlphaBeta,
     ssm_a: Buf,
     ssm_dt_b: Buf,
     ssm_norm: Buf,
@@ -225,6 +237,7 @@ struct Scratch {
     gdp_gate: Buf,
     gdp_alpha: Buf,
     gdp_beta: Buf,
+    gdp_ab: Buf,
     gdp_out: Buf,
     // MQA + Indexer scratch
     mqa_q: Buf,
@@ -291,13 +304,41 @@ fn load_gdp<B: Backend>(be: &mut B, w: &GdpWeights, wb: &mut usize) -> Result<De
             DevMat::load(be, &w.wv, wb)?,
         )
     };
+    let dense_dtype = |m: &Mat| match m.ggml_type() {
+        ggml_type::F32 => Some(DType::F32),
+        ggml_type::F16 => Some(DType::F16),
+        ggml_type::BF16 => Some(DType::BF16),
+        _ => None,
+    };
+    let ssm_ab = match (dense_dtype(&w.ssm_alpha), dense_dtype(&w.ssm_beta)) {
+        (Some(da), Some(db)) if da == db && w.ssm_alpha.n_in == w.ssm_beta.n_in => {
+            let ba = w.ssm_alpha.tensor_bytes();
+            let bb = w.ssm_beta.tensor_bytes();
+            *wb += ba.len() + bb.len();
+            let mut cat = Vec::with_capacity(ba.len() + bb.len());
+            cat.extend_from_slice(ba);
+            cat.extend_from_slice(bb);
+            let buf = be.alloc(cat.len()).map_err(dev)?;
+            be.upload(buf.into(), &cat).map_err(dev)?;
+            GdpAlphaBeta::Fused {
+                buf,
+                dtype: da,
+                alpha_rows: w.ssm_alpha.n_out,
+                beta_rows: w.ssm_beta.n_out,
+                cols: w.ssm_alpha.n_in,
+            }
+        }
+        _ => GdpAlphaBeta::Split(
+            DevMat::load(be, &w.ssm_alpha, wb)?,
+            DevMat::load(be, &w.ssm_beta, wb)?,
+        ),
+    };
     Ok(DevGdp {
         qkv,
         wg: DevMat::load(be, &w.wg, wb)?,
         wo: DevMat::load(be, &w.wo, wb)?,
         ssm_conv1d: be.alloc_f32(&w.ssm_conv1d).map_err(dev)?,
-        ssm_alpha: DevMat::load(be, &w.ssm_alpha, wb)?,
-        ssm_beta: DevMat::load(be, &w.ssm_beta, wb)?,
+        ssm_ab,
         ssm_a: be.alloc_f32(&w.ssm_a).map_err(dev)?,
         ssm_dt_b: be.alloc_f32(&w.ssm_dt_b).map_err(dev)?,
         ssm_norm: be.alloc_f32(&w.ssm_norm).map_err(dev)?,
@@ -479,6 +520,7 @@ impl<B: Backend> NemoChonkGpu<B> {
             gdp_gate: alloc(&mut be, chunk * hv_tot)?,
             gdp_alpha: alloc(&mut be, chunk * hp.ssm_n_group)?,
             gdp_beta: alloc(&mut be, chunk * hp.ssm_n_group * r)?,
+            gdp_ab: alloc(&mut be, hp.ssm_n_group * (1 + r))?,
             gdp_out: alloc(&mut be, chunk * hv_tot)?,
             mqa_q: alloc(&mut be, chunk * nq)?,
             mqa_k: alloc(&mut be, chunk * hp.head_dim)?,
@@ -581,6 +623,9 @@ impl<B: Backend> NemoChonkGpu<B> {
         let k_sz = self.hp.ssm_d_conv;
 
         for il in 0..self.hp.n_layer {
+            self.be
+                .place_hint(il, self.hp.n_layer)
+                .map_err(|e| e.to_string())?;
             let layer = &self.layers[il];
 
             // CRITICAL: MoE routed shortcut reads from PRE-attention streams!
@@ -652,10 +697,52 @@ impl<B: Backend> NemoChonkGpu<B> {
                         }
                     }
                     g.wg.linear(&mut self.be, self.a.x.into(), self.a.gdp_gate.into(), nt)?;
-                    g.ssm_alpha
-                        .linear(&mut self.be, self.a.x.into(), self.a.gdp_alpha.into(), nt)?;
-                    g.ssm_beta
-                        .linear(&mut self.be, self.a.x.into(), self.a.gdp_beta.into(), nt)?;
+                    let (alpha_v, beta_v) = match &g.ssm_ab {
+                        GdpAlphaBeta::Fused { buf, dtype, alpha_rows, beta_rows, cols } if nt == 1 => {
+                            self.be
+                                .linear_dense(
+                                    (*buf).into(),
+                                    *dtype,
+                                    alpha_rows + beta_rows,
+                                    *cols,
+                                    self.a.x.into(),
+                                    self.a.gdp_ab.into(),
+                                    1,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            (self.a.gdp_ab.at_f32(0), self.a.gdp_ab.at_f32(*alpha_rows))
+                        }
+                        GdpAlphaBeta::Fused { buf, dtype, alpha_rows, beta_rows, cols } => {
+                            self.be
+                                .linear_dense(
+                                    (*buf).into(),
+                                    *dtype,
+                                    *alpha_rows,
+                                    *cols,
+                                    self.a.x.into(),
+                                    self.a.gdp_alpha.into(),
+                                    nt,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            self.be
+                                .linear_dense(
+                                    buf.at(alpha_rows * cols * dtype.size()),
+                                    *dtype,
+                                    *beta_rows,
+                                    *cols,
+                                    self.a.x.into(),
+                                    self.a.gdp_beta.into(),
+                                    nt,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            (self.a.gdp_alpha.into(), self.a.gdp_beta.into())
+                        }
+                        GdpAlphaBeta::Split(sa, sb) => {
+                            sa.linear(&mut self.be, self.a.x.into(), self.a.gdp_alpha.into(), nt)?;
+                            sb.linear(&mut self.be, self.a.x.into(), self.a.gdp_beta.into(), nt)?;
+                            (self.a.gdp_alpha.into(), self.a.gdp_beta.into())
+                        }
+                    };
 
                     self.be
                         .conv_silu(
@@ -673,8 +760,8 @@ impl<B: Backend> NemoChonkGpu<B> {
                         .nemo_gdp(&NemoGdpArgs {
                             qkv: self.a.qkv_conv.into(),
                             gate: self.a.gdp_gate.into(),
-                            alpha: self.a.gdp_alpha.into(),
-                            beta: self.a.gdp_beta.into(),
+                            alpha: alpha_v,
+                            beta: beta_v,
                             dt_bias: g.ssm_dt_b.into(),
                             a: g.ssm_a.into(),
                             norm: g.ssm_norm.into(),

@@ -375,6 +375,8 @@ pub struct NvBackend {
     pub(crate) attn_mma_ck_smem_set: bool,
     /// pinned staging ring of `upload_staged` (multi-device backend only)
     pub(crate) stage: stage::Stage,
+    /// per-kernel wall-time profiler (`set_kernel_prof`, off by default)
+    pub(crate) kernel_prof: Option<HashMap<&'static str, (u64, u64)>>,
 }
 
 // The context is made current on whichever thread calls in (see `enter`).
@@ -540,6 +542,7 @@ impl NvBackend {
                 q4g_p1_smem_set: false,
                 attn_mma_ck_smem_set: false,
                 stage: Default::default(),
+                kernel_prof: None,
             })
         }
     }
@@ -552,6 +555,19 @@ impl NvBackend {
     }
     pub fn options_mut(&mut self) -> &mut NvOptions {
         &mut self.opts
+    }
+    /// Enable/disable per-kernel timing (syncs around each launch when on).
+    pub fn set_kernel_prof(&mut self, on: bool) {
+        self.kernel_prof = on.then(HashMap::new);
+    }
+    /// Drain accumulated `(kernel_name, total_ns, calls)` entries.
+    pub fn take_kernel_prof(&mut self) -> Vec<(&'static str, u64, u64)> {
+        let Some(m) = self.kernel_prof.as_mut() else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = m.drain().map(|(k, (ns, n))| (k, ns, n)).collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out
     }
     /// Bytes this backend has requested from the driver and not freed
     /// (buffers, weight pools, internal scratch), before the driver's own
@@ -755,10 +771,24 @@ impl NvBackend {
             ptrs[i] = &mut store[i] as *mut u64 as *mut c_void;
         }
         self.launches += 1;
-        cu!(
-            self,
-            (self.cu.launch_kernel)(f, grid.0, grid.1, 1, block, 1, 1, smem, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut())
-        );
+        if self.kernel_prof.is_some() {
+            cu!(self, (self.cu.ctx_synchronize)());
+            let t0 = std::time::Instant::now();
+            cu!(
+                self,
+                (self.cu.launch_kernel)(f, grid.0, grid.1, 1, block, 1, 1, smem, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut())
+            );
+            cu!(self, (self.cu.ctx_synchronize)());
+            let ns = t0.elapsed().as_nanos() as u64;
+            let e = self.kernel_prof.as_mut().unwrap().entry(name).or_insert((0, 0));
+            e.0 += ns;
+            e.1 += 1;
+        } else {
+            cu!(
+                self,
+                (self.cu.launch_kernel)(f, grid.0, grid.1, 1, block, 1, 1, smem, std::ptr::null_mut(), ptrs.as_mut_ptr(), std::ptr::null_mut())
+            );
+        }
         Ok(())
     }
 
