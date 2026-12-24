@@ -1,0 +1,298 @@
+//! `bench -- nemochonk [--only SUBSTR] [--rs 1,256] [--json F]`:
+//! NemoChonk-Nano-95B-A7B-Preview's real kernel shapes on RTX 3090:
+//!   - Householder-3 GDP recurrence (`h=24, d=128, v=64, r=3`)
+//!   - Lightning Indexer selection (`idx_h=4, idx_d=128, depth=8192, top_k=2048`)
+//!   - MQA dense (`depth=2048`) & sparse (`depth=8192, top_k=2048`) at `nh=16, nkv=1, hd=256`
+//!   - 512-expert `IQ3_XXS` latent MoE (`k=10, 768x768`, up + relu_clamp_sqr + down + combine)
+//!   - 3-stream mHC (`hc_read_norm` + `hc_write`) and MoE router (`512 -> 10`)
+use super::{Rec, Report};
+use decodrs_gpu::host::Rng;
+use decodrs_gpu::nv::NvBackend;
+use decodrs_gpu::qmat::{random_matrix, QFmt};
+use decodrs_gpu::{
+    AttnArgs, Backend, NemoGdpArgs, NemoIdxSelectArgs, NemoMoeRouteArgs, NemoSparseAttnArgs,
+};
+
+const CEILING: f64 = 828.0;
+
+const NE: usize = 3072;
+const NS: usize = 3;
+const SSM_H: usize = 24;
+const SSM_D: usize = 128;
+const SSM_V: usize = 64;
+const SSM_R: usize = 3;
+const SSM_CH: usize = SSM_H * SSM_D * (1 + SSM_R) + SSM_H * SSM_V * SSM_R; // 16896
+const NH: usize = 16;
+const HD: usize = 256;
+const IDX_H: usize = 4;
+const IDX_D: usize = 128;
+const TOP_K: usize = 2048;
+const LAT: usize = 768;
+const N_EXP: usize = 512;
+const K_EXP: usize = 10;
+
+pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usize]) {
+    let want = |name: &str| only.is_none_or(|f| name.contains(f));
+    let mut rng = Rng(0x4E45_4D4F_3935_4237);
+    let max_r = rs.iter().copied().max().unwrap_or(1);
+
+    println!("{:<36} {:>4} {:>10} {:>8} {:>7}", "kernel", "rows", "us", "GB/s", "%ceil");
+
+    // 1. Householder-3 GDP recurrence (32 layers)
+    let name = "nemo/gdp_rec";
+    if want(name) {
+        let qkv = nv.alloc_f32(&rng.normals(max_r * SSM_CH, 0.3)).unwrap();
+        let gate = nv.alloc_f32(&rng.normals(max_r * SSM_H * SSM_V, 0.5)).unwrap();
+        let alpha = nv.alloc_f32(&rng.normals(max_r * SSM_H, 0.5)).unwrap();
+        let beta = nv.alloc_f32(&rng.normals(max_r * SSM_R * SSM_H, 0.5)).unwrap();
+        let dt_b = nv.alloc_f32(&rng.normals(SSM_H, 0.2)).unwrap();
+        let av = nv.alloc_f32(&vec![-0.5f32; SSM_H]).unwrap();
+        let nw = nv.alloc_f32(&vec![1.0f32; SSM_H * SSM_V]).unwrap();
+        let state = nv.alloc_f32(&rng.normals(SSM_H * SSM_V * SSM_D, 0.1)).unwrap();
+        let out = nv.alloc(max_r * SSM_H * SSM_V * 4).unwrap();
+        let st_bytes = (SSM_H * SSM_V * SSM_D * 4 * 2) as f64;
+        for &r in rs {
+            let reps = if r <= 4 { 40 } else { 8 };
+            let args = NemoGdpArgs {
+                qkv: qkv.into(),
+                gate: gate.into(),
+                alpha: alpha.into(),
+                beta: beta.into(),
+                dt_bias: dt_b.into(),
+                a: av.into(),
+                norm: nw.into(),
+                state: state.into(),
+                out: out.into(),
+                n_tok: r,
+                h: SSM_H,
+                d: SSM_D,
+                v: SSM_V,
+                r: SSM_R,
+                decay_min: -4.0,
+                eps_l2: 1e-6,
+                eps_norm: 1e-5,
+            };
+            let s = rep.time(nv, reps, |nv| nv.nemo_gdp(&args).unwrap());
+            let bytes = st_bytes + (r * (SSM_CH + 2 * SSM_H * SSM_V) * 4) as f64;
+            let gbs = bytes / s / 1e9;
+            println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
+            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+        }
+        for b in [qkv, gate, alpha, beta, dt_b, av, nw, state, out] {
+            nv.free(b).unwrap();
+        }
+    }
+
+    // 2. GDP QKV projection (16896 x 3072 Q4_K, 32 layers)
+    let name = "nemo/gdp_qkv_q4k";
+    if want(name) {
+        let x = nv.alloc_f32(&rng.normals(max_r * NE, 0.5)).unwrap();
+        let y = nv.alloc(max_r * SSM_CH * 4).unwrap();
+        let w = nv.load_qmat(QFmt::Q4K, &random_matrix(QFmt::Q4K, &mut rng, SSM_CH, NE, 1), SSM_CH, NE, 1, None).unwrap();
+        let bytes = QFmt::Q4K.device_mat_bytes(SSM_CH, NE) as f64;
+        for &r in rs {
+            let reps = if r <= 4 { 40 } else { 8 };
+            let s = rep.time(nv, reps, |nv| nv.linear_q(&w, x.into(), y.into(), r).unwrap());
+            let gbs = bytes / s / 1e9;
+            println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
+            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+        }
+        nv.free(w.buf).unwrap();
+        nv.free(x).unwrap();
+        nv.free(y).unwrap();
+    }
+
+    // 3. Lightning Indexer select (depth=8192, top_k=2048, 8 layers)
+    let name = "nemo/idx_select_d8k";
+    if want(name) {
+        let depth = 8192usize;
+        let q_idx = nv.alloc_f32(&rng.normals(max_r * IDX_H * IDX_D, 0.5)).unwrap();
+        let k_cache = nv.alloc_f32(&rng.normals(depth * IDX_D, 0.5)).unwrap();
+        let w_idx = nv.alloc_f32(&rng.normals(max_r * IDX_H, 0.5)).unwrap();
+        let sel = nv.alloc(max_r * TOP_K * 4).unwrap();
+        let w_scale = 1.0 / ((IDX_H * IDX_D) as f32).sqrt();
+        let bytes = (depth * IDX_D * 4) as f64;
+        for &r in rs {
+            let reps = if r <= 4 { 30 } else { 4 };
+            let args = NemoIdxSelectArgs {
+                q_idx: q_idx.into(),
+                k_cache: k_cache.into(),
+                w_idx: w_idx.into(),
+                sel: sel.into(),
+                n_tok: r,
+                n_kv: depth,
+                idx_h: IDX_H,
+                idx_d: IDX_D,
+                top_k: TOP_K,
+                w_scale,
+            };
+            let s = rep.time(nv, reps, |nv| nv.nemo_idx_select(&args).unwrap());
+            let gbs = bytes / s / 1e9;
+            println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
+            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+        }
+        for b in [q_idx, k_cache, w_idx, sel] {
+            nv.free(b).unwrap();
+        }
+    }
+
+    // 4. MQA dense (depth=2048) and MQA sparse (depth=8192, top_k=2048) (8 layers)
+    let name = "nemo/mqa_dense_d2k";
+    if want(name) {
+        let depth = 2048usize;
+        let q = nv.alloc_f32(&rng.normals(max_r * NH * HD, 0.3)).unwrap();
+        let kf = nv.alloc_f32(&rng.normals(depth * HD, 0.3)).unwrap();
+        let vf = nv.alloc_f32(&rng.normals(depth * HD, 0.3)).unwrap();
+        let kc = nv.alloc(depth * HD * 2).unwrap();
+        let vc = nv.alloc(depth * HD * 2).unwrap();
+        nv.store_f16(kf.into(), kc.into(), depth * HD).unwrap();
+        nv.store_f16(vf.into(), vc.into(), depth * HD).unwrap();
+        let out = nv.alloc(max_r * NH * HD * 4).unwrap();
+        let bytes = (2 * depth * HD * 2) as f64;
+        for &r in rs {
+            let reps = if r <= 4 { 40 } else { 8 };
+            let args = AttnArgs {
+                q: q.into(),
+                k_cache: kc.into(),
+                v_cache: vc.into(),
+                out: out.into(),
+                n_tok: r,
+                n_kv: depth,
+                n_head: NH,
+                n_head_kv: 1,
+                hd: HD,
+                scale: 1.0 / (HD as f32).sqrt(),
+            };
+            let s = rep.time(nv, reps, |nv| nv.attention(&args).unwrap());
+            let gbs = bytes / s / 1e9;
+            println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
+            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+        }
+        for b in [q, kf, vf, kc, vc, out] {
+            nv.free(b).unwrap();
+        }
+    }
+
+    let name = "nemo/mqa_sparse_d8k";
+    if want(name) {
+        let depth = 8192usize;
+        let q = nv.alloc_f32(&rng.normals(max_r * NH * HD, 0.3)).unwrap();
+        let kf = nv.alloc_f32(&rng.normals(depth * HD, 0.3)).unwrap();
+        let vf = nv.alloc_f32(&rng.normals(depth * HD, 0.3)).unwrap();
+        let kc = nv.alloc(depth * HD * 2).unwrap();
+        let vc = nv.alloc(depth * HD * 2).unwrap();
+        nv.store_f16(kf.into(), kc.into(), depth * HD).unwrap();
+        nv.store_f16(vf.into(), vc.into(), depth * HD).unwrap();
+        let mut sel_host = Vec::with_capacity(max_r * TOP_K);
+        for _ in 0..max_r {
+            for k in 0..TOP_K {
+                sel_host.push((k * 4) as u32);
+            }
+        }
+        let sel = nv.alloc(max_r * TOP_K * 4).unwrap();
+        nv.upload(sel.into(), decodrs_gpu::host::u32_bytes(&sel_host)).unwrap();
+        let out = nv.alloc(max_r * NH * HD * 4).unwrap();
+        let bytes = (2 * TOP_K * HD * 2) as f64;
+        for &r in rs {
+            let reps = if r <= 4 { 40 } else { 4 };
+            let args = NemoSparseAttnArgs {
+                q: q.into(),
+                k_cache: kc.into(),
+                v_cache: vc.into(),
+                sel: sel.into(),
+                out: out.into(),
+                n_tok: r,
+                n_kv: depth,
+                n_head: NH,
+                hd: HD,
+                top_k: TOP_K,
+                scale: 1.0 / (HD as f32).sqrt(),
+            };
+            let s = rep.time(nv, reps, |nv| nv.nemo_mqa_sparse(&args).unwrap());
+            let gbs = bytes / s / 1e9;
+            println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
+            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+        }
+        for b in [q, kf, vf, kc, vc, sel, out] {
+            nv.free(b).unwrap();
+        }
+    }
+
+    // 5. 512-expert IQ3_XXS latent MoE (768x768, k=10, up + relu_clamp_sqr + down + combine)
+    let name = "nemo/moe_iq3xxs_up_down";
+    if want(name) {
+        let up = nv.load_qmat(QFmt::Iq3Xxs, &random_matrix(QFmt::Iq3Xxs, &mut rng, LAT, LAT, N_EXP), LAT, LAT, N_EXP, None).unwrap();
+        let dn = nv.load_qmat(QFmt::Iq3Xxs, &random_matrix(QFmt::Iq3Xxs, &mut rng, LAT, LAT, N_EXP), LAT, LAT, N_EXP, None).unwrap();
+        let lat_in = nv.alloc_f32(&rng.normals(max_r * LAT, 0.5)).unwrap();
+        let act = nv.alloc(max_r * K_EXP * LAT * 4).unwrap();
+        let ey = nv.alloc(max_r * K_EXP * LAT * 4).unwrap();
+        let out = nv.alloc(max_r * LAT * 4).unwrap();
+        let mut ids_host = Vec::with_capacity(max_r * K_EXP);
+        for t in 0..max_r {
+            for j in 0..K_EXP {
+                ids_host.push(((t * 17 + j * 43) % N_EXP) as u32);
+            }
+        }
+        let ids = nv.alloc(max_r * K_EXP * 4).unwrap();
+        nv.upload(ids.into(), decodrs_gpu::host::u32_bytes(&ids_host)).unwrap();
+        let wts = nv.alloc_f32(&vec![0.1f32; max_r * K_EXP]).unwrap();
+        let one_mat = QFmt::Iq3Xxs.device_mat_bytes(LAT, LAT) as f64;
+        for &r in rs {
+            let reps = if r <= 4 { 40 } else { 8 };
+            let s = rep.time(nv, reps, |nv| {
+                nv.linear_q_experts(&up, lat_in.into(), false, ids.into(), K_EXP, act.into(), r).unwrap();
+                nv.nemo_relu_clamp_sqr(act.into(), r * K_EXP * LAT, 16.0).unwrap();
+                nv.linear_q_experts(&dn, act.into(), true, ids.into(), K_EXP, ey.into(), r).unwrap();
+                nv.nemo_moe_combine(ey.into(), wts.into(), out.into(), r, K_EXP, LAT).unwrap();
+            });
+            let active_mats = if r == 1 { 2 * K_EXP } else { (2 * r * K_EXP).min(2 * N_EXP) };
+            let bytes = active_mats as f64 * one_mat;
+            let gbs = bytes / s / 1e9;
+            println!("{:<36} {:>4} {:>10.1} {:>8.1} {:>6.1}%", name, r, s * 1e6, gbs, 100.0 * gbs / CEILING);
+            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+        }
+        for b in [up.buf, dn.buf, lat_in, act, ey, out, ids, wts] {
+            nv.free(b).unwrap();
+        }
+    }
+
+    // 6. mHC read_norm + write & MoE router
+    let name = "nemo/hc_rw_and_route";
+    if want(name) {
+        let streams = nv.alloc_f32(&rng.normals(max_r * NS * NE, 0.5)).unwrap();
+        let hcw = nv.alloc_f32(&[0.33, 0.33, 0.34]).unwrap();
+        let nw = nv.alloc_f32(&vec![1.0f32; NE]).unwrap();
+        let mix = nv.alloc_f32(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+        let ww = nv.alloc_f32(&[0.33, 0.33, 0.34]).unwrap();
+        let u = nv.alloc_f32(&rng.normals(max_r * NE, 0.5)).unwrap();
+        let logits = nv.alloc_f32(&rng.normals(max_r * N_EXP, 1.0)).unwrap();
+        let bias = nv.alloc_f32(&rng.normals(N_EXP, 0.1)).unwrap();
+        let ids = nv.alloc(max_r * K_EXP * 4).unwrap();
+        let wts = nv.alloc(max_r * K_EXP * 4).unwrap();
+        for &r in rs {
+            let reps = if r <= 4 { 40 } else { 10 };
+            let s = rep.time(nv, reps, |nv| {
+                nv.nemo_hc_read_norm(streams.into(), hcw.into(), nw.into(), u.into(), r, NE, NS, 1e-5).unwrap();
+                nv.nemo_hc_write(streams.into(), mix.into(), ww.into(), u.into(), r, NE, NS).unwrap();
+                nv.nemo_moe_route(&NemoMoeRouteArgs {
+                    logits: logits.into(),
+                    bias: Some(bias.into()),
+                    ids: ids.into(),
+                    wts: wts.into(),
+                    n_tok: r,
+                    n_exp: N_EXP,
+                    k: K_EXP,
+                    scale: 1.0,
+                    norm: true,
+                    bias_on_logits: false,
+                })
+                .unwrap();
+            });
+            println!("{:<36} {:>4} {:>10.1} {:>8} {:>7}", name, r, s * 1e6, "-", "-");
+            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+        }
+        for b in [streams, hcw, nw, mix, ww, u, logits, bias, ids, wts] {
+            nv.free(b).unwrap();
+        }
+    }
+}

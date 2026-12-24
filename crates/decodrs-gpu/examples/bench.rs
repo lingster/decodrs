@@ -65,6 +65,9 @@ mod serving_q4_attn;
 // Muse-Glimmer-1.5-30B's real shapes (`bench -- muse`)
 #[path = "serving/muse.rs"]
 mod serving_muse;
+// NemoChonk-Nano-95B-A7B-Preview's real shapes (`bench -- nemochonk`)
+#[path = "serving/nemochonk.rs"]
+mod serving_nemochonk;
 
 const N_EMBD: usize = 5120;
 const N_FF: usize = 17408;
@@ -1031,7 +1034,7 @@ fn main() {
         attn_pair();
         return;
     }
-    if has("attn") && !has("muse") {
+    if has("attn") && !has("muse") && !has("nemochonk") {
         attn_depths();
         return;
     }
@@ -1057,6 +1060,15 @@ fn main() {
     let mut rep = Report { recs: Vec::new(), quick: has("--quick") };
     // ---- multi-sequence serving: `bench -- rows [--only SUBSTR] [--json F]`
     // times only the rows-per-pass entries whose name contains SUBSTR
+    if has("nemochonk") {
+        // bench -- nemochonk [--only SUBSTR] [--rs 1,256] [--json F]
+        let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
+        serving_nemochonk::bench(&mut nv, &mut rep, val("--only").as_deref(), &rs);
+        if let Some(path) = val("--json") {
+            serving_rows::write_json(&path, &rep.recs);
+        }
+        return;
+    }
     if has("muse") {
         // bench -- muse [--only SUBSTR] [--rs 1,256] [--json F]
         let rs: Vec<usize> = val("--rs").unwrap_or_else(|| "1,256".into()).split(',').map(|s| s.parse().expect("row count")).collect();
