@@ -219,6 +219,61 @@ impl NvBackend {
         let pn = self.ptr_f32(a.norm, hv)?;
         let pst = self.ptr_f32(a.state, a.h * a.v * a.d)?;
         let po = self.ptr_f32(a.out, a.n_tok * hv)?;
+        if a.d == 128 && a.v == 64 && a.r == 3 {
+            let units = a.n_tok * a.h;
+            let kq = self.scratch("nemo_gdp_kq", units * 512 * 4)?;
+            let sc = self.scratch("nemo_gdp_sc", units * 4 * 4)?;
+            let pkq = self.ptr(kq.into(), units * 512 * 4)?;
+            let psc = self.ptr(sc.into(), units * 4 * 4)?;
+            self.launch(
+                "nemo_gdp_prep",
+                (units.div_ceil(8) as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::Ptr(pqkv),
+                    Arg::Ptr(palpha),
+                    Arg::Ptr(pbeta),
+                    Arg::Ptr(pdt),
+                    Arg::Ptr(pa),
+                    Arg::Ptr(pkq),
+                    Arg::Ptr(psc),
+                    Arg::U32(a.n_tok as u32),
+                    Arg::U32(a.h as u32),
+                    Arg::F32(a.decay_min),
+                    Arg::F32(a.eps_l2),
+                ],
+            )?;
+            self.launch(
+                "nemo_gdp_rows",
+                ((4 * a.h) as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::Ptr(pkq),
+                    Arg::Ptr(psc),
+                    Arg::Ptr(pqkv),
+                    Arg::Ptr(pst),
+                    Arg::Ptr(po),
+                    Arg::U32(a.n_tok as u32),
+                    Arg::U32(a.h as u32),
+                    Arg::F32(1.0 / (a.d as f32).sqrt()),
+                ],
+            )?;
+            return self.launch(
+                "nemo_gdp_gate_norm",
+                (a.h as u32, a.n_tok as u32),
+                32,
+                0,
+                &[
+                    Arg::Ptr(po),
+                    Arg::Ptr(pgate),
+                    Arg::Ptr(pn),
+                    Arg::U32(a.h as u32),
+                    Arg::F32(a.eps_norm),
+                ],
+            );
+        }
         let smem = ((a.v * (a.d + 1) + a.d + a.r * a.d + 16) * 4) as u32;
         self.launch(
             "nemo_gdp",
