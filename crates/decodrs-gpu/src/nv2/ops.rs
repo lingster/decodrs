@@ -375,4 +375,105 @@ impl Backend for Nv2Backend {
         self.cur = d;
         self.nv[d].argmax(x, n)
     }
+
+    fn set_replay_paused(&mut self, paused: bool) -> Result<()> {
+        for nv in self.nv.iter_mut() {
+            nv.set_pass_replay_paused(paused)?;
+        }
+        Ok(())
+    }
+
+    fn nemo_hc_read_norm(&mut self, streams: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        let d = self.pick(streams)?;
+        let streams = self.rd(d, streams, n_tok * n_streams * n_embd * 4)?;
+        let hc_w = self.rd(d, hc_w, n_streams * 4)?;
+        let norm_w = self.rd(d, norm_w, n_embd * 4)?;
+        let out = self.wr(d, out, n_tok * n_embd * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_hc_read_norm(streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
+    }
+
+    fn nemo_hc_write(&mut self, streams: View, mix: View, write_w: View, u: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        let d = self.pick(u)?;
+        let streams = self.rw(d, streams, n_tok * n_streams * n_embd * 4)?;
+        let mix = self.rd(d, mix, n_streams * n_streams * 4)?;
+        let write_w = self.rd(d, write_w, n_streams * 4)?;
+        let u = self.rd(d, u, n_tok * n_embd * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_hc_write(streams, mix, write_w, u, n_tok, n_embd, n_streams)
+    }
+
+    fn nemo_layer_norm(&mut self, x: View, weight: View, bias: View, out: View, n_rows: usize, dim: usize, eps: f32) -> Result<()> {
+        let d = self.pick(x)?;
+        let x = self.rd(d, x, n_rows * dim * 4)?;
+        let weight = self.rd(d, weight, dim * 4)?;
+        let bias = self.rd(d, bias, dim * 4)?;
+        let out = self.wr(d, out, n_rows * dim * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_layer_norm(x, weight, bias, out, n_rows, dim, eps)
+    }
+
+    fn nemo_relu_clamp_sqr(&mut self, x: View, n: usize, cap: f32) -> Result<()> {
+        let d = self.pick(x)?;
+        let x = self.rw(d, x, n * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_relu_clamp_sqr(x, n, cap)
+    }
+
+    fn nemo_moe_route(&mut self, a: &crate::NemoMoeRouteArgs) -> Result<()> {
+        let d = self.pick(a.logits)?;
+        let logits = self.rd(d, a.logits, a.n_tok * a.n_exp * 4)?;
+        let bias = self.rd_opt(d, a.bias, a.n_exp * 4)?;
+        let ids = self.wr(d, a.ids, a.n_tok * a.k * 4)?;
+        let wts = self.wr(d, a.wts, a.n_tok * a.k * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_moe_route(&crate::NemoMoeRouteArgs { logits, bias, ids, wts, ..*a })
+    }
+
+    fn nemo_moe_combine(&mut self, exp_y: View, wts: View, out: View, n_tok: usize, k: usize, dim: usize) -> Result<()> {
+        let d = self.pick(exp_y)?;
+        let exp_y = self.rd(d, exp_y, n_tok * k * dim * 4)?;
+        let wts = self.rd(d, wts, n_tok * k * 4)?;
+        let out = self.wr(d, out, n_tok * dim * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_moe_combine(exp_y, wts, out, n_tok, k, dim)
+    }
+
+    fn nemo_gdp(&mut self, a: &crate::NemoGdpArgs) -> Result<()> {
+        let d = self.pick(a.qkv)?;
+        let ch = a.h * a.d * (1 + a.r) + a.h * a.v * a.r;
+        let hv = a.h * a.v;
+        let qkv = self.rd(d, a.qkv, a.n_tok * ch * 4)?;
+        let gate = self.rd(d, a.gate, a.n_tok * hv * 4)?;
+        let alpha = self.rd(d, a.alpha, a.n_tok * a.h * 4)?;
+        let beta = self.rd(d, a.beta, a.n_tok * a.r * a.h * 4)?;
+        let dt_bias = self.rd(d, a.dt_bias, a.h * 4)?;
+        let a_ = self.rd(d, a.a, a.h * 4)?;
+        let norm = self.rd(d, a.norm, hv * 4)?;
+        let state = self.rw(d, a.state, a.h * a.v * a.d * 4)?;
+        let out = self.wr(d, a.out, a.n_tok * hv * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_gdp(&crate::NemoGdpArgs { qkv, gate, alpha, beta, dt_bias, a: a_, norm, state, out, ..*a })
+    }
+
+    fn nemo_idx_select(&mut self, a: &crate::NemoIdxSelectArgs) -> Result<()> {
+        let d = self.pick(a.q_idx)?;
+        let q_idx = self.rd(d, a.q_idx, a.n_tok * a.idx_h * a.idx_d * 4)?;
+        let k_cache = self.rd(d, a.k_cache, a.n_kv * a.idx_d * 4)?;
+        let w_idx = self.rd(d, a.w_idx, a.n_tok * a.idx_h * 4)?;
+        let sel = self.wr(d, a.sel, a.n_tok * a.top_k * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_idx_select(&crate::NemoIdxSelectArgs { q_idx, k_cache, w_idx, sel, ..*a })
+    }
+
+    fn nemo_mqa_sparse(&mut self, a: &crate::NemoSparseAttnArgs) -> Result<()> {
+        let d = self.pick(a.q)?;
+        let q = self.rd(d, a.q, a.n_tok * a.n_head * a.hd * 4)?;
+        let k_cache = self.rd(d, a.k_cache, a.n_kv * a.hd * 2)?;
+        let v_cache = self.rd(d, a.v_cache, a.n_kv * a.hd * 2)?;
+        let sel = self.rd(d, a.sel, a.n_tok * a.top_k * 4)?;
+        let out = self.wr(d, a.out, a.n_tok * a.n_head * a.hd * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_mqa_sparse(&crate::NemoSparseAttnArgs { q, k_cache, v_cache, sel, out, ..*a })
+    }
 }

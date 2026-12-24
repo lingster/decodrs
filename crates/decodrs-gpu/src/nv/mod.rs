@@ -158,6 +158,7 @@ mod q4_attn_prep;
 mod q4_select;
 pub mod q4_attention;
 mod dflash;
+mod nemo;
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};

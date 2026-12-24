@@ -589,6 +589,17 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("bench_mma_f16", 64, 0),
     ("bench_mma_s8", 64, 0),
     ("bench_mma_s4", 64, 0),
+    // NemoChonk-Nano-95B-A7B-Preview kernels (nemo_glue, nemo_gdp, nemo_attn)
+    ("nemo_hc_read_norm", 42, 128),
+    ("nemo_hc_write", 42, 0),
+    ("nemo_layer_norm", 42, 128),
+    ("nemo_relu_clamp_sqr", 32, 0),
+    ("nemo_moe_route", 42, 8352),
+    ("nemo_moe_combine", 32, 0),
+    ("nemo_gdp", 64, 0),
+    ("nemo_idx_score", 42, 4128),
+    ("nemo_idx_topk", 128, 9 * 1024),
+    ("nemo_mqa_sparse", 42, 1088),
 ];
 
 fn embedded() -> Option<Vec<(String, Vec<KernelRes>)>> {

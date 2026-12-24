@@ -954,4 +954,49 @@ impl Backend for NvBackend {
         self.enter()?;
         self.top_candidates_rows_impl(x, n, k, n_rows)
     }
+
+    fn nemo_hc_read_norm(&mut self, streams: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_read_norm_impl(streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
+    }
+
+    fn nemo_hc_write(&mut self, streams: View, mix: View, write_w: View, u: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_write_impl(streams, mix, write_w, u, n_tok, n_embd, n_streams)
+    }
+
+    fn nemo_layer_norm(&mut self, x: View, weight: View, bias: View, out: View, n_rows: usize, dim: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_layer_norm_impl(x, weight, bias, out, n_rows, dim, eps)
+    }
+
+    fn nemo_relu_clamp_sqr(&mut self, x: View, n: usize, cap: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_relu_clamp_sqr_impl(x, n, cap)
+    }
+
+    fn nemo_moe_route(&mut self, a: &crate::NemoMoeRouteArgs) -> Result<()> {
+        self.enter()?;
+        self.nemo_moe_route_impl(a)
+    }
+
+    fn nemo_moe_combine(&mut self, exp_y: View, wts: View, out: View, n_tok: usize, k: usize, dim: usize) -> Result<()> {
+        self.enter()?;
+        self.nemo_moe_combine_impl(exp_y, wts, out, n_tok, k, dim)
+    }
+
+    fn nemo_gdp(&mut self, a: &crate::NemoGdpArgs) -> Result<()> {
+        self.enter()?;
+        self.nemo_gdp_impl(a)
+    }
+
+    fn nemo_idx_select(&mut self, a: &crate::NemoIdxSelectArgs) -> Result<()> {
+        self.enter()?;
+        self.nemo_idx_select_impl(a)
+    }
+
+    fn nemo_mqa_sparse(&mut self, a: &crate::NemoSparseAttnArgs) -> Result<()> {
+        self.enter()?;
+        self.nemo_mqa_sparse_impl(a)
+    }
 }

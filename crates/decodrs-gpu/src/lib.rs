@@ -374,6 +374,96 @@ pub fn linear_q_moe_unfused<B: Backend + ?Sized>(be: &mut B, m: &QMoe) -> Result
     be.linear_q_glu_down(&m.sh_gate, &m.sh_up, &m.sh_down, m.x, m.sh_gu, m.sh_y, m.n_rows)
 }
 
+/// Arguments of [`Backend::nemo_gdp`]: Householder-r Gated DeltaNet + SiLU gate + per-head RMSNorm.
+#[derive(Clone, Copy, Debug)]
+pub struct NemoGdpArgs {
+    /// `[n_tok, ch]` f32 output of `conv_silu`.
+    pub qkv: View,
+    /// `[n_tok, h * v]` f32 raw gate `wg(x)`.
+    pub gate: View,
+    /// `[n_tok, h]` f32 raw decay logits.
+    pub alpha: View,
+    /// `[n_tok, r * h]` f32 raw write gates (`[t][step][head]`).
+    pub beta: View,
+    /// `[h]` f32 `ssm_dt.bias`.
+    pub dt_bias: View,
+    /// `[h]` f32 `ssm_a`.
+    pub a: View,
+    /// `[h * v]` f32 `ssm_norm.weight`.
+    pub norm: View,
+    /// `[h, v, d]` f32 recurrent state, updated in place.
+    pub state: View,
+    /// `[n_tok, h * v]` f32 output.
+    pub out: View,
+    pub n_tok: usize,
+    pub h: usize,
+    pub d: usize,
+    pub v: usize,
+    pub r: usize,
+    pub decay_min: f32,
+    pub eps_l2: f32,
+    pub eps_norm: f32,
+}
+
+/// Arguments of [`Backend::nemo_idx_select`]: Lightning Indexer scoring + top-k selection.
+#[derive(Clone, Copy, Debug)]
+pub struct NemoIdxSelectArgs {
+    /// `[n_tok, idx_h, idx_d]` f32 indexer queries.
+    pub q_idx: View,
+    /// `[n_kv, idx_d]` f32 cached indexer keys.
+    pub k_cache: View,
+    /// `[n_tok, idx_h]` f32 raw indexer head weights.
+    pub w_idx: View,
+    /// `[n_tok, top_k]` u32 selected key positions (ascending, written when `pos + 1 > top_k`).
+    pub sel: View,
+    pub n_tok: usize,
+    pub n_kv: usize,
+    pub idx_h: usize,
+    pub idx_d: usize,
+    pub top_k: usize,
+    pub w_scale: f32,
+}
+
+/// Arguments of [`Backend::nemo_mqa_sparse`]: causal MQA (`n_head_kv == 1`) with optional top-k selection.
+#[derive(Clone, Copy, Debug)]
+pub struct NemoSparseAttnArgs {
+    /// `[n_tok, n_head, hd]` f32 queries.
+    pub q: View,
+    /// `[n_kv, hd]` f16 key cache.
+    pub k_cache: View,
+    /// `[n_kv, hd]` f16 value cache.
+    pub v_cache: View,
+    /// `[n_tok, top_k]` u32 selected key indices for rows with `pos + 1 > top_k`.
+    pub sel: View,
+    /// `[n_tok, n_head, hd]` f32 output.
+    pub out: View,
+    pub n_tok: usize,
+    pub n_kv: usize,
+    pub n_head: usize,
+    pub hd: usize,
+    pub top_k: usize,
+    pub scale: f32,
+}
+
+/// Arguments of [`Backend::nemo_moe_route`]: sigmoid/bias top-k expert routing.
+#[derive(Clone, Copy, Debug)]
+pub struct NemoMoeRouteArgs {
+    /// `[n_tok, n_exp]` f32 router logits.
+    pub logits: View,
+    /// Optional `[n_exp]` f32 router bias.
+    pub bias: Option<View>,
+    /// `[n_tok, k]` u32 selected expert indices.
+    pub ids: View,
+    /// `[n_tok, k]` f32 expert weights.
+    pub wts: View,
+    pub n_tok: usize,
+    pub n_exp: usize,
+    pub k: usize,
+    pub scale: f32,
+    pub norm: bool,
+    pub bias_on_logits: bool,
+}
+
 /// The op-level GPU adapter. A different vendor implements this trait with
 /// its own kernels; model code is written against it only.
 pub trait Backend {
@@ -1316,5 +1406,66 @@ pub trait Backend {
     /// row, value)` pairs.
     fn top_candidates_rows(&mut self, x: View, n: usize, k: usize, n_rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
         (0..n_rows).map(|r| self.top_candidates(x.add_f32(r * n), n, k)).collect()
+    }
+
+    // --------------------------------------------------------- nemochonk
+
+    /// mHC stream read + RMSNorm: `u[t, i] = sum_k hc_w[k] * streams[t, k, i]`,
+    /// `out[t] = rms_norm(u[t], norm_w, eps)`. `streams: [n_tok, n_streams, n_embd]`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_read_norm(&mut self, streams: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        let _ = (streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps);
+        Err(Error::Unavailable(format!("{}: nemo_hc_read_norm not implemented", self.name())))
+    }
+
+    /// mHC in-place stream mix + write: `s_new[t, j, i] = sum_k mix[j*ns + k] * s[t, k, i] + write_w[j] * u[t, i]`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_write(&mut self, streams: View, mix: View, write_w: View, u: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        let _ = (streams, mix, write_w, u, n_tok, n_embd, n_streams);
+        Err(Error::Unavailable(format!("{}: nemo_hc_write not implemented", self.name())))
+    }
+
+    /// Mean-subtracted LayerNorm with weight and bias: `out = ((x - mean) / sqrt(var + eps)) * weight + bias`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_layer_norm(&mut self, x: View, weight: View, bias: View, out: View, n_rows: usize, dim: usize, eps: f32) -> Result<()> {
+        let _ = (x, weight, bias, out, n_rows, dim, eps);
+        Err(Error::Unavailable(format!("{}: nemo_layer_norm not implemented", self.name())))
+    }
+
+    /// In-place softcapped ReLU²: `x[i] = max(0, cap > 0 ? cap * tanh(x[i] / cap) : x[i])^2`.
+    fn nemo_relu_clamp_sqr(&mut self, x: View, n: usize, cap: f32) -> Result<()> {
+        let _ = (x, n, cap);
+        Err(Error::Unavailable(format!("{}: nemo_relu_clamp_sqr not implemented", self.name())))
+    }
+
+    /// Sigmoid + bias top-k MoE routing (`ids: [n_tok, k] u32`, `wts: [n_tok, k] f32`).
+    fn nemo_moe_route(&mut self, a: &NemoMoeRouteArgs) -> Result<()> {
+        let _ = a;
+        Err(Error::Unavailable(format!("{}: nemo_moe_route not implemented", self.name())))
+    }
+
+    /// Weighted sum of `k` expert outputs: `out[t, i] = sum_j wts[t, j] * exp_y[t, j, i]`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_combine(&mut self, exp_y: View, wts: View, out: View, n_tok: usize, k: usize, dim: usize) -> Result<()> {
+        let _ = (exp_y, wts, out, n_tok, k, dim);
+        Err(Error::Unavailable(format!("{}: nemo_moe_combine not implemented", self.name())))
+    }
+
+    /// Householder-r Gated DeltaNet recurrence + SiLU gate + per-head RMSNorm.
+    fn nemo_gdp(&mut self, a: &NemoGdpArgs) -> Result<()> {
+        let _ = a;
+        Err(Error::Unavailable(format!("{}: nemo_gdp not implemented", self.name())))
+    }
+
+    /// Lightning Indexer scoring + top-k key selection.
+    fn nemo_idx_select(&mut self, a: &NemoIdxSelectArgs) -> Result<()> {
+        let _ = a;
+        Err(Error::Unavailable(format!("{}: nemo_idx_select not implemented", self.name())))
+    }
+
+    /// Causal MQA (`n_head_kv == 1`) with per-row top-k sparse key selection when `pos + 1 > top_k`.
+    fn nemo_mqa_sparse(&mut self, a: &NemoSparseAttnArgs) -> Result<()> {
+        let _ = a;
+        Err(Error::Unavailable(format!("{}: nemo_mqa_sparse not implemented", self.name())))
     }
 }

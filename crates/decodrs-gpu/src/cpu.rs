@@ -547,4 +547,325 @@ impl Backend for CpuBackend {
     fn embed_q(&mut self, w: &QMat, ids: &[u32], y: View) -> Result<()> {
         self.embed_q_impl(w, ids, y)
     }
+
+    fn nemo_hc_read_norm(&mut self, streams: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let s = self.rd(streams, n_tok * n_streams * n_embd)?;
+        let hw = self.rd(hc_w, n_streams)?;
+        let nw = self.rd(norm_w, n_embd)?;
+        let mut o = vec![0.0f32; n_tok * n_embd];
+        for t in 0..n_tok {
+            let mut ss = 0.0f64;
+            for i in 0..n_embd {
+                let mut u = 0.0f32;
+                for k in 0..n_streams {
+                    u += hw[k] * s[(t * n_streams + k) * n_embd + i];
+                }
+                o[t * n_embd + i] = u;
+                ss += (u as f64) * (u as f64);
+            }
+            let inv = 1.0f32 / ((ss as f32) / n_embd as f32 + eps).sqrt();
+            for i in 0..n_embd {
+                o[t * n_embd + i] = o[t * n_embd + i] * inv * nw[i];
+            }
+        }
+        self.wr(out, &o)
+    }
+
+    fn nemo_hc_write(&mut self, streams: View, mix: View, write_w: View, u: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let mut s = self.rd(streams, n_tok * n_streams * n_embd)?;
+        let m = self.rd(mix, n_streams * n_streams)?;
+        let ww = self.rd(write_w, n_streams)?;
+        let uv = self.rd(u, n_tok * n_embd)?;
+        let mut tmp = vec![0.0f32; n_streams];
+        for t in 0..n_tok {
+            for i in 0..n_embd {
+                let ui = uv[t * n_embd + i];
+                for j in 0..n_streams {
+                    let mut acc = ww[j] * ui;
+                    for k in 0..n_streams {
+                        acc += m[j * n_streams + k] * s[(t * n_streams + k) * n_embd + i];
+                    }
+                    tmp[j] = acc;
+                }
+                for j in 0..n_streams {
+                    s[(t * n_streams + j) * n_embd + i] = tmp[j];
+                }
+            }
+        }
+        self.wr(streams, &s)
+    }
+
+    fn nemo_layer_norm(&mut self, x: View, weight: View, bias: View, out: View, n_rows: usize, dim: usize, eps: f32) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        let xv = self.rd(x, n_rows * dim)?;
+        let wv = self.rd(weight, dim)?;
+        let bv = self.rd(bias, dim)?;
+        let mut ov = vec![0.0f32; n_rows * dim];
+        for r in 0..n_rows {
+            let row = &xv[r * dim..(r + 1) * dim];
+            let mean = (row.iter().map(|&v| v as f64).sum::<f64>() / dim as f64) as f32;
+            let var = (row.iter().map(|&v| {
+                let d = (v - mean) as f64;
+                d * d
+            }).sum::<f64>() / dim as f64) as f32;
+            let inv = 1.0f32 / (var + eps).sqrt();
+            let dst = &mut ov[r * dim..(r + 1) * dim];
+            for i in 0..dim {
+                dst[i] = (row[i] - mean) * inv * wv[i] + bv[i];
+            }
+        }
+        self.wr(out, &ov)
+    }
+
+    fn nemo_relu_clamp_sqr(&mut self, x: View, n: usize, cap: f32) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut xv = self.rd(x, n)?;
+        for v in &mut xv {
+            let t = if cap > 0.0 { cap * (*v / cap).tanh() } else { *v };
+            let r = t.max(0.0);
+            *v = r * r;
+        }
+        self.wr(x, &xv)
+    }
+
+    fn nemo_moe_route(&mut self, a: &crate::NemoMoeRouteArgs) -> Result<()> {
+        if a.n_tok == 0 {
+            return Ok(());
+        }
+        let lg = self.rd(a.logits, a.n_tok * a.n_exp)?;
+        let bv = match a.bias {
+            Some(b) => Some(self.rd(b, a.n_exp)?),
+            None => None,
+        };
+        let mut ids = vec![0u32; a.n_tok * a.k];
+        let mut wts = vec![0.0f32; a.n_tok * a.k];
+        for t in 0..a.n_tok {
+            let row = &lg[t * a.n_exp..(t + 1) * a.n_exp];
+            let mut scored: Vec<(usize, f32, f32)> = (0..a.n_exp)
+                .map(|e| {
+                    let l = row[e];
+                    let p = 1.0 / (1.0 + (-l).exp());
+                    let b = bv.as_ref().map_or(0.0, |v| v[e]);
+                    let s = if a.bias_on_logits { l } else { p } + b;
+                    (e, s, p)
+                })
+                .collect();
+            scored.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            let top = &scored[..a.k];
+            let sum: f32 = top.iter().map(|x| x.2).sum();
+            let mult = if a.norm && sum > 0.0 { a.scale / sum } else { a.scale };
+            for (j, &(e, _, p)) in top.iter().enumerate() {
+                ids[t * a.k + j] = e as u32;
+                wts[t * a.k + j] = p * mult;
+            }
+        }
+        self.upload(a.ids, crate::host::u32_bytes(&ids))?;
+        self.wr(a.wts, &wts)
+    }
+
+    fn nemo_moe_combine(&mut self, exp_y: View, wts: View, out: View, n_tok: usize, k: usize, dim: usize) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let ey = self.rd(exp_y, n_tok * k * dim)?;
+        let wv = self.rd(wts, n_tok * k)?;
+        let mut ov = vec![0.0f32; n_tok * dim];
+        for t in 0..n_tok {
+            for i in 0..dim {
+                let mut acc = 0.0f32;
+                for j in 0..k {
+                    acc += wv[t * k + j] * ey[(t * k + j) * dim + i];
+                }
+                ov[t * dim + i] = acc;
+            }
+        }
+        self.wr(out, &ov)
+    }
+
+    fn nemo_gdp(&mut self, a: &crate::NemoGdpArgs) -> Result<()> {
+        if a.n_tok == 0 {
+            return Ok(());
+        }
+        let (nt, h, d, v, r) = (a.n_tok, a.h, a.d, a.v, a.r);
+        let hd = h * d;
+        let hv = h * v;
+        let ch = hd * (1 + r) + hv * r;
+        let qkv = self.rd(a.qkv, nt * ch)?;
+        let gate = self.rd(a.gate, nt * hv)?;
+        let alpha = self.rd(a.alpha, nt * h)?;
+        let beta = self.rd(a.beta, nt * r * h)?;
+        let dt_b = self.rd(a.dt_bias, h)?;
+        let av = self.rd(a.a, h)?;
+        let nw = self.rd(a.norm, hv)?;
+        let mut st = self.rd(a.state, h * v * d)?;
+        let mut out = vec![0.0f32; nt * hv];
+        let q_scale = 1.0f32 / (d as f32).sqrt();
+        let mut qbuf = vec![0.0f32; d];
+        let mut kbuf = vec![0.0f32; d];
+        let mut delta = vec![0.0f32; v];
+        for t in 0..nt {
+            let mt = &qkv[t * ch..(t + 1) * ch];
+            let gt = &gate[t * hv..(t + 1) * hv];
+            let at = &alpha[t * h..(t + 1) * h];
+            let bt = &beta[t * r * h..(t + 1) * r * h];
+            let ot = &mut out[t * hv..(t + 1) * hv];
+            for head in 0..h {
+                let x = at[head] + dt_b[head];
+                let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+                let mut g = sp * av[head];
+                if a.decay_min < 0.0 {
+                    g = g.clamp(a.decay_min, 0.0);
+                }
+                let eg = g.exp();
+                let sh = &mut st[head * v * d..(head + 1) * v * d];
+                for s in sh.iter_mut() {
+                    *s *= eg;
+                }
+                for step in 0..r {
+                    let koff = hd + (step * h + head) * d;
+                    kbuf.copy_from_slice(&mt[koff..koff + d]);
+                    let ss: f32 = kbuf.iter().map(|&z| z * z).sum();
+                    let inv = 1.0 / (ss + a.eps_l2).sqrt();
+                    for z in &mut kbuf {
+                        *z *= inv;
+                    }
+                    let voff = hd * (1 + r) + (step * h + head) * v;
+                    let vsl = &mt[voff..voff + v];
+                    let b = 1.0 / (1.0 + (-bt[step * h + head]).exp());
+                    for j in 0..v {
+                        let row = &sh[j * d..(j + 1) * d];
+                        let pred: f32 = row.iter().zip(&kbuf).map(|(p, q)| p * q).sum();
+                        delta[j] = (vsl[j] - pred) * b;
+                    }
+                    for j in 0..v {
+                        let row = &mut sh[j * d..(j + 1) * d];
+                        let dj = delta[j];
+                        for i in 0..d {
+                            row[i] += dj * kbuf[i];
+                        }
+                    }
+                }
+                let qoff = head * d;
+                qbuf.copy_from_slice(&mt[qoff..qoff + d]);
+                let ss: f32 = qbuf.iter().map(|&z| z * z).sum();
+                let inv = 1.0 / (ss + a.eps_l2).sqrt();
+                for z in &mut qbuf {
+                    *z *= inv;
+                }
+                let oh = &mut ot[head * v..(head + 1) * v];
+                let gh = &gt[head * v..(head + 1) * v];
+                for j in 0..v {
+                    let row = &sh[j * d..(j + 1) * d];
+                    let dot: f32 = row.iter().zip(&qbuf).map(|(p, q)| p * q).sum();
+                    let gv = gh[j];
+                    let gs = gv / (1.0 + (-gv).exp());
+                    oh[j] = dot * q_scale * gs;
+                }
+                let ss: f32 = oh.iter().map(|&z| z * z).sum();
+                let inv = 1.0 / (ss / v as f32 + a.eps_norm).sqrt();
+                let nwh = &nw[head * v..(head + 1) * v];
+                for j in 0..v {
+                    oh[j] = oh[j] * inv * nwh[j];
+                }
+            }
+        }
+        self.wr(a.state, &st)?;
+        self.wr(a.out, &out)
+    }
+
+    fn nemo_idx_select(&mut self, a: &crate::NemoIdxSelectArgs) -> Result<()> {
+        if a.n_tok == 0 {
+            return Ok(());
+        }
+        let qv = self.rd(a.q_idx, a.n_tok * a.idx_h * a.idx_d)?;
+        let kv = self.rd(a.k_cache, a.n_kv * a.idx_d)?;
+        let wv = self.rd(a.w_idx, a.n_tok * a.idx_h)?;
+        let mut sel = vec![0u32; a.n_tok * a.top_k];
+        for t in 0..a.n_tok {
+            let nvis = a.n_kv - a.n_tok + t + 1;
+            if nvis <= a.top_k {
+                continue;
+            }
+            let mut scored: Vec<(u32, f32)> = (0..nvis)
+                .map(|ik| {
+                    let krow = &kv[ik * a.idx_d..(ik + 1) * a.idx_d];
+                    let mut acc = 0.0f32;
+                    for h in 0..a.idx_h {
+                        let qrow = &qv[(t * a.idx_h + h) * a.idx_d..(t * a.idx_h + h + 1) * a.idx_d];
+                        let dot: f32 = qrow.iter().zip(krow).map(|(p, q)| p * q).sum();
+                        acc += dot.max(0.0) * (wv[t * a.idx_h + h] * a.w_scale);
+                    }
+                    (ik as u32, acc)
+                })
+                .collect();
+            scored.sort_by(|x, y| y.1.total_cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            let mut chosen: Vec<u32> = scored[..a.top_k].iter().map(|x| x.0).collect();
+            chosen.sort_unstable();
+            sel[t * a.top_k..(t + 1) * a.top_k].copy_from_slice(&chosen);
+        }
+        self.upload(a.sel, crate::host::u32_bytes(&sel))
+    }
+
+    fn nemo_mqa_sparse(&mut self, a: &crate::NemoSparseAttnArgs) -> Result<()> {
+        if a.n_tok == 0 {
+            return Ok(());
+        }
+        let qv = self.rd(a.q, a.n_tok * a.n_head * a.hd)?;
+        let mut kb = vec![0u8; a.n_kv * a.hd * 2];
+        let mut vb = vec![0u8; a.n_kv * a.hd * 2];
+        self.download(a.k_cache, &mut kb)?;
+        self.download(a.v_cache, &mut vb)?;
+        let kf: Vec<f32> = kb.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+        let vf: Vec<f32> = vb.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+        let mut sb = vec![0u8; a.n_tok * a.top_k * 4];
+        self.download(a.sel, &mut sb)?;
+        let sel: Vec<u32> = sb.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let mut out = vec![0.0f32; a.n_tok * a.n_head * a.hd];
+        for t in 0..a.n_tok {
+            let nvis = a.n_kv - a.n_tok + t + 1;
+            let keys: Vec<usize> = if nvis > a.top_k {
+                sel[t * a.top_k..(t + 1) * a.top_k].iter().map(|&k| k as usize).collect()
+            } else {
+                (0..nvis).collect()
+            };
+            for h in 0..a.n_head {
+                let qh = &qv[(t * a.n_head + h) * a.hd..(t * a.n_head + h + 1) * a.hd];
+                let mut scores = Vec::with_capacity(keys.len());
+                let mut mx = f32::NEG_INFINITY;
+                for &k in &keys {
+                    let kh = &kf[k * a.hd..(k + 1) * a.hd];
+                    let s = qh.iter().zip(kh).map(|(p, q)| p * q).sum::<f32>() * a.scale;
+                    if s > mx {
+                        mx = s;
+                    }
+                    scores.push(s);
+                }
+                let mut sum = 0.0f32;
+                let dst = &mut out[(t * a.n_head + h) * a.hd..(t * a.n_head + h + 1) * a.hd];
+                for (&k, &s) in keys.iter().zip(&scores) {
+                    let w = (s - mx).exp();
+                    sum += w;
+                    let vh = &vf[k * a.hd..(k + 1) * a.hd];
+                    for i in 0..a.hd {
+                        dst[i] += w * vh[i];
+                    }
+                }
+                let inv = 1.0 / sum;
+                for v in dst.iter_mut() {
+                    *v *= inv;
+                }
+            }
+        }
+        self.wr(a.out, &out)
+    }
 }
