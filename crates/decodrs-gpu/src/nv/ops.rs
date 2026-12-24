@@ -960,9 +960,24 @@ impl Backend for NvBackend {
         self.nemo_hc_read_norm_impl(streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
     }
 
+    fn nemo_hc_read_norm_dual(&mut self, streams: View, hc_w1: View, norm_w1: View, out1: View, hc_w2: View, norm_w2: View, out2: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_read_norm_dual_impl(streams, hc_w1, norm_w1, out1, hc_w2, norm_w2, out2, n_tok, n_embd, n_streams, eps)
+    }
+
     fn nemo_hc_write(&mut self, streams: View, mix: View, write_w: View, u: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
         self.enter()?;
         self.nemo_hc_write_impl(streams, mix, write_w, u, n_tok, n_embd, n_streams)
+    }
+
+    fn nemo_hc_write_add(&mut self, streams: View, mix: View, write_w: View, u: View, b: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_write_add_impl(streams, mix, write_w, u, b, n_tok, n_embd, n_streams)
+    }
+
+    fn nemo_hc_write_read_norm(&mut self, streams: View, mix: View, write_w: View, u: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_write_read_norm_impl(streams, mix, write_w, u, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
     }
 
     fn nemo_layer_norm(&mut self, x: View, weight: View, bias: View, out: View, n_rows: usize, dim: usize, eps: f32) -> Result<()> {
@@ -988,6 +1003,11 @@ impl Backend for NvBackend {
     fn nemo_moe_combine(&mut self, exp_y: View, wts: View, out: View, n_tok: usize, k: usize, dim: usize) -> Result<()> {
         self.enter()?;
         self.nemo_moe_combine_impl(exp_y, wts, out, n_tok, k, dim)
+    }
+
+    fn nemo_moe_combine_norm(&mut self, exp_y: View, wts: View, norm_w: View, out: View, n_tok: usize, k: usize, dim: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_moe_combine_norm_impl(exp_y, wts, norm_w, out, n_tok, k, dim, eps)
     }
 
     fn nemo_gdp(&mut self, a: &crate::NemoGdpArgs) -> Result<()> {

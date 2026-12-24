@@ -1418,11 +1418,58 @@ pub trait Backend {
         Err(Error::Unavailable(format!("{}: nemo_hc_read_norm not implemented", self.name())))
     }
 
+    /// Fused dual mHC stream read + RMSNorm (reads `streams` once for two heads).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_read_norm_dual(
+        &mut self,
+        streams: View,
+        hc_w1: View,
+        norm_w1: View,
+        out1: View,
+        hc_w2: View,
+        norm_w2: View,
+        out2: View,
+        n_tok: usize,
+        n_embd: usize,
+        n_streams: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.nemo_hc_read_norm(streams, hc_w1, norm_w1, out1, n_tok, n_embd, n_streams, eps)?;
+        self.nemo_hc_read_norm(streams, hc_w2, norm_w2, out2, n_tok, n_embd, n_streams, eps)
+    }
+
     /// mHC in-place stream mix + write: `s_new[t, j, i] = sum_k mix[j*ns + k] * s[t, k, i] + write_w[j] * u[t, i]`.
     #[allow(clippy::too_many_arguments)]
     fn nemo_hc_write(&mut self, streams: View, mix: View, write_w: View, u: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
         let _ = (streams, mix, write_w, u, n_tok, n_embd, n_streams);
         Err(Error::Unavailable(format!("{}: nemo_hc_write not implemented", self.name())))
+    }
+
+    /// Fused `(u + b)` + mHC in-place stream mix + write (may leave `u` unmodified).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_write_add(&mut self, streams: View, mix: View, write_w: View, u: View, b: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        self.add(u, b, u, n_tok * n_embd)?;
+        self.nemo_hc_write(streams, mix, write_w, u, n_tok, n_embd, n_streams)
+    }
+
+    /// Fused mHC in-place stream mix + write followed immediately by mHC read + RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_write_read_norm(
+        &mut self,
+        streams: View,
+        mix: View,
+        write_w: View,
+        u: View,
+        hc_w: View,
+        norm_w: View,
+        out: View,
+        n_tok: usize,
+        n_embd: usize,
+        n_streams: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.nemo_hc_write(streams, mix, write_w, u, n_tok, n_embd, n_streams)?;
+        self.nemo_hc_read_norm(streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
     }
 
     /// Mean-subtracted LayerNorm with weight and bias: `out = ((x - mean) / sqrt(var + eps)) * weight + bias`.
@@ -1460,6 +1507,13 @@ pub trait Backend {
     fn nemo_moe_combine(&mut self, exp_y: View, wts: View, out: View, n_tok: usize, k: usize, dim: usize) -> Result<()> {
         let _ = (exp_y, wts, out, n_tok, k, dim);
         Err(Error::Unavailable(format!("{}: nemo_moe_combine not implemented", self.name())))
+    }
+
+    /// Fused MoE weighted combine + RMSNorm (`norm_w: [dim]`).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_combine_norm(&mut self, exp_y: View, wts: View, norm_w: View, out: View, n_tok: usize, k: usize, dim: usize, eps: f32) -> Result<()> {
+        self.nemo_moe_combine(exp_y, wts, out, n_tok, k, dim)?;
+        self.norm(NormKind::Rms, out, dim, out, n_tok, dim, Some(norm_w), eps)
     }
 
     /// Householder-r Gated DeltaNet recurrence + SiLU gate + per-head RMSNorm.

@@ -367,4 +367,103 @@ pub fn bench(nv: &mut NvBackend, rep: &mut Report, only: Option<&str>, rs: &[usi
             nv.free(b).unwrap();
         }
     }
+
+    // 7. Full MoE layer glue sequence (28 layers/pass):
+    //    hc_read_norm(shortcut) + hc_read_norm(attn_x)
+    //    + hc_write(mixer) + hc_read_norm(ffn_x)
+    //    + moe_route + moe_combine + rms_norm(768) + add(3072) + hc_write(ffn)
+    let name = "nemo/layer_glue_moe";
+    if want(name) {
+        let streams = nv.alloc_f32(&rng.normals(max_r * NS * NE, 0.5)).unwrap();
+        let hcw1 = nv.alloc_f32(&[0.33, 0.33, 0.34]).unwrap();
+        let hcw2 = nv.alloc_f32(&[0.25, 0.50, 0.25]).unwrap();
+        let nw1 = nv.alloc_f32(&vec![1.0f32; NE]).unwrap();
+        let nw2 = nv.alloc_f32(&vec![1.0f32; NE]).unwrap();
+        let mix = nv.alloc_f32(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]).unwrap();
+        let ww = nv.alloc_f32(&[0.33, 0.33, 0.34]).unwrap();
+        let shortcut = nv.alloc(max_r * NE * 4).unwrap();
+        let x = nv.alloc(max_r * NE * 4).unwrap();
+        let u = nv.alloc_f32(&rng.normals(max_r * NE, 0.5)).unwrap();
+        let sh_out = nv.alloc_f32(&rng.normals(max_r * NE, 0.5)).unwrap();
+        let logits = nv.alloc_f32(&rng.normals(max_r * N_EXP, 1.0)).unwrap();
+        let bias = nv.alloc_f32(&rng.normals(N_EXP, 0.1)).unwrap();
+        let ids = nv.alloc(max_r * K_EXP * 4).unwrap();
+        let wts = nv.alloc_f32(&vec![0.1f32; max_r * K_EXP]).unwrap();
+        let exp_y = nv.alloc_f32(&rng.normals(max_r * K_EXP * LAT, 0.5)).unwrap();
+        let lat_out = nv.alloc(max_r * LAT * 4).unwrap();
+        let lat_nw = nv.alloc_f32(&vec![1.0f32; LAT]).unwrap();
+        for &r in rs {
+            let reps = if r <= 4 { 40 } else { 10 };
+            let s = rep.time(nv, reps, |nv| {
+                nv.nemo_hc_read_norm_dual(
+                    streams.into(),
+                    hcw1.into(),
+                    nw1.into(),
+                    shortcut.into(),
+                    hcw2.into(),
+                    nw2.into(),
+                    x.into(),
+                    r,
+                    NE,
+                    NS,
+                    1e-5,
+                )
+                .unwrap();
+                nv.nemo_hc_write_read_norm(
+                    streams.into(),
+                    mix.into(),
+                    ww.into(),
+                    u.into(),
+                    hcw2.into(),
+                    nw2.into(),
+                    x.into(),
+                    r,
+                    NE,
+                    NS,
+                    1e-5,
+                )
+                .unwrap();
+                nv.nemo_moe_route(&NemoMoeRouteArgs {
+                    logits: logits.into(),
+                    bias: Some(bias.into()),
+                    ids: ids.into(),
+                    wts: wts.into(),
+                    n_tok: r,
+                    n_exp: N_EXP,
+                    k: K_EXP,
+                    scale: 3.16,
+                    norm: true,
+                    bias_on_logits: false,
+                })
+                .unwrap();
+                nv.nemo_moe_combine_norm(
+                    exp_y.into(),
+                    wts.into(),
+                    lat_nw.into(),
+                    lat_out.into(),
+                    r,
+                    K_EXP,
+                    LAT,
+                    1e-5,
+                )
+                .unwrap();
+                nv.nemo_hc_write_add(
+                    streams.into(),
+                    mix.into(),
+                    ww.into(),
+                    u.into(),
+                    sh_out.into(),
+                    r,
+                    NE,
+                    NS,
+                )
+                .unwrap();
+            });
+            println!("{:<36} {:>4} {:>10.1} {:>8} {:>7}", name, r, s * 1e6, "-", "-");
+            rep.recs.push(Rec { name: format!("{name} r={r}"), n_tok: r, us: s * 1e6 });
+        }
+        for b in [streams, hcw1, hcw2, nw1, nw2, mix, ww, shortcut, x, u, sh_out, logits, bias, ids, wts, exp_y, lat_out, lat_nw] {
+            nv.free(b).unwrap();
+        }
+    }
 }

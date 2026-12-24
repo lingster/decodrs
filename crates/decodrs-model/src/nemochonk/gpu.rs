@@ -584,13 +584,31 @@ impl<B: Backend> NemoChonkGpu<B> {
             let layer = &self.layers[il];
 
             // CRITICAL: MoE routed shortcut reads from PRE-attention streams!
+            // Fuse dual mHC read+RMSNorm (shortcut + attn_x) into one kernel on MoE layers.
             if let DevFfn::Moe(moe) = &layer.ffn {
                 self.be
-                    .nemo_hc_read_norm(
+                    .nemo_hc_read_norm_dual(
                         self.a.streams.into(),
                         moe.hc_moe_read.into(),
                         moe.ffn_pre_exp_norm.into(),
                         self.a.shortcut.into(),
+                        layer.hc_attn_read.into(),
+                        layer.attn_norm.into(),
+                        self.a.x.into(),
+                        nt,
+                        ne,
+                        ns,
+                        eps_rms,
+                    )
+                    .map_err(|e| e.to_string())?;
+            } else {
+                // Attention / GDP mixer input
+                self.be
+                    .nemo_hc_read_norm(
+                        self.a.streams.into(),
+                        layer.hc_attn_read.into(),
+                        layer.attn_norm.into(),
+                        self.a.x.into(),
                         nt,
                         ne,
                         ns,
@@ -598,20 +616,6 @@ impl<B: Backend> NemoChonkGpu<B> {
                     )
                     .map_err(|e| e.to_string())?;
             }
-
-            // Attention / GDP mixer input
-            self.be
-                .nemo_hc_read_norm(
-                    self.a.streams.into(),
-                    layer.hc_attn_read.into(),
-                    layer.attn_norm.into(),
-                    self.a.x.into(),
-                    nt,
-                    ne,
-                    ns,
-                    eps_rms,
-                )
-                .map_err(|e| e.to_string())?;
 
             match (&layer.mixer, &self.states[il]) {
                 (DevMixer::Gdp(g), DevLayerState::Gdp { conv, ssm }) => {
@@ -819,34 +823,39 @@ impl<B: Backend> NemoChonkGpu<B> {
                 _ => unreachable!("mixer/state mismatch"),
             }
 
-            // Write mixer output into streams
+            // Write mixer output into streams (fused with FFN read+norm when layer has an FFN)
+            if matches!(layer.ffn, DevFfn::None) {
+                self.be
+                    .nemo_hc_write(
+                        self.a.streams.into(),
+                        layer.hc_attn_mix.into(),
+                        layer.hc_attn_write.into(),
+                        self.a.u.into(),
+                        nt,
+                        ne,
+                        ns,
+                    )
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
             self.be
-                .nemo_hc_write(
+                .nemo_hc_write_read_norm(
                     self.a.streams.into(),
                     layer.hc_attn_mix.into(),
                     layer.hc_attn_write.into(),
                     self.a.u.into(),
+                    layer.hc_ffn_read.unwrap().into(),
+                    layer.ffn_norm.unwrap().into(),
+                    self.a.x.into(),
                     nt,
                     ne,
                     ns,
+                    eps_rms,
                 )
                 .map_err(|e| e.to_string())?;
 
             // FFN (dense or latent MoE)
-            if !matches!(layer.ffn, DevFfn::None) {
-                self.be
-                    .nemo_hc_read_norm(
-                        self.a.streams.into(),
-                        layer.hc_ffn_read.unwrap().into(),
-                        layer.ffn_norm.unwrap().into(),
-                        self.a.x.into(),
-                        nt,
-                        ne,
-                        ns,
-                        eps_rms,
-                    )
-                    .map_err(|e| e.to_string())?;
-
+            {
                 match &layer.ffn {
                     DevFfn::None => {}
                     DevFfn::Dense(df) => {
@@ -917,24 +926,14 @@ impl<B: Backend> NemoChonkGpu<B> {
                             )
                             .map_err(|e| e.to_string())?;
                         self.be
-                            .nemo_moe_combine(
+                            .nemo_moe_combine_norm(
                                 self.a.moe_exp_out.into(),
                                 self.a.moe_wts.into(),
+                                moe.ffn_routed_norm.into(),
                                 self.a.moe_lat_out.into(),
                                 nt,
                                 k,
                                 lat,
-                            )
-                            .map_err(|e| e.to_string())?;
-                        self.be
-                            .norm(
-                                NormKind::Rms,
-                                self.a.moe_lat_out.into(),
-                                lat,
-                                self.a.moe_lat_out.into(),
-                                nt,
-                                lat,
-                                Some(moe.ffn_routed_norm.into()),
                                 eps_rms,
                             )
                             .map_err(|e| e.to_string())?;
@@ -966,22 +965,33 @@ impl<B: Backend> NemoChonkGpu<B> {
                             nt,
                         )?;
                         self.be
-                            .add(self.a.u.into(), self.a.moe_sh_out.into(), self.a.u.into(), nt * ne)
+                            .nemo_hc_write_add(
+                                self.a.streams.into(),
+                                layer.hc_ffn_mix.unwrap().into(),
+                                layer.hc_ffn_write.unwrap().into(),
+                                self.a.u.into(),
+                                self.a.moe_sh_out.into(),
+                                nt,
+                                ne,
+                                ns,
+                            )
                             .map_err(|e| e.to_string())?;
                     }
                 }
 
-                self.be
-                    .nemo_hc_write(
-                        self.a.streams.into(),
-                        layer.hc_ffn_mix.unwrap().into(),
-                        layer.hc_ffn_write.unwrap().into(),
-                        self.a.u.into(),
-                        nt,
-                        ne,
-                        ns,
-                    )
-                    .map_err(|e| e.to_string())?;
+                if matches!(layer.ffn, DevFfn::Dense(_)) {
+                    self.be
+                        .nemo_hc_write(
+                            self.a.streams.into(),
+                            layer.hc_ffn_mix.unwrap().into(),
+                            layer.hc_ffn_write.unwrap().into(),
+                            self.a.u.into(),
+                            nt,
+                            ne,
+                            ns,
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
 

@@ -247,4 +247,67 @@ fn nemochonk_gpu_ops_match_cpu() {
         assert_eq!(cs, gs, "nemo_idx_select indices mismatch");
         assert!(max_abs(&co, &go) < 5e-5, "nemo_mqa_sparse diff={}", max_abs(&co, &go));
     }
+
+    // 7. Fused MoE/mHC glue kernels at real 95B dimensions (ne=3072, ns=3, lat=768, k=10)
+    {
+        let nt = 5;
+        let ne = 3072;
+        let ns = 3;
+        let lat = 768;
+        let k = 10;
+        let streams = rng.normals(nt * ns * ne, 0.5);
+        let hcw1 = vec![0.3, 0.5, 0.2];
+        let hcw2 = vec![0.4, 0.1, 0.5];
+        let nw1 = rng.normals(ne, 1.0);
+        let nw2 = rng.normals(ne, 1.0);
+        let mix = vec![0.8, 0.1, 0.1, 0.2, 0.7, 0.1, 0.1, 0.2, 0.7];
+        let ww = vec![0.5, 0.3, 0.2];
+        let u = rng.normals(nt * ne, 0.5);
+        let add_b = rng.normals(nt * ne, 0.5);
+        let exp_y = rng.normals(nt * k * lat, 0.5);
+        let wts = rng.normals(nt * k, 0.2);
+        let lat_nw = rng.normals(lat, 1.0);
+
+        let run = |be: &mut dyn Backend| -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+            let bs = be.alloc_f32(&streams).unwrap();
+            let bh1 = be.alloc_f32(&hcw1).unwrap();
+            let bh2 = be.alloc_f32(&hcw2).unwrap();
+            let bn1 = be.alloc_f32(&nw1).unwrap();
+            let bn2 = be.alloc_f32(&nw2).unwrap();
+            let bo1 = be.alloc(nt * ne * 4).unwrap();
+            let bo2 = be.alloc(nt * ne * 4).unwrap();
+            be.nemo_hc_read_norm_dual(bs.into(), bh1.into(), bn1.into(), bo1.into(), bh2.into(), bn2.into(), bo2.into(), nt, ne, ns, 1e-5).unwrap();
+            let o1 = be.download_f32(bo1.into(), nt * ne).unwrap();
+            let o2 = be.download_f32(bo2.into(), nt * ne).unwrap();
+
+            let bm = be.alloc_f32(&mix).unwrap();
+            let bww = be.alloc_f32(&ww).unwrap();
+            let bu = be.alloc_f32(&u).unwrap();
+            let bo3 = be.alloc(nt * ne * 4).unwrap();
+            be.nemo_hc_write_read_norm(bs.into(), bm.into(), bww.into(), bu.into(), bh2.into(), bn2.into(), bo3.into(), nt, ne, ns, 1e-5).unwrap();
+            let s_after_wrn = be.download_f32(bs.into(), nt * ns * ne).unwrap();
+            let o3 = be.download_f32(bo3.into(), nt * ne).unwrap();
+
+            let bb = be.alloc_f32(&add_b).unwrap();
+            be.nemo_hc_write_add(bs.into(), bm.into(), bww.into(), bu.into(), bb.into(), nt, ne, ns).unwrap();
+            let s_after_wa = be.download_f32(bs.into(), nt * ns * ne).unwrap();
+
+            let bey = be.alloc_f32(&exp_y).unwrap();
+            let bwts = be.alloc_f32(&wts).unwrap();
+            let blnw = be.alloc_f32(&lat_nw).unwrap();
+            let blo = be.alloc(nt * lat * 4).unwrap();
+            be.nemo_moe_combine_norm(bey.into(), bwts.into(), blnw.into(), blo.into(), nt, k, lat, 1e-5).unwrap();
+            let lo = be.download_f32(blo.into(), nt * lat).unwrap();
+
+            (o1, o2, s_after_wrn, o3, s_after_wa, lo)
+        };
+        let (c1, c2, cs1, c3, cs2, clo) = run(&mut cpu);
+        let (g1, g2, gs1, g3, gs2, glo) = run(&mut gpu);
+        assert!(max_abs(&c1, &g1) < 1e-5, "dual o1 diff={}", max_abs(&c1, &g1));
+        assert!(max_abs(&c2, &g2) < 1e-5, "dual o2 diff={}", max_abs(&c2, &g2));
+        assert!(max_abs(&cs1, &gs1) < 1e-5, "wrn streams diff={}", max_abs(&cs1, &gs1));
+        assert!(max_abs(&c3, &g3) < 1e-5, "wrn out diff={}", max_abs(&c3, &g3));
+        assert!(max_abs(&cs2, &gs2) < 1e-5, "write_add streams diff={}", max_abs(&cs2, &gs2));
+        assert!(max_abs(&clo, &glo) < 1e-5, "combine_norm diff={}", max_abs(&clo, &glo));
+    }
 }

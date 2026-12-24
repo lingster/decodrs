@@ -393,6 +393,19 @@ impl Backend for Nv2Backend {
         self.nv[d].nemo_hc_read_norm(streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
     }
 
+    fn nemo_hc_read_norm_dual(&mut self, streams: View, hc_w1: View, norm_w1: View, out1: View, hc_w2: View, norm_w2: View, out2: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        let d = self.pick(streams)?;
+        let streams = self.rd(d, streams, n_tok * n_streams * n_embd * 4)?;
+        let hc_w1 = self.rd(d, hc_w1, n_streams * 4)?;
+        let norm_w1 = self.rd(d, norm_w1, n_embd * 4)?;
+        let out1 = self.wr(d, out1, n_tok * n_embd * 4)?;
+        let hc_w2 = self.rd(d, hc_w2, n_streams * 4)?;
+        let norm_w2 = self.rd(d, norm_w2, n_embd * 4)?;
+        let out2 = self.wr(d, out2, n_tok * n_embd * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_hc_read_norm_dual(streams, hc_w1, norm_w1, out1, hc_w2, norm_w2, out2, n_tok, n_embd, n_streams, eps)
+    }
+
     fn nemo_hc_write(&mut self, streams: View, mix: View, write_w: View, u: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
         let d = self.pick(u)?;
         let streams = self.rw(d, streams, n_tok * n_streams * n_embd * 4)?;
@@ -401,6 +414,30 @@ impl Backend for Nv2Backend {
         let u = self.rd(d, u, n_tok * n_embd * 4)?;
         self.cur = d;
         self.nv[d].nemo_hc_write(streams, mix, write_w, u, n_tok, n_embd, n_streams)
+    }
+
+    fn nemo_hc_write_add(&mut self, streams: View, mix: View, write_w: View, u: View, b: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        let d = self.pick(u)?;
+        let streams = self.rw(d, streams, n_tok * n_streams * n_embd * 4)?;
+        let mix = self.rd(d, mix, n_streams * n_streams * 4)?;
+        let write_w = self.rd(d, write_w, n_streams * 4)?;
+        let u = self.rw(d, u, n_tok * n_embd * 4)?;
+        let b = self.rd(d, b, n_tok * n_embd * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_hc_write_add(streams, mix, write_w, u, b, n_tok, n_embd, n_streams)
+    }
+
+    fn nemo_hc_write_read_norm(&mut self, streams: View, mix: View, write_w: View, u: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        let d = self.pick(u)?;
+        let streams = self.rw(d, streams, n_tok * n_streams * n_embd * 4)?;
+        let mix = self.rd(d, mix, n_streams * n_streams * 4)?;
+        let write_w = self.rd(d, write_w, n_streams * 4)?;
+        let u = self.rd(d, u, n_tok * n_embd * 4)?;
+        let hc_w = self.rd(d, hc_w, n_streams * 4)?;
+        let norm_w = self.rd(d, norm_w, n_embd * 4)?;
+        let out = self.wr(d, out, n_tok * n_embd * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_hc_write_read_norm(streams, mix, write_w, u, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
     }
 
     fn nemo_layer_norm(&mut self, x: View, weight: View, bias: View, out: View, n_rows: usize, dim: usize, eps: f32) -> Result<()> {
@@ -446,6 +483,16 @@ impl Backend for Nv2Backend {
         let out = self.wr(d, out, n_tok * dim * 4)?;
         self.cur = d;
         self.nv[d].nemo_moe_combine(exp_y, wts, out, n_tok, k, dim)
+    }
+
+    fn nemo_moe_combine_norm(&mut self, exp_y: View, wts: View, norm_w: View, out: View, n_tok: usize, k: usize, dim: usize, eps: f32) -> Result<()> {
+        let d = self.pick(exp_y)?;
+        let exp_y = self.rd(d, exp_y, n_tok * k * dim * 4)?;
+        let wts = self.rd(d, wts, n_tok * k * 4)?;
+        let norm_w = self.rd(d, norm_w, dim * 4)?;
+        let out = self.wr(d, out, n_tok * dim * 4)?;
+        self.cur = d;
+        self.nv[d].nemo_moe_combine_norm(exp_y, wts, norm_w, out, n_tok, k, dim, eps)
     }
 
     fn nemo_gdp(&mut self, a: &crate::NemoGdpArgs) -> Result<()> {

@@ -53,6 +53,55 @@ impl NvBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nemo_hc_read_norm_dual_impl(
+        &mut self,
+        streams: View,
+        hc_w1: View,
+        norm_w1: View,
+        out1: View,
+        hc_w2: View,
+        norm_w2: View,
+        out2: View,
+        n_tok: usize,
+        n_embd: usize,
+        n_streams: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if n_streams == 3 && n_embd == 3072 {
+            let ps = self.ptr_f32(streams, n_tok * n_streams * n_embd)?;
+            let ph1 = self.ptr_f32(hc_w1, n_streams)?;
+            let pn1 = self.ptr_f32(norm_w1, n_embd)?;
+            let po1 = self.ptr_f32(out1, n_tok * n_embd)?;
+            let ph2 = self.ptr_f32(hc_w2, n_streams)?;
+            let pn2 = self.ptr_f32(norm_w2, n_embd)?;
+            let po2 = self.ptr_f32(out2, n_tok * n_embd)?;
+            if ps % 16 == 0 && pn1 % 16 == 0 && po1 % 16 == 0 && pn2 % 16 == 0 && po2 % 16 == 0 {
+                return self.launch(
+                    "nemo_hc_read_norm_dual_3k",
+                    (n_tok as u32, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::Ptr(ps),
+                        Arg::Ptr(ph1),
+                        Arg::Ptr(pn1),
+                        Arg::Ptr(po1),
+                        Arg::Ptr(ph2),
+                        Arg::Ptr(pn2),
+                        Arg::Ptr(po2),
+                        Arg::F32(eps),
+                    ],
+                );
+            }
+        }
+        self.nemo_hc_read_norm_impl(streams, hc_w1, norm_w1, out1, n_tok, n_embd, n_streams, eps)?;
+        self.nemo_hc_read_norm_impl(streams, hc_w2, norm_w2, out2, n_tok, n_embd, n_streams, eps)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn nemo_hc_write_impl(
         &mut self,
         streams: View,
@@ -96,6 +145,97 @@ impl NvBackend {
                 Arg::U32(n_streams as u32),
             ],
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nemo_hc_write_add_impl(
+        &mut self,
+        streams: View,
+        mix: View,
+        write_w: View,
+        u: View,
+        b: View,
+        n_tok: usize,
+        n_embd: usize,
+        n_streams: usize,
+    ) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if n_streams == 3 && n_embd % 4 == 0 {
+            let ps = self.ptr_f32(streams, n_tok * n_streams * n_embd)?;
+            let pm = self.ptr_f32(mix, n_streams * n_streams)?;
+            let pw = self.ptr_f32(write_w, n_streams)?;
+            let pu = self.ptr_f32(u, n_tok * n_embd)?;
+            let pb = self.ptr_f32(b, n_tok * n_embd)?;
+            if ps % 16 == 0 && pu % 16 == 0 && pb % 16 == 0 {
+                return self.launch(
+                    "nemo_hc_write_add_3",
+                    ((n_embd / 4).div_ceil(256) as u32, n_tok as u32),
+                    256,
+                    0,
+                    &[
+                        Arg::Ptr(ps),
+                        Arg::Ptr(pm),
+                        Arg::Ptr(pw),
+                        Arg::Ptr(pu),
+                        Arg::Ptr(pb),
+                        Arg::U32(n_embd as u32),
+                    ],
+                );
+            }
+        }
+        crate::Backend::add(self, u, b, u, n_tok * n_embd)?;
+        self.nemo_hc_write_impl(streams, mix, write_w, u, n_tok, n_embd, n_streams)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nemo_hc_write_read_norm_impl(
+        &mut self,
+        streams: View,
+        mix: View,
+        write_w: View,
+        u: View,
+        hc_w: View,
+        norm_w: View,
+        out: View,
+        n_tok: usize,
+        n_embd: usize,
+        n_streams: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if n_streams == 3 && n_embd == 3072 {
+            let ps = self.ptr_f32(streams, n_tok * n_streams * n_embd)?;
+            let pm = self.ptr_f32(mix, n_streams * n_streams)?;
+            let pw = self.ptr_f32(write_w, n_streams)?;
+            let pu = self.ptr_f32(u, n_tok * n_embd)?;
+            let ph = self.ptr_f32(hc_w, n_streams)?;
+            let pn = self.ptr_f32(norm_w, n_embd)?;
+            let po = self.ptr_f32(out, n_tok * n_embd)?;
+            if ps % 16 == 0 && pu % 16 == 0 && pn % 16 == 0 && po % 16 == 0 {
+                return self.launch(
+                    "nemo_hc_write_read_norm_3k",
+                    (n_tok as u32, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::Ptr(ps),
+                        Arg::Ptr(pm),
+                        Arg::Ptr(pw),
+                        Arg::Ptr(pu),
+                        Arg::Ptr(ph),
+                        Arg::Ptr(pn),
+                        Arg::Ptr(po),
+                        Arg::F32(eps),
+                    ],
+                );
+            }
+        }
+        self.nemo_hc_write_impl(streams, mix, write_w, u, n_tok, n_embd, n_streams)?;
+        self.nemo_hc_read_norm_impl(streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -268,6 +408,45 @@ impl NvBackend {
                 Arg::U32(dim as u32),
             ],
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn nemo_moe_combine_norm_impl(
+        &mut self,
+        exp_y: View,
+        wts: View,
+        norm_w: View,
+        out: View,
+        n_tok: usize,
+        k: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if dim == 768 && k <= 32 {
+            let pe = self.ptr_f32(exp_y, n_tok * k * dim)?;
+            let pw = self.ptr_f32(wts, n_tok * k)?;
+            let pn = self.ptr_f32(norm_w, dim)?;
+            let po = self.ptr_f32(out, n_tok * dim)?;
+            return self.launch(
+                "nemo_moe_combine_norm_768",
+                (n_tok as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::Ptr(pe),
+                    Arg::Ptr(pw),
+                    Arg::Ptr(pn),
+                    Arg::Ptr(po),
+                    Arg::U32(k as u32),
+                    Arg::F32(eps),
+                ],
+            );
+        }
+        self.nemo_moe_combine_impl(exp_y, wts, out, n_tok, k, dim)?;
+        crate::Backend::norm(self, crate::NormKind::Rms, out, dim, out, n_tok, dim, Some(norm_w), eps)
     }
 
     pub(crate) fn nemo_gdp_impl(&mut self, a: &NemoGdpArgs) -> Result<()> {
