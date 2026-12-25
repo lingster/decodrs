@@ -80,8 +80,16 @@ pub(crate) fn mv_shape(w: &QMat, pairs: &Pairs) -> MvShape {
     // SITU / GLU: a CTA computes the gate tile and the up tile (2 ng groups)
     let gated = pairs.epi != Epi::None;
     let ngl = if gated { 2 * ng } else { ng };
-    // (SITU: three groups per warp, so that two 12-warp CTAs fit an SM)
-    let per_warp = if gated { gated_groups_per_warp(w.fmt) } else { MV_GROUPS_PER_WARP };
+    // (SITU: three groups per warp, so that two 12-warp CTAs fit an SM;
+    // single-row wide-K experts: four groups per warp = 8 warps/CTA so 3 CTAs/SM
+    // fit in one wave instead of 3 waves at 16 warps)
+    let per_warp = if gated {
+        gated_groups_per_warp(w.fmt)
+    } else if pairs.ids != 0 && pairs.rows == 1 && ngl >= 24 {
+        4
+    } else {
+        MV_GROUPS_PER_WARP
+    };
     let warps = ngl.div_ceil(per_warp).clamp(1, 16);
     // an expert rarely gets more than a few of the rows: a small chunk
     // keeps the shared memory (and so the CTAs per SM) of expert calls
@@ -143,13 +151,21 @@ impl NvBackend {
         }
         let r1_on = pairs.rows == 1
             && !std::env::var("DECODRS_QMV_R1").is_ok_and(|v| v == "0")
-            && (w.fmt.image() == QFmt::Nvfp4 || pairs.ids != 0 || sh.tiles >= 160);
-        let name = if r1_on {
-            mv_r1_kernel(w.fmt, var).or_else(|| kernel(w.fmt, var))
+            && (w.fmt.image() == QFmt::Nvfp4
+                || pairs.ids != 0
+                || (w.fmt.image() == QFmt::Q4K && sh.tiles >= 160)
+                || (w.fmt.image() == QFmt::Q8_0 && sh.tiles >= 160)
+                || (w.fmt.image() == QFmt::Q6K && sh.tiles > 82 && sh.tiles <= 164 && sh.ngl >= 28));
+        let r1_name = if r1_on { mv_r1_kernel(w.fmt, var) } else { None };
+        let name = r1_name
+            .or_else(|| kernel(w.fmt, var))
+            .ok_or_else(|| Error::Unavailable(format!("{:?}: no few-row kernel {:?}", w.fmt, var)))?;
+        let sh = if r1_name.is_some() && matches!(w.fmt.image(), QFmt::Q4K | QFmt::Q6K) {
+            let warps = sh.ngl.div_ceil(4).clamp(1, 8);
+            MvShape { warps, ..sh }
         } else {
-            kernel(w.fmt, var)
-        }
-        .ok_or_else(|| Error::Unavailable(format!("{:?}: no few-row kernel {:?}", w.fmt, var)))?;
+            sh
+        };
         self.mv_smem_once()?;
         let grid_y = if pairs.ids == 0 { 1 } else { pairs.n };
         let mut args = mv_args(w, pw, mb, psc, xq, xd, pairs, py);

@@ -13,6 +13,7 @@ pub mod inkling;
 mod inkling_parser;
 mod inkling_tool;
 mod json_span;
+pub mod mistral;
 pub mod parser;
 mod qwen3_format;
 pub mod qwen4;
@@ -25,6 +26,7 @@ pub use format::{detect_format, ChatFormat, ContinueKind, MessageParser, ParseSt
 pub use gemma::Gemma4Format;
 pub use inkling::InklingFormat;
 pub use inkling_parser::InklingParser;
+pub use mistral::{MistralFormat, MistralParser};
 pub use qwen3_format::Qwen3Format;
 pub use qwen4::Qwen4Format;
 pub use parser::{random_id, Delta, OutputParser, ParsedMessage, ParserConfig, ToolCall, ToolSpec};

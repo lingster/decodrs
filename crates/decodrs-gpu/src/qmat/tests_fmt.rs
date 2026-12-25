@@ -92,8 +92,9 @@ fn read_cell(fmt: QFmt, c: &[u8], l: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
                 QFmt::Q6K => ((idx | 0x8080_8080).wrapping_sub(0x2020_2020)) ^ 0x8080_8080,
                 QFmt::Q4_0 => ((idx | 0x8080_8080).wrapping_sub(0x0808_0808)) ^ 0x8080_8080,
                 QFmt::Q5_0 => ((idx | 0x8080_8080).wrapping_sub(0x1010_1010)) ^ 0x8080_8080,
-                QFmt::Iq4Xs | QFmt::Iq4Nl => {
-                    let t: Vec<u32> = (0..4).map(|i| u32::from_le_bytes(std::array::from_fn(|j| kquant::IQ4_VALUES[4 * i + j] as u8))).collect();
+                QFmt::Iq4Xs | QFmt::Iq4Nl | QFmt::Mxfp4 => {
+                    let lut = if fmt == QFmt::Mxfp4 { &super::FP4_VALUES } else { &kquant::IQ4_VALUES };
+                    let t: Vec<u32> = (0..4).map(|i| u32::from_le_bytes(std::array::from_fn(|j| lut[4 * i + j] as u8))).collect();
                     // nibble selector: idx bytes -> nibbles, as FP4_DEC does
                     let sel = (idx & 0xF) | (idx >> 4 & 0xF0) | (idx >> 8 & 0xF00) | (idx >> 12 & 0xF000);
                     let hs = ((sel & 0x8888) >> 1) | 0x3210;
@@ -105,7 +106,11 @@ fn read_cell(fmt: QFmt, c: &[u8], l: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
         let meta = &c[kc.meta_off() + l * 8..][..8];
         if !kc.dsec {
             for u in 0..4 {
-                sc.push(f16_to_f32(u16::from_le_bytes([meta[2 * u], meta[2 * u + 1]])));
+                sc.push(if fmt == QFmt::Mxfp4 {
+                    super::e8m0_half(meta[u])
+                } else {
+                    f16_to_f32(u16::from_le_bytes([meta[2 * u], meta[2 * u + 1]]))
+                });
                 off.push(0.0);
             }
             let codes = words.iter().flat_map(|w| w.to_le_bytes().map(|b| b as i8)).collect();
@@ -115,8 +120,13 @@ fn read_cell(fmt: QFmt, c: &[u8], l: usize) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
         let dmin = f16_to_f32(u16::from_le_bytes([c[kc.d_off() + l * 4 + 2], c[kc.d_off() + l * 4 + 3]]));
         let nu = GROUP / fmt.unit();
         for u in 0..nu {
-            sc.push(d * meta[u] as i8 as f32);
-            off.push(if fmt.has_min() { -(dmin * meta[4 + u] as f32) } else { 0.0 });
+            if fmt == QFmt::Q2K {
+                sc.push(d * (meta[u] & 0xF) as f32);
+                off.push(-(dmin * (meta[u] >> 4) as f32));
+            } else {
+                sc.push(d * meta[u] as i8 as f32);
+                off.push(if fmt.has_min() { -(dmin * meta[4 + u] as f32) } else { 0.0 });
+            }
         }
     }
     let codes = words.iter().flat_map(|w| w.to_le_bytes().map(|b| b as i8)).collect();

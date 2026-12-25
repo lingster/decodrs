@@ -193,6 +193,25 @@ impl Backend for NvBackend {
                 &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind), Arg::U32(n_tok as u32)],
             );
         }
+        if exact && cols % 256 == 0 && pw % 16 == 0 && px % 16 == 0 {
+            if rows >= 128 {
+                return self.launch(
+                    "linear_dense_v4_w",
+                    (rows.div_ceil(4) as u32, n_tok as u32),
+                    128,
+                    0,
+                    &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind)],
+                );
+            }
+            let block_c = if kind == 0 { 256 } else { 128 };
+            return self.launch(
+                "linear_dense_v4_c",
+                (rows as u32, n_tok as u32),
+                block_c,
+                0,
+                &[Arg::Ptr(pw), Arg::Ptr(px), Arg::Ptr(py), Arg::U32(rows as u32), Arg::U32(cols as u32), Arg::U32(kind)],
+            );
+        }
         self.launch(
             "linear_dense",
             (rows as u32, n_tok as u32),
@@ -498,6 +517,37 @@ impl Backend for NvBackend {
         self.launch_1d("rope", n, 256, &args)
     }
 
+    fn rope_norm(&mut self, x: View, cs: View, n_tok: usize, n_head: usize, hd: usize, n_rot: usize) -> Result<()> {
+        self.enter()?;
+        if n_rot % 2 != 0 || n_rot > hd {
+            return Err(shape("rope_norm: n_rot must be even and <= hd"));
+        }
+        let n = n_tok * n_head * (n_rot / 2);
+        let args = [
+            Arg::Ptr(self.ptr_f32(x, n_tok * n_head * hd)?),
+            Arg::Ptr(self.ptr_f32(cs, n_tok * n_rot)?),
+            Arg::U32(n_tok as u32),
+            Arg::U32(n_head as u32),
+            Arg::U32(hd as u32),
+            Arg::U32(n_rot as u32),
+        ];
+        self.launch_1d("rope_norm", n, 256, &args)
+    }
+
+    fn logit_softcap(&mut self, x: View, n: usize, scale: f32, softcap: f32) -> Result<()> {
+        self.enter()?;
+        if n == 0 {
+            return Ok(());
+        }
+        let args = [
+            Arg::Ptr(self.ptr_f32(x, n)?),
+            Arg::U32(n as u32),
+            Arg::F32(scale),
+            Arg::F32(softcap),
+        ];
+        self.launch_1d("logit_softcap", n, 256, &args)
+    }
+
     fn store_f16(&mut self, x: View, dst: View, n: usize) -> Result<()> {
         self.enter()?;
         if dst.off % 2 != 0 {
@@ -526,6 +576,228 @@ impl Backend for NvBackend {
     fn attention(&mut self, a: &AttnArgs) -> Result<()> {
         self.enter()?;
         self.attention_impl(a)
+    }
+
+    fn attention_swa(&mut self, a: &AttnArgs, swa: usize) -> Result<()> {
+        self.enter()?;
+        self.attention_swa_impl(a, swa, None)
+    }
+
+    fn attention_swa_gated(&mut self, a: &AttnArgs, swa: usize, gate: Option<View>) -> Result<()> {
+        self.enter()?;
+        self.attention_swa_impl(a, swa, gate)
+    }
+
+    fn muse_attn_prep(
+        &mut self,
+        q: View,
+        k: View,
+        v: View,
+        q_norm: View,
+        k_norm: View,
+        cs: View,
+        k_dst: View,
+        v_dst: View,
+        n_tok: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        hd: usize,
+        eps: f32,
+        do_rope: bool,
+    ) -> Result<()> {
+        self.enter()?;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        if hd != 128 {
+            let nkv = n_head_kv * hd;
+            self.norm(NormKind::Rms, q, hd, q, n_tok * n_head, hd, Some(q_norm), eps)?;
+            self.norm(NormKind::Rms, k, hd, k, n_tok * n_head_kv, hd, Some(k_norm), eps)?;
+            if do_rope {
+                self.rope_norm(q, cs, n_tok, n_head, hd, hd)?;
+                self.rope_norm(k, cs, n_tok, n_head_kv, hd, hd)?;
+            }
+            self.store_f16(k, k_dst, n_tok * nkv)?;
+            return self.store_f16(v, v_dst, n_tok * nkv);
+        }
+        let pq = self.ptr_f32(q, n_tok * n_head * hd)?;
+        let pk = self.ptr_f32(k, n_tok * n_head_kv * hd)?;
+        let pv = self.ptr_f32(v, n_tok * n_head_kv * hd)?;
+        let pqn = self.ptr_f32(q_norm, hd)?;
+        let pkn = self.ptr_f32(k_norm, hd)?;
+        let pcs = if do_rope { self.ptr_f32(cs, n_tok * hd)? } else { 0 };
+        let pkd = self.ptr(k_dst, n_tok * n_head_kv * hd * 2)?;
+        let pvd = self.ptr(v_dst, n_tok * n_head_kv * hd * 2)?;
+        self.launch(
+            "muse_attn_prep",
+            ((n_head + 2 * n_head_kv) as u32, n_tok as u32),
+            32,
+            0,
+            &[
+                Arg::Ptr(pq),
+                Arg::Ptr(pk),
+                Arg::Ptr(pv),
+                Arg::Ptr(pqn),
+                Arg::Ptr(pkn),
+                Arg::Ptr(pcs),
+                Arg::Ptr(pkd),
+                Arg::Ptr(pvd),
+                Arg::U32(n_head as u32),
+                Arg::U32(n_head_kv as u32),
+                Arg::F32(eps),
+                Arg::U32(do_rope as u32),
+            ],
+        )
+    }
+
+    fn muse_qkvg_prep(
+        &mut self,
+        qkvg: View,
+        q_out: View,
+        k_tmp: View,
+        v_tmp: View,
+        g_out: View,
+        q_norm: View,
+        k_norm: View,
+        cs: View,
+        k_dst: View,
+        v_dst: View,
+        n_tok: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        hd: usize,
+        eps: f32,
+        do_rope: bool,
+    ) -> Result<()> {
+        self.enter()?;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let nq = n_head * hd;
+        let nkv = n_head_kv * hd;
+        let stride = 2 * nq + 2 * nkv;
+        if hd != 128 {
+            for t in 0..n_tok {
+                let base = qkvg.add_f32(t * stride);
+                self.copy(base, q_out.add_f32(t * nq), nq * 4)?;
+                self.copy(base.add_f32(nq), k_tmp.add_f32(t * nkv), nkv * 4)?;
+                self.copy(base.add_f32(nq + nkv), v_tmp.add_f32(t * nkv), nkv * 4)?;
+                self.copy(base.add_f32(nq + 2 * nkv), g_out.add_f32(t * nq), nq * 4)?;
+            }
+            return self.muse_attn_prep(q_out, k_tmp, v_tmp, q_norm, k_norm, cs, k_dst, v_dst, n_tok, n_head, n_head_kv, hd, eps, do_rope);
+        }
+        let pqkvg = self.ptr_f32(qkvg, n_tok * stride)?;
+        let pqout = self.ptr_f32(q_out, n_tok * nq)?;
+        let pgout = self.ptr_f32(g_out, n_tok * nq)?;
+        let pqn = self.ptr_f32(q_norm, hd)?;
+        let pkn = self.ptr_f32(k_norm, hd)?;
+        let pcs = if do_rope { self.ptr_f32(cs, n_tok * hd)? } else { 0 };
+        let pkd = self.ptr(k_dst, n_tok * nkv * 2)?;
+        let pvd = self.ptr(v_dst, n_tok * nkv * 2)?;
+        self.launch(
+            "muse_qkvg_prep",
+            ((2 * n_head + 2 * n_head_kv) as u32, n_tok as u32),
+            32,
+            0,
+            &[
+                Arg::Ptr(pqkvg),
+                Arg::Ptr(pqout),
+                Arg::Ptr(pgout),
+                Arg::Ptr(pqn),
+                Arg::Ptr(pkn),
+                Arg::Ptr(pcs),
+                Arg::Ptr(pkd),
+                Arg::Ptr(pvd),
+                Arg::U32(n_head as u32),
+                Arg::U32(n_head_kv as u32),
+                Arg::F32(eps),
+                Arg::U32(do_rope as u32),
+            ],
+        )
+    }
+
+    fn muse_rms_add(&mut self, o: View, w: View, x: View, n_tok: usize, dim: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let po = self.ptr_f32(o, n_tok * dim)?;
+        let pw = self.ptr_f32(w, dim)?;
+        let px = self.ptr_f32(x, n_tok * dim)?;
+        if dim % 4 != 0 || (po | pw | px) % 16 != 0 {
+            self.norm(NormKind::Rms, o, dim, o, n_tok, dim, Some(w), eps)?;
+            return self.add(x, o, x, n_tok * dim);
+        }
+        self.launch(
+            "muse_rms_add",
+            (n_tok as u32, 1),
+            256,
+            0,
+            &[Arg::Ptr(po), Arg::Ptr(pw), Arg::Ptr(px), Arg::U32(dim as u32), Arg::F32(eps)],
+        )
+    }
+
+    fn muse_rms_add_norm(
+        &mut self,
+        o: View,
+        post_w: View,
+        x: View,
+        next_w: View,
+        h: View,
+        n_tok: usize,
+        dim: usize,
+        post_eps: f32,
+        next_eps: f32,
+    ) -> Result<()> {
+        self.enter()?;
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let po = self.ptr_f32(o, n_tok * dim)?;
+        let ppw = self.ptr_f32(post_w, dim)?;
+        let px = self.ptr_f32(x, n_tok * dim)?;
+        let pnw = self.ptr_f32(next_w, dim)?;
+        let ph = self.ptr_f32(h, n_tok * dim)?;
+        if dim % 4 != 0 || (po | ppw | px | pnw | ph) % 16 != 0 {
+            self.muse_rms_add(o, post_w, x, n_tok, dim, post_eps)?;
+            return self.norm(NormKind::Rms, x, dim, h, n_tok, dim, Some(next_w), next_eps);
+        }
+        let fuse_q8 = n_tok == 1 && dim % 32 == 0;
+        let (oq, od, os) = if fuse_q8 {
+            let bq = self.scratch("q_act_q", dim)?;
+            let bd = self.scratch("q_act_d", dim / 8)?;
+            let bs = self.scratch("q_act_s", dim / 8)?;
+            (self.ptr(bq.into(), dim)?, self.ptr(bd.into(), dim / 8)?, self.ptr(bs.into(), dim / 8)?)
+        } else {
+            (0, 0, 0)
+        };
+        self.launch(
+            "muse_rms_add_norm",
+            (n_tok as u32, 1),
+            256,
+            0,
+            &[
+                Arg::Ptr(po),
+                Arg::Ptr(ppw),
+                Arg::Ptr(px),
+                Arg::Ptr(pnw),
+                Arg::Ptr(ph),
+                Arg::U32(dim as u32),
+                Arg::F32(post_eps),
+                Arg::F32(next_eps),
+                Arg::Ptr(oq),
+                Arg::Ptr(od),
+                Arg::Ptr(os),
+            ],
+        )?;
+        if fuse_q8 {
+            self.q8_carry = Some((ph, dim, oq, od, os));
+        }
+        Ok(())
+    }
+
+    fn set_replay_paused(&mut self, paused: bool) -> Result<()> {
+        self.set_pass_replay_paused(paused)
     }
 
     // ---------------------------------------------------- gated delta net
@@ -759,5 +1031,80 @@ impl Backend for NvBackend {
     fn top_candidates_rows(&mut self, x: View, n: usize, k: usize, n_rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
         self.enter()?;
         self.top_candidates_rows_impl(x, n, k, n_rows)
+    }
+
+    fn nemo_hc_read_norm(&mut self, streams: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_read_norm_impl(streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
+    }
+
+    fn nemo_hc_read_norm_dual(&mut self, streams: View, hc_w1: View, norm_w1: View, out1: View, hc_w2: View, norm_w2: View, out2: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_read_norm_dual_impl(streams, hc_w1, norm_w1, out1, hc_w2, norm_w2, out2, n_tok, n_embd, n_streams, eps)
+    }
+
+    fn nemo_hc_write(&mut self, streams: View, mix: View, write_w: View, u: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_write_impl(streams, mix, write_w, u, n_tok, n_embd, n_streams)
+    }
+
+    fn nemo_hc_write_add(&mut self, streams: View, mix: View, write_w: View, u: View, b: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_write_add_impl(streams, mix, write_w, u, b, n_tok, n_embd, n_streams)
+    }
+
+    fn nemo_hc_write_read_norm(&mut self, streams: View, mix: View, write_w: View, u: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_hc_write_read_norm_impl(streams, mix, write_w, u, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
+    }
+
+    fn nemo_layer_norm(&mut self, x: View, weight: View, bias: View, out: View, n_rows: usize, dim: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_layer_norm_impl(x, weight, bias, out, n_rows, dim, eps)
+    }
+
+    fn nemo_relu_clamp_sqr(&mut self, x: View, n: usize, cap: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_relu_clamp_sqr_impl(x, n, cap)
+    }
+
+    fn nemo_linear_q_rcsqr_down(&mut self, w: &QMat, x: View, y: View, n_rows: usize, cap: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_linear_q_rcsqr_down_impl(w, x, y, n_rows, cap)
+    }
+
+    fn nemo_experts_rcsqr_down(&mut self, w: &QMat, x: View, ids: View, k: usize, y: View, n_rows: usize, cap: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_experts_rcsqr_down_impl(w, x, ids, k, y, n_rows, cap)
+    }
+
+    fn nemo_moe_route(&mut self, a: &crate::NemoMoeRouteArgs) -> Result<()> {
+        self.enter()?;
+        self.nemo_moe_route_impl(a)
+    }
+
+    fn nemo_moe_combine(&mut self, exp_y: View, wts: View, out: View, n_tok: usize, k: usize, dim: usize) -> Result<()> {
+        self.enter()?;
+        self.nemo_moe_combine_impl(exp_y, wts, out, n_tok, k, dim)
+    }
+
+    fn nemo_moe_combine_norm(&mut self, exp_y: View, wts: View, norm_w: View, out: View, n_tok: usize, k: usize, dim: usize, eps: f32) -> Result<()> {
+        self.enter()?;
+        self.nemo_moe_combine_norm_impl(exp_y, wts, norm_w, out, n_tok, k, dim, eps)
+    }
+
+    fn nemo_gdp(&mut self, a: &crate::NemoGdpArgs) -> Result<()> {
+        self.enter()?;
+        self.nemo_gdp_impl(a)
+    }
+
+    fn nemo_idx_select(&mut self, a: &crate::NemoIdxSelectArgs) -> Result<()> {
+        self.enter()?;
+        self.nemo_idx_select_impl(a)
+    }
+
+    fn nemo_mqa_sparse(&mut self, a: &crate::NemoSparseAttnArgs) -> Result<()> {
+        self.enter()?;
+        self.nemo_mqa_sparse_impl(a)
     }
 }

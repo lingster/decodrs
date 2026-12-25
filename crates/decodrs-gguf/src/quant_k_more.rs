@@ -33,6 +33,36 @@ fn q3_k_scales(s: &[u8]) -> [i8; 16] {
     out
 }
 
+/// Q2_K: 84 bytes = `scales[16]` (low 4b scale, high 4b min), `qs[64]` (2-bit codes), `d` (f16), `dmin` (f16).
+/// `w = d * (scales[u] & 0xF) * q - dmin * (scales[u] >> 4)`.
+pub fn dequantize_q2_k(data: &[u8], out: &mut [f32]) {
+    check(data, out, 84);
+    for (b, o) in data.chunks_exact(84).zip(out.chunks_exact_mut(256)) {
+        let scales = &b[0..16];
+        let d = half(b, 80);
+        let dmin = half(b, 82);
+        let mut y = 0;
+        let mut is = 0;
+        for n in 0..2 {
+            let q = &b[16 + 32 * n..48 + 32 * n];
+            for j in 0..4 {
+                let shift = 2 * j;
+                for half16 in 0..2 {
+                    let sc = scales[is];
+                    is += 1;
+                    let dl = d * (sc & 0xF) as f32;
+                    let ml = dmin * (sc >> 4) as f32;
+                    for l in 16 * half16..16 * half16 + 16 {
+                        let v = ((q[l] >> shift) & 3) as f32;
+                        o[y] = dl * v - ml;
+                        y += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Q3_K: 110 bytes = `hmask[32]`, `qs[64]` (2-bit lows), `scales[12]`, `d`.
 /// `w = d * (scale - 32) * (q2 - (hbit ? 0 : 4))`.
 pub fn dequantize_q3_k(data: &[u8], out: &mut [f32]) {

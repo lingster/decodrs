@@ -53,6 +53,14 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("select_ge", 42, 0),
     // attention: 256-thread CTAs at full 48-warp occupancy need <= 42 regs
     ("attention", 42, 2048),
+    ("attention_swa", 42, 2048),
+    ("muse_attn_tc", 128, 16 * 1024),
+    ("muse_attn_pf_tc", 168, 16 * 1024),
+    ("muse_attn_prep", 42, 0),
+    ("muse_qkvg_prep", 42, 0),
+    ("muse_rms_add", 42, 128),
+    ("muse_rms_add_norm", 48, 128),
+    ("attn_merge_gate", 42, 0),
     // K/V-sharing variant: 6 accumulators and 16 K/V elements per thread;
     // full occupancy (6 CTAs x 256 threads per SM) needs <= 42 regs and
     // <= 16 KiB shared each (6 x 14.3 KiB < 100 KiB)
@@ -196,6 +204,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("gated_fold", 42, 4224),
     ("embed_ptq1_0", 42, 0),
     ("linear_dense", 42, 128),
+    ("linear_dense_v4_w", 48, 0),
+    ("linear_dense_v4_c", 48, 64),
     ("linear_dense_b", 42, 1024),
     ("conv_silu", 42, 0),
     // batch glue: no shared memory; conv_silu_b keeps 23 inputs and 8 taps
@@ -214,6 +224,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("store_f16", 42, 0),
     ("regroup_heads", 42, 0),
     ("rope", 42, 0),
+    ("rope_norm", 42, 0),
+    ("logit_softcap", 42, 0),
     // --- multi-sequence serving ---
     // exact multi-row mat-vec, one entry per column count (shared memory is
     // dynamic, 14.6 KiB per four columns): a matrix row's NC partial sums,
@@ -260,6 +272,14 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     // linears (one thread per output, the correctness baseline) at 64, two
     // 1024-thread CTAs' worth of warps per SM ---
     ("q8_act", 42, 0),
+    ("q8_act_s", 42, 0),
+    ("q8_act_sx", 42, 0),
+    ("q4k_mma_128x64", 128, 0),
+    ("q4k_mma_128x64_glu", 128, 0),
+    ("q4k_mma_128x128", 255, 0),
+    ("q4k_mma_128x128_glu", 255, 0),
+    ("q4k_mv1_s", 64, 0),
+    ("q4k_mv1_glu_s", 64, 0),
     ("q8_embed", 42, 0),
     ("q8_plain", 64, 0),
     ("fp4_plain", 64, 0),
@@ -320,18 +340,27 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q2_mma_j4", 136, 0),
     // code-plane few-row (kernels/kq_mv.ptx: the K family, Q4_0, Q5_0, IQ4_NL): the Q8_0 kernel's budget; up
     // to 24 raw code words besides the 32 decoded ones (Q6_K)
+    ("q2k_mv", 80, 0),
+    ("q2k_mv_many", 80, 0),
+    ("q2k_mv_glu", 80, 0),
     ("q3k_mv", 80, 0),
     ("q3k_mv_many", 80, 0),
     ("q3k_mv_glu", 80, 0),
     ("q4k_mv", 80, 0),
     ("q4k_mv_many", 80, 0),
     ("q4k_mv_glu", 80, 0),
+    ("q4k_mv_r1", 64, 0),
+    ("q4k_mv_many_r1", 64, 0),
+    ("q4k_mv_glu_r1", 64, 0),
     ("q5k_mv", 80, 0),
     ("q5k_mv_many", 80, 0),
     ("q5k_mv_glu", 80, 0),
     ("q6k_mv", 80, 0),
     ("q6k_mv_many", 80, 0),
     ("q6k_mv_glu", 80, 0),
+    ("q6k_mv_r1", 64, 0),
+    ("q6k_mv_many_r1", 64, 0),
+    ("q6k_mv_glu_r1", 64, 0),
     ("iq4xs_mv", 80, 0),
     ("iq4xs_mv_many", 80, 0),
     ("iq4xs_mv_glu", 80, 0),
@@ -348,9 +377,16 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("iq4nl_mv", 80, 0),
     ("iq4nl_mv_many", 80, 0),
     ("iq4nl_mv_glu", 80, 0),
+    ("mxfp4_mv", 80, 0),
+    ("mxfp4_mv_many", 80, 0),
+    ("mxfp4_mv_glu", 80, 0),
     // code-plane tensor cores (kernels/kq_mma.ptx): j1, j2 the Q8_0 budgets;
     // j3, j4 also hold both rows' unit scales and offsets: <= 168 still
     // keeps three 128-thread CTAs per SM
+    ("q2k_mma_j1", 96, 0),
+    ("q2k_mma_j2", 96, 0),
+    ("q2k_mma_j3", 168, 0),
+    ("q2k_mma_j4", 168, 0),
     ("q3k_mma_j1", 96, 0),
     ("q3k_mma_j2", 96, 0),
     ("q3k_mma_j3", 168, 0),
@@ -383,6 +419,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("iq4nl_mma_j2", 96, 0),
     ("iq4nl_mma_j3", 168, 0),
     ("iq4nl_mma_j4", 168, 0),
+    ("mxfp4_mma_j1", 96, 0),
+    ("mxfp4_mma_j2", 96, 0),
+    ("mxfp4_mma_j3", 168, 0),
+    ("mxfp4_mma_j4", 168, 0),
     // grid formats (kernels/kg_mv.ptx, kg_mma.ptx; the coder's experts):
     // the code-plane budgets
     ("iq3xxs_mv", 80, 0),
@@ -420,6 +460,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_0_mv_gin", 80, 0),
     ("q5_0_mv_gin", 80, 0),
     ("iq4nl_mv_gin", 80, 0),
+    ("q2k_mv_gin", 80, 0),
+    ("mxfp4_mv_gin", 80, 0),
     ("q8_mv_gin", 80, 0),
     // the quantized mixer's products with its glue in the epilogue
     // (kernels/qhc_mv.ptx): the few-row budget
@@ -456,6 +498,8 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("q4_0_mma_j8", 255, 0),
     ("q5_0_mma_j8", 255, 0),
     ("iq4nl_mma_j8", 255, 0),
+    ("q2k_mma_j8", 255, 0),
+    ("mxfp4_mma_j8", 255, 0),
     // the GLU of a stacked gate/up product (kernels/qglu.ptx): elementwise
     ("glu_split", 42, 0),
     // --- Inkling-2 glue (kernels/inkg_*.ptx) ---
@@ -601,6 +645,31 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("g4_geglu_rows", 24, 0),
     ("g4_round_q8", 24, 0),
     ("g4_xh_prepare_q8", 24, 0),
+    // NemoChonk-Nano-95B-A7B-Preview kernels (nemo_glue, nemo_gdp, nemo_attn)
+    ("nemo_hc_read_norm", 42, 128),
+    ("nemo_hc_read_norm_3k", 42, 128),
+    ("nemo_hc_read_norm_dual_3k", 64, 128),
+    ("nemo_hc_write", 42, 0),
+    ("nemo_hc_write_3", 42, 0),
+    ("nemo_hc_write_add_3", 42, 0),
+    ("nemo_hc_write_read_norm_3k", 64, 128),
+    ("nemo_layer_norm", 42, 128),
+    ("nemo_relu_clamp_sqr", 32, 0),
+    ("nemo_q8_act_rcsqr", 32, 0),
+    ("nemo_moe_route", 42, 8352),
+    ("nemo_moe_combine", 32, 0),
+    ("nemo_moe_combine_norm_768", 42, 160),
+    ("nemo_gdp", 64, 0),
+    ("nemo_gdp_prep", 42, 0),
+    ("nemo_gdp_rows", 80, 18048),
+    ("nemo_gdp_r1", 80, 2336),
+    ("nemo_gdp_gate_norm", 32, 0),
+    ("nemo_idx_score", 42, 4128),
+    ("nemo_idx_score_t8", 42, 16512),
+    ("nemo_idx_score_t16", 80, 12672),
+    ("nemo_idx_topk", 128, 9 * 1024),
+    ("nemo_mqa_sparse", 42, 1088),
+    ("nemo_mqa_tc", 168, 16448),
 ];
 
 fn embedded() -> Option<Vec<(String, Vec<KernelRes>)>> {

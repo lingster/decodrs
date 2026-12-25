@@ -326,6 +326,87 @@ fn load_engine(args: &Args) -> Result<Arc<dyn Engine>, String> {
         };
         return Ok(Arc::new(ModelEngine::from_gguf(path, forward, cache)?));
     }
+    // Muse Glimmer (`general.architecture = muse-glimmer`): single-sequence ModelEngine
+    let is_muse = decodrs_gguf::GgufFile::open(std::path::Path::new(path))
+        .is_ok_and(|g| g.meta_str("general.architecture") == Some(decodrs_model::muse::ARCH));
+    if is_muse {
+        let forward: Box<dyn Forward> = match args.backend.as_str() {
+            "cpu" => {
+                let m = std::sync::Arc::new(decodrs_model::MuseModel::load(path).map_err(|e| e.to_string())?);
+                Box::new(decodrs_model::MuseForward::new(m, args.ctx))
+            }
+            _ => {
+                let mut be = decodrs_gpu::nv::NvBackend::new().map_err(|e| e.to_string())?;
+                if !std::env::var("DECODRS_MUSE_REPLAY").is_ok_and(|v| v == "0") {
+                    be.set_pass_replay(true).map_err(|e| e.to_string())?;
+                }
+                let m = decodrs_model::MuseGpu::load(path, be, args.ctx).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "srv    load_model: muse-glimmer, weights {} MiB, kv {} MiB (ctx {})",
+                    m.weight_bytes() >> 20,
+                    m.kv_bytes() >> 20,
+                    args.ctx,
+                );
+                Box::new(m)
+            }
+        };
+        let cache = CacheConfig {
+            max_snapshots: args.snapshots,
+            snapshot_interval: args.snapshot_interval.unwrap_or(4096),
+            // 768 = 6 x 128-token MMA tiles gives 95%+ wave efficiency across all
+            // Muse-Glimmer projections on 82-SM RTX 3090 GPUs.
+            prefill_chunk: args.prefill_chunk.unwrap_or(768),
+            verbose: true,
+            ..CacheConfig::default()
+        };
+        return Ok(Arc::new(ModelEngine::from_gguf(path, forward, cache)?));
+    }
+    // NemoChonk (`general.architecture = nemochonk`): single-sequence ModelEngine (1 or 2 GPUs)
+    let is_nemochonk = decodrs_gguf::GgufFile::open(std::path::Path::new(path))
+        .is_ok_and(|g| g.meta_str("general.architecture") == Some(decodrs_model::nemochonk::ARCH));
+    if is_nemochonk {
+        let forward: Box<dyn Forward> = match args.backend.as_str() {
+            "cpu" => Box::new(decodrs_model::NemoChonkModel::load(path, args.ctx).map_err(|e| e.to_string())?),
+            "gpu2" => {
+                let mut be = decodrs_gpu::nv2::Nv2Backend::new().map_err(|e| e.to_string())?;
+                if !std::env::var("DECODRS_NEMO_REPLAY").is_ok_and(|v| v == "0") {
+                    be.set_pass_replay(true).map_err(|e| e.to_string())?;
+                }
+                let m = decodrs_model::NemoChonkGpu::load(path, be, args.ctx).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "srv    load_model: nemochonk (gpu2), weights {} MiB, state+kv {} MiB (ctx {})",
+                    m.weight_bytes() >> 20,
+                    m.state_bytes() >> 20,
+                    args.ctx,
+                );
+                Box::new(m)
+            }
+            _ => {
+                let mut be = decodrs_gpu::nv::NvBackend::new().map_err(|e| e.to_string())?;
+                if !std::env::var("DECODRS_NEMO_REPLAY").is_ok_and(|v| v == "0") {
+                    be.set_pass_replay(true).map_err(|e| e.to_string())?;
+                }
+                let m = decodrs_model::NemoChonkGpu::load(path, be, args.ctx).map_err(|e| e.to_string())?;
+                eprintln!(
+                    "srv    load_model: nemochonk (gpu), weights {} MiB, state+kv {} MiB (ctx {})",
+                    m.weight_bytes() >> 20,
+                    m.state_bytes() >> 20,
+                    args.ctx,
+                );
+                Box::new(m)
+            }
+        };
+        let cache = CacheConfig {
+            max_snapshots: args.snapshots,
+            snapshot_interval: args.snapshot_interval.unwrap_or(4096),
+            // On gpu2 both cards overlap sub-chunks inside one eval call (4096);
+            // single GPU stays at 512.
+            prefill_chunk: args.prefill_chunk.unwrap_or(if args.backend == "gpu2" { 4096 } else { 512 }),
+            verbose: true,
+            ..CacheConfig::default()
+        };
+        return Ok(Arc::new(ModelEngine::from_gguf(path, forward, cache)?));
+    }
     // Inkling-2 and Qwen3 have no single-request engine: every -np goes through the scheduler
     let inkling = sched_ink::is_inkling(path);
     let qwen3 = sched_q3::is_qwen3(path);

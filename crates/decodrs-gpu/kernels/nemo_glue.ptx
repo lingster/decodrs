@@ -1,0 +1,1298 @@
+// Glue kernels for NemoChonk-Nano-95B-A7B-Preview:
+//   - nemo_hc_read_norm:   3-stream mHC weighted sum + RMSNorm
+//   - nemo_hc_write:       3-stream mHC in-place mix + write
+//   - nemo_layer_norm:     mean-subtracted LayerNorm with weight + bias
+//   - nemo_relu_clamp_sqr: in-place relu(cap * tanh(x / cap))^2
+//   - nemo_moe_route:      sigmoid + bias top-k routing (n_exp <= 1024, k <= 32)
+//   - nemo_moe_combine:    weighted sum of k expert outputs
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+#include "qmat.inc"
+
+.shared .align 16 .b8 ng_sm[128];
+// nemo_moe_route shared: sel[1024] | prob[1024] | wmax[4] | widx[4] | topw[32]
+.shared .align 16 .b8 nm_sm[8352];
+
+// ---------------------------------------------------------------------
+// nemo_hc_read_norm(streams, hc_w, norm_w, out, ne, ns, eps)
+//   streams: [n_tok][ns][ne], hc_w: [ns], norm_w: [ne], out: [n_tok][ne]
+//   grid = (n_tok, 1), block = 256
+// ---------------------------------------------------------------------
+.visible .entry nemo_hc_read_norm(
+    .param .u64 p_streams, .param .u64 p_hcw, .param .u64 p_nw, .param .u64 p_out,
+    .param .u32 p_ne, .param .u32 p_ns, .param .f32 p_eps)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %me, %lane, %warp, %tk, %ne, %ns, %i, %k, %t, %r, %sm, %smw;
+    .reg .b64 %sbase, %obase, %nw, %a, %off, %sstride;
+    .reg .f32 %u, %v, %w, %ss, %ft, %inv, %eps;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %tk, %ctaid.x;
+    ld.param.u32 %ne, [p_ne];
+    ld.param.u32 %ns, [p_ns];
+    ld.param.f32 %eps, [p_eps];
+
+    mov.u32 %sm, ng_sm;
+    add.u32 %smw, %sm, 64;             // hc_w[ns] at offset 64 (up to 16 floats)
+    setp.lt.u32 %p, %me, %ns;
+    @!%p bra L_hcw_done;
+    ld.param.u64 %a, [p_hcw];
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %w, [%a];
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %smw;
+    st.shared.f32 [%t], %w;
+L_hcw_done:
+    bar.sync 0;
+
+    // streams base for token tk: tk * ns * ne * 4
+    mul.lo.u32 %t, %tk, %ns;
+    mul.lo.u32 %t, %t, %ne;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %sbase, [p_streams];
+    add.u64 %sbase, %sbase, %off;
+    mul.wide.u32 %sstride, %ne, 4;
+
+    mul.lo.u32 %t, %tk, %ne;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %obase, [p_out];
+    add.u64 %obase, %obase, %off;
+    ld.param.u64 %nw, [p_nw];
+
+    // Pass 1: u[i] = sum_k hc_w[k] * streams[tk, k, i]; store u -> out; ss += u^2
+    mov.f32 %ss, 0f00000000;
+    mov.u32 %i, %me;
+L_p1:
+    setp.ge.u32 %p, %i, %ne;
+    @%p bra L_p1_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %sbase, %off;
+    mov.f32 %u, 0f00000000;
+    mov.u32 %k, 0;
+L_k:
+    setp.ge.u32 %p, %k, %ns;
+    @%p bra L_k_done;
+    shl.b32 %t, %k, 2;
+    add.u32 %t, %t, %smw;
+    ld.shared.f32 %w, [%t];
+    ld.global.f32 %v, [%a];
+    fma.rn.f32 %u, %w, %v, %u;
+    add.u64 %a, %a, %sstride;
+    add.u32 %k, %k, 1;
+    bra L_k;
+L_k_done:
+    add.u64 %a, %obase, %off;
+    st.global.f32 [%a], %u;
+    fma.rn.f32 %ss, %u, %u, %ss;
+    add.u32 %i, %i, 256;
+    bra L_p1;
+L_p1_done:
+    #WARPSUM %ss, %r, %ft
+    setp.eq.u32 %p, %lane, 0;
+    shl.b32 %t, %warp, 2;
+    add.u32 %t, %t, %sm;
+    @%p st.shared.f32 [%t], %ss;
+    bar.sync 0;
+
+    mov.f32 %ss, 0f00000000;
+#rep w 0 8
+    ld.shared.f32 %ft, [%sm + $(4 * w)];
+    add.f32 %ss, %ss, %ft;
+#endrep
+    cvt.rn.f32.u32 %ft, %ne;
+    div.rn.f32 %ss, %ss, %ft;
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %inv, %ss;
+
+    // Pass 2: out[i] = out[i] * inv * norm_w[i]
+    mov.u32 %i, %me;
+L_p2:
+    setp.ge.u32 %p, %i, %ne;
+    @%p bra L_exit;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %obase, %off;
+    ld.global.f32 %u, [%a];
+    add.u64 %sbase, %nw, %off;
+    ld.global.nc.f32 %w, [%sbase];
+    mul.f32 %u, %u, %inv;
+    mul.f32 %u, %u, %w;
+    st.global.f32 [%a], %u;
+    add.u32 %i, %i, 256;
+    bra L_p2;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_hc_write(streams, mix, write_w, u, ne, ns)
+//   streams: [n_tok][ns][ne] in-place; mix: [ns][ns]; write_w: [ns]; u: [n_tok][ne]
+//   supports ns <= 4. grid = (ceil(ne/256), n_tok), block = 256
+// ---------------------------------------------------------------------
+.visible .entry nemo_hc_write(
+    .param .u64 p_streams, .param .u64 p_mix, .param .u64 p_ww, .param .u64 p_u,
+    .param .u32 p_ne, .param .u32 p_ns)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %i, %tk, %ne, %ns, %j, %k, %t;
+    .reg .b64 %sbase, %a, %mbase, %wbase, %off, %sstride;
+    .reg .f32 %u, %s<4>, %acc, %m, %w;
+
+    #GIDX %i, %t
+    mov.u32 %tk, %ctaid.y;
+    ld.param.u32 %ne, [p_ne];
+    setp.ge.u32 %p, %i, %ne;
+    @%p bra L_exit;
+    ld.param.u32 %ns, [p_ns];
+
+    // u[tk, i]
+    mad.lo.u32 %t, %tk, %ne, %i;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_u];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %u, [%a];
+
+    // &streams[tk, 0, i]
+    mul.lo.u32 %t, %tk, %ns;
+    mad.lo.u32 %t, %t, %ne, %i;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %sbase, [p_streams];
+    add.u64 %sbase, %sbase, %off;
+    mul.wide.u32 %sstride, %ne, 4;
+
+    mov.f32 %s0, 0f00000000;
+    mov.f32 %s1, 0f00000000;
+    mov.f32 %s2, 0f00000000;
+    mov.f32 %s3, 0f00000000;
+    mov.u64 %a, %sbase;
+    setp.gt.u32 %p, %ns, 0;
+    @%p ld.global.f32 %s0, [%a];
+    add.u64 %a, %a, %sstride;
+    setp.gt.u32 %p, %ns, 1;
+    @%p ld.global.f32 %s1, [%a];
+    add.u64 %a, %a, %sstride;
+    setp.gt.u32 %p, %ns, 2;
+    @%p ld.global.f32 %s2, [%a];
+    add.u64 %a, %a, %sstride;
+    setp.gt.u32 %p, %ns, 3;
+    @%p ld.global.f32 %s3, [%a];
+
+    ld.param.u64 %mbase, [p_mix];
+    ld.param.u64 %wbase, [p_ww];
+    mov.u64 %a, %sbase;
+    mov.u32 %j, 0;
+L_j:
+    setp.ge.u32 %p, %j, %ns;
+    @%p bra L_exit;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %off, %wbase, %off;
+    ld.global.nc.f32 %w, [%off];
+    mul.f32 %acc, %w, %u;
+
+    mul.lo.u32 %t, %j, %ns;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %off, %mbase, %off;
+    setp.gt.u32 %p, %ns, 0;
+    @%p ld.global.nc.f32 %m, [%off];
+    @%p fma.rn.f32 %acc, %m, %s0, %acc;
+    setp.gt.u32 %p, %ns, 1;
+    @%p ld.global.nc.f32 %m, [%off + 4];
+    @%p fma.rn.f32 %acc, %m, %s1, %acc;
+    setp.gt.u32 %p, %ns, 2;
+    @%p ld.global.nc.f32 %m, [%off + 8];
+    @%p fma.rn.f32 %acc, %m, %s2, %acc;
+    setp.gt.u32 %p, %ns, 3;
+    @%p ld.global.nc.f32 %m, [%off + 12];
+    @%p fma.rn.f32 %acc, %m, %s3, %acc;
+
+    st.global.f32 [%a], %acc;
+    add.u64 %a, %a, %sstride;
+    add.u32 %j, %j, 1;
+    bra L_j;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_layer_norm(x, w, b, out, dim, eps)
+//   grid = (n_rows, 1), block = 256
+// ---------------------------------------------------------------------
+.visible .entry nemo_layer_norm(
+    .param .u64 p_x, .param .u64 p_w, .param .u64 p_b, .param .u64 p_out,
+    .param .u32 p_dim, .param .f32 p_eps)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %me, %lane, %warp, %row, %dim, %i, %t, %r, %sm;
+    .reg .b64 %xbase, %obase, %wbase, %bbase, %a, %off;
+    .reg .f32 %v, %sum, %mean, %var, %inv, %eps, %ft, %w, %b, %fdim;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %row, %ctaid.x;
+    ld.param.u32 %dim, [p_dim];
+    ld.param.f32 %eps, [p_eps];
+    cvt.rn.f32.u32 %fdim, %dim;
+    mov.u32 %sm, ng_sm;
+
+    mul.lo.u32 %t, %row, %dim;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %xbase, [p_x];
+    add.u64 %xbase, %xbase, %off;
+    ld.param.u64 %obase, [p_out];
+    add.u64 %obase, %obase, %off;
+    ld.param.u64 %wbase, [p_w];
+    ld.param.u64 %bbase, [p_b];
+
+    // Pass 1: mean
+    mov.f32 %sum, 0f00000000;
+    mov.u32 %i, %me;
+L_m:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_m_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %xbase, %off;
+    ld.global.f32 %v, [%a];
+    add.f32 %sum, %sum, %v;
+    add.u32 %i, %i, 256;
+    bra L_m;
+L_m_done:
+    #WARPSUM %sum, %r, %ft
+    setp.eq.u32 %p, %lane, 0;
+    shl.b32 %t, %warp, 2;
+    add.u32 %t, %t, %sm;
+    @%p st.shared.f32 [%t], %sum;
+    bar.sync 0;
+    mov.f32 %sum, 0f00000000;
+#rep w 0 8
+    ld.shared.f32 %ft, [%sm + $(4 * w)];
+    add.f32 %sum, %sum, %ft;
+#endrep
+    div.rn.f32 %mean, %sum, %fdim;
+
+    // Pass 2: variance
+    mov.f32 %var, 0f00000000;
+    mov.u32 %i, %me;
+L_v:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_v_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %xbase, %off;
+    ld.global.f32 %v, [%a];
+    sub.f32 %v, %v, %mean;
+    fma.rn.f32 %var, %v, %v, %var;
+    add.u32 %i, %i, 256;
+    bra L_v;
+L_v_done:
+    #WARPSUM %var, %r, %ft
+    bar.sync 0;
+    setp.eq.u32 %p, %lane, 0;
+    shl.b32 %t, %warp, 2;
+    add.u32 %t, %t, %sm;
+    @%p st.shared.f32 [%t], %var;
+    bar.sync 0;
+    mov.f32 %var, 0f00000000;
+#rep w 0 8
+    ld.shared.f32 %ft, [%sm + $(4 * w)];
+    add.f32 %var, %var, %ft;
+#endrep
+    div.rn.f32 %var, %var, %fdim;
+    add.f32 %var, %var, %eps;
+    sqrt.rn.f32 %var, %var;
+    rcp.rn.f32 %inv, %var;
+
+    // Pass 3: normalize + affine
+    mov.u32 %i, %me;
+L_o:
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_exit;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %xbase, %off;
+    ld.global.f32 %v, [%a];
+    add.u64 %a, %wbase, %off;
+    ld.global.nc.f32 %w, [%a];
+    add.u64 %a, %bbase, %off;
+    ld.global.nc.f32 %b, [%a];
+    sub.f32 %v, %v, %mean;
+    mul.f32 %v, %v, %inv;
+    fma.rn.f32 %v, %v, %w, %b;
+    add.u64 %a, %obase, %off;
+    st.global.f32 [%a], %v;
+    add.u32 %i, %i, 256;
+    bra L_o;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_relu_clamp_sqr(x, n, cap, inv_cap)
+//   in-place: x[i] = max(0, cap > 0 ? cap * tanh(x[i] * inv_cap) : x[i])^2
+//   grid = (ceil(n/256), 1), block = 256
+// ---------------------------------------------------------------------
+.visible .entry nemo_relu_clamp_sqr(
+    .param .u64 p_x, .param .u32 p_n, .param .f32 p_cap, .param .f32 p_inv_cap)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %a, %off;
+    .reg .f32 %v, %cap, %icap, %z, %e, %num, %den;
+
+    #GIDX %i, %t
+    ld.param.u32 %n, [p_n];
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_exit;
+
+    mul.wide.u32 %off, %i, 4;
+    ld.param.u64 %a, [p_x];
+    add.u64 %a, %a, %off;
+    ld.global.f32 %v, [%a];
+    setp.le.f32 %p, %v, 0f00000000;
+    @!%p bra L_pos;
+    mov.f32 %v, 0f00000000;
+    st.global.f32 [%a], %v;
+    ret;
+L_pos:
+    ld.param.f32 %cap, [p_cap];
+    setp.le.f32 %p, %cap, 0f00000000;
+    @%p bra L_sqr;
+    ld.param.f32 %icap, [p_inv_cap];
+    mul.f32 %z, %v, %icap;
+    mul.f32 %z, %z, $(f32 2.0);
+    #EXPNEG %e, %z
+    sub.f32 %num, $(f32 1.0), %e;
+    add.f32 %den, $(f32 1.0), %e;
+    div.rn.f32 %v, %num, %den;
+    mul.f32 %v, %v, %cap;
+L_sqr:
+    mul.f32 %v, %v, %v;
+    st.global.f32 [%a], %v;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_moe_route(logits, bias, ids, wts, n_exp, k, scale, norm, bias_on_logits)
+//   logits: [n_tok][n_exp], bias: [n_exp] (0 = none), ids: [n_tok][k] u32, wts: [n_tok][k] f32
+//   n_exp <= 1024, k <= 32. grid = (n_tok, 1), block = 128 (4 warps)
+// ---------------------------------------------------------------------
+.visible .entry nemo_moe_route(
+    .param .u64 p_logits, .param .u64 p_bias, .param .u64 p_ids, .param .u64 p_wts,
+    .param .u32 p_nexp, .param .u32 p_k, .param .f32 p_scale,
+    .param .u32 p_norm, .param .u32 p_bonl)
+.maxntid 128, 1, 1
+{
+    .reg .pred %p, %q, %has_b, %bonl;
+    .reg .b32 %me, %lane, %warp, %tk, %nexp, %k, %e, %slot, %bidx, %oidx, %t, %sm, %smp, %smm, %smi, %smw;
+    .reg .b64 %lbase, %bbase, %ibase, %wbase, %a, %off;
+    .reg .f32 %lg, %pr, %b, %sel, %bval, %oval, %ft, %sum, %scale, %mult;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %tk, %ctaid.x;
+    ld.param.u32 %nexp, [p_nexp];
+    ld.param.u32 %k, [p_k];
+    ld.param.u32 %t, [p_bonl];
+    setp.ne.u32 %bonl, %t, 0;
+
+    mov.u32 %sm, nm_sm;                // sel[1024]
+    add.u32 %smp, %sm, 4096;           // prob[1024]
+    add.u32 %smm, %smp, 4096;          // wmax[4]
+    add.u32 %smi, %smm, 16;            // widx[4]
+    add.u32 %smw, %smi, 16;            // topw[32]
+
+    mul.lo.u32 %t, %tk, %nexp;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %lbase, [p_logits];
+    add.u64 %lbase, %lbase, %off;
+    ld.param.u64 %bbase, [p_bias];
+    setp.ne.u64 %has_b, %bbase, 0;
+
+    // 1. Compute prob = sigmoid(logit), sel = (bonl ? logit : prob) + bias
+    mov.u32 %e, %me;
+L_init:
+    setp.ge.u32 %p, %e, %nexp;
+    @%p bra L_init_done;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %lbase, %off;
+    ld.global.f32 %lg, [%a];
+    #EXPNEG %ft, %lg
+    add.f32 %ft, %ft, $(f32 1.0);
+    rcp.rn.f32 %pr, %ft;
+    mov.f32 %b, 0f00000000;
+    @%has_b add.u64 %a, %bbase, %off;
+    @%has_b ld.global.nc.f32 %b, [%a];
+    selp.f32 %sel, %lg, %pr, %bonl;
+    add.f32 %sel, %sel, %b;
+    shl.b32 %t, %e, 2;
+    add.u32 %oidx, %sm, %t;
+    st.shared.f32 [%oidx], %sel;
+    add.u32 %oidx, %smp, %t;
+    st.shared.f32 [%oidx], %pr;
+    add.u32 %e, %e, 128;
+    bra L_init;
+L_init_done:
+    bar.sync 0;
+
+    mul.lo.u32 %t, %tk, %k;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %ibase, [p_ids];
+    add.u64 %ibase, %ibase, %off;
+    ld.param.u64 %wbase, [p_wts];
+    add.u64 %wbase, %wbase, %off;
+
+    // 2. Repeated CTA argmax for k slots (ties -> lower expert index)
+    mov.u32 %slot, 0;
+L_slot:
+    setp.ge.u32 %p, %slot, %k;
+    @%p bra L_norm;
+
+    mov.f32 %bval, 0fFF800000;
+    mov.u32 %bidx, 0xFFFFFFFF;
+    mov.u32 %e, %me;
+L_scan:
+    setp.ge.u32 %p, %e, %nexp;
+    @%p bra L_scan_done;
+    shl.b32 %t, %e, 2;
+    add.u32 %t, %t, %sm;
+    ld.shared.f32 %sel, [%t];
+    setp.gt.f32 %p, %sel, %bval;
+    setp.eq.f32 %q, %sel, %bval;
+    setp.lt.and.u32 %q, %e, %bidx, %q;
+    or.pred %p, %p, %q;
+    selp.f32 %bval, %sel, %bval, %p;
+    selp.u32 %bidx, %e, %bidx, %p;
+    add.u32 %e, %e, 128;
+    bra L_scan;
+L_scan_done:
+    // Warp argmax reduction
+#rep s 0 5
+    mov.b32 %t, %bval;
+    shfl.sync.bfly.b32 %t, %t, $(16 >> s), 31, 0xffffffff;
+    mov.b32 %oval, %t;
+    shfl.sync.bfly.b32 %oidx, %bidx, $(16 >> s), 31, 0xffffffff;
+    setp.gt.f32 %p, %oval, %bval;
+    setp.eq.f32 %q, %oval, %bval;
+    setp.lt.and.u32 %q, %oidx, %bidx, %q;
+    or.pred %p, %p, %q;
+    selp.f32 %bval, %oval, %bval, %p;
+    selp.u32 %bidx, %oidx, %bidx, %p;
+#endrep
+    setp.eq.u32 %p, %lane, 0;
+    shl.b32 %t, %warp, 2;
+    add.u32 %e, %smm, %t;
+    @%p st.shared.f32 [%e], %bval;
+    add.u32 %e, %smi, %t;
+    @%p st.shared.u32 [%e], %bidx;
+    bar.sync 0;
+
+    setp.ne.u32 %p, %me, 0;
+    @%p bra L_slot_next;
+    ld.shared.f32 %bval, [%smm];
+    ld.shared.u32 %bidx, [%smi];
+#rep w 1 4
+    ld.shared.f32 %oval, [%smm + $(4 * w)];
+    ld.shared.u32 %oidx, [%smi + $(4 * w)];
+    setp.gt.f32 %p, %oval, %bval;
+    setp.eq.f32 %q, %oval, %bval;
+    setp.lt.and.u32 %q, %oidx, %bidx, %q;
+    or.pred %p, %p, %q;
+    selp.f32 %bval, %oval, %bval, %p;
+    selp.u32 %bidx, %oidx, %bidx, %p;
+#endrep
+    // Record winner and mask it out
+    mul.wide.u32 %off, %slot, 4;
+    add.u64 %a, %ibase, %off;
+    st.global.u32 [%a], %bidx;
+    shl.b32 %t, %bidx, 2;
+    add.u32 %e, %smp, %t;
+    ld.shared.f32 %pr, [%e];
+    shl.b32 %oidx, %slot, 2;
+    add.u32 %oidx, %oidx, %smw;
+    st.shared.f32 [%oidx], %pr;
+    add.u32 %e, %sm, %t;
+    mov.f32 %ft, 0fFF800000;
+    st.shared.f32 [%e], %ft;
+L_slot_next:
+    bar.sync 0;
+    add.u32 %slot, %slot, 1;
+    bra L_slot;
+
+L_norm:
+    setp.ne.u32 %p, %me, 0;
+    @%p bra L_exit;
+    ld.param.f32 %scale, [p_scale];
+    ld.param.u32 %t, [p_norm];
+    mov.f32 %mult, %scale;
+    setp.eq.u32 %p, %t, 0;
+    @%p bra L_wstore;
+    mov.f32 %sum, 0f00000000;
+    mov.u32 %slot, 0;
+L_sum:
+    setp.ge.u32 %p, %slot, %k;
+    @%p bra L_sum_done;
+    shl.b32 %t, %slot, 2;
+    add.u32 %t, %t, %smw;
+    ld.shared.f32 %pr, [%t];
+    add.f32 %sum, %sum, %pr;
+    add.u32 %slot, %slot, 1;
+    bra L_sum;
+L_sum_done:
+    setp.gt.f32 %p, %sum, 0f00000000;
+    @%p div.rn.f32 %mult, %scale, %sum;
+L_wstore:
+    mov.u32 %slot, 0;
+L_ws:
+    setp.ge.u32 %p, %slot, %k;
+    @%p bra L_exit;
+    shl.b32 %t, %slot, 2;
+    add.u32 %t, %t, %smw;
+    ld.shared.f32 %pr, [%t];
+    mul.f32 %pr, %pr, %mult;
+    mul.wide.u32 %off, %slot, 4;
+    add.u64 %a, %wbase, %off;
+    st.global.f32 [%a], %pr;
+    add.u32 %slot, %slot, 1;
+    bra L_ws;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_moe_combine(exp_y, wts, out, k, dim)
+//   exp_y: [n_tok][k][dim], wts: [n_tok][k], out: [n_tok][dim]
+//   grid = (ceil(dim/256), n_tok), block = 256
+// ---------------------------------------------------------------------
+.visible .entry nemo_moe_combine(
+    .param .u64 p_ey, .param .u64 p_wts, .param .u64 p_out,
+    .param .u32 p_k, .param .u32 p_dim)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %i, %tk, %k, %dim, %j, %t;
+    .reg .b64 %ebase, %wbase, %a, %off, %estride;
+    .reg .f32 %acc, %w, %v;
+
+    #GIDX %i, %t
+    mov.u32 %tk, %ctaid.y;
+    ld.param.u32 %dim, [p_dim];
+    setp.ge.u32 %p, %i, %dim;
+    @%p bra L_exit;
+    ld.param.u32 %k, [p_k];
+
+    mul.lo.u32 %t, %tk, %k;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %wbase, [p_wts];
+    add.u64 %wbase, %wbase, %off;
+
+    mad.lo.u32 %t, %t, %dim, %i;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %ebase, [p_ey];
+    add.u64 %ebase, %ebase, %off;
+    mul.wide.u32 %estride, %dim, 4;
+
+    mov.f32 %acc, 0f00000000;
+    mov.u32 %j, 0;
+L_j:
+    setp.ge.u32 %p, %j, %k;
+    @%p bra L_done;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %wbase, %off;
+    ld.global.nc.f32 %w, [%a];
+    ld.global.f32 %v, [%ebase];
+    fma.rn.f32 %acc, %w, %v, %acc;
+    add.u64 %ebase, %ebase, %estride;
+    add.u32 %j, %j, 1;
+    bra L_j;
+L_done:
+    mad.lo.u32 %t, %tk, %dim, %i;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_out];
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %acc;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_hc_read_norm_3k(streams, hc_w, norm_w, out, eps)
+//   Fast register-cached v4 path for ns == 3, ne == 3072:
+//   256 threads x 3 v4.f32 = 3072 floats -> all 12 floats kept in registers,
+//   zero global write-read round trip!
+//   grid = (n_tok, 1), block = 256
+// ---------------------------------------------------------------------
+.visible .entry nemo_hc_read_norm_3k(
+    .param .u64 p_streams, .param .u64 p_hcw, .param .u64 p_nw, .param .u64 p_out,
+    .param .f32 p_eps)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %me, %lane, %warp, %tk, %t, %r, %sm;
+    .reg .b64 %sbase, %obase, %nw, %a, %off;
+    .reg .f32 %hw<3>, %u<12>, %v<4>, %ss, %ft, %inv, %eps;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %tk, %ctaid.x;
+    ld.param.f32 %eps, [p_eps];
+    mov.u32 %sm, ng_sm;
+
+    ld.param.u64 %a, [p_hcw];
+    ld.global.nc.f32 %hw0, [%a];
+    ld.global.nc.f32 %hw1, [%a + 4];
+    ld.global.nc.f32 %hw2, [%a + 8];
+
+    // Base of token tk: tk * 3 * 3072 * 4 = tk * 36864 B; thread me owns me*16 + c*4096 (c=0..2)
+    mul.wide.u32 %off, %tk, 36864;
+    ld.param.u64 %sbase, [p_streams];
+    add.u64 %sbase, %sbase, %off;
+    shl.b32 %t, %me, 4;
+    cvt.u64.u32 %off, %t;
+    add.u64 %sbase, %sbase, %off;
+
+    mov.f32 %ss, 0f00000000;
+#rep c 0 3
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%sbase + $(c * 4096)];
+    mul.f32 %u$(4 * c), %hw0, %v0;
+    mul.f32 %u$(4 * c + 1), %hw0, %v1;
+    mul.f32 %u$(4 * c + 2), %hw0, %v2;
+    mul.f32 %u$(4 * c + 3), %hw0, %v3;
+
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%sbase + $(12288 + c * 4096)];
+    fma.rn.f32 %u$(4 * c), %hw1, %v0, %u$(4 * c);
+    fma.rn.f32 %u$(4 * c + 1), %hw1, %v1, %u$(4 * c + 1);
+    fma.rn.f32 %u$(4 * c + 2), %hw1, %v2, %u$(4 * c + 2);
+    fma.rn.f32 %u$(4 * c + 3), %hw1, %v3, %u$(4 * c + 3);
+
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%sbase + $(24576 + c * 4096)];
+    fma.rn.f32 %u$(4 * c), %hw2, %v0, %u$(4 * c);
+    fma.rn.f32 %u$(4 * c + 1), %hw2, %v1, %u$(4 * c + 1);
+    fma.rn.f32 %u$(4 * c + 2), %hw2, %v2, %u$(4 * c + 2);
+    fma.rn.f32 %u$(4 * c + 3), %hw2, %v3, %u$(4 * c + 3);
+
+    fma.rn.f32 %ss, %u$(4 * c), %u$(4 * c), %ss;
+    fma.rn.f32 %ss, %u$(4 * c + 1), %u$(4 * c + 1), %ss;
+    fma.rn.f32 %ss, %u$(4 * c + 2), %u$(4 * c + 2), %ss;
+    fma.rn.f32 %ss, %u$(4 * c + 3), %u$(4 * c + 3), %ss;
+#endrep
+
+    #WARPSUM %ss, %r, %ft
+    setp.eq.u32 %p, %lane, 0;
+    shl.b32 %t, %warp, 2;
+    add.u32 %t, %t, %sm;
+    @%p st.shared.f32 [%t], %ss;
+    bar.sync 0;
+
+    mov.f32 %ss, 0f00000000;
+#rep w 0 8
+    ld.shared.f32 %ft, [%sm + $(4 * w)];
+    add.f32 %ss, %ss, %ft;
+#endrep
+    mul.f32 %ss, %ss, $(f32 0.0003255208333333333);  // 1 / 3072
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %inv, %ss;
+
+    mul.wide.u32 %off, %tk, 12288;
+    ld.param.u64 %obase, [p_out];
+    add.u64 %obase, %obase, %off;
+    shl.b32 %t, %me, 4;
+    cvt.u64.u32 %off, %t;
+    add.u64 %obase, %obase, %off;
+    ld.param.u64 %nw, [p_nw];
+    add.u64 %nw, %nw, %off;
+
+#rep c 0 3
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%nw + $(c * 4096)];
+    mul.f32 %u$(4 * c), %u$(4 * c), %inv;
+    mul.f32 %u$(4 * c), %u$(4 * c), %v0;
+    mul.f32 %u$(4 * c + 1), %u$(4 * c + 1), %inv;
+    mul.f32 %u$(4 * c + 1), %u$(4 * c + 1), %v1;
+    mul.f32 %u$(4 * c + 2), %u$(4 * c + 2), %inv;
+    mul.f32 %u$(4 * c + 2), %u$(4 * c + 2), %v2;
+    mul.f32 %u$(4 * c + 3), %u$(4 * c + 3), %inv;
+    mul.f32 %u$(4 * c + 3), %u$(4 * c + 3), %v3;
+    st.global.v4.f32 [%obase + $(c * 4096)], {%u$(4 * c), %u$(4 * c + 1), %u$(4 * c + 2), %u$(4 * c + 3)};
+#endrep
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_hc_write_3(streams, mix, write_w, u, ne)
+//   Vectorized v4.f32 fast path for ns == 3, ne % 4 == 0.
+//   grid = (ceil(ne / 1024), n_tok), block = 256 (1 thread = 4 floats)
+// ---------------------------------------------------------------------
+.visible .entry nemo_hc_write_3(
+    .param .u64 p_streams, .param .u64 p_mix, .param .u64 p_ww, .param .u64 p_u,
+    .param .u32 p_ne)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %i4, %tk, %ne, %t;
+    .reg .b64 %s0p, %s1p, %s2p, %a, %off, %sstride;
+    .reg .f32 %u<4>, %sa<4>, %sb<4>, %sc<4>, %o<4>, %m0, %m1, %m2, %w;
+
+    #GIDX %i4, %t
+    shl.b32 %i4, %i4, 2;               // first float index (4 * gidx)
+    mov.u32 %tk, %ctaid.y;
+    ld.param.u32 %ne, [p_ne];
+    setp.ge.u32 %p, %i4, %ne;
+    @%p bra L_exit;
+
+    mad.lo.u32 %t, %tk, %ne, %i4;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_u];
+    add.u64 %a, %a, %off;
+    ld.global.v4.f32 {%u0, %u1, %u2, %u3}, [%a];
+
+    mul.lo.u32 %t, %tk, 3;
+    mad.lo.u32 %t, %t, %ne, %i4;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %s0p, [p_streams];
+    add.u64 %s0p, %s0p, %off;
+    mul.wide.u32 %sstride, %ne, 4;
+    add.u64 %s1p, %s0p, %sstride;
+    add.u64 %s2p, %s1p, %sstride;
+
+    ld.global.v4.f32 {%sa0, %sa1, %sa2, %sa3}, [%s0p];
+    ld.global.v4.f32 {%sb0, %sb1, %sb2, %sb3}, [%s1p];
+    ld.global.v4.f32 {%sc0, %sc1, %sc2, %sc3}, [%s2p];
+
+    ld.param.u64 %a, [p_mix];
+    ld.param.u64 %off, [p_ww];
+
+#rep j 0 3
+    ld.global.nc.f32 %w, [%off + $(4 * j)];
+    ld.global.nc.f32 %m0, [%a + $(12 * j)];
+    ld.global.nc.f32 %m1, [%a + $(12 * j + 4)];
+    ld.global.nc.f32 %m2, [%a + $(12 * j + 8)];
+#rep c 0 4
+    mul.f32 %o$(c), %w, %u$(c);
+    fma.rn.f32 %o$(c), %m0, %sa$(c), %o$(c);
+    fma.rn.f32 %o$(c), %m1, %sb$(c), %o$(c);
+    fma.rn.f32 %o$(c), %m2, %sc$(c), %o$(c);
+#endrep
+    st.global.v4.f32 [%s$(j)p], {%o0, %o1, %o2, %o3};
+#endrep
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_q8_act_rcsqr(x, q, d, nblk, cap, inv_cap)
+//   Fused softcapped ReLU^2 + Q8_0 activation quantizer:
+//     v = max(0, cap > 0 ? cap * tanh(x[i] * inv_cap) : x[i])^2
+//     q[i] = round(v / (max_blk(|v|) / 127)), d[blk] = max_blk(|v|) / 127
+//   Eliminates the full-tensor global read+write of nemo_relu_clamp_sqr
+//   ahead of expert/dense down-projection when n_rows > MV_FUSED_MAX.
+//   Bit-identical to nemo_relu_clamp_sqr + q8_act.
+// ---------------------------------------------------------------------
+.visible .entry nemo_q8_act_rcsqr(
+    .param .u64 p_x, .param .u64 p_q, .param .u64 p_d,
+    .param .u32 p_nblk, .param .f32 p_cap, .param .f32 p_inv_cap)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %i, %t, %blk, %n, %lane, %q, %r;
+    .reg .b64 %a, %off;
+    .reg .f32 %v, %cap, %icap, %z, %e, %num, %den, %amax, %ft, %d, %vf;
+
+    #GIDX %i, %t
+    shr.u32 %blk, %i, 5;
+    ld.param.u32 %n, [p_nblk];
+    setp.ge.u32 %p, %blk, %n;
+    @%p bra L_done;
+
+    ld.param.u64 %a, [p_x];
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %v, [%a];
+    setp.le.f32 %p, %v, 0f00000000;
+    @!%p bra L_pos;
+    mov.f32 %v, 0f00000000;
+    bra L_q8;
+L_pos:
+    ld.param.f32 %cap, [p_cap];
+    setp.le.f32 %p, %cap, 0f00000000;
+    @%p bra L_sqr;
+    ld.param.f32 %icap, [p_inv_cap];
+    mul.f32 %z, %v, %icap;
+    mul.f32 %z, %z, $(f32 2.0);
+    #EXPNEG %e, %z
+    sub.f32 %num, $(f32 1.0), %e;
+    add.f32 %den, $(f32 1.0), %e;
+    div.rn.f32 %v, %num, %den;
+    mul.f32 %v, %v, %cap;
+L_sqr:
+    mul.f32 %v, %v, %v;
+L_q8:
+    abs.f32 %amax, %v;
+    #WARPMAX %amax, %r, %ft
+    div.rn.f32 %d, %amax, $(ACT_QMAX_F32);
+    div.rn.f32 %vf, %v, %d;
+    cvt.rni.s32.f32 %q, %vf;
+    setp.gt.f32 %p, %amax, 0f00000000;
+    selp.b32 %q, %q, 0, %p;
+
+    ld.param.u64 %a, [p_q];
+    cvt.u64.u32 %off, %i;
+    add.u64 %a, %a, %off;
+    st.global.u8 [%a], %q;
+
+    and.b32 %lane, %i, 31;
+    setp.ne.u32 %p, %lane, 0;
+    @%p bra L_done;
+    ld.param.u64 %a, [p_d];
+    mul.wide.u32 %off, %blk, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a], %d;
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_hc_read_norm_dual_3k(streams, hcw1, nw1, out1, hcw2, nw2, out2, eps)
+//   Fused dual mHC read + RMSNorm for MoE layers (shortcut + attn_x):
+//   reads streams[tk, 0..3, 0..3072] ONCE, computes both RMSNorms in registers
+//   with a single bar.sync!
+//   grid = (n_tok, 1), block = 256
+// ---------------------------------------------------------------------
+.visible .entry nemo_hc_read_norm_dual_3k(
+    .param .u64 p_streams,
+    .param .u64 p_hcw1, .param .u64 p_nw1, .param .u64 p_out1,
+    .param .u64 p_hcw2, .param .u64 p_nw2, .param .u64 p_out2,
+    .param .f32 p_eps)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %me, %lane, %warp, %tk, %t, %r, %sm;
+    .reg .b64 %sbase, %obase, %nw, %a, %off;
+    .reg .f32 %hw1_<3>, %hw2_<3>, %u1_<12>, %u2_<12>, %v<4>, %ss1, %ss2, %ft, %inv1, %inv2, %eps;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %tk, %ctaid.x;
+    ld.param.f32 %eps, [p_eps];
+    mov.u32 %sm, ng_sm;
+
+    ld.param.u64 %a, [p_hcw1];
+    ld.global.nc.f32 %hw1_0, [%a];
+    ld.global.nc.f32 %hw1_1, [%a + 4];
+    ld.global.nc.f32 %hw1_2, [%a + 8];
+    ld.param.u64 %a, [p_hcw2];
+    ld.global.nc.f32 %hw2_0, [%a];
+    ld.global.nc.f32 %hw2_1, [%a + 4];
+    ld.global.nc.f32 %hw2_2, [%a + 8];
+
+    mul.wide.u32 %off, %tk, 36864;
+    ld.param.u64 %sbase, [p_streams];
+    add.u64 %sbase, %sbase, %off;
+    shl.b32 %t, %me, 4;
+    cvt.u64.u32 %off, %t;
+    add.u64 %sbase, %sbase, %off;
+
+    mov.f32 %ss1, 0f00000000;
+    mov.f32 %ss2, 0f00000000;
+#rep c 0 3
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%sbase + $(c * 4096)];
+#rep j 0 4
+    mul.f32 %u1_$(4 * c + j), %hw1_0, %v$(j);
+    mul.f32 %u2_$(4 * c + j), %hw2_0, %v$(j);
+#endrep
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%sbase + $(12288 + c * 4096)];
+#rep j 0 4
+    fma.rn.f32 %u1_$(4 * c + j), %hw1_1, %v$(j), %u1_$(4 * c + j);
+    fma.rn.f32 %u2_$(4 * c + j), %hw2_1, %v$(j), %u2_$(4 * c + j);
+#endrep
+    ld.global.v4.f32 {%v0, %v1, %v2, %v3}, [%sbase + $(24576 + c * 4096)];
+#rep j 0 4
+    fma.rn.f32 %u1_$(4 * c + j), %hw1_2, %v$(j), %u1_$(4 * c + j);
+    fma.rn.f32 %u2_$(4 * c + j), %hw2_2, %v$(j), %u2_$(4 * c + j);
+    fma.rn.f32 %ss1, %u1_$(4 * c + j), %u1_$(4 * c + j), %ss1;
+    fma.rn.f32 %ss2, %u2_$(4 * c + j), %u2_$(4 * c + j), %ss2;
+#endrep
+#endrep
+
+    #WARPSUM %ss1, %r, %ft
+    #WARPSUM %ss2, %r, %ft
+    setp.eq.u32 %p, %lane, 0;
+    shl.b32 %t, %warp, 2;
+    add.u32 %t, %t, %sm;
+    @%p st.shared.f32 [%t], %ss1;
+    @%p st.shared.f32 [%t + 32], %ss2;
+    bar.sync 0;
+
+    mov.f32 %ss1, 0f00000000;
+    mov.f32 %ss2, 0f00000000;
+#rep w 0 8
+    ld.shared.f32 %ft, [%sm + $(4 * w)];
+    add.f32 %ss1, %ss1, %ft;
+    ld.shared.f32 %ft, [%sm + $(32 + 4 * w)];
+    add.f32 %ss2, %ss2, %ft;
+#endrep
+    mul.f32 %ss1, %ss1, $(f32 0.0003255208333333333);
+    add.f32 %ss1, %ss1, %eps;
+    sqrt.rn.f32 %ss1, %ss1;
+    rcp.rn.f32 %inv1, %ss1;
+
+    mul.f32 %ss2, %ss2, $(f32 0.0003255208333333333);
+    add.f32 %ss2, %ss2, %eps;
+    sqrt.rn.f32 %ss2, %ss2;
+    rcp.rn.f32 %inv2, %ss2;
+
+    shl.b32 %t, %me, 4;
+    cvt.u64.u32 %off, %t;
+    mul.wide.u32 %a, %tk, 12288;
+    add.u64 %a, %a, %off;
+
+    ld.param.u64 %obase, [p_out1];
+    add.u64 %obase, %obase, %a;
+    ld.param.u64 %nw, [p_nw1];
+    add.u64 %nw, %nw, %off;
+#rep c 0 3
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%nw + $(c * 4096)];
+#rep j 0 4
+    mul.f32 %u1_$(4 * c + j), %u1_$(4 * c + j), %inv1;
+    mul.f32 %u1_$(4 * c + j), %u1_$(4 * c + j), %v$(j);
+#endrep
+    st.global.v4.f32 [%obase + $(c * 4096)], {%u1_$(4 * c), %u1_$(4 * c + 1), %u1_$(4 * c + 2), %u1_$(4 * c + 3)};
+#endrep
+
+    ld.param.u64 %obase, [p_out2];
+    add.u64 %obase, %obase, %a;
+    ld.param.u64 %nw, [p_nw2];
+    add.u64 %nw, %nw, %off;
+#rep c 0 3
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%nw + $(c * 4096)];
+#rep j 0 4
+    mul.f32 %u2_$(4 * c + j), %u2_$(4 * c + j), %inv2;
+    mul.f32 %u2_$(4 * c + j), %u2_$(4 * c + j), %v$(j);
+#endrep
+    st.global.v4.f32 [%obase + $(c * 4096)], {%u2_$(4 * c), %u2_$(4 * c + 1), %u2_$(4 * c + 2), %u2_$(4 * c + 3)};
+#endrep
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_hc_write_read_norm_3k(streams, mix, ww, u, hcw, nw, out, eps)
+//   Fused mHC write (in-place streams mix+add) + immediately following mHC
+//   read + RMSNorm (e.g. mixer output -> FFN input, 32 layers/pass).
+//   Eliminates full 3-stream write->read global round-trip & 1 launch/layer!
+//   grid = (n_tok, 1), block = 256
+// ---------------------------------------------------------------------
+.visible .entry nemo_hc_write_read_norm_3k(
+    .param .u64 p_streams, .param .u64 p_mix, .param .u64 p_ww, .param .u64 p_u,
+    .param .u64 p_hcw, .param .u64 p_nw, .param .u64 p_out, .param .f32 p_eps)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %me, %lane, %warp, %tk, %t, %r, %sm;
+    .reg .b64 %sbase, %ubase, %obase, %nw, %ma, %wa, %a, %off;
+    .reg .f32 %hw<3>, %x<12>, %u<4>, %sa<4>, %sb<4>, %sc<4>, %o<4>, %m0, %m1, %m2, %w, %ss, %ft, %inv, %eps;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %tk, %ctaid.x;
+    ld.param.f32 %eps, [p_eps];
+    mov.u32 %sm, ng_sm;
+
+    ld.param.u64 %a, [p_hcw];
+    ld.global.nc.f32 %hw0, [%a];
+    ld.global.nc.f32 %hw1, [%a + 4];
+    ld.global.nc.f32 %hw2, [%a + 8];
+    ld.param.u64 %ma, [p_mix];
+    ld.param.u64 %wa, [p_ww];
+
+    shl.b32 %t, %me, 4;
+    cvt.u64.u32 %off, %t;
+    mul.wide.u32 %a, %tk, 36864;
+    ld.param.u64 %sbase, [p_streams];
+    add.u64 %sbase, %sbase, %a;
+    add.u64 %sbase, %sbase, %off;
+
+    mul.wide.u32 %a, %tk, 12288;
+    ld.param.u64 %ubase, [p_u];
+    add.u64 %ubase, %ubase, %a;
+    add.u64 %ubase, %ubase, %off;
+
+    mov.f32 %ss, 0f00000000;
+#rep c 0 3
+    ld.global.v4.f32 {%u0, %u1, %u2, %u3}, [%ubase + $(c * 4096)];
+    ld.global.v4.f32 {%sa0, %sa1, %sa2, %sa3}, [%sbase + $(c * 4096)];
+    ld.global.v4.f32 {%sb0, %sb1, %sb2, %sb3}, [%sbase + $(12288 + c * 4096)];
+    ld.global.v4.f32 {%sc0, %sc1, %sc2, %sc3}, [%sbase + $(24576 + c * 4096)];
+
+    // j = 0
+    ld.global.nc.f32 %w, [%wa];
+    ld.global.nc.f32 %m0, [%ma];
+    ld.global.nc.f32 %m1, [%ma + 4];
+    ld.global.nc.f32 %m2, [%ma + 8];
+#rep k 0 4
+    mul.f32 %o$(k), %w, %u$(k);
+    fma.rn.f32 %o$(k), %m0, %sa$(k), %o$(k);
+    fma.rn.f32 %o$(k), %m1, %sb$(k), %o$(k);
+    fma.rn.f32 %o$(k), %m2, %sc$(k), %o$(k);
+    mul.f32 %x$(4 * c + k), %hw0, %o$(k);
+#endrep
+    st.global.v4.f32 [%sbase + $(c * 4096)], {%o0, %o1, %o2, %o3};
+
+    // j = 1
+    ld.global.nc.f32 %w, [%wa + 4];
+    ld.global.nc.f32 %m0, [%ma + 12];
+    ld.global.nc.f32 %m1, [%ma + 16];
+    ld.global.nc.f32 %m2, [%ma + 20];
+#rep k 0 4
+    mul.f32 %o$(k), %w, %u$(k);
+    fma.rn.f32 %o$(k), %m0, %sa$(k), %o$(k);
+    fma.rn.f32 %o$(k), %m1, %sb$(k), %o$(k);
+    fma.rn.f32 %o$(k), %m2, %sc$(k), %o$(k);
+    fma.rn.f32 %x$(4 * c + k), %hw1, %o$(k), %x$(4 * c + k);
+#endrep
+    st.global.v4.f32 [%sbase + $(12288 + c * 4096)], {%o0, %o1, %o2, %o3};
+
+    // j = 2
+    ld.global.nc.f32 %w, [%wa + 8];
+    ld.global.nc.f32 %m0, [%ma + 24];
+    ld.global.nc.f32 %m1, [%ma + 28];
+    ld.global.nc.f32 %m2, [%ma + 32];
+#rep k 0 4
+    mul.f32 %o$(k), %w, %u$(k);
+    fma.rn.f32 %o$(k), %m0, %sa$(k), %o$(k);
+    fma.rn.f32 %o$(k), %m1, %sb$(k), %o$(k);
+    fma.rn.f32 %o$(k), %m2, %sc$(k), %o$(k);
+    fma.rn.f32 %x$(4 * c + k), %hw2, %o$(k), %x$(4 * c + k);
+    fma.rn.f32 %ss, %x$(4 * c + k), %x$(4 * c + k), %ss;
+#endrep
+    st.global.v4.f32 [%sbase + $(24576 + c * 4096)], {%o0, %o1, %o2, %o3};
+#endrep
+
+    #WARPSUM %ss, %r, %ft
+    setp.eq.u32 %p, %lane, 0;
+    shl.b32 %t, %warp, 2;
+    add.u32 %t, %t, %sm;
+    @%p st.shared.f32 [%t], %ss;
+    bar.sync 0;
+
+    mov.f32 %ss, 0f00000000;
+#rep w 0 8
+    ld.shared.f32 %ft, [%sm + $(4 * w)];
+    add.f32 %ss, %ss, %ft;
+#endrep
+    mul.f32 %ss, %ss, $(f32 0.0003255208333333333);
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %inv, %ss;
+
+    mul.wide.u32 %a, %tk, 12288;
+    ld.param.u64 %obase, [p_out];
+    add.u64 %obase, %obase, %a;
+    add.u64 %obase, %obase, %off;
+    ld.param.u64 %nw, [p_nw];
+    add.u64 %nw, %nw, %off;
+
+#rep c 0 3
+    ld.global.nc.v4.f32 {%o0, %o1, %o2, %o3}, [%nw + $(c * 4096)];
+#rep k 0 4
+    mul.f32 %x$(4 * c + k), %x$(4 * c + k), %inv;
+    mul.f32 %x$(4 * c + k), %x$(4 * c + k), %o$(k);
+#endrep
+    st.global.v4.f32 [%obase + $(c * 4096)], {%x$(4 * c), %x$(4 * c + 1), %x$(4 * c + 2), %x$(4 * c + 3)};
+#endrep
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_moe_combine_norm_768(exp_y, wts, norm_w, out, k, eps)
+//   Fused MoE weighted combine + RMSNorm for dim == 768, k <= 32.
+//   256 threads x 3 elements = 768 -> all 3 floats stay in registers!
+//   grid = (n_tok, 1), block = 256
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 nmc_sm[160];      // warp sums[8] (32 B) | wts[32] (128 B)
+
+.visible .entry nemo_moe_combine_norm_768(
+    .param .u64 p_ey, .param .u64 p_wts, .param .u64 p_nw, .param .u64 p_out,
+    .param .u32 p_k, .param .f32 p_eps)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %me, %lane, %warp, %tk, %k, %j, %t, %r, %sm, %smw;
+    .reg .b64 %ebase, %obase, %nw, %a, %off;
+    .reg .f32 %v<3>, %w, %e, %ss, %ft, %inv, %eps;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %tk, %ctaid.x;
+    ld.param.u32 %k, [p_k];
+    ld.param.f32 %eps, [p_eps];
+    mov.u32 %sm, nmc_sm;
+    add.u32 %smw, %sm, 32;
+
+    setp.lt.u32 %p, %me, %k;
+    @!%p bra L_wdone;
+    mad.lo.u32 %t, %tk, %k, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_wts];
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %w, [%a];
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %smw;
+    st.shared.f32 [%t], %w;
+L_wdone:
+    bar.sync 0;
+
+    // exp_y base: ((tk * k) * 768 + me) * 4
+    mul.lo.u32 %t, %tk, %k;
+    mad.lo.u32 %t, %t, 768, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %ebase, [p_ey];
+    add.u64 %ebase, %ebase, %off;
+
+    mov.f32 %v0, 0f00000000;
+    mov.f32 %v1, 0f00000000;
+    mov.f32 %v2, 0f00000000;
+    mov.u32 %j, 0;
+L_j:
+    setp.ge.u32 %p, %j, %k;
+    @%p bra L_norm;
+    shl.b32 %t, %j, 2;
+    add.u32 %t, %t, %smw;
+    ld.shared.f32 %w, [%t];
+    ld.global.f32 %e, [%ebase];
+    fma.rn.f32 %v0, %w, %e, %v0;
+    ld.global.f32 %e, [%ebase + 1024];
+    fma.rn.f32 %v1, %w, %e, %v1;
+    ld.global.f32 %e, [%ebase + 2048];
+    fma.rn.f32 %v2, %w, %e, %v2;
+    add.u64 %ebase, %ebase, 3072;       // 768 * 4
+    add.u32 %j, %j, 1;
+    bra L_j;
+
+L_norm:
+    mul.f32 %ss, %v0, %v0;
+    fma.rn.f32 %ss, %v1, %v1, %ss;
+    fma.rn.f32 %ss, %v2, %v2, %ss;
+    #WARPSUM %ss, %r, %ft
+    setp.eq.u32 %p, %lane, 0;
+    shl.b32 %t, %warp, 2;
+    add.u32 %t, %t, %sm;
+    @%p st.shared.f32 [%t], %ss;
+    bar.sync 0;
+
+    mov.f32 %ss, 0f00000000;
+#rep w 0 8
+    ld.shared.f32 %ft, [%sm + $(4 * w)];
+    add.f32 %ss, %ss, %ft;
+#endrep
+    mul.f32 %ss, %ss, $(f32 0.0013020833333333333);  // 1 / 768
+    add.f32 %ss, %ss, %eps;
+    sqrt.rn.f32 %ss, %ss;
+    rcp.rn.f32 %inv, %ss;
+
+    mul.wide.u32 %off, %me, 4;
+    ld.param.u64 %nw, [p_nw];
+    add.u64 %nw, %nw, %off;
+    mad.lo.u32 %t, %tk, 768, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %obase, [p_out];
+    add.u64 %obase, %obase, %off;
+
+    ld.global.nc.f32 %w, [%nw];
+    mul.f32 %v0, %v0, %inv;
+    mul.f32 %v0, %v0, %w;
+    st.global.f32 [%obase], %v0;
+
+    ld.global.nc.f32 %w, [%nw + 1024];
+    mul.f32 %v1, %v1, %inv;
+    mul.f32 %v1, %v1, %w;
+    st.global.f32 [%obase + 1024], %v1;
+
+    ld.global.nc.f32 %w, [%nw + 2048];
+    mul.f32 %v2, %v2, %inv;
+    mul.f32 %v2, %v2, %w;
+    st.global.f32 [%obase + 2048], %v2;
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_hc_write_add_3(streams, mix, write_w, u, b, ne)
+//   Fused (u + b) + 3-stream mHC write (v4.f32 fast path for ns == 3, ne % 4 == 0).
+//   Eliminates standalone add(u, sh_out) + round-trip across 28 MoE layers!
+//   grid = (ceil(ne / 1024), n_tok), block = 256
+// ---------------------------------------------------------------------
+.visible .entry nemo_hc_write_add_3(
+    .param .u64 p_streams, .param .u64 p_mix, .param .u64 p_ww,
+    .param .u64 p_u, .param .u64 p_b, .param .u32 p_ne)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %i4, %tk, %ne, %t;
+    .reg .b64 %s0p, %s1p, %s2p, %a, %off, %sstride;
+    .reg .f32 %u<4>, %b<4>, %sa<4>, %sb<4>, %sc<4>, %o<4>, %m0, %m1, %m2, %w;
+
+    #GIDX %i4, %t
+    shl.b32 %i4, %i4, 2;
+    mov.u32 %tk, %ctaid.y;
+    ld.param.u32 %ne, [p_ne];
+    setp.ge.u32 %p, %i4, %ne;
+    @%p bra L_exit;
+
+    mad.lo.u32 %t, %tk, %ne, %i4;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_u];
+    add.u64 %a, %a, %off;
+    ld.global.v4.f32 {%u0, %u1, %u2, %u3}, [%a];
+    ld.param.u64 %a, [p_b];
+    add.u64 %a, %a, %off;
+    ld.global.v4.f32 {%b0, %b1, %b2, %b3}, [%a];
+    add.f32 %u0, %u0, %b0;
+    add.f32 %u1, %u1, %b1;
+    add.f32 %u2, %u2, %b2;
+    add.f32 %u3, %u3, %b3;
+
+    mul.lo.u32 %t, %tk, 3;
+    mad.lo.u32 %t, %t, %ne, %i4;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %s0p, [p_streams];
+    add.u64 %s0p, %s0p, %off;
+    mul.wide.u32 %sstride, %ne, 4;
+    add.u64 %s1p, %s0p, %sstride;
+    add.u64 %s2p, %s1p, %sstride;
+
+    ld.global.v4.f32 {%sa0, %sa1, %sa2, %sa3}, [%s0p];
+    ld.global.v4.f32 {%sb0, %sb1, %sb2, %sb3}, [%s1p];
+    ld.global.v4.f32 {%sc0, %sc1, %sc2, %sc3}, [%s2p];
+
+    ld.param.u64 %a, [p_mix];
+    ld.param.u64 %off, [p_ww];
+
+#rep j 0 3
+    ld.global.nc.f32 %w, [%off + $(4 * j)];
+    ld.global.nc.f32 %m0, [%a + $(12 * j)];
+    ld.global.nc.f32 %m1, [%a + $(12 * j + 4)];
+    ld.global.nc.f32 %m2, [%a + $(12 * j + 8)];
+#rep c 0 4
+    mul.f32 %o$(c), %w, %u$(c);
+    fma.rn.f32 %o$(c), %m0, %sa$(c), %o$(c);
+    fma.rn.f32 %o$(c), %m1, %sb$(c), %o$(c);
+    fma.rn.f32 %o$(c), %m2, %sc$(c), %o$(c);
+#endrep
+    st.global.v4.f32 [%s$(j)p], {%o0, %o1, %o2, %o3};
+#endrep
+L_exit:
+    ret;
+}

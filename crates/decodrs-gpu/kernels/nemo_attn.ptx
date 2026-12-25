@@ -1,0 +1,787 @@
+// Lightning Indexer + Sparse MQA kernels for NemoChonk-Nano-95B-A7B-Preview:
+//   - nemo_idx_score:  computes signed indexer score per visible key and maps
+//                      f32 -> order-preserving u32 for radix top-k
+//   - nemo_idx_topk:   exact radix top-k (reusing q4_topk_radix.inc + q4_topk_out.inc)
+//   - nemo_mqa_sparse: sparse/dense causal MQA (n_head_kv = 1, hd <= 256) -> attn_merge
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+// Shared memory for nemo_idx_score: q[8*128] (4096 B) + w[8] (32 B)
+.shared .align 16 .b8 nis_sm[4128];
+
+// ---------------------------------------------------------------------
+// nemo_idx_score(q_idx, k_cache, w_idx, sc_u32, n_tok, n_kv, idx_h, idx_d,
+//                top_k, w_scale, sc_stride)
+//   grid = (ceil(n_kv / 128), n_tok), block = 128
+//   Supports idx_h * idx_d <= 1024, idx_h <= 8.
+// ---------------------------------------------------------------------
+.visible .entry nemo_idx_score(
+    .param .u64 p_q, .param .u64 p_k, .param .u64 p_w, .param .u64 p_sc,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_ih, .param .u32 p_id,
+    .param .u32 p_topk, .param .f32 p_wscale, .param .u32 p_scs)
+.maxntid 128, 1, 1
+{
+    .reg .pred %p;
+    .reg .b32 %me, %tk, %ik, %nkv, %ntok, %nvis, %topk, %ih, %id, %qtot, %h, %i, %t, %u;
+    .reg .b32 %smq, %smw, %bits, %mask;
+    .reg .b64 %a, %kbase, %off;
+    .reg .f32 %wscale, %acc, %dot, %qv, %kv, %wv;
+
+    mov.u32 %me, %tid.x;
+    mov.u32 %tk, %ctaid.y;
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %topk, [p_topk];
+    sub.u32 %nvis, %nkv, %ntok;
+    add.u32 %nvis, %nvis, %tk;
+    add.u32 %nvis, %nvis, 1;
+    setp.le.u32 %p, %nvis, %topk;
+    @%p bra L_exit;
+
+    ld.param.u32 %ih, [p_ih];
+    ld.param.u32 %id, [p_id];
+    ld.param.f32 %wscale, [p_wscale];
+    mul.lo.u32 %qtot, %ih, %id;
+
+    mov.u32 %smq, nis_sm;
+    add.u32 %smw, %smq, 4096;
+
+    // Load q_idx[tk, 0..ih*id] -> smq
+    mul.lo.u32 %t, %tk, %qtot;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_q];
+    add.u64 %a, %a, %off;
+    mov.u32 %i, %me;
+L_lq:
+    setp.ge.u32 %p, %i, %qtot;
+    @%p bra L_lq_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %kbase, %a, %off;
+    ld.global.nc.f32 %qv, [%kbase];
+    shl.b32 %t, %i, 2;
+    add.u32 %t, %t, %smq;
+    st.shared.f32 [%t], %qv;
+    add.u32 %i, %i, 128;
+    bra L_lq;
+L_lq_done:
+
+    // Load w_idx[tk, 0..ih] * wscale -> smw
+    setp.ge.u32 %p, %me, %ih;
+    @%p bra L_lw_done;
+    mad.lo.u32 %t, %tk, %ih, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_w];
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %wv, [%a];
+    mul.f32 %wv, %wv, %wscale;
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %smw;
+    st.shared.f32 [%t], %wv;
+L_lw_done:
+    bar.sync 0;
+
+    #GIDX %ik, %t
+    setp.ge.u32 %p, %ik, %nvis;
+    @%p bra L_exit;
+
+    mul.lo.u32 %t, %ik, %id;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %kbase, [p_k];
+    add.u64 %kbase, %kbase, %off;
+
+    mov.f32 %acc, 0f00000000;
+    mov.u32 %h, 0;
+L_h:
+    setp.ge.u32 %p, %h, %ih;
+    @%p bra L_h_done;
+    mul.lo.u32 %u, %h, %id;
+    shl.b32 %u, %u, 2;
+    add.u32 %u, %u, %smq;
+    mov.f32 %dot, 0f00000000;
+    mov.u64 %a, %kbase;
+    mov.u32 %i, 0;
+L_d:
+    setp.ge.u32 %p, %i, %id;
+    @%p bra L_d_done;
+    ld.shared.f32 %qv, [%u];
+    ld.global.nc.f32 %kv, [%a];
+    fma.rn.f32 %dot, %qv, %kv, %dot;
+    add.u32 %u, %u, 4;
+    add.u64 %a, %a, 4;
+    add.u32 %i, %i, 1;
+    bra L_d;
+L_d_done:
+    max.f32 %dot, %dot, 0f00000000;
+    shl.b32 %t, %h, 2;
+    add.u32 %t, %t, %smw;
+    ld.shared.f32 %wv, [%t];
+    fma.rn.f32 %acc, %dot, %wv, %acc;
+    add.u32 %h, %h, 1;
+    bra L_h;
+L_h_done:
+    // Order-preserving f32 -> u32 bijection (handles negative scores too)
+    mov.b32 %bits, %acc;
+    shr.s32 %mask, %bits, 31;
+    or.b32 %mask, %mask, 0x80000000;
+    xor.b32 %bits, %bits, %mask;
+
+    ld.param.u32 %t, [p_scs];
+    mad.lo.u32 %t, %tk, %t, %ik;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_sc];
+    add.u64 %a, %a, %off;
+    st.global.u32 [%a], %bits;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_idx_score_t8(q_idx, k_cache, w_idx, sc_u32, n_tok, n_kv, top_k,
+//                   w_scale, sc_stride)
+//   Fast tiled scorer for idx_h == 4, idx_d == 128.
+//   One CTA (128 threads = 4 warps) handles RT = 8 query tokens and
+//   16 keys (4 keys per warp). Each warp loads k_cache[ik, 0..128] via
+//   100%-coalesced v4.f32 (lane l owns dims 4l..4l+3), dots against
+//   q_idx[0..8][0..4][0..128] in 16 KiB shared memory (0 bank conflicts).
+//   grid = (ceil(n_kv / 16), ceil(n_tok / 8)), block = 128
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 nis8_sm[16512];   // q[8][4][128] (16384 B) | w[8][4] (128 B)
+
+.visible .entry nemo_idx_score_t8(
+    .param .u64 p_q, .param .u64 p_k, .param .u64 p_w, .param .u64 p_sc,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_topk,
+    .param .f32 p_wscale, .param .u32 p_scs)
+.maxntid 128, 1, 1
+{
+    .reg .pred %p, %lane0;
+    .reg .b32 %me, %lane, %warp, %t0, %cnt, %ntok, %nkv, %topk, %scs, %nvis_max, %nvis;
+    .reg .b32 %ik0, %ik, %ki, %rt, %i, %t, %u, %smq, %smw, %bits, %mask;
+    .reg .b64 %a, %kbase, %scbase, %off;
+    .reg .f32 %wscale, %k<4>, %q<4>, %acc, %dot, %ft, %wv;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    setp.eq.u32 %lane0, %lane, 0;
+
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %topk, [p_topk];
+    ld.param.u32 %scs, [p_scs];
+    ld.param.f32 %wscale, [p_wscale];
+
+    mov.u32 %t0, %ctaid.y;
+    shl.b32 %t0, %t0, 3;               // t0 = ctaid.y * 8
+    sub.u32 %cnt, %ntok, %t0;
+    min.u32 %cnt, %cnt, 8;
+
+    // Max visible key across the cnt tokens in this tile
+    sub.u32 %nvis_max, %nkv, %ntok;
+    add.u32 %nvis_max, %nvis_max, %t0;
+    add.u32 %nvis_max, %nvis_max, %cnt;
+    setp.le.u32 %p, %nvis_max, %topk;
+    @%p bra L_exit;
+
+    // First key owned by this CTA: ctaid.x * 16
+    mov.u32 %ik0, %ctaid.x;
+    shl.b32 %ik0, %ik0, 4;
+    setp.ge.u32 %p, %ik0, %nvis_max;
+    @%p bra L_exit;
+
+    mov.u32 %smq, nis8_sm;
+    add.u32 %smw, %smq, 16384;
+
+    // Load q_idx[t0..t0+cnt][4][128] -> smq (128 threads x v4.f32 = 512 f32 = 1 token per iter)
+    ld.param.u64 %a, [p_q];
+    shl.b32 %t, %t0, 9;                // t0 * 512
+    shl.b32 %u, %me, 2;
+    add.u32 %t, %t, %u;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %a, %off;
+    mov.u32 %rt, 0;
+L_lq:
+    setp.ge.u32 %p, %rt, %cnt;
+    @%p bra L_lw;
+    ld.global.nc.v4.f32 {%q0, %q1, %q2, %q3}, [%a];
+    shl.b32 %u, %rt, 11;               // rt * 2048 B
+    shl.b32 %t, %me, 4;
+    add.u32 %u, %u, %t;
+    add.u32 %u, %u, %smq;
+    st.shared.v4.f32 [%u], {%q0, %q1, %q2, %q3};
+    add.u64 %a, %a, 2048;
+    add.u32 %rt, %rt, 1;
+    bra L_lq;
+
+L_lw:
+    // Load w_idx[t0..t0+cnt][4] * wscale -> smw (up to 32 floats)
+    shl.b32 %t, %cnt, 2;
+    setp.ge.u32 %p, %me, %t;
+    @%p bra L_sync;
+    shl.b32 %u, %t0, 2;
+    add.u32 %u, %u, %me;
+    mul.wide.u32 %off, %u, 4;
+    ld.param.u64 %a, [p_w];
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %wv, [%a];
+    mul.f32 %wv, %wv, %wscale;
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %smw;
+    st.shared.f32 [%t], %wv;
+L_sync:
+    bar.sync 0;
+
+    ld.param.u64 %kbase, [p_k];
+    ld.param.u64 %scbase, [p_sc];
+
+    // Each warp handles 4 keys: ik = ik0 + warp + 4*ki (ki = 0..3)
+    mov.u32 %ki, 0;
+L_ki:
+    setp.ge.u32 %p, %ki, 4;
+    @%p bra L_exit;
+    shl.b32 %ik, %ki, 2;
+    add.u32 %ik, %ik, %warp;
+    add.u32 %ik, %ik, %ik0;
+    setp.ge.u32 %p, %ik, %nvis_max;
+    @%p bra L_exit;
+
+    // 100%-coalesced v4 load of k_cache[ik, 4*lane .. 4*lane+3]
+    shl.b32 %t, %ik, 7;                // ik * 128
+    shl.b32 %u, %lane, 2;
+    add.u32 %t, %t, %u;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %kbase, %off;
+    ld.global.nc.v4.f32 {%k0, %k1, %k2, %k3}, [%a];
+
+    // Loop over the cnt query tokens
+    mov.u32 %rt, 0;
+L_rt:
+    setp.ge.u32 %p, %rt, %cnt;
+    @%p bra L_ki_next;
+    sub.u32 %nvis, %nkv, %ntok;
+    add.u32 %nvis, %nvis, %t0;
+    add.u32 %nvis, %nvis, %rt;
+    add.u32 %nvis, %nvis, 1;
+    setp.le.u32 %p, %nvis, %topk;
+    @%p bra L_rt_next;
+    setp.ge.u32 %p, %ik, %nvis;
+    @%p bra L_rt_next;
+
+    shl.b32 %u, %rt, 11;               // rt * 2048 B
+    shl.b32 %t, %lane, 4;              // lane * 16 B
+    add.u32 %u, %u, %t;
+    add.u32 %u, %u, %smq;
+    shl.b32 %i, %rt, 4;                // rt * 16 B in smw
+    add.u32 %i, %i, %smw;
+
+    mov.f32 %acc, 0f00000000;
+#rep h 0 4
+    ld.shared.v4.f32 {%q0, %q1, %q2, %q3}, [%u + $(h * 512)];
+    mul.f32 %dot, %k0, %q0;
+    fma.rn.f32 %dot, %k1, %q1, %dot;
+    fma.rn.f32 %dot, %k2, %q2, %dot;
+    fma.rn.f32 %dot, %k3, %q3, %dot;
+    #WARPSUM %dot, %t, %ft
+    max.f32 %dot, %dot, 0f00000000;
+    ld.shared.f32 %wv, [%i + $(h * 4)];
+    fma.rn.f32 %acc, %dot, %wv, %acc;
+#endrep
+
+    @!%lane0 bra L_rt_next;
+    mov.b32 %bits, %acc;
+    shr.s32 %mask, %bits, 31;
+    or.b32 %mask, %mask, 0x80000000;
+    xor.b32 %bits, %bits, %mask;
+
+    add.u32 %t, %t0, %rt;
+    mad.lo.u32 %t, %t, %scs, %ik;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %scbase, %off;
+    st.global.u32 [%a], %bits;
+
+L_rt_next:
+    add.u32 %rt, %rt, 1;
+    bra L_rt;
+L_ki_next:
+    add.u32 %ki, %ki, 1;
+    bra L_ki;
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_idx_score_t16(q_idx, k_cache, w_idx, sc_u32, n_tok, n_kv, top_k,
+//                    w_scale, sc_stride)
+//   Register-tiled FP32 scorer for idx_h == 4, idx_d == 128, n_tok >= 4.
+//   Zero warp shuffles, 100% coalesced global K loads & score stores.
+//   One CTA (128 threads = 4 warps) handles 32 consecutive keys (tx=lane)
+//   and 16 query tokens (4 per warp, 4 heads -> 16 FP32 accumulators/thread).
+//   Streams d in 4 chunks of 32 through 12.7 KiB bank-conflict-free smem.
+//   grid = (ceil(n_kv / 32), ceil(n_tok / 16)), block = 128
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 nis16_sm[12672];  // smk[32][33] (4224 B) | smq[16][4][32] (8192 B) | smw[16][4] (256 B)
+
+.visible .entry nemo_idx_score_t16(
+    .param .u64 p_q, .param .u64 p_k, .param .u64 p_w, .param .u64 p_sc,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_topk,
+    .param .f32 p_wscale, .param .u32 p_scs)
+.maxntid 128, 1, 1
+{
+    .reg .pred %p, %p_k, %p_q;
+    .reg .b32 %me, %tx, %ty, %t0, %cnt, %ntok, %nkv, %topk, %scs, %nvis_max, %nvis;
+    .reg .b32 %ik0, %ik, %lk, %ld, %qh, %qd, %dk0, %di, %r_loc, %h_loc, %rt;
+    .reg .b32 %smk, %smq, %smw, %s, %pk_s, %pq_s, %t, %u, %bits, %mask;
+    .reg .b64 %qbase, %kbase, %scbase, %a, %off;
+    .reg .f32 %wscale, %d<16>, %v<8>, %kv, %qv, %acc, %ft, %wv;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %tx, %me, 31;
+    shr.u32 %ty, %me, 5;
+
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %topk, [p_topk];
+    ld.param.u32 %scs, [p_scs];
+    ld.param.f32 %wscale, [p_wscale];
+
+    mov.u32 %t0, %ctaid.y;
+    shl.b32 %t0, %t0, 4;                // t0 = ctaid.y * 16
+    sub.u32 %cnt, %ntok, %t0;
+    min.u32 %cnt, %cnt, 16;
+
+    sub.u32 %nvis_max, %nkv, %ntok;
+    add.u32 %nvis_max, %nvis_max, %t0;
+    add.u32 %nvis_max, %nvis_max, %cnt;
+    setp.le.u32 %p, %nvis_max, %topk;
+    @%p bra L16_exit;
+
+    mov.u32 %ik0, %ctaid.x;
+    shl.b32 %ik0, %ik0, 5;              // ik0 = ctaid.x * 32
+    setp.ge.u32 %p, %ik0, %nvis_max;
+    @%p bra L16_exit;
+
+    mov.u32 %smk, nis16_sm;
+    add.u32 %smq, %smk, 4224;
+    add.u32 %smw, %smk, 12416;
+
+    // Load w_idx[t0..t0+cnt][4] * wscale -> smw (up to 64 floats)
+    shl.b32 %t, %cnt, 2;
+    setp.ge.u32 %p, %me, %t;
+    @%p bra L16_init;
+    shl.b32 %u, %t0, 2;
+    add.u32 %u, %u, %me;
+    mul.wide.u32 %off, %u, 4;
+    ld.param.u64 %a, [p_w];
+    add.u64 %a, %a, %off;
+    ld.global.nc.f32 %wv, [%a];
+    mul.f32 %wv, %wv, %wscale;
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %smw;
+    st.shared.f32 [%t], %wv;
+
+L16_init:
+    ld.param.u64 %qbase, [p_q];
+    ld.param.u64 %kbase, [p_k];
+    ld.param.u64 %scbase, [p_sc];
+
+#rep i 0 16
+    mov.f32 %d$(i), 0f00000000;
+#endrep
+
+    shr.u32 %lk, %me, 2;                // 0..31 key within tile
+    and.b32 %ld, %me, 3;
+    shl.b32 %ld, %ld, 3;                // 0, 8, 16, 24 dim within 32-chunk
+    add.u32 %t, %ik0, %lk;
+    setp.lt.u32 %p_k, %t, %nvis_max;
+
+    shr.u32 %qh, %me, 3;                // 0..15 (4 toks x 4 heads)
+    and.b32 %qd, %me, 7;
+    shl.b32 %qd, %qd, 2;                // 0, 4, ..., 28
+
+    mov.u32 %dk0, 0;
+L16_d0:
+    .pragma "nounroll";
+    // 1. Cooperative coalesced K[32][32] -> transposed smk[d_sub][k_sub] (stride 33)
+    @!%p_k bra L16_kzero;
+    add.u32 %t, %ik0, %lk;
+    shl.b32 %t, %t, 7;                  // (ik0 + lk) * 128
+    add.u32 %t, %t, %dk0;
+    add.u32 %t, %t, %ld;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %kbase, %off;
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    ld.global.nc.v4.f32 {%v4, %v5, %v6, %v7}, [%a + 16];
+    bra L16_kst;
+L16_kzero:
+    mov.f32 %v0, 0f00000000; mov.f32 %v1, 0f00000000;
+    mov.f32 %v2, 0f00000000; mov.f32 %v3, 0f00000000;
+    mov.f32 %v4, 0f00000000; mov.f32 %v5, 0f00000000;
+    mov.f32 %v6, 0f00000000; mov.f32 %v7, 0f00000000;
+L16_kst:
+    mul.lo.u32 %s, %ld, 132;
+    shl.b32 %t, %lk, 2;
+    add.u32 %s, %s, %t;
+    add.u32 %s, %s, %smk;
+#rep i 0 8
+    st.shared.f32 [%s + $(i * 132)], %v$(i);
+#endrep
+
+    // 2. Cooperative coalesced Q[16][4][32] -> smq[rt][h][d_sub]
+    shr.u32 %r_loc, %qh, 2;             // 0..3
+    and.b32 %h_loc, %qh, 3;             // 0..3
+#rep qb 0 4
+    add.u32 %rt, %r_loc, $(qb * 4);
+    setp.lt.u32 %p_q, %rt, %cnt;
+    @!%p_q bra L16_qz$(qb);
+    add.u32 %t, %t0, %rt;
+    shl.b32 %t, %t, 2;
+    add.u32 %t, %t, %h_loc;
+    shl.b32 %t, %t, 7;                  // ((t0+rt)*4 + h_loc) * 128
+    add.u32 %t, %t, %dk0;
+    add.u32 %t, %t, %qd;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %qbase, %off;
+    ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%a];
+    bra L16_qst$(qb);
+L16_qz$(qb):
+    mov.f32 %v0, 0f00000000; mov.f32 %v1, 0f00000000;
+    mov.f32 %v2, 0f00000000; mov.f32 %v3, 0f00000000;
+L16_qst$(qb):
+    shl.b32 %s, %rt, 2;
+    add.u32 %s, %s, %h_loc;
+    shl.b32 %s, %s, 7;                  // (rt*4 + h_loc) * 128 B
+    shl.b32 %t, %qd, 2;
+    add.u32 %s, %s, %t;
+    add.u32 %s, %s, %smq;
+    st.shared.v4.f32 [%s], {%v0, %v1, %v2, %v3};
+#endrep
+
+    bar.sync 0;
+
+    // 3. 32-dim dot products: 0 warp shuffles, uniform warp-broadcast Q reads
+    shl.b32 %t, %tx, 2;
+    add.u32 %pk_s, %smk, %t;
+    shl.b32 %t, %ty, 11;                // ty * 2048 B (4 tokens * 512 B)
+    add.u32 %pq_s, %smq, %t;
+
+    mov.u32 %di, 0;
+L16_di:
+    .pragma "nounroll";
+#rep u 0 4
+    ld.shared.f32 %kv, [%pk_s + $(u * 132)];
+#rep r 0 4
+#rep h 0 4
+    ld.shared.f32 %qv, [%pq_s + $(r * 512 + h * 128 + u * 4)];
+    fma.rn.f32 %d$(r * 4 + h), %qv, %kv, %d$(r * 4 + h);
+#endrep
+#endrep
+#endrep
+    add.u32 %pk_s, %pk_s, 528;          // 4 * 132 B
+    add.u32 %pq_s, %pq_s, 16;           // 4 * 4 B
+    add.u32 %di, %di, 4;
+    setp.lt.u32 %p, %di, 32;
+    @%p bra L16_di;
+
+    bar.sync 0;
+    add.u32 %dk0, %dk0, 32;
+    setp.lt.u32 %p, %dk0, 128;
+    @%p bra L16_d0;
+
+    // 4. Coalesced epilogue: 32 lanes write 32 consecutive keys
+    add.u32 %ik, %ik0, %tx;
+#rep r 0 4
+    shl.b32 %rt, %ty, 2;
+    add.u32 %rt, %rt, $(r);
+    setp.ge.u32 %p, %rt, %cnt;
+    @%p bra L16_ep$(r);
+    sub.u32 %nvis, %nkv, %ntok;
+    add.u32 %nvis, %nvis, %t0;
+    add.u32 %nvis, %nvis, %rt;
+    add.u32 %nvis, %nvis, 1;
+    setp.le.u32 %p, %nvis, %topk;
+    @%p bra L16_ep$(r);
+    setp.ge.u32 %p, %ik, %nvis;
+    @%p bra L16_ep$(r);
+
+    shl.b32 %s, %rt, 4;                 // rt * 16 B in smw
+    add.u32 %s, %s, %smw;
+    mov.f32 %acc, 0f00000000;
+#rep h 0 4
+    max.f32 %ft, %d$(r * 4 + h), 0f00000000;
+    ld.shared.f32 %wv, [%s + $(h * 4)];
+    fma.rn.f32 %acc, %ft, %wv, %acc;
+#endrep
+    mov.b32 %bits, %acc;
+    shr.s32 %mask, %bits, 31;
+    or.b32 %mask, %mask, 0x80000000;
+    xor.b32 %bits, %bits, %mask;
+
+    add.u32 %t, %t0, %rt;
+    mad.lo.u32 %t, %t, %scs, %ik;
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %a, %scbase, %off;
+    st.global.u32 [%a], %bits;
+L16_ep$(r):
+#endrep
+
+L16_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_idx_topk(sc, scs, n_kv, n_tok, ntop, sel)
+//   Exact radix top-k over u32-encoded scores, writing top ntop indices
+//   in ascending order (ties -> lower key index).
+//   grid = (n_tok, 1), block = 512
+// ---------------------------------------------------------------------
+#def NT 512
+#def KPT 32
+#def NW $(NT / 32)
+#def NB 2048
+#def FD_OFF $(NB * 4)
+#def WE_OFF $(FD_OFF + 16)
+#def WS_OFF $(WE_OFF + NW * 4)
+.shared .align 16 .b8 ntk_sm[$(WS_OFF + NW * 4)];
+
+.visible .entry nemo_idx_topk(
+    .param .u64 p_sc, .param .u32 p_scs, .param .u32 p_nkv,
+    .param .u32 p_ntok, .param .u32 p_ntop, .param .u64 p_sel)
+.maxntid 512, 1, 1
+{
+    .reg .pred %p, %q, %eq, %gt, %take, %inreg, %wempty;
+    .reg .b32 %kr<$(KPT)>;
+    .reg .b32 %me, %lane, %warp, %t, %nvis, %ntop, %need, %prefix, %mask, %j, %j0, %key, %e, %u, %w, %base;
+    .reg .b32 %c, %x, %v, %run, %b, %lt, %bal, %pre, %ebase, %obase, %tot, %off32;
+    .reg .b64 %a, %off, %row, %row2;
+
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    mov.u32 %t, %ctaid.x;
+    mov.u32 %base, ntk_sm;
+    ld.param.u32 %u, [p_nkv];
+    ld.param.u32 %e, [p_ntok];
+    sub.u32 %nvis, %u, %e;
+    add.u32 %nvis, %nvis, %t;
+    add.u32 %nvis, %nvis, 1;
+    ld.param.u32 %ntop, [p_ntop];
+    setp.le.u32 %p, %nvis, %ntop;
+    @%p bra L_exit;
+    ld.param.u32 %e, [p_scs];
+    mul.lo.u32 %e, %e, %t;
+    mul.wide.u32 %off, %e, 4;
+    ld.param.u64 %row, [p_sc];
+    add.u64 %row, %row, %off;
+    setp.le.u32 %inreg, %nvis, $(NT * KPT);
+    mul.lo.u32 %j, %warp, $(32 * KPT);
+    setp.ge.u32 %wempty, %j, %nvis;
+#rep k 0 KPT
+    mov.u32 %kr$(k), 0;
+#endrep
+    @!%inreg bra L_noreg;
+    mul.lo.u32 %j, %me, $(KPT);
+    setp.ge.u32 %p, %j, %nvis;
+    @%p bra L_noreg;
+    mul.wide.u32 %off, %j, 4;
+    add.u64 %a, %row, %off;
+#rep k 0 KPT / 4
+    ld.global.v4.u32 {%kr$(4 * k), %kr$(4 * k + 1), %kr$(4 * k + 2), %kr$(4 * k + 3)}, [%a + $(16 * k)];
+#endrep
+#rep k 0 KPT
+    add.u32 %u, %j, $(k);
+    setp.ge.u32 %p, %u, %nvis;
+    @%p mov.u32 %kr$(k), 0;
+#endrep
+L_noreg:
+    mov.u32 %need, %ntop;
+    mov.u32 %prefix, 0;
+    mov.u32 %mask, 0;
+#include "q4_topk_radix.inc"
+#include "q4_topk_out.inc"
+L_exit:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// nemo_mqa_sparse(q, kc, vc, sel, part, n_tok, n_kv, n_head, hd, top_k,
+//                 scale, nsplit, klen)
+//   MQA (n_head_kv == 1, hd <= 256) attending either 0..vis (when vis <= top_k)
+//   or sel[tk, 0..top_k] (when vis > top_k). Writes attn_merge partials.
+//   grid = (n_head * nsplit, n_tok), block = 256
+// ---------------------------------------------------------------------
+.shared .align 16 .b8 nma_sm[1088];   // q[256] (1024 B) | score[8] (32 B) | idx[8] (32 B)
+
+.visible .entry nemo_mqa_sparse(
+    .param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_sel,
+    .param .u64 p_part,
+    .param .u32 p_ntok, .param .u32 p_nkv, .param .u32 p_nhead, .param .u32 p_hd,
+    .param .u32 p_topk, .param .f32 p_scale, .param .u32 p_nsplit, .param .u32 p_klen)
+.maxntid 256, 1, 1
+{
+    .reg .pred %p, %valid, %own, %lane0, %sparse, %dv<8>;
+    .reg .f32 %kf<8>;
+    .reg .b32 %me, %lane, %warp, %hd, %h, %sp, %tk, %nh, %topk, %vis, %tot, %j, %jend, %jj, %kidx, %c, %t, %u, %r, %base;
+    .reg .b64 %kb, %vb, %srow, %a, %off, %kstride;
+    .reg .f32 %m, %l, %acc, %f, %ft, %s, %mnew, %pj, %v, %scale;
+    .reg .f32 %sc<8>;
+    .reg .b16 %hh;
+
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %nh, [p_nhead];
+    ld.param.u32 %topk, [p_topk];
+    ld.param.f32 %scale, [p_scale];
+    mov.u32 %me, %tid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    setp.eq.u32 %lane0, %lane, 0;
+    setp.lt.u32 %own, %me, %hd;
+    mov.u32 %base, nma_sm;
+    ld.param.u32 %t, [p_nsplit];
+    mov.u32 %u, %ctaid.x;
+    div.u32 %h, %u, %t;
+    rem.u32 %sp, %u, %t;
+    mov.u32 %tk, %ctaid.y;
+
+    // Visible key count and sparse flag
+    ld.param.u32 %t, [p_nkv];
+    ld.param.u32 %u, [p_ntok];
+    sub.u32 %vis, %t, %u;
+    add.u32 %vis, %vis, %tk;
+    add.u32 %vis, %vis, 1;
+    setp.gt.u32 %sparse, %vis, %topk;
+    selp.u32 %tot, %topk, %vis, %sparse;
+
+    ld.param.u32 %t, [p_klen];
+    mul.lo.u32 %j, %sp, %t;
+    add.u32 %jend, %j, %t;
+    min.u32 %jend, %jend, %tot;
+
+    // sel row pointer for token tk
+    mul.lo.u32 %t, %tk, %topk;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %srow, [p_sel];
+    add.u64 %srow, %srow, %off;
+
+    // q -> shared
+    mad.lo.u32 %t, %tk, %nh, %h;
+    mul.lo.u32 %t, %t, %hd;
+    add.u32 %t, %t, %me;
+    mul.wide.u32 %off, %t, 4;
+    ld.param.u64 %a, [p_q];
+    add.u64 %a, %a, %off;
+    shl.b32 %t, %me, 2;
+    add.u32 %t, %t, %base;
+    @%own ld.global.f32 %f, [%a];
+    @%own st.shared.f32 [%t], %f;
+    bar.sync 0;
+
+    ld.param.u64 %kb, [p_kc];
+    ld.param.u64 %vb, [p_vc];
+    mul.wide.u32 %kstride, %hd, 2;
+
+    mov.f32 %m, 0fFF800000;
+    mov.f32 %l, 0f00000000;
+    mov.f32 %acc, 0f00000000;
+    setp.ge.u32 %p, %j, %jend;
+    @%p bra L_store;
+
+L_chunk:
+    add.u32 %jj, %j, %warp;
+    setp.lt.u32 %valid, %jj, %jend;
+    add.u32 %t, %jend, -1;
+    min.u32 %jj, %jj, %t;
+    mov.u32 %kidx, %jj;
+    @!%sparse bra L_kidx_done;
+    mul.wide.u32 %off, %jj, 4;
+    add.u64 %a, %srow, %off;
+    ld.global.nc.u32 %kidx, [%a];
+L_kidx_done:
+    shl.b32 %t, %warp, 2;
+    add.u32 %t, %t, %base;
+    @%lane0 st.shared.u32 [%t + 1056], %kidx;
+
+    cvt.u64.u32 %off, %kidx;
+    mul.lo.u64 %off, %off, %kstride;
+    add.u64 %a, %kb, %off;
+    mul.wide.u32 %off, %lane, 2;
+    add.u64 %a, %a, %off;
+    shl.b32 %r, %lane, 2;
+    add.u32 %r, %r, %base;
+#rep i 0 8
+    add.u32 %c, %lane, $(32 * i);
+    setp.lt.u32 %dv$(i), %c, %hd;
+    mov.f32 %kf$(i), 0f00000000;
+    @%dv$(i) ld.global.nc.u16 %hh, [%a + $(64 * i)];
+    @%dv$(i) cvt.f32.f16 %kf$(i), %hh;
+#endrep
+    mov.f32 %s, 0f00000000;
+#rep i 0 8
+    mov.f32 %ft, 0f00000000;
+    @%dv$(i) ld.shared.f32 %ft, [%r + $(128 * i)];
+    fma.rn.f32 %s, %kf$(i), %ft, %s;
+#endrep
+    #WARPSUM %s, %t, %ft
+    mul.f32 %s, %s, %scale;
+    mov.f32 %f, 0fFF800000;
+    selp.f32 %s, %s, %f, %valid;
+    shl.b32 %t, %warp, 2;
+    add.u32 %t, %t, %base;
+    @%lane0 st.shared.f32 [%t + 1024], %s;
+    bar.sync 0;
+
+    @!%own bra L_b_done;
+    mov.f32 %mnew, %m;
+#rep w 0 8
+    ld.shared.f32 %sc$(w), [%base + $(1024 + 4 * w)];
+    max.f32 %mnew, %mnew, %sc$(w);
+#endrep
+    sub.f32 %f, %m, %mnew;
+    #EXP %f, %f
+    mul.f32 %acc, %acc, %f;
+    mul.f32 %l, %l, %f;
+    mov.f32 %m, %mnew;
+#rep w 0 8
+    ld.shared.u32 %kidx, [%base + $(1056 + 4 * w)];
+    cvt.u64.u32 %off, %kidx;
+    mul.lo.u64 %off, %off, %kstride;
+    add.u64 %a, %vb, %off;
+    mul.wide.u32 %off, %me, 2;
+    add.u64 %a, %a, %off;
+    ld.global.nc.u16 %hh, [%a];
+    cvt.f32.f16 %v, %hh;
+    sub.f32 %pj, %sc$(w), %m;
+    #EXP %pj, %pj
+    add.u32 %jj, %j, $(w);
+    setp.lt.u32 %p, %jj, %jend;
+    selp.f32 %pj, %pj, 0f00000000, %p;
+    fma.rn.f32 %acc, %pj, %v, %acc;
+    add.f32 %l, %l, %pj;
+#endrep
+L_b_done:
+    bar.sync 0;
+    add.u32 %j, %j, 8;
+    setp.lt.u32 %p, %j, %jend;
+    @%p bra L_chunk;
+
+L_store:
+    // part[((tk * nh + h) * nsplit + sp) * (hd + 2)] = { m, l, acc[0..hd] }
+    ld.param.u32 %t, [p_nsplit];
+    mad.lo.u32 %u, %tk, %nh, %h;
+    mad.lo.u32 %u, %u, %t, %sp;
+    add.u32 %t, %hd, 2;
+    mul.lo.u32 %u, %u, %t;
+    mul.wide.u32 %off, %u, 4;
+    ld.param.u64 %a, [p_part];
+    add.u64 %a, %a, %off;
+    setp.eq.u32 %p, %me, 0;
+    @%p st.global.f32 [%a], %m;
+    @%p st.global.f32 [%a + 4], %l;
+    @!%own bra L_exit;
+    mul.wide.u32 %off, %me, 4;
+    add.u64 %a, %a, %off;
+    st.global.f32 [%a + 8], %acc;
+L_exit:
+    ret;
+}

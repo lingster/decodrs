@@ -375,6 +375,96 @@ pub fn linear_q_moe_unfused<B: Backend + ?Sized>(be: &mut B, m: &QMoe) -> Result
     be.linear_q_glu_down(&m.sh_gate, &m.sh_up, &m.sh_down, m.x, m.sh_gu, m.sh_y, m.n_rows)
 }
 
+/// Arguments of [`Backend::nemo_gdp`]: Householder-r Gated DeltaNet + SiLU gate + per-head RMSNorm.
+#[derive(Clone, Copy, Debug)]
+pub struct NemoGdpArgs {
+    /// `[n_tok, ch]` f32 output of `conv_silu`.
+    pub qkv: View,
+    /// `[n_tok, h * v]` f32 raw gate `wg(x)`.
+    pub gate: View,
+    /// `[n_tok, h]` f32 raw decay logits.
+    pub alpha: View,
+    /// `[n_tok, r * h]` f32 raw write gates (`[t][step][head]`).
+    pub beta: View,
+    /// `[h]` f32 `ssm_dt.bias`.
+    pub dt_bias: View,
+    /// `[h]` f32 `ssm_a`.
+    pub a: View,
+    /// `[h * v]` f32 `ssm_norm.weight`.
+    pub norm: View,
+    /// `[h, v, d]` f32 recurrent state, updated in place.
+    pub state: View,
+    /// `[n_tok, h * v]` f32 output.
+    pub out: View,
+    pub n_tok: usize,
+    pub h: usize,
+    pub d: usize,
+    pub v: usize,
+    pub r: usize,
+    pub decay_min: f32,
+    pub eps_l2: f32,
+    pub eps_norm: f32,
+}
+
+/// Arguments of [`Backend::nemo_idx_select`]: Lightning Indexer scoring + top-k selection.
+#[derive(Clone, Copy, Debug)]
+pub struct NemoIdxSelectArgs {
+    /// `[n_tok, idx_h, idx_d]` f32 indexer queries.
+    pub q_idx: View,
+    /// `[n_kv, idx_d]` f32 cached indexer keys.
+    pub k_cache: View,
+    /// `[n_tok, idx_h]` f32 raw indexer head weights.
+    pub w_idx: View,
+    /// `[n_tok, top_k]` u32 selected key positions (ascending, written when `pos + 1 > top_k`).
+    pub sel: View,
+    pub n_tok: usize,
+    pub n_kv: usize,
+    pub idx_h: usize,
+    pub idx_d: usize,
+    pub top_k: usize,
+    pub w_scale: f32,
+}
+
+/// Arguments of [`Backend::nemo_mqa_sparse`]: causal MQA (`n_head_kv == 1`) with optional top-k selection.
+#[derive(Clone, Copy, Debug)]
+pub struct NemoSparseAttnArgs {
+    /// `[n_tok, n_head, hd]` f32 queries.
+    pub q: View,
+    /// `[n_kv, hd]` f16 key cache.
+    pub k_cache: View,
+    /// `[n_kv, hd]` f16 value cache.
+    pub v_cache: View,
+    /// `[n_tok, top_k]` u32 selected key indices for rows with `pos + 1 > top_k`.
+    pub sel: View,
+    /// `[n_tok, n_head, hd]` f32 output.
+    pub out: View,
+    pub n_tok: usize,
+    pub n_kv: usize,
+    pub n_head: usize,
+    pub hd: usize,
+    pub top_k: usize,
+    pub scale: f32,
+}
+
+/// Arguments of [`Backend::nemo_moe_route`]: sigmoid/bias top-k expert routing.
+#[derive(Clone, Copy, Debug)]
+pub struct NemoMoeRouteArgs {
+    /// `[n_tok, n_exp]` f32 router logits.
+    pub logits: View,
+    /// Optional `[n_exp]` f32 router bias.
+    pub bias: Option<View>,
+    /// `[n_tok, k]` u32 selected expert indices.
+    pub ids: View,
+    /// `[n_tok, k]` f32 expert weights.
+    pub wts: View,
+    pub n_tok: usize,
+    pub n_exp: usize,
+    pub k: usize,
+    pub scale: f32,
+    pub norm: bool,
+    pub bias_on_logits: bool,
+}
+
 /// The op-level GPU adapter. A different vendor implements this trait with
 /// its own kernels; model code is written against it only.
 pub trait Backend {
@@ -539,6 +629,20 @@ pub trait Backend {
     /// (see [`host::mrope_table`]).
     fn rope(&mut self, x: View, cs: View, n_tok: usize, n_head: usize, hd: usize, n_rot: usize) -> Result<()>;
 
+    /// Rotary embedding, in place, NORM (adjacent) pairing (`LLAMA_ROPE_TYPE_NORM`):
+    /// `(x[2*i], x[2*i + 1]) -> (x0*cos - x1*sin, x0*sin + x1*cos)`.
+    fn rope_norm(&mut self, x: View, cs: View, n_tok: usize, n_head: usize, hd: usize, n_rot: usize) -> Result<()> {
+        let _ = (x, cs, n_tok, n_head, hd, n_rot);
+        Err(Error::Unavailable(format!("{}: rope_norm not implemented", self.name())))
+    }
+
+    /// In-place logit scaling and optional tanh softcap:
+    /// `x[i] = softcap > 0 ? softcap * tanh(x[i] * scale / softcap) : x[i] * scale`.
+    fn logit_softcap(&mut self, x: View, n: usize, scale: f32, softcap: f32) -> Result<()> {
+        let _ = (x, n, scale, softcap);
+        Err(Error::Unavailable(format!("{}: logit_softcap not implemented", self.name())))
+    }
+
     /// Convert `n` f32 at `x` to IEEE f16 (round to nearest even) at `dst`.
     /// This is how K/V rows are appended to a KV cache.
     fn store_f16(&mut self, x: View, dst: View, n: usize) -> Result<()>;
@@ -557,6 +661,123 @@ pub trait Backend {
     ///
     /// `out[t, h, :] = sum_j softmax_j(scale * <q[t,h], K[j,kvh]>) * V[j,kvh]`
     fn attention(&mut self, a: &AttnArgs) -> Result<()>;
+
+    /// Causal attention with an optional sliding window `swa` (`swa == 0` means full causal).
+    /// Query `t` at position `p = n_kv - n_tok + t` attends `max(0, p + 1 - swa) ..= p`.
+    fn attention_swa(&mut self, a: &AttnArgs, swa: usize) -> Result<()> {
+        if swa == 0 || a.n_kv <= swa {
+            self.attention(a)
+        } else {
+            Err(Error::Unavailable(format!("{}: attention_swa not implemented", self.name())))
+        }
+    }
+
+    /// Fused `attention_swa` + optional `sigmoid(gate)` epilogue (`gate: [n_tok, n_head * hd]`).
+    fn attention_swa_gated(&mut self, a: &AttnArgs, swa: usize, gate: Option<View>) -> Result<()> {
+        self.attention_swa(a, swa)?;
+        if let Some(g) = gate {
+            let nq = a.n_head * a.hd;
+            self.sigmoid_mul(g, nq, a.out, a.out, a.n_tok, nq)?;
+        }
+        Ok(())
+    }
+
+    /// Fused Muse-Glimmer attention prep: QK-RMSNorm + optional adjacent-pair RoPE
+    /// + f16 K/V cache append. Bit-equivalent to the primitive sequence.
+    #[allow(clippy::too_many_arguments)]
+    fn muse_attn_prep(
+        &mut self,
+        q: View,
+        k: View,
+        v: View,
+        q_norm: View,
+        k_norm: View,
+        cs: View,
+        k_dst: View,
+        v_dst: View,
+        n_tok: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        hd: usize,
+        eps: f32,
+        do_rope: bool,
+    ) -> Result<()> {
+        let nkv = n_head_kv * hd;
+        self.norm(NormKind::Rms, q, hd, q, n_tok * n_head, hd, Some(q_norm), eps)?;
+        self.norm(NormKind::Rms, k, hd, k, n_tok * n_head_kv, hd, Some(k_norm), eps)?;
+        if do_rope {
+            self.rope_norm(q, cs, n_tok, n_head, hd, hd)?;
+            self.rope_norm(k, cs, n_tok, n_head_kv, hd, hd)?;
+        }
+        self.store_f16(k, k_dst, n_tok * nkv)?;
+        self.store_f16(v, v_dst, n_tok * nkv)
+    }
+
+    /// Fused Muse-Glimmer unpack + attention prep from packed `[n_tok, 2*nq + 2*nkv]`
+    /// `qkvg` buffer: writes normed/roped Q to `q_out`, f16 K/V to `k_dst`/`v_dst`,
+    /// and contiguous Gate to `g_out`.
+    #[allow(clippy::too_many_arguments)]
+    fn muse_qkvg_prep(
+        &mut self,
+        qkvg: View,
+        q_out: View,
+        k_tmp: View,
+        v_tmp: View,
+        g_out: View,
+        q_norm: View,
+        k_norm: View,
+        cs: View,
+        k_dst: View,
+        v_dst: View,
+        n_tok: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        hd: usize,
+        eps: f32,
+        do_rope: bool,
+    ) -> Result<()> {
+        let nq = n_head * hd;
+        let nkv = n_head_kv * hd;
+        let stride = 2 * nq + 2 * nkv;
+        for t in 0..n_tok {
+            let base = qkvg.add_f32(t * stride);
+            self.copy(base, q_out.add_f32(t * nq), nq * 4)?;
+            self.copy(base.add_f32(nq), k_tmp.add_f32(t * nkv), nkv * 4)?;
+            self.copy(base.add_f32(nq + nkv), v_tmp.add_f32(t * nkv), nkv * 4)?;
+            self.copy(base.add_f32(nq + 2 * nkv), g_out.add_f32(t * nq), nq * 4)?;
+        }
+        self.muse_attn_prep(q_out, k_tmp, v_tmp, q_norm, k_norm, cs, k_dst, v_dst, n_tok, n_head, n_head_kv, hd, eps, do_rope)
+    }
+
+    /// Fused post-RMSNorm + residual add: `x[t, i] += rms_norm(o[t], w, eps)[i]`.
+    fn muse_rms_add(&mut self, o: View, w: View, x: View, n_tok: usize, dim: usize, eps: f32) -> Result<()> {
+        self.norm(NormKind::Rms, o, dim, o, n_tok, dim, Some(w), eps)?;
+        self.add(x, o, x, n_tok * dim)
+    }
+
+    /// Fused post-RMSNorm + residual add + next pre-RMSNorm:
+    /// `x[t] += rms(o[t], post_eps) * post_w; h[t] = rms(x[t], next_eps) * next_w`.
+    #[allow(clippy::too_many_arguments)]
+    fn muse_rms_add_norm(
+        &mut self,
+        o: View,
+        post_w: View,
+        x: View,
+        next_w: View,
+        h: View,
+        n_tok: usize,
+        dim: usize,
+        post_eps: f32,
+        next_eps: f32,
+    ) -> Result<()> {
+        self.muse_rms_add(o, post_w, x, n_tok, dim, post_eps)?;
+        self.norm(NormKind::Rms, x, dim, h, n_tok, dim, Some(next_w), next_eps)
+    }
+
+    /// Pause/resume CUDA-graph pass replay when supported (no-op on CPU).
+    fn set_replay_paused(&mut self, _paused: bool) -> Result<()> {
+        Ok(())
+    }
 
     // ---------------------------------------------------- gated delta net
 
@@ -1205,5 +1426,141 @@ pub trait Backend {
     /// row, value)` pairs.
     fn top_candidates_rows(&mut self, x: View, n: usize, k: usize, n_rows: usize) -> Result<Vec<Vec<(u32, f32)>>> {
         (0..n_rows).map(|r| self.top_candidates(x.add_f32(r * n), n, k)).collect()
+    }
+
+    // --------------------------------------------------------- nemochonk
+
+    /// mHC stream read + RMSNorm: `u[t, i] = sum_k hc_w[k] * streams[t, k, i]`,
+    /// `out[t] = rms_norm(u[t], norm_w, eps)`. `streams: [n_tok, n_streams, n_embd]`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_read_norm(&mut self, streams: View, hc_w: View, norm_w: View, out: View, n_tok: usize, n_embd: usize, n_streams: usize, eps: f32) -> Result<()> {
+        let _ = (streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps);
+        Err(Error::Unavailable(format!("{}: nemo_hc_read_norm not implemented", self.name())))
+    }
+
+    /// Fused dual mHC stream read + RMSNorm (reads `streams` once for two heads).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_read_norm_dual(
+        &mut self,
+        streams: View,
+        hc_w1: View,
+        norm_w1: View,
+        out1: View,
+        hc_w2: View,
+        norm_w2: View,
+        out2: View,
+        n_tok: usize,
+        n_embd: usize,
+        n_streams: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.nemo_hc_read_norm(streams, hc_w1, norm_w1, out1, n_tok, n_embd, n_streams, eps)?;
+        self.nemo_hc_read_norm(streams, hc_w2, norm_w2, out2, n_tok, n_embd, n_streams, eps)
+    }
+
+    /// mHC in-place stream mix + write: `s_new[t, j, i] = sum_k mix[j*ns + k] * s[t, k, i] + write_w[j] * u[t, i]`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_write(&mut self, streams: View, mix: View, write_w: View, u: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        let _ = (streams, mix, write_w, u, n_tok, n_embd, n_streams);
+        Err(Error::Unavailable(format!("{}: nemo_hc_write not implemented", self.name())))
+    }
+
+    /// Fused `(u + b)` + mHC in-place stream mix + write (may leave `u` unmodified).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_write_add(&mut self, streams: View, mix: View, write_w: View, u: View, b: View, n_tok: usize, n_embd: usize, n_streams: usize) -> Result<()> {
+        self.add(u, b, u, n_tok * n_embd)?;
+        self.nemo_hc_write(streams, mix, write_w, u, n_tok, n_embd, n_streams)
+    }
+
+    /// Fused mHC in-place stream mix + write followed immediately by mHC read + RMSNorm.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_hc_write_read_norm(
+        &mut self,
+        streams: View,
+        mix: View,
+        write_w: View,
+        u: View,
+        hc_w: View,
+        norm_w: View,
+        out: View,
+        n_tok: usize,
+        n_embd: usize,
+        n_streams: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.nemo_hc_write(streams, mix, write_w, u, n_tok, n_embd, n_streams)?;
+        self.nemo_hc_read_norm(streams, hc_w, norm_w, out, n_tok, n_embd, n_streams, eps)
+    }
+
+    /// Mean-subtracted LayerNorm with weight and bias: `out = ((x - mean) / sqrt(var + eps)) * weight + bias`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_layer_norm(&mut self, x: View, weight: View, bias: View, out: View, n_rows: usize, dim: usize, eps: f32) -> Result<()> {
+        let _ = (x, weight, bias, out, n_rows, dim, eps);
+        Err(Error::Unavailable(format!("{}: nemo_layer_norm not implemented", self.name())))
+    }
+
+    /// In-place softcapped ReLU²: `x[i] = max(0, cap > 0 ? cap * tanh(x[i] / cap) : x[i])^2`.
+    fn nemo_relu_clamp_sqr(&mut self, x: View, n: usize, cap: f32) -> Result<()> {
+        let _ = (x, n, cap);
+        Err(Error::Unavailable(format!("{}: nemo_relu_clamp_sqr not implemented", self.name())))
+    }
+
+    /// Fused softcapped ReLU² + dense quantized down-projection.
+    /// Note: may leave `x` unmodified on backends that fuse activation into `q8_act`.
+    fn nemo_linear_q_rcsqr_down(&mut self, w: &QMat, x: View, y: View, n_rows: usize, cap: f32) -> Result<()> {
+        if n_rows == 0 {
+            return Ok(());
+        }
+        self.nemo_relu_clamp_sqr(x, n_rows * w.cols, cap)?;
+        self.linear_q(w, x, y, n_rows)
+    }
+
+    /// Fused softcapped ReLU² + expert down-projection (`x_per_slot = true`).
+    /// Note: may leave `x` unmodified on backends that fuse activation into `q8_act`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_experts_rcsqr_down(&mut self, w: &QMat, x: View, ids: View, k: usize, y: View, n_rows: usize, cap: f32) -> Result<()> {
+        if n_rows == 0 || k == 0 {
+            return Ok(());
+        }
+        self.nemo_relu_clamp_sqr(x, n_rows * k * w.cols, cap)?;
+        self.linear_q_experts(w, x, true, ids, k, y, n_rows)
+    }
+
+    /// Sigmoid + bias top-k MoE routing (`ids: [n_tok, k] u32`, `wts: [n_tok, k] f32`).
+    fn nemo_moe_route(&mut self, a: &NemoMoeRouteArgs) -> Result<()> {
+        let _ = a;
+        Err(Error::Unavailable(format!("{}: nemo_moe_route not implemented", self.name())))
+    }
+
+    /// Weighted sum of `k` expert outputs: `out[t, i] = sum_j wts[t, j] * exp_y[t, j, i]`.
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_combine(&mut self, exp_y: View, wts: View, out: View, n_tok: usize, k: usize, dim: usize) -> Result<()> {
+        let _ = (exp_y, wts, out, n_tok, k, dim);
+        Err(Error::Unavailable(format!("{}: nemo_moe_combine not implemented", self.name())))
+    }
+
+    /// Fused MoE weighted combine + RMSNorm (`norm_w: [dim]`).
+    #[allow(clippy::too_many_arguments)]
+    fn nemo_moe_combine_norm(&mut self, exp_y: View, wts: View, norm_w: View, out: View, n_tok: usize, k: usize, dim: usize, eps: f32) -> Result<()> {
+        self.nemo_moe_combine(exp_y, wts, out, n_tok, k, dim)?;
+        self.norm(NormKind::Rms, out, dim, out, n_tok, dim, Some(norm_w), eps)
+    }
+
+    /// Householder-r Gated DeltaNet recurrence + SiLU gate + per-head RMSNorm.
+    fn nemo_gdp(&mut self, a: &NemoGdpArgs) -> Result<()> {
+        let _ = a;
+        Err(Error::Unavailable(format!("{}: nemo_gdp not implemented", self.name())))
+    }
+
+    /// Lightning Indexer scoring + top-k key selection.
+    fn nemo_idx_select(&mut self, a: &NemoIdxSelectArgs) -> Result<()> {
+        let _ = a;
+        Err(Error::Unavailable(format!("{}: nemo_idx_select not implemented", self.name())))
+    }
+
+    /// Causal MQA (`n_head_kv == 1`) with per-row top-k sparse key selection when `pos + 1 > top_k`.
+    fn nemo_mqa_sparse(&mut self, a: &NemoSparseAttnArgs) -> Result<()> {
+        let _ = a;
+        Err(Error::Unavailable(format!("{}: nemo_mqa_sparse not implemented", self.name())))
     }
 }

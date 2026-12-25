@@ -94,30 +94,87 @@ fn run(t: &[u8], mut p: usize, f: fn(u8) -> bool) -> usize {
 
 /// One of the two word alternatives starting at `p`; `first` selects
 /// `A* B+` (true) or `A+ B*` (false). Returns the end of the match.
-fn word(t: &[u8], p: usize, first: bool) -> Option<usize> {
+fn word_with(t: &[u8], p: usize, first: bool, fa: fn(u8) -> bool, fb: fn(u8) -> bool, with_contraction: bool) -> Option<usize> {
     let at = |i: usize| t.get(i).copied();
     // the optional prefix is tried first, then skipped
     let starts = [at(p).filter(|&c| is_prefix(c)).map(|_| p + 1), Some(p)];
     for s in starts.into_iter().flatten() {
-        let a_end = run(t, s, is_a);
+        let a_end = run(t, s, fa);
         let n_a = a_end - s;
         // greedy A, backing off one at a time
         let mut a = n_a as isize;
         while a >= if first { 0 } else { 1 } {
             let q = s + a as usize;
             if first {
-                if at(q).is_some_and(is_b) {
-                    let e = run(t, q, is_b);
-                    return Some(e + contraction(t, e));
+                if at(q).is_some_and(fb) {
+                    let e = run(t, q, fb);
+                    return Some(e + if with_contraction { contraction(t, e) } else { 0 });
                 }
             } else {
-                let e = run(t, q, is_b);
-                return Some(e + contraction(t, e));
+                let e = run(t, q, fb);
+                return Some(e + if with_contraction { contraction(t, e) } else { 0 });
             }
             a -= 1;
         }
     }
     None
+}
+
+fn word(t: &[u8], p: usize, first: bool) -> Option<usize> {
+    word_with(t, p, first, is_a, is_b, true)
+}
+
+/// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`
+fn is_tekken_upper(c: u8) -> bool {
+    c.is_ascii_uppercase() || matches!(c, C_UPPER | C_LETTER | C_MARK)
+}
+
+/// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`
+fn is_tekken_lower(c: u8) -> bool {
+    c.is_ascii_lowercase() || matches!(c, C_LOWER | C_LETTER | C_MARK)
+}
+
+fn token_tekken_num3(t: &[u8], p: usize) -> usize {
+    if let Some(e) = word_with(t, p, true, is_tekken_upper, is_tekken_lower, false)
+        .or_else(|| word_with(t, p, false, is_tekken_upper, is_tekken_lower, false))
+    {
+        return e;
+    }
+    // \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) — right-aligned groups of 3 digits
+    if is_num(t[p]) {
+        let end = run(t, p, is_num);
+        let rem = (end - p) % 3;
+        return p + if rem == 0 { 3 } else { rem };
+    }
+    let sym = |c: u8| !is_ws(c) && !is_letter(c) && !is_num(c);
+    for s in [p + (t[p] == b' ') as usize, p] {
+        if s < t.len() && sym(t[s]) {
+            let e = run(t, s, sym);
+            return run(t, e, |c| matches!(c, b'\r' | b'\n' | b'/'));
+        }
+        if s == p {
+            break;
+        }
+    }
+    let ws_end = run(t, p, is_ws);
+    if let Some(i) = t[p..ws_end].iter().rposition(|&c| c == b'\r' || c == b'\n') {
+        return p + i + 1;
+    }
+    if ws_end - p > 1 && ws_end < t.len() {
+        return ws_end - 1;
+    }
+    ws_end.max(p + 1)
+}
+
+/// Split `cpts` into word lengths for llama.cpp's `TEKKEN_NUM3` pre-type.
+pub fn split_tekken_num3(cpts: &[u32], out: &mut Vec<usize>) {
+    let t: Vec<u8> = cpts.iter().map(|&c| collapse(c)).collect();
+    let mut p = 0;
+    while p < t.len() {
+        let e = token_tekken_num3(&t, p);
+        out.push(e - p);
+        p = e;
+    }
 }
 
 /// Match one pre-token at `p`; returns its end.
@@ -191,5 +248,27 @@ mod tests {
         assert_eq!(split("a  \n b"), ["a", "  \n", " b"]);
         assert_eq!(split("x   "), ["x", "   "]);
         assert_eq!(split("http://a/b"), ["http", "://", "a", "/b"]);
+    }
+
+    #[test]
+    fn splits_tekken_num3() {
+        let split_t = |s: &str| -> Vec<String> {
+            let cpts: Vec<u32> = s.chars().map(|c| c as u32).collect();
+            let mut lens = Vec::new();
+            split_tekken_num3(&cpts, &mut lens);
+            let mut i = 0;
+            lens.iter()
+                .map(|&l| {
+                    let w = cpts[i..i + l].iter().map(|&c| char::from_u32(c).unwrap()).collect();
+                    i += l;
+                    w
+                })
+                .collect()
+        };
+        assert_eq!(split_t("12345"), ["12", "345"]);
+        assert_eq!(split_t("123456"), ["123", "456"]);
+        assert_eq!(split_t("1234"), ["1", "234"]);
+        assert_eq!(split_t("I'm 12345 ok"), ["I", "'m", " ", "12", "345", " ok"]);
+        assert_eq!(split_t("HelloWorld"), ["Hello", "World"]);
     }
 }

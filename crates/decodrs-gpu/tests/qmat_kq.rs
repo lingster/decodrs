@@ -11,8 +11,8 @@ use decodrs_gpu::nv::NvBackend;
 use decodrs_gpu::qmat::{random_matrix, QFmt};
 use decodrs_gpu::Backend;
 
-const K_FMTS: [QFmt; 5] = [QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs];
-const Q8_FMTS: [QFmt; 3] = [QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl];
+const K_FMTS: [QFmt; 6] = [QFmt::Q2K, QFmt::Q3K, QFmt::Q4K, QFmt::Q5K, QFmt::Q6K, QFmt::Iq4Xs];
+const Q8_FMTS: [QFmt; 4] = [QFmt::Q4_0, QFmt::Q5_0, QFmt::Iq4Nl, QFmt::Mxfp4];
 
 #[test]
 fn dense_model_shapes() {

@@ -6,6 +6,7 @@
 use std::fmt::Debug;
 
 use crate::inkling::InklingFormat;
+use crate::mistral::MistralFormat;
 use crate::qwen4::Qwen4Format;
 use crate::parser::{Delta, OutputParser, ParsedMessage, ParserConfig};
 use crate::request::GEN_PREFIX;
@@ -148,12 +149,13 @@ impl ChatFormat for QwenFormat {
 
 static GEMMA4: crate::gemma::Gemma4Format = crate::gemma::Gemma4Format;
 static INKLING: InklingFormat = InklingFormat;
+static MISTRAL: MistralFormat = MistralFormat;
 static QWEN3: crate::qwen3_format::Qwen3Format = crate::qwen3_format::Qwen3Format;
 static QWEN4: Qwen4Format = Qwen4Format;
 static QWEN: QwenFormat = QwenFormat;
 
 /// Pick the format from the chat template source (Qwen when nothing else matches).
 pub fn detect_format(template: &str) -> &'static dyn ChatFormat {
-    let all: [&'static dyn ChatFormat; 5] = [&GEMMA4, &INKLING, &QWEN3, &QWEN4, &QWEN];
+    let all: [&'static dyn ChatFormat; 6] = [&GEMMA4, &INKLING, &MISTRAL, &QWEN3, &QWEN4, &QWEN];
     all.into_iter().find(|f| f.matches(template)).unwrap_or(&QWEN)
 }

@@ -59,6 +59,7 @@ pub mod ggml_type {
     pub const Q6_K: u32 = 14;
     pub const Q4_0: u32 = 2;
     pub const Q5_0: u32 = 6;
+    pub const Q2_K: u32 = 10;
     pub const Q3_K: u32 = 11;
     pub const Q5_K: u32 = 13;
     pub const IQ3_XXS: u32 = 18;
@@ -68,6 +69,7 @@ pub mod ggml_type {
     pub const IQ4_XS: u32 = 23;
     /// Upstream llama.cpp's 2-bit format (blocks of 64, codes -1..+2).
     pub const Q2_0: u32 = 42;
+    pub const MXFP4: u32 = 39;
     pub const NVFP4: u32 = 40;
     pub const I8: u32 = 24;
     pub const I16: u32 = 25;
@@ -90,8 +92,10 @@ pub fn type_block(ggml_type: u32) -> Option<(u64, u64)> {
         I8 => (1, 1),
         I64 | F64 => (1, 8),
         Q8_0 => (32, 34),
+        Q2_K => (256, 84),
         Q4_K => (256, 144),
         Q6_K => (256, 210),
+        MXFP4 => (32, 17),
         NVFP4 => (64, 36),
         PQ2_0 => (128, 34),
         PTQ1_0 => (128, 28),
@@ -101,7 +105,6 @@ pub fn type_block(ggml_type: u32) -> Option<(u64, u64)> {
         6 => (32, 22),    // Q5_0
         7 => (32, 24),    // Q5_1
         9 => (32, 40),    // Q8_1
-        10 => (256, 84),  // Q2_K
         11 => (256, 110), // Q3_K
         13 => (256, 176), // Q5_K
         15 => (256, 292), // Q8_K
@@ -124,8 +127,10 @@ pub fn type_name(ggml_type: u32) -> &'static str {
         F32 => "F32",
         F16 => "F16",
         Q8_0 => "Q8_0",
+        Q2_K => "Q2_K",
         Q4_K => "Q4_K",
         Q6_K => "Q6_K",
+        MXFP4 => "MXFP4",
         NVFP4 => "NVFP4",
         I8 => "I8",
         I16 => "I16",

@@ -229,3 +229,92 @@ L_done:
 L_done:
     ret;
 }
+
+// ---------------------------------------------------------------------
+// rope_norm(x, cs, n_tok, n_head, hd, n_rot): in place, adjacent pairs.
+//   (x0, x1) = (x[2*i], x[2*i + 1]); (c, s) = cs[t, i, 0..2]
+//   x[2*i] = x0*c - x1*s ; x[2*i + 1] = x0*s + x1*c
+// ---------------------------------------------------------------------
+.visible .entry rope_norm(
+    .param .u64 p_x, .param .u64 p_cs, .param .u32 p_ntok,
+    .param .u32 p_nhead, .param .u32 p_hd, .param .u32 p_nrot)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %n, %t, %nh, %hd, %half, %tok, %pi, %e;
+    .reg .b64 %x, %cs, %off;
+    .reg .f32 %f0, %f1, %fc, %fs, %o0, %o1;
+    ld.param.u64 %x, [p_x];
+    ld.param.u64 %cs, [p_cs];
+    ld.param.u32 %n, [p_ntok];
+    ld.param.u32 %nh, [p_nhead];
+    ld.param.u32 %hd, [p_hd];
+    ld.param.u32 %half, [p_nrot];
+    shr.u32 %half, %half, 1;
+    #GIDX %i, %t
+    mul.lo.u32 %n, %n, %nh;
+    mul.lo.u32 %n, %n, %half;
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    rem.u32 %pi, %i, %half;
+    div.u32 %e, %i, %half;           // tok*n_head + head
+    div.u32 %tok, %e, %nh;
+    mad.lo.u32 %t, %tok, %half, %pi;
+    mul.wide.u32 %off, %t, 8;
+    add.u64 %cs, %cs, %off;
+    shl.b32 %t, %pi, 1;              // 2 * pi
+    mad.lo.u32 %t, %e, %hd, %t;      // element index of x[2*pi]
+    mul.wide.u32 %off, %t, 4;
+    add.u64 %x, %x, %off;
+    ld.global.v2.f32 {%fc, %fs}, [%cs];
+    ld.global.v2.f32 {%f0, %f1}, [%x];
+    mul.f32 %o0, %f0, %fc;
+    mul.f32 %o1, %f0, %fs;
+    mul.f32 %f0, %f1, %fs;
+    mul.f32 %f1, %f1, %fc;
+    sub.f32 %o0, %o0, %f0;
+    add.f32 %o1, %o1, %f1;
+    st.global.v2.f32 [%x], {%o0, %o1};
+L_done:
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// logit_softcap(x, n, scale, softcap): in place
+//   softcap > 0: x[i] = softcap * tanh(x[i] * scale / softcap)
+//   softcap <= 0: x[i] = x[i] * scale
+// ---------------------------------------------------------------------
+.visible .entry logit_softcap(
+    .param .u64 p_x, .param .u32 p_n, .param .f32 p_scale, .param .f32 p_sc)
+{
+    .reg .pred %p, %p_sc, %p_neg;
+    .reg .b32 %i, %n, %t;
+    .reg .b64 %x, %off;
+    .reg .f32 %fx, %scale, %sc, %z, %az, %e, %num, %den;
+    ld.param.u64 %x, [p_x];
+    ld.param.u32 %n, [p_n];
+    ld.param.f32 %scale, [p_scale];
+    ld.param.f32 %sc, [p_sc];
+    #GIDX %i, %t
+    setp.ge.u32 %p, %i, %n;
+    @%p bra L_done;
+    mul.wide.u32 %off, %i, 4;
+    add.u64 %x, %x, %off;
+    ld.global.f32 %fx, [%x];
+    mul.f32 %fx, %fx, %scale;
+    setp.gt.f32 %p_sc, %sc, 0f00000000;
+    @!%p_sc bra L_store;
+    div.rn.f32 %z, %fx, %sc;
+    setp.lt.f32 %p_neg, %z, 0f00000000;
+    abs.f32 %az, %z;
+    add.f32 %az, %az, %az;           // 2 * |z|
+    #EXPNEG %e, %az
+    sub.f32 %num, $(f32 1.0), %e;
+    add.f32 %den, $(f32 1.0), %e;
+    div.rn.f32 %fx, %num, %den;      // tanh(|z|)
+    @%p_neg neg.f32 %fx, %fx;
+    mul.f32 %fx, %fx, %sc;
+L_store:
+    st.global.f32 [%x], %fx;
+L_done:
+    ret;
+}

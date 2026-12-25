@@ -157,12 +157,15 @@ pub enum PreType {
     Qwen4,
     /// Gemma 4 (`model == "gemma4"`): SPM-style BPE on raw UTF-8.
     Gemma4,
+    /// Tekken with right-aligned 3-digit numbers (`tekken-num3`, NemoChonk):
+    /// `ignore_merges = true`, `clean_spaces = false`, `add_bos = true` default.
+    TekkenNum3,
 }
 
 impl PreType {
     /// A word that is already a vocab entry is emitted whole.
     fn ignore_merges(self) -> bool {
-        matches!(self, Self::Inkling2 | Self::Qwen4)
+        matches!(self, Self::Inkling2 | Self::Qwen4 | Self::TekkenNum3)
     }
 
     pub fn from_gguf(pre: &str) -> Result<Self, String> {
@@ -171,8 +174,9 @@ impl PreType {
             "qwen2" => Ok(Self::Qwen2),
             "inkling2" => Ok(Self::Inkling2),
             "qwen4" => Ok(Self::Qwen4),
+            "tekken-num3" => Ok(Self::TekkenNum3),
             other => Err(format!(
-                "unsupported pre-tokenizer '{other}' (implemented: qwen35, qwen2, qwen4, inkling2)"
+                "unsupported pre-tokenizer '{other}' (implemented: qwen35, qwen2, qwen4, inkling2, tekken-num3)"
             )),
         }
     }
@@ -652,6 +656,7 @@ impl Tokenizer {
             PreType::Qwen2 => pretok::split_qwen2(&cpts, lens),
             PreType::Inkling2 => pretok_gpt4o::split_gpt4o(&cpts, lens),
             PreType::Gemma4 => unreachable!(),
+            PreType::TekkenNum3 => pretok_gpt4o::split_tekken_num3(&cpts, lens),
         }
         let mut start = 0usize;
         let mut buf = Vec::new();

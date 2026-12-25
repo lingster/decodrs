@@ -38,6 +38,32 @@ impl NvBackend {
             return Ok(());
         }
         let nff = w.rows / 2;
+        if n_rows == 1
+            && w.n_mat == 1
+            && w.fmt.image() == crate::qmat::QFmt::Q4K
+            && w.scale.is_none()
+            && w.rows % 64 == 0
+            && w.rows >= 1280
+            && w.cols >= 2560
+            && self.q_kind(w.fmt, w.rows, false, n_rows) == QKernels::Mv
+        {
+            let py = self.ptr_f32(act, nff)?;
+            return self.q4k_mv1_fast(w, x, py, true);
+        }
+        if w.n_mat == 1
+            && w.fmt.image() == crate::qmat::QFmt::Q4K
+            && w.scale.is_none()
+            && w.rows % 128 == 0
+            && n_rows >= 32
+            && self.q_kind(w.fmt, w.rows, false, n_rows) == QKernels::Mma
+        {
+            let mb = w.fmt.device_mat_bytes(w.rows, w.cols);
+            let pw = self.ptr(w.buf.into(), mb)?;
+            let py = self.ptr_f32(act, n_rows * nff)?;
+            let wide128 = self.q4k_use_128x128(w, n_rows, true);
+            let (xq, xd, xs) = self.q_act_s(x, n_rows, w.cols, wide128)?;
+            return self.q4k_mma_fast(w, pw, xq, xd, xs, py, n_rows, true, wide128);
+        }
         if w.n_mat != 1 || !self.glu_fused(w, false, n_rows) {
             let gu = self.scratch("q_glu_gu", n_rows * w.rows * 4)?;
             self.linear_q_impl(w, x, gu.into(), n_rows)?;

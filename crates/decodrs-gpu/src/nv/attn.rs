@@ -1,6 +1,6 @@
 //! Attention and gated-delta-net launch logic.
 use super::{Arg, NvBackend};
-use crate::{AttnArgs, Error, GdnArgs, Result};
+use crate::{AttnArgs, Error, GdnArgs, Result, View};
 
 /// Most query heads per KV head the K/V-sharing kernel `attention_g` is
 /// unrolled for (`GMAX` in `kernels/attn.ptx`); wider groups use `attention`.
@@ -105,6 +105,13 @@ impl NvBackend {
         if self.attention_mma(a)? {
             return Ok(());
         }
+        if nh == 16 && nkv == 1 && hd == 256 {
+            let pq = self.ptr_f32(a.q, nt * nh * hd)?;
+            let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
+            let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
+            let po = self.ptr_f32(a.out, nt * nh * hd)?;
+            return self.nemo_mqa_tc_launch(pq, pk, pv, 0, po, nt, a.n_kv, 0, a.scale, a.n_kv);
+        }
         let pq = self.ptr_f32(a.q, nt * nh * hd)?;
         let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
         let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
@@ -145,6 +152,168 @@ impl NvBackend {
             0,
             &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
         )
+    }
+
+    pub(crate) fn attention_swa_impl(&mut self, a: &AttnArgs, swa: usize, gate: Option<View>) -> Result<()> {
+        let (nt, nh, nkv, hd) = (a.n_tok, a.n_head, a.n_head_kv, a.hd);
+        if nt == 0 {
+            return Ok(());
+        }
+        if nkv == 0 || nh % nkv != 0 || a.n_kv < nt || hd > 256 || hd == 0 {
+            return Err(Error::Shape("attention_swa: need n_head % n_head_kv == 0, n_kv >= n_tok, hd <= 256".into()));
+        }
+        if a.k_cache.off % 2 != 0 || a.v_cache.off % 2 != 0 {
+            return Err(Error::Shape("attention_swa: unaligned f16 cache view".into()));
+        }
+        let group = nh / nkv;
+        let pq = self.ptr_f32(a.q, nt * nh * hd)?;
+        let pk = self.ptr(a.k_cache, a.n_kv * nkv * hd * 2)?;
+        let pv = self.ptr(a.v_cache, a.n_kv * nkv * hd * 2)?;
+        let po = self.ptr_f32(a.out, nt * nh * hd)?;
+        let pg = match gate {
+            Some(g) => self.ptr_f32(g, nt * nh * hd)?,
+            None => 0,
+        };
+        // Grouped-query Tensor-Core flash attention for HD = 128, G <= 16 (Muse-Glimmer: G = 16).
+        if hd == 128 && group <= 16 && (pq | pk | pv | po) % 16 == 0 {
+            if nt >= 8 {
+                let tiles = nt.div_ceil(4);
+                self.launch(
+                    "muse_attn_pf_tc",
+                    (tiles as u32, nkv as u32),
+                    128,
+                    0,
+                    &[
+                        Arg::Ptr(pq),
+                        Arg::Ptr(pk),
+                        Arg::Ptr(pv),
+                        Arg::Ptr(po),
+                        Arg::U32(nt as u32),
+                        Arg::U32(a.n_kv as u32),
+                        Arg::U32(nh as u32),
+                        Arg::U32(nkv as u32),
+                        Arg::F32(a.scale),
+                        Arg::U32(swa as u32),
+                        Arg::U32(group as u32),
+                        Arg::Ptr(pg),
+                    ],
+                )?;
+                return Ok(());
+            }
+            let win = if swa > 0 { a.n_kv.min(swa) } else { a.n_kv };
+            let ctas_no_split = nt * nkv;
+            let nsplit = if ctas_no_split >= self.info.sm_count as usize {
+                1
+            } else {
+                let want = (4 * self.info.sm_count as usize).div_ceil(ctas_no_split);
+                want.clamp(1, (win / 64).max(1))
+            };
+            let klen = win.div_ceil(nsplit).div_ceil(32) * 32;
+            let nsplit = win.div_ceil(klen).max(1);
+            let pp = if nsplit > 1 {
+                let rec = hd + 2;
+                let part = self.scratch("attn_part", nt * nh * nsplit * rec * 4)?;
+                self.ptr(part.into(), nt * nh * nsplit * rec * 4)?
+            } else {
+                0
+            };
+            self.launch(
+                "muse_attn_tc",
+                (nsplit as u32, (nt * nkv) as u32),
+                128,
+                0,
+                &[
+                    Arg::Ptr(pq),
+                    Arg::Ptr(pk),
+                    Arg::Ptr(pv),
+                    Arg::Ptr(pp),
+                    Arg::Ptr(po),
+                    Arg::U32(nt as u32),
+                    Arg::U32(a.n_kv as u32),
+                    Arg::U32(nh as u32),
+                    Arg::U32(nkv as u32),
+                    Arg::F32(a.scale),
+                    Arg::U32(nsplit as u32),
+                    Arg::U32(klen as u32),
+                    Arg::U32(swa as u32),
+                    Arg::U32(group as u32),
+                    Arg::Ptr(pg),
+                ],
+            )?;
+            if nsplit > 1 {
+                if pg != 0 {
+                    self.launch(
+                        "attn_merge_gate",
+                        (nh as u32, nt as u32),
+                        256,
+                        0,
+                        &[Arg::Ptr(pp), Arg::Ptr(pg), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
+                    )?;
+                } else {
+                    self.launch(
+                        "attn_merge",
+                        (nh as u32, nt as u32),
+                        256,
+                        0,
+                        &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        if swa == 0 || a.n_kv <= swa {
+            self.attention_impl(a)?;
+            if let Some(g) = gate {
+                let nq = nh * hd;
+                crate::Backend::sigmoid_mul(self, g, nq, a.out, a.out, nt, nq)?;
+            }
+            return Ok(());
+        }
+        let win = a.n_kv.min(swa);
+        let want = (6 * self.info.sm_count as usize).div_ceil(nh * nt);
+        let nsplit = want.clamp(1, (win / 64).max(1));
+        let klen = win.div_ceil(nsplit).div_ceil(8) * 8;
+        let rec = hd + 2;
+        let part = self.scratch("attn_part", nt * nh * nsplit * rec * 4)?;
+        let pp = self.ptr(part.into(), nt * nh * nsplit * rec * 4)?;
+        self.launch(
+            "attention_swa",
+            ((nh * nsplit) as u32, nt as u32),
+            256,
+            0,
+            &[
+                Arg::Ptr(pq),
+                Arg::Ptr(pk),
+                Arg::Ptr(pv),
+                Arg::Ptr(pp),
+                Arg::U32(nt as u32),
+                Arg::U32(a.n_kv as u32),
+                Arg::U32(nh as u32),
+                Arg::U32(nkv as u32),
+                Arg::U32(hd as u32),
+                Arg::F32(a.scale),
+                Arg::U32(nsplit as u32),
+                Arg::U32(klen as u32),
+                Arg::U32(swa as u32),
+            ],
+        )?;
+        if pg != 0 {
+            self.launch(
+                "attn_merge_gate",
+                (nh as u32, nt as u32),
+                256,
+                0,
+                &[Arg::Ptr(pp), Arg::Ptr(pg), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
+            )
+        } else {
+            self.launch(
+                "attn_merge",
+                (nh as u32, nt as u32),
+                256,
+                0,
+                &[Arg::Ptr(pp), Arg::Ptr(po), Arg::U32(nh as u32), Arg::U32(hd as u32), Arg::U32(nsplit as u32)],
+            )
+        }
     }
 
     pub(crate) fn gdn_delta_impl(&mut self, a: &GdnArgs) -> Result<()> {

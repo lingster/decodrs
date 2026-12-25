@@ -52,7 +52,11 @@ impl Mat {
 
     fn load_dims(g: &Arc<GgufFile>, name: &str, dims: &[usize], n_in: usize, n_out: usize) -> Result<Self, ModelError> {
         let t = tensor(g, name)?;
-        if t.dims.iter().map(|&d| d as usize).collect::<Vec<_>>() != dims {
+        let mut got: Vec<usize> = t.dims.iter().map(|&d| d as usize).collect();
+        while got.len() > dims.len() && got.last() == Some(&1) {
+            got.pop();
+        }
+        if got != dims {
             return Err(ModelError::Unsupported(format!("{name}: dims {:?}, expected {dims:?}", t.dims)));
         }
         // every type with a host dequantiser (decodrs_gguf::dequant)

@@ -85,6 +85,7 @@ Exact `sudoingX/qwen4-35b-mtp/probe.py` workload (`"Write a Python function is_p
 | **`decodrs` DFlash2 (`q4_0` KV)** | `q4_0` / 131K | **387.0** | 382.2 | 416 / 672 (62%) | 23,206 MiB | **2.07×** *(vs llama MTP n2)* |
 
 **Key observations:**
+
 - **Identical MTP acceptance curve**: Both engines peak at **`n-max 2`** with literally the same `317` accepted drafts (`81–82%` acceptance, `+62.3%` speedup over plain on `decodrs`, `+61.9%` on `llama.cpp`), confirming our `blk.40` implementation matches upstream mathematically.
 - **Strict greedy exactness**: All five `decodrs` speculative configurations (`MTP n1`, `n2`, `n3`, `n4`, and `DFlash2`) produced **100% character-for-character identical 512-token outputs** to plain `decodrs`. `llama.cpp` plain vs `llama.cpp` MTP `n2` matched for the first 655 characters and then broke a single punctuation tie (`i=5 (` vs `i=5:`) due to batch-1 vs batch-3 GEMM floating-point differences.
 
@@ -126,6 +127,7 @@ As documented in [`sudoingX/sweeps/rtx-3090.md`](https://github.com/sudoingX/qwe
 ## 3. 1,048,576 (1M) Context Setup & Needle-in-a-Haystack Retrieval Eval
 
 Like-for-like **1M context (`-c 1048576 -ctk q4_0 -ctv q4_0`)** on a **single 24 GB RTX 3090**:
+
 - **`sudoingX` `./serve.sh 1m`**: `llama-server -c 1048576 -ctk q4_0 -ctv q4_0 --n-cpu-moe 16 --parallel 1 --fit off` (offloads 16 whole MoE layers to CPU; MTP off; `23,788 MiB` VRAM, `17.6 GiB` Host RAM).
 - **`decodrs` 1× 3090 1M**: `DECODRS_Q4_EXPERT_CACHE=160 decodrs-server -c 1048576 -ctk q4_0 -ctv q4_0 --placement replica` (keeps **160 / 256 = 62.5%** of experts per layer in a GPU LRU cache across all 40 layers, pre-packed in host RAM, with a **`9,156 MiB` KV pool** where a full `1,048,576`-token sequence needs `9,027 MiB` and fits cleanly on-GPU; `23,356 MiB` idle VRAM, `21.2 GiB` Host RSS).
 - **`decodrs` 1× 3090 1M + Built-in MTP `n2`**: `DECODRS_Q4_EXPERT_CACHE=136 decodrs-server -c 1048576 -ctk q4_0 -ctv q4_0 --placement replica --spec-type draft-mtp --spec-draft-n-max 2` (loads full 1M context **plus** `blk.40` MTP inside 24 GB: `23,328 MiB` idle VRAM, `26.4 GiB` Host RSS).
@@ -142,18 +144,141 @@ Each depth embeds a unique passkey (`ORION-XXXX-ALPHA`) at the **50% midpoint** 
 *\* `sudoingX` 1M numbers are from [`sweeps/rtx-3090.md`](https://github.com/sudoingX/qwen4-35b-mtp/blob/main/sweeps/rtx-3090.md) (`b12974`, `--n-cpu-moe 16`, 23,788 MiB VRAM).*
 
 **Notes on the 1M run:**
+
 1. **100% Needle-in-a-Haystack accuracy on planar `q4_0` KV**: `decodrs` retrieved the exact midpoint passkey (`ORION-7429-ALPHA`, `ORION-7540-ALPHA`, `ORION-7651-ALPHA`) at `828`, `260,643`, and `621,804` tokens deep with zero corruption, proving planar `q4_0` KV preserves long-range retrieval fidelity.
 2. **HTTP payload limit caught & fixed**: During the run, the `1,020K`-token prompt (`~2.73 MB` JSON) hit Axum's default 2 MiB body cap (`HTTP 413: Payload Too Large`). We raised `DefaultBodyLimit` to `64 MiB` in [`crates/decodrs-server/src/lib.rs`](../crates/decodrs-server/src/lib.rs) so 1M-token prompts work out of the box over HTTP.
 3. **Decode vs prefill trade-off at 1M on 1 card**:
    - **Decode (`2.8×–3.5×` faster on `decodrs`)**: Single-token decode activates only 8 of 256 experts per layer (with strong temporal locality across consecutive tokens), so the 160-slot GPU LRU cache stays hot and `q4_0` sparse QSA reads only 2,048 keys/layer.
    - **Prefill (`~435 tok/s` on `decodrs` vs `~780 tok/s` on `llama.cpp`)**: A 256-token prefill chunk touches almost all 256 experts per layer, causing ~96 synchronous PCIe DMA uploads per layer. A straightforward future optimization for `decodrs` is adding a host-CPU GEMM fallback for evicted experts during large prefill chunks (or double-buffered async DMA).
-   - **2× RTX 3090 lossless 1M option**: With two 24 GB cards (`--backend gpu2 --placement split -c 1048576`), `decodrs` fits the full `1,048,576`-token context in **lossless FP16 KV with 100% GPU-resident experts** (`~9.85 GiB` weights + `11.56 GiB` FP16 KV per card < 24 GB), avoiding both KV quantization and expert paging altogether.
+   - **2× RTX 3090 lossless 1M option**: With two 24 GB cards (`--backend gpu2 --placement split -c 1048576`), `decodrs` fits the full `1,048,576`-token context in **lossless FP16 KV with 100% GPU-resident experts** (`~9.85 GiB` weights + `11.56 GiB` FP16 KV per card < 24 GB), avoiding both KV quantization and expert paging altogether. Measured 2026-12-08: each card gets a KV pool of `12,432 MiB` (4,301 units), and a full 1M sequence takes 4,111 units per card. Built-in MTP does **not** fit at 1M on two cards (its head and KV take `2,972 MiB`, leaving 3,330 units); with MTP the largest context that fits is about 840K, and `-c 819200` (800K) leaves room for about 20 checkpoints (see [section 4](#4-how-to-replicate)).
 
 ---
 
-## 4. Exact Launch Commands (Reproducible)
+## 4. How to replicate
 
-### `decodrs` presets (matching `sudoingX/qwen4-35b-mtp`)
+These steps reproduce the two drafting setups (built-in MTP and DFlash2) on one RTX 3090, then
+check them with the same benchmarks. They assume Linux, an NVIDIA driver, and the CUDA toolkit's
+`ptxas` (optional, see the [README](../README.md#installation)).
+
+### 4.1 Build `decodrs`
+
+```bash
+git clone https://github.com/lingster/decodrs.git && cd decodrs
+PTXAS=/opt/cuda/bin/ptxas cargo build --release -p decodrs-server
+export PATH="$PWD/target/release:$PATH"
+```
+
+### 4.2 Download the model (both setups)
+
+`pip install -U huggingface_hub` gives the `hf` command. Both shards are needed; pass the first
+to `-m`, and the server finds the second beside it.
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-IQ4_XS/*' --local-dir models   # 32 GB
+MODEL=$PWD/models/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+```
+
+The built-in MTP head (`blk.40`) is inside this GGUF: MTP needs nothing else.
+
+### 4.3 Convert the DFlash2 drafter (DFlash2 only)
+
+DFlash2 is a separate 287 MiB drafter published as safetensors. Convert it once (about 3 s):
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install torch safetensors numpy
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir hf/dflash2
+python3 tools/convert_dflash2_gguf.py --hf-dir hf/dflash2 --out models/Qwen4-35B-A3B-Dflash2.gguf
+```
+
+### 4.4 Launch: built-in MTP, 128K-class context (best at long context)
+
+```bash
+decodrs-server -m "$MODEL" -c 200704 -ctk q4_0 -ctv q4_0 \
+  --spec-type draft-mtp --spec-draft-n-max 2 --port 8080
+```
+
+- `--spec-type draft-mtp --spec-draft-n-max 2` drafts with the model's own MTP head, two tokens
+  per step (the fastest `n-max` in [section 1](#1-probepy-head-to-head--n-max-sweep)).
+- `-ctk q4_0 -ctv q4_0` stores the KV cache as planar `q4_0`. It is required for 128K and more
+  on one card: with an FP16 cache and MTP, one 24 GB card fits about 78K. With `q4_0` it fits
+  about 202K, so `-c 200704`; use `-c 131072` if you want exactly 128K.
+
+### 4.5 Launch: DFlash2, 128K context (best on short prompts)
+
+```bash
+DECODRS_Q4_DFLASH=$PWD/models/Qwen4-35B-A3B-Dflash2.gguf \
+  decodrs-server -m "$MODEL" -c 131072 -ctk q4_0 -ctv q4_0 --port 8080
+```
+
+- Setting `DECODRS_Q4_DFLASH` turns DFlash2 on and MTP off: a `--spec-type draft-mtp` flag is
+  ignored while it is set. The two drafters cannot run together.
+- DFlash2 drafts a block of 7 tokens but only sees the last 2,048 tokens of context, so on long
+  prompts its acceptance falls to about 24% and it is slower than MTP (table below).
+
+Load takes about 40 to 80 s (18 GiB of weights). The server is ready when its log prints
+`listening on http://127.0.0.1:8080`.
+
+### 4.6 Measure
+
+Short prompt: `sudoingX`'s unmodified `probe.py` (the `is_prime` chat, greedy, 512 tokens out, one
+warmup, then the median):
+
+```bash
+git clone https://github.com/sudoingX/qwen4-35b-mtp.git
+python3 qwen4-35b-mtp/probe.py http://127.0.0.1:8080 --runs 5
+```
+
+Deep context: [`bench/depth_bench.py`](../bench/depth_bench.py) cuts the `.rs`, `.ptx` and `.py`
+files of a decodrs checkout to an exact token count with the server's `/tokenize`, asks for a
+summary (greedy, 256 tokens out, `cache_prompt: false`) and prints the server's timings for each
+run. The prompt is built from the files, so check out the commit used below to get the same
+121,651-token prompt:
+
+```bash
+git worktree add --detach ../decodrs-a6d4bc4 a6d4bc4
+python3 bench/depth_bench.py http://127.0.0.1:8080 ../decodrs-a6d4bc4 121600 3
+```
+
+Keep the card idle (`nvidia-smi` shows only the server) and the host quiet (1-minute load under 2)
+while timing. The prompt text changes the share of drafts accepted and with it the speed, so
+compare setups on the same prompt and the same commit.
+
+### 4.7 Re-measured results (2026-12-09, one RTX 3090 each, `main` at `a6d4bc4`)
+
+| Setup | Short prompt (`probe.py`, median of 5) | 121.6K deep (`depth_bench.py`) |
+|---|---:|---:|
+| Built-in MTP `n-max 2`, `q4_0` KV, `-c 200704` | **257.6 tok/s** (81% accepted) | **190.3 tok/s** (61% accepted) |
+| DFlash2, `q4_0` KV, `-c 131072` | **385.8 tok/s** (62% accepted) | 135.4 tok/s (24% accepted) |
+
+- The short-prompt numbers match the earlier runs in [section 1](#1-probepy-head-to-head--n-max-sweep)
+  (257.7 and 387.0 tok/s).
+- MTP at 121.6K is below the 196.7 tok/s in [section 2B](#2b-q4_0-kv-cache--c-278528--ctk-q4_0--ctv-q4_0-long-preset-1-rtx-3090)
+  because the prompt differs: this repository's source accepts 61% of drafts, the earlier corpus
+  66%. Run alone on an idle host it gave 189.5 / 190.3 / 190.3 tok/s; run beside the DFlash2
+  setup on the second card, 187.0 / 190.5.
+- Prefill at 121.6K: 2,570 to 2,680 tok/s for both setups (about 46 s to the first token).
+- Pick MTP when prompts are long (agents, repository-scale coding), DFlash2 when they are short.
+
+### 4.8 Two RTX 3090s
+
+```bash
+# A whole copy per card, two requests at once (about 155-163 tok/s each, short prompts)
+decodrs-server -m "$MODEL" --backend gpu2 -np 2 -c 65536 \
+  --spec-type draft-mtp --spec-draft-n-max 2 --port 8080
+
+# One copy split over both cards, 800K context with MTP (FP16 KV)
+decodrs-server -m "$MODEL" --backend gpu2 --placement split -c 819200 \
+  --spec-type draft-mtp --spec-draft-n-max 2 --port 8080
+
+# One copy split over both cards, full 1M context (FP16 KV; MTP does not fit at 1M)
+decodrs-server -m "$MODEL" --backend gpu2 --placement split -c 1048576 --spec-type none --port 8080
+```
+
+These two-card speeds were checked on single short requests only (2026-12-08: 800K with MTP about
+182 tok/s, 1M without drafting about 157 tok/s); no deep-context runs were made.
+
+### All `decodrs` presets used in this comparison
 
 ```bash
 MODEL=/path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf

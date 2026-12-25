@@ -32,6 +32,8 @@ pub fn dequantize(ty: u32, data: &[u8], out: &mut [f32]) -> bool {
         Q4_0 => quant_small::dequantize_q4_0(data, out),
         Q5_0 => quant_small::dequantize_q5_0(data, out),
         IQ4_NL => quant_small::dequantize_iq4_nl(data, out),
+        MXFP4 => quant_small::dequantize_mxfp4(data, out),
+        Q2_K => quant_k_more::dequantize_q2_k(data, out),
         Q3_K => quant_k_more::dequantize_q3_k(data, out),
         Q5_K => quant_k_more::dequantize_q5_k(data, out),
         IQ4_XS => quant_k_more::dequantize_iq4_xs(data, out),
@@ -49,7 +51,7 @@ mod tests {
 
     #[test]
     fn every_registered_type_has_a_block_size() {
-        for ty in [Q2_0, Q4_0, Q5_0, IQ4_NL, Q3_K, Q5_K, IQ4_XS, IQ2_S, IQ3_XXS, IQ3_S] {
+        for ty in [Q2_0, Q4_0, Q5_0, IQ4_NL, MXFP4, Q2_K, Q3_K, Q5_K, IQ4_XS, IQ2_S, IQ3_XXS, IQ3_S] {
             let (blk, bytes) = crate::type_block(ty).expect("block size");
             let data = vec![0u8; bytes as usize * 2];
             let mut out = vec![1f32; blk as usize * 2];

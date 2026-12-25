@@ -72,6 +72,17 @@ pub fn ue4m3(x: u8) -> f32 {
     raw * 0.5
 }
 
+/// `ggml_e8m0_to_fp32_half`: `0.5 * 2^(x - 127)` for MXFP4 (`FP4_VALUES` = 2 * E2M1).
+#[inline]
+pub fn e8m0_half(x: u8) -> f32 {
+    let bits: u32 = if x < 2 {
+        0x0020_0000u32 << x
+    } else {
+        ((x - 1) as u32) << 23
+    };
+    f32::from_bits(bits)
+}
+
 /// One on-disk row as integer codes, per-unit scales and per-unit offsets:
 /// `w[c] = code[c] * scale[u] + off[u]`, `u = c / fmt.unit()` (`off` is 0
 /// except for the formats with mins). Every value is exact in f32 and
@@ -234,6 +245,11 @@ pub fn random_matrix(fmt: QFmt, rng: &mut Rng, rows: usize, cols: usize, n_mat: 
             }
             QFmt::Q2_0 => blk[..2].copy_from_slice(&f16(0.01, 0.1)),
             QFmt::Q4_0 | QFmt::Q5_0 | QFmt::Iq4Nl => blk[..2].copy_from_slice(&f16(0.001, 0.01)),
+            QFmt::Mxfp4 => blk[0] = 118 + (rng.next_u64() % 6) as u8,
+            QFmt::Q2K => {
+                blk[80..82].copy_from_slice(&f16(0.0005, 0.002));
+                blk[82..84].copy_from_slice(&f16(0.0005, 0.002));
+            }
             QFmt::Q3K => blk[108..110].copy_from_slice(&f16(0.001, 0.01)),
             QFmt::Q4K | QFmt::Q5K => {
                 blk[..2].copy_from_slice(&f16(0.0005, 0.002));

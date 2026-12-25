@@ -267,6 +267,8 @@ pub mod gpu;
 pub mod hparams;
 pub mod inkling;
 pub mod mtp;
+pub mod muse;
+pub mod nemochonk;
 pub mod ops;
 pub mod qwen3;
 pub mod qwen4;
@@ -277,4 +279,6 @@ pub use gpu::{mem_plan, mem_plan_with, GpuModel, GpuOptions, LoadReport, MemPlan
 pub use hparams::{architecture, Hadamard, Hparams, ModelError, ModelHparams};
 pub use inkling::{InklingForward, InklingModel};
 pub use mtp::{CpuMtp, MtpState};
+pub use muse::{MuseForward, MuseGpu, MuseModel};
+pub use nemochonk::{NemoChonkGpu, NemoChonkModel};
 pub use qwen4::{Qwen4Forward, Qwen4Model};

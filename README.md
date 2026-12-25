@@ -68,6 +68,8 @@ The GGUFs come from Hugging Face (`pip install -U huggingface_hub` gives the `hf
 ```bash
 hf download unsloth/Qwen4-35B-A3B-GGUF --include 'UD-IQ4_XS/*' --local-dir models             # 32 GB
 hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-Q4_K_XL.gguf --local-dir models      # 18 GB
+hf download meta-models/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --local-dir models  # 15 GB
+hf download unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf --local-dir models  # 39 GB, two cards
 hf download ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include 'Q2_0/*' --local-dir models  # 66 GB, two cards
 ```
 
@@ -90,6 +92,8 @@ once, and `--backend gpu2` uses two cards. Add `--port 8080` (the default) or an
 | Qwen4-35B-A3B, 1M context, paged experts | 1x 3090 | `DECODRS_Q4_EXPERT_CACHE=160 decodrs-server -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 1048576 -ctk q4_0 -ctv q4_0 --placement replica` |
 | Qwen4-35B-A3B NVFP4 + DFlash2, paged experts | 1x 16 GB | `DECODRS_Q4_EXPERT_CACHE=160 DECODRS_Q4_DFLASH=Qwen4-35B-A3B-Dflash2.gguf decodrs-server -m Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf -c 32768` |
 | Inkling-2-Mini, agentic (8 slots) | 1x 3090 | `decodrs-server -m Inkling-2-Mini-UD-Q4_K_XL.gguf -np 8 -c 65536` |
+| Muse-Glimmer-1.5-30B (INT4-Q4_K) | 1x 3090 | `decodrs-server -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -c 16384 --reasoning-effort default` |
+| NemoChonk-Nano-95B-A7B-Preview (UD-IQ3_XXS) | 2x 3090 | `decodrs-server -m NemoChonk-Nano-95B-A7B-Preview-UD-IQ3_XXS.gguf --backend gpu2 -c 16384` |
 | Qwen3.8-Flash-Next, layers split | 2x 3090 | `decodrs-server -m Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf --backend gpu2 -np 4 -c 65536` |
 | Ternary Bonsai 2 27B, MTP drafting | 1x 3080 / 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf -c 28672 --snapshots 4` |
 | Ternary Bonsai 2 27B, a replica per card | 2x 3090 | `decodrs-server -m Ternary-Bonsai-2-27B-PTQ1_0-mtp.gguf --backend gpu2 -np 8 -c 32768` |
@@ -188,6 +192,8 @@ server path on an RTX 3080 and was first called bonsai-rs after that model. Mode
 
 - Ternary-Bonsai-2-27B (GGUF arch `qwen35`, PTQ1_0 ternary weights)
 - Inkling-2-Mini (GGUF arch `inkling2_loop`, NVFP4 and Q8_0 weights)
+- Muse-Glimmer-1.5-30B (GGUF arch `muse-glimmer`, official Meta INT4-Q4_K weights; 3:1 SWA=2048 + NoPE full attention, grouped-16 `HD=128` tensor-core flash attention)
+- NemoChonk-Nano-95B-A7B-Preview (GGUF arch `nemochonk`, `UD-IQ3_XXS` split across two RTX 3090s; hybrid Householder-3 Gated DeltaNet + DSA sparse MQA + 512-expert latent MoE + 3-stream mHC, `Q2_K`/`MXFP4`/`IQ3_XXS` kernels, Mistral v15 `[THINK]` parser & `tekken-num3` tokenizer)
 - Qwen3-0.6B, 16-bit and Q8_0 (arch `qwen3`); see [`docs/qwen3-port.md`](docs/qwen3-port.md)
 - Qwen3.8-Flash-Next, GSQ-RCO Q2_0 and Coder builds (arch `qwen4exp`; one copy split across two
   cards); see [`docs/qwen4exp-port.md`](docs/qwen4exp-port.md)
@@ -206,7 +212,7 @@ Crates (`crates/*`):
 - `decodrs-gguf`   GGUF reader and host dequantisers
 - `decodrs-tok`    byte-level BPE tokenizer, bit-exact with llama.cpp
 - `decodrs-gpu`    thin GPU adapter trait, CPU oracle, and the NVIDIA `sm_86` backend (PTX kernels, driver API only)
-- `decodrs-model`  forward passes for `qwen35`, `qwen3`, `qwen4exp` and `inkling2_loop` (CPU reference + GPU), MTP and DFlash2 drafting
+- `decodrs-model`  forward passes for `qwen35`, `qwen3`, `qwen4exp`, `inkling2_loop`, `gemma4`, `muse-glimmer` and `nemochonk` (CPU reference + GPU), MTP and DFlash2 drafting
 - `decodrs-engine` single-request engine: prompt cache, sampling
 - `decodrs-sched`  agentic serving: page allocator, prefix cache, batch scheduler
 - `decodrs-chat`   chat template, tool-call/reasoning parsing
@@ -242,6 +248,10 @@ GGUF file. The change is decodrs against the reference at each prompt size.
 | *(measured 2026-12-13, `-c 4096 --reasoning off`)* | | reference: llama.cpp `-ncmoe 13` + MTP (`q8_0` KV) | 70.1 / 64.7 / — | +18% / +11% / — | 197.8 / 763.0 / — | +3% / +6% / — |
 | | | decodrs `paged_opt=74` (8.53 GiB VRAM, no drafting) | 81.2 / 75.4 / — | **+37% / +30%** / — | 444.8 / 523.1 / — | +132% / -27% / — |
 | | | decodrs `paged_opt=64` (7.59 GiB VRAM — 8 GB budget) | 77.0 / 70.3 / — | **+30% / +21%** / — | 343.7 / 410.7 / — | +79% / -43% / — |
+| Muse-Glimmer-1.5-30B (INT4-Q4_K) | RTX 3090 | reference: llama.cpp (`b12843`) | 47.2 / 46.5 / 46.1 | | 787.6 / 1312.9 / 1381.6 | |
+| | | decodrs (measured 2026-12-24) | 49.1 / 48.4 / 48.0 | +4% / +4% / +4% | 1280.6 / 1465.7 / 1448.1 | +63% / +12% / +5% |
+| NemoChonk-Nano-95B-A7B-Preview (UD-IQ3_XXS) | 2x RTX 3090, layers split | reference: llama.cpp (`b12843`) | 101.0 / 97.8 / 96.3 | | 626.5 / 1791.3 / 1858.1 | |
+| | | decodrs `--backend gpu2` (measured 2026-12-24) | 130.4 / 125.0 / 124.3 | +29% / +28% / +29% | 1402.7 / 3920.6 / 4052.3 | +124% / +119% / +118% |
 
 ![Decode and prefill speed per model, decodrs against its reference server](docs/speeds.svg)
 

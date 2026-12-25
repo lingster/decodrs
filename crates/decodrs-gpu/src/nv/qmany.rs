@@ -8,7 +8,7 @@
 
 use super::qmat::{QKernels, MV_CHUNK, MV_FUSED_MAX, MV_GROUPS_PER_WARP};
 use super::qmv::mv_chunk_fit;
-use super::qnames::{kernel, mv_entries, table_bytes, QVar};
+use super::qnames::{kernel, mv_entries, mv_r1_kernel, table_bytes, QVar};
 use super::{Arg, NvBackend};
 use crate::qmat::{GROUP, TILE};
 use crate::ink::InkDense;
@@ -119,7 +119,17 @@ impl NvBackend {
         }
         let smem = warps * (256 + nt * 144) + ng * nt * 128 + tbl;
         let var = if small.is_empty() { QVar::MvMany } else { QVar::MvManyD };
-        let name = if mix { "qmix_mv_many_d" } else { kernel(fmt, var).expect("checked by the callers") };
+        let r1_on = !mix && small.is_empty() && n_rows == 1 && !std::env::var("DECODRS_QMV_R1").is_ok_and(|v| v == "0") && end >= 160;
+        let r1_name = if r1_on { mv_r1_kernel(fmt, var) } else { None };
+        let (name, warps, smem) = if mix {
+            ("qmix_mv_many_d", warps, smem)
+        } else if let Some(n) = r1_name {
+            let w = if fmt.image() == crate::qmat::QFmt::Q4K { ng.div_ceil(4).clamp(1, 8) } else { warps };
+            let s = w * (256 + nt * 144) + ng * nt * 128 + tbl;
+            (n, w, s)
+        } else {
+            (kernel(fmt, var).expect("checked by the callers"), warps, smem)
+        };
         if mix {
             let codes = ops.iter().enumerate().fold(0u64, |a, (j, o)| a | (mix_code(o.w.fmt).unwrap() as u64) << (8 * j));
             args.push(Arg::Ptr(codes));

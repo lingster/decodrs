@@ -40,6 +40,8 @@ pub(crate) fn kernel(fmt: QFmt, v: QVar) -> Option<&'static str> {
         QFmt::Q4_0 => ["q4_0_mv", "q4_0_mv_many", "", "", "q4_0_mv_glu", "q4_0_mma_j1", "q4_0_mma_j2", "q4_0_mma_j3", "q4_0_mma_j4", ""],
         QFmt::Q5_0 => ["q5_0_mv", "q5_0_mv_many", "", "", "q5_0_mv_glu", "q5_0_mma_j1", "q5_0_mma_j2", "q5_0_mma_j3", "q5_0_mma_j4", ""],
         QFmt::Iq4Nl => ["iq4nl_mv", "iq4nl_mv_many", "", "", "iq4nl_mv_glu", "iq4nl_mma_j1", "iq4nl_mma_j2", "iq4nl_mma_j3", "iq4nl_mma_j4", ""],
+        QFmt::Mxfp4 => ["mxfp4_mv", "mxfp4_mv_many", "", "", "mxfp4_mv_glu", "mxfp4_mma_j1", "mxfp4_mma_j2", "mxfp4_mma_j3", "mxfp4_mma_j4", ""],
+        QFmt::Q2K => ["q2k_mv", "q2k_mv_many", "", "", "q2k_mv_glu", "q2k_mma_j1", "q2k_mma_j2", "q2k_mma_j3", "q2k_mma_j4", ""],
         QFmt::Iq3Xxs => ["iq3xxs_mv", "iq3xxs_mv_many", "", "", "iq3xxs_mv_glu", "iq3xxs_mma_j1", "iq3xxs_mma_j2", "iq3xxs_mma_j3", "iq3xxs_mma_j4", ""],
         QFmt::Iq2S => ["iq2s_mv", "iq2s_mv_many", "", "", "iq2s_mv_glu", "iq2s_mma_j1", "iq2s_mma_j2", "iq2s_mma_j3", "iq2s_mma_j4", ""],
         QFmt::Iq3S => ["iq3s_mv", "iq3s_mv_many", "", "", "iq3s_mv_glu", "iq3s_mma_j1", "iq3s_mma_j2", "iq3s_mma_j3", "iq3s_mma_j4", ""],
@@ -66,6 +68,12 @@ pub(crate) fn mv_entries() -> Vec<&'static str> {
         "fp4_mv_r1",
         "fp4_mv_situ_r1",
         "fp4_mv_glu_r1",
+        "q4k_mv_r1",
+        "q4k_mv_many_r1",
+        "q4k_mv_glu_r1",
+        "q6k_mv_r1",
+        "q6k_mv_many_r1",
+        "q6k_mv_glu_r1",
         "ride_fp4_glu_r1",
         "ride_fp4_down_r1",
         "q8_mv_sk",
@@ -105,6 +113,7 @@ pub(crate) fn table_bytes(fmt: QFmt) -> usize {
 fn gin_kernel(fmt: QFmt) -> Option<&'static str> {
     Some(match fmt {
         QFmt::Q2_0 => "q2_mv_gin",
+        QFmt::Q2K => "q2k_mv_gin",
         QFmt::Q3K => "q3k_mv_gin",
         QFmt::Q4K => "q4k_mv_gin",
         QFmt::Q5K => "q5k_mv_gin",
@@ -113,6 +122,7 @@ fn gin_kernel(fmt: QFmt) -> Option<&'static str> {
         QFmt::Q4_0 => "q4_0_mv_gin",
         QFmt::Q5_0 => "q5_0_mv_gin",
         QFmt::Iq4Nl => "iq4nl_mv_gin",
+        QFmt::Mxfp4 => "mxfp4_mv_gin",
         QFmt::Q8_0 => "q8_mv_gin",
         _ => return None,
     })
@@ -146,6 +156,7 @@ pub(crate) fn ride_code(fmt: QFmt) -> Option<u8> {
 fn wide_mma(fmt: QFmt) -> Option<&'static str> {
     Some(match fmt {
         QFmt::Q2_0 => "q2_mma_j8",
+        QFmt::Q2K => "q2k_mma_j8",
         QFmt::Q3K => "q3k_mma_j8",
         QFmt::Q4K => "q4k_mma_j8",
         QFmt::Q5K => "q5k_mma_j8",
@@ -154,6 +165,7 @@ fn wide_mma(fmt: QFmt) -> Option<&'static str> {
         QFmt::Q4_0 => "q4_0_mma_j8",
         QFmt::Q5_0 => "q5_0_mma_j8",
         QFmt::Iq4Nl => "iq4nl_mma_j8",
+        QFmt::Mxfp4 => "mxfp4_mma_j8",
         _ => return None,
     })
 }
@@ -165,6 +177,12 @@ pub(crate) fn mv_r1_kernel(fmt: QFmt, var: QVar) -> Option<&'static str> {
         (QFmt::Nvfp4, QVar::Mv) => Some("fp4_mv_r1"),
         (QFmt::Nvfp4, QVar::MvSitu) => Some("fp4_mv_situ_r1"),
         (QFmt::Nvfp4, QVar::MvGlu) => Some("fp4_mv_glu_r1"),
+        (QFmt::Q4K, QVar::Mv) => Some("q4k_mv_r1"),
+        (QFmt::Q4K, QVar::MvMany) => Some("q4k_mv_many_r1"),
+        (QFmt::Q4K, QVar::MvGlu) => Some("q4k_mv_glu_r1"),
+        (QFmt::Q6K, QVar::Mv) => Some("q6k_mv_r1"),
+        (QFmt::Q6K, QVar::MvMany) => Some("q6k_mv_many_r1"),
+        (QFmt::Q6K, QVar::MvGlu) => Some("q6k_mv_glu_r1"),
         _ => None,
     }
 }

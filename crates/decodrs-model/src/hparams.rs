@@ -54,6 +54,8 @@ pub enum ModelHparams {
     Inkling2Loop(crate::inkling::InklingHparams),
     Qwen3(crate::qwen3::Qwen3Hparams),
     Qwen4Exp(crate::qwen4::Qwen4Hparams),
+    MuseGlimmer(crate::muse::MuseHparams),
+    NemoChonk(crate::nemochonk::NemoChonkHparams),
 }
 
 impl ModelHparams {
@@ -62,6 +64,8 @@ impl ModelHparams {
             crate::inkling::hparams::ARCH => Ok(ModelHparams::Inkling2Loop(crate::inkling::InklingHparams::from_gguf(g)?)),
             crate::qwen3::ARCH => Ok(ModelHparams::Qwen3(crate::qwen3::Qwen3Hparams::from_gguf(g)?)),
             crate::qwen4::hparams::ARCH => Ok(ModelHparams::Qwen4Exp(crate::qwen4::Qwen4Hparams::from_gguf(g)?)),
+            crate::muse::ARCH => Ok(ModelHparams::MuseGlimmer(crate::muse::MuseHparams::from_gguf(g)?)),
+            crate::nemochonk::ARCH => Ok(ModelHparams::NemoChonk(crate::nemochonk::NemoChonkHparams::from_gguf(g)?)),
             _ => Ok(ModelHparams::Qwen35(Hparams::from_gguf(g)?)),
         }
     }
