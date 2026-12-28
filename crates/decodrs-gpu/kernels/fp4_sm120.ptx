@@ -1,0 +1,600 @@
+// arch: sm_120a
+// Native Blackwell (sm_120a, RTX PRO 6000) block-scaled FP4 Tensor Core
+// kernels for NVFP4 (Qwen4-35B-A3B NVFP4, Inkling-2-Mini NVFP4) and MXFP4
+// (NemoChonk-Nano-95B-A7B-Preview):
+//   - act_nvfp4_sm120: f32 -> E2M1x2 (packed in fp4_write_row's (i, i+8) order)
+//     + UE4M3 scales per 16-element micro-block using hardware cvt.e2m1x2 / e4m3x2.
+//   - act_mxfp4_sm120: f32 -> E2M1x2 (packed in kquant's (bi, bi+4) order)
+//     + UE8M0 scales per 32-element micro-block using hardware cvt.e2m1x2 / ue8m0x2.
+//   - nvfp4_omma_sm120: 64 rows x 32 pairs (dense & grouped MoE), double-buffered
+//     cp.async over 128-col groups, native OMMA.SF.16864.F32.E2M1.E2M1.UE4M3.4X.
+//   - mxfp4_omma_sm120: 64 rows x 32 pairs (dense & grouped MoE), double-buffered
+//     cp.async over 128-col groups, native OMMA.SF.16864.F32.E2M1.E2M1.E8.
+//
+// Zero weight repacking: reads decodrs's existing device NVFP4 (2304 B/cell) and
+// MXFP4 (2176 B/cell) cells directly into OMMA.SF operands and scale registers.
+.version 8.7
+.target sm_120a
+.address_size 64
+
+#include "common.inc"
+
+.extern .shared .align 16 .b8 fp4_sm[];
+
+// ------------------------------------------------------------ act_nvfp4_sm120
+// Quantise f32 activations [n_tok][cols] to NVFP4:
+//   xq: [n_tok][cols / 2] packed E2M1 bytes, per 16-elem micro-block s:
+//       byte i (0..7) holds lo = elem i, hi = elem i + 8 (matches fp4_write_row)
+//   xs: [n_tok][cols / 16] UE4M3 scale bytes (one per 16-elem micro-block)
+// 8 threads per 16-element micro-block (one CTA = 256 threads = 32 micro-blocks).
+.visible .entry act_nvfp4_sm120(
+    .param .u64 p_x, .param .u64 p_xq, .param .u64 p_xs,
+    .param .u32 p_ntok, .param .u32 p_cols)
+{
+    .reg .pred %p;
+    .reg .b32 %gid, %t, %blk, %sub, %nblk, %tok, %col_blk, %bpr, %r, %qbyte;
+    .reg .b16 %h16, %hlo, %hhi;
+    .reg .b8 %b8;
+    .reg .b64 %a, %off;
+    .reg .f32 %x0, %x1, %a0, %a1, %amax, %ft, %sc, %inv;
+
+    #GIDX %gid, %t
+    shr.u32 %blk, %gid, 3;
+    ld.param.u32 %t, [p_cols];
+    shr.u32 %bpr, %t, 4;              // 16-elem micro-blocks per token
+    ld.param.u32 %r, [p_ntok];
+    mul.lo.u32 %nblk, %r, %bpr;
+    setp.ge.u32 %p, %blk, %nblk;
+    @%p bra L_nv_done;
+
+    and.b32 %sub, %gid, 7;            // i in 0..7 within 16-elem block
+    div.u32 %tok, %blk, %bpr;
+    rem.u32 %col_blk, %blk, %bpr;
+
+    // load x[tok, col_blk*16 + sub] and x[tok, col_blk*16 + sub + 8]
+    ld.param.u32 %t, [p_cols];
+    mad.lo.u32 %r, %tok, %t, %sub;
+    shl.b32 %t, %col_blk, 4;
+    add.u32 %r, %r, %t;
+    ld.param.u64 %a, [p_x];
+    mul.wide.u32 %off, %r, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x0, [%a];
+    ld.global.f32 %x1, [%a + 32];
+
+    abs.f32 %a0, %x0;
+    abs.f32 %a1, %x1;
+    max.f32 %amax, %a0, %a1;
+#rep sh 0 3
+    mov.b32 %r, %amax;
+    shfl.sync.bfly.b32 %r, %r, $(4 >> sh), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    max.f32 %amax, %amax, %ft;
+#endrep
+
+    // Quantise scale s = clamp(amax / 6.0, 0, 448.0) -> UE4M3 byte
+    div.rn.f32 %sc, %amax, $(f32 6.0);
+    min.f32 %sc, %sc, $(f32 448.0);
+    cvt.rn.satfinite.e4m3x2.f32 %h16, %sc, %sc;
+    // Recover exact representable f32 value of the UE4M3 scale
+    cvt.rn.f16x2.e4m3x2 %r, %h16;
+    mov.b32 {%hlo, %hhi}, %r;
+    cvt.f32.f16 %sc, %hlo;
+    setp.gt.f32 %p, %sc, 0f00000000;
+    rcp.rn.f32 %inv, %sc;
+    selp.f32 %inv, %inv, 0f00000000, %p;
+
+    mul.rn.f32 %x0, %x0, %inv;
+    mul.rn.f32 %x1, %x1, %inv;
+    // Pack lo = e2m1(x0), hi = e2m1(x1) into 1 byte
+    cvt.rn.satfinite.e2m1x2.f32 %b8, %x1, %x0;
+
+    // Store xq byte at blk*8 + sub
+    ld.param.u64 %a, [p_xq];
+    mul.wide.u32 %off, %gid, 1;
+    add.u64 %a, %a, %off;
+    st.global.u8 [%a], %b8;
+
+    // Lane 0 of the 8-thread group stores the UE4M3 scale byte at xs[blk]
+    setp.ne.u32 %p, %sub, 0;
+    @%p bra L_nv_done;
+    cvt.u32.u16 %qbyte, %h16;
+    and.b32 %qbyte, %qbyte, 0xFF;
+    ld.param.u64 %a, [p_xs];
+    mul.wide.u32 %off, %blk, 1;
+    add.u64 %a, %a, %off;
+    st.global.u8 [%a], %qbyte;
+L_nv_done:
+    ret;
+}
+
+// ------------------------------------------------------------ act_mxfp4_sm120
+// Quantise f32 activations [n_tok][cols] to MXFP4:
+//   xq: [n_tok][cols / 2] packed E2M1 bytes, per 32-elem block:
+//       byte bi (0..15) holds lo = elem (8*(bi/4) + bi%4), hi = elem + 4
+//       (exact match to kquant::write_row for QFmt::Mxfp4)
+//   xs: [n_tok][cols / 32] UE8M0 scale bytes (one per 32-elem block)
+// 16 threads per 32-element block (one CTA = 256 threads = 16 blocks).
+.visible .entry act_mxfp4_sm120(
+    .param .u64 p_x, .param .u64 p_xq, .param .u64 p_xs,
+    .param .u32 p_ntok, .param .u32 p_cols)
+{
+    .reg .pred %p;
+    .reg .b32 %gid, %t, %blk, %bi, %nblk, %tok, %col_blk, %bpr, %r, %col, %qbyte;
+    .reg .b16 %h16;
+    .reg .b8 %b8;
+    .reg .b64 %a, %off;
+    .reg .f32 %x0, %x1, %a0, %a1, %amax, %ft, %sc, %inv;
+
+    #GIDX %gid, %t
+    shr.u32 %blk, %gid, 4;
+    ld.param.u32 %t, [p_cols];
+    shr.u32 %bpr, %t, 5;              // 32-elem blocks per token
+    ld.param.u32 %r, [p_ntok];
+    mul.lo.u32 %nblk, %r, %bpr;
+    setp.ge.u32 %p, %blk, %nblk;
+    @%p bra L_mx_done;
+
+    and.b32 %bi, %gid, 15;
+    div.u32 %tok, %blk, %bpr;
+    rem.u32 %col_blk, %blk, %bpr;
+
+    // col = 8*(bi/4) + (bi%4) within 32-elem block; pair is (col, col + 4)
+    shr.u32 %r, %bi, 2;
+    shl.b32 %r, %r, 3;
+    and.b32 %t, %bi, 3;
+    add.u32 %col, %r, %t;
+
+    ld.param.u32 %t, [p_cols];
+    mad.lo.u32 %r, %tok, %t, %col;
+    shl.b32 %t, %col_blk, 5;
+    add.u32 %r, %r, %t;
+    ld.param.u64 %a, [p_x];
+    mul.wide.u32 %off, %r, 4;
+    add.u64 %a, %a, %off;
+    ld.global.f32 %x0, [%a];
+    ld.global.f32 %x1, [%a + 16];
+
+    abs.f32 %a0, %x0;
+    abs.f32 %a1, %x1;
+    max.f32 %amax, %a0, %a1;
+#rep sh 0 4
+    mov.b32 %r, %amax;
+    shfl.sync.bfly.b32 %r, %r, $(8 >> sh), 31, 0xffffffff;
+    mov.b32 %ft, %r;
+    max.f32 %amax, %amax, %ft;
+#endrep
+
+    // Scale s = amax / 6.0 rounded up to power-of-two UE8M0
+    div.rn.f32 %sc, %amax, $(f32 6.0);
+    cvt.rp.satfinite.ue8m0x2.f32 %h16, %sc, %sc;
+    cvt.u32.u16 %qbyte, %h16;
+    and.b32 %qbyte, %qbyte, 0xFF;
+    // Exact power-of-two f32 from UE8M0 byte: exp = qbyte -> f32 bits = qbyte << 23
+    setp.eq.u32 %p, %qbyte, 0;
+    shl.b32 %r, %qbyte, 23;
+    mov.b32 %sc, %r;
+    selp.f32 %sc, 0f00000000, %sc, %p;
+    setp.gt.f32 %p, %sc, 0f00000000;
+    rcp.rn.f32 %inv, %sc;
+    selp.f32 %inv, %inv, 0f00000000, %p;
+
+    mul.rn.f32 %x0, %x0, %inv;
+    mul.rn.f32 %x1, %x1, %inv;
+    cvt.rn.satfinite.e2m1x2.f32 %b8, %x1, %x0;
+
+    ld.param.u64 %a, [p_xq];
+    mul.wide.u32 %off, %gid, 1;
+    add.u64 %a, %a, %off;
+    st.global.u8 [%a], %b8;
+
+    setp.ne.u32 %p, %bi, 0;
+    @%p bra L_mx_done;
+    ld.param.u64 %a, [p_xs];
+    mul.wide.u32 %off, %blk, 1;
+    add.u64 %a, %a, %off;
+    st.global.u8 [%a], %qbyte;
+L_mx_done:
+    ret;
+}
+
+// --------------------------------------------------- OMMA.SF.16864 GEMM macro
+// MODE = 0: NVFP4 (CELL_B = 2304, ACT_B = 72 [64 B E2M1 + 8 B UE4M3], scale_vec::4X ue4m3)
+// MODE = 1: MXFP4 (CELL_B = 2176, ACT_B = 68 [64 B E2M1 + 4 B UE8M0], scale_vec::2X ue8m0)
+// CTA = 64 matrix rows (2 device cells) x 32 pairs (4 n8 sub-tiles), 4 warps = 128 threads.
+// Double-buffered cp.async over 128-column groups (2 x K=64 OMMA.SF.16864 steps per group).
+#macro FP4_OMMA_KERNEL NAME, MODE, CELL_B, ACT_B, SB_BYTES
+#def STAGE_B $(2 * CELL_B + 32 * ACT_B)
+#def W_QUADS $(2 * CELL_B / 16)
+.visible .entry $(NAME)(
+    .param .u64 p_w, .param .u64 p_mb, .param .u64 p_ids, .param .u32 p_nmat,
+    .param .u64 p_xq, .param .u64 p_xs, .param .u32 p_xdiv, .param .u64 p_sc,
+    .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_n,
+    .param .u64 p_plist, .param .u64 p_ptiles)
+.maxntid 128, 1, 1
+{
+    .reg .pred %p, %ok, %pm<2>, %pwk<3>, %has_sc;
+    .reg .b32 %th, %warp, %lane, %r4, %q4, %rows, %cols, %ng, %g, %n, %xdiv;
+    .reg .b32 %row0, %np, %expert, %base_p, %t, %u, %v, %bsm, %asm, %st;
+    .reg .b32 %a<4>, %b<2>, %sfa, %sfb;
+    .reg .b64 %pw, %pxq, %pxs, %py, %off, %addr, %cstride, %wsrc<3>;
+    .reg .f32 %tot<16>, %msc;
+
+    mov.u32 %th, %tid.x;
+    shr.u32 %warp, %th, 5;
+    and.b32 %lane, %th, 31;
+    shr.u32 %r4, %lane, 2;            // 0..7
+    and.b32 %q4, %lane, 3;            // 0..3
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %cols, [p_cols];
+    ld.param.u32 %n, [p_n];
+    ld.param.u32 %xdiv, [p_xdiv];
+    shr.u32 %ng, %cols, 7;            // 128-col groups
+
+    // Determine tile's (expert, base_p, np) from ptiles (MoE) or ctaid.y (dense)
+    {
+        .reg .u64 %pt, %pl;
+        .reg .u32 %ty, %ntiles;
+        ld.param.u64 %pt, [p_ptiles];
+        setp.ne.u64 %p, %pt, 0;
+        @%p bra L_moe_tile$(UID);
+        mov.u32 %expert, 0;
+        mov.u32 %ty, %ctaid.y;
+        shl.b32 %base_p, %ty, 5;
+        sub.u32 %np, %n, %base_p;
+        min.u32 %np, %np, 32;
+        setp.gt.s32 %p, %np, 0;
+        @!%p bra L_exit$(UID);
+        // Populate tok[0..31] and xo[0..31] in shared memory after the 2 stages
+        setp.lt.u32 %p, %th, 32;
+        @!%p bra L_tile_ready$(UID);
+        add.u32 %t, %base_p, %th;
+        min.u32 %u, %t, %n;
+        sub.u32 %v, %n, 1;
+        min.u32 %u, %t, %v;
+        mov.u32 %v, fp4_sm;
+        add.u32 %v, %v, $(2 * STAGE_B);
+        shl.b32 %r4, %th, 2;
+        add.u32 %v, %v, %r4;
+        st.shared.u32 [%v], %t;
+        div.u32 %u, %u, %xdiv;
+        st.shared.u32 [%v + 128], %u;
+        bra L_tile_ready$(UID);
+
+    L_moe_tile$(UID):
+        ld.global.u32 %ntiles, [%pt];
+        mov.u32 %ty, %ctaid.y;
+        setp.ge.u32 %p, %ty, %ntiles;
+        @%p bra L_exit$(UID);
+        mul.wide.u32 %off, %ty, 12;
+        add.u64 %pt, %pt, %off;
+        ld.global.u32 %expert, [%pt + 4];
+        ld.global.u32 %base_p, [%pt + 8];
+        ld.global.u32 %np, [%pt + 12];
+        setp.lt.u32 %p, %th, 32;
+        @!%p bra L_tile_ready$(UID);
+        sub.u32 %v, %np, 1;
+        min.u32 %t, %th, %v;
+        add.u32 %t, %base_p, %t;
+        ld.param.u64 %pl, [p_plist];
+        mul.wide.u32 %off, %t, 4;
+        add.u64 %pl, %pl, %off;
+        ld.global.u32 %u, [%pl];
+        mov.u32 %v, fp4_sm;
+        add.u32 %v, %v, $(2 * STAGE_B);
+        shl.b32 %r4, %th, 2;
+        add.u32 %v, %v, %r4;
+        st.shared.u32 [%v], %u;
+        div.u32 %u, %u, %xdiv;
+        st.shared.u32 [%v + 128], %u;
+    L_tile_ready$(UID):
+    }
+    bar.sync 0;
+    // Restore %r4 (was clobbered in tile setup)
+    shr.u32 %r4, %lane, 2;
+
+    // Matrix base pointer for `expert` and CTA's two 32-row cells
+    {
+        .reg .u64 %mb;
+        .reg .u32 %bx, %ntile, %c0, %c1;
+        ld.param.u64 %pw, [p_w];
+        ld.param.u64 %mb, [p_mb];
+        cvt.u64.u32 %off, %expert;
+        mul.lo.u64 %off, %off, %mb;
+        add.u64 %pw, %pw, %off;
+        add.u32 %ntile, %rows, 31;
+        shr.u32 %ntile, %ntile, 5;
+        mov.u32 %bx, %ctaid.x;
+        shl.b32 %c0, %bx, 1;
+        add.u32 %c1, %c0, 1;
+        setp.lt.u32 %pm0, %c0, %ntile;
+        setp.lt.u32 %pm1, %c1, %ntile;
+        mul.wide.u32 %cstride, %ng, $(CELL_B);
+        cvt.u64.u32 %off, %c0;
+        mul.lo.u64 %off, %off, %cstride;
+        add.u64 %pw, %pw, %off;
+        // Precompute the 3 weight-cell 16-byte copy pointers per thread (branchless)
+        {
+            .reg .pred %ptmp;
+            .reg .u32 %q, %co;
+            .reg .u64 %pw0, %pw1;
+#rep k 0 3
+            add.u32 %q, %th, $(128 * k);
+            setp.lt.u32 %pwk$(k), %q, $(W_QUADS);
+            setp.lt.u32 %p, %q, $(CELL_B / 16);
+            sub.u32 %co, %q, $(CELL_B / 16);
+            selp.u32 %co, %q, %co, %p;
+            and.pred %ok, %p, %pm0;
+            not.pred %ptmp, %p;
+            and.pred %ptmp, %ptmp, %pm1;
+            or.pred %ok, %ok, %ptmp;
+            and.pred %pwk$(k), %pwk$(k), %ok;
+            mul.wide.u32 %off, %co, 16;
+            add.u64 %pw0, %pw, %off;
+            add.u64 %pw1, %pw0, %cstride;
+            selp.b64 %wsrc$(k), %pw0, %pw1, %p;
+#endrep
+        }
+    }
+
+    ld.param.u64 %pxq, [p_xq];
+    ld.param.u64 %pxs, [p_xs];
+    shl.b32 %row0, %warp, 4;          // 0, 16, 32, 48
+
+#rep i 0 16
+    mov.f32 %tot$(i), 0f00000000;
+#endrep
+
+    // Stage group 0
+    mov.u32 %g, 0;
+    mov.u32 %st, fp4_sm;
+    {
+        .reg .u32 %tok_i, %xrow, %b_off;
+        .reg .u64 %gaddr;
+#rep k 0 3
+        @!%pwk$(k) bra L_sw0_$(UID)_$(k);
+        shl.b32 %u, %th, 4;
+        add.u32 %u, %st, %u;
+        cp.async.cg.shared.global [%u + $(128 * 16 * k)], [%wsrc$(k)], 16;
+        add.u64 %wsrc$(k), %wsrc$(k), $(CELL_B);
+    L_sw0_$(UID)_$(k):
+#endrep
+        // Activations: 32 pairs x 64 B of E2M1 (128 threads x 16 B = 2048 B = 1 pass!)
+        shr.u32 %tok_i, %th, 2;       // 0..31
+        and.b32 %b_off, %th, 3;       // 0..3 (x 16 B)
+        mov.u32 %v, fp4_sm;
+        add.u32 %v, %v, $(2 * STAGE_B + 128);
+        shl.b32 %u, %tok_i, 2;
+        add.u32 %v, %v, %u;
+        ld.shared.u32 %xrow, [%v];
+        shr.u32 %u, %cols, 1;
+        mul.wide.u32 %off, %xrow, %u;
+        add.u64 %gaddr, %pxq, %off;
+        shl.b32 %u, %b_off, 4;
+        cvt.u64.u32 %off, %u;
+        add.u64 %gaddr, %gaddr, %off;
+        mad.lo.u32 %u, %tok_i, $(ACT_B), $(2 * CELL_B);
+        add.u32 %u, %st, %u;
+        shl.b32 %v, %b_off, 4;
+        add.u32 %u, %u, %v;
+        cp.async.ca.shared.global [%u], [%gaddr], 16;
+        // Scales: threads 0..31 copy SB_BYTES (8 B for NVFP4, 4 B for MXFP4)
+        setp.lt.u32 %p, %th, 32;
+        @!%p bra L_s0_done$(UID);
+        mov.u32 %v, fp4_sm;
+        add.u32 %v, %v, $(2 * STAGE_B + 128);
+        shl.b32 %u, %th, 2;
+        add.u32 %v, %v, %u;
+        ld.shared.u32 %xrow, [%v];
+#if MODE == 0
+        shr.u32 %u, %cols, 4;
+#else
+        shr.u32 %u, %cols, 5;
+#endif
+        mul.wide.u32 %off, %xrow, %u;
+        add.u64 %gaddr, %pxs, %off;
+        mad.lo.u32 %u, %th, $(ACT_B), $(2 * CELL_B + 64);
+        add.u32 %u, %st, %u;
+        cp.async.ca.shared.global [%u], [%gaddr], $(SB_BYTES);
+    L_s0_done$(UID):
+        cp.async.commit_group;
+    }
+    cp.async.wait_group 0;
+    bar.sync 0;
+
+L_group$(UID):
+    // Prefetch next group g + 1 into the alternate stage
+    add.u32 %t, %g, 1;
+    setp.lt.u32 %p, %t, %ng;
+    @!%p bra L_no_next$(UID);
+    {
+        .reg .u32 %st_n, %tok_i, %xrow, %b_off, %gn;
+        .reg .u64 %gaddr;
+        mov.u32 %gn, %t;
+        mov.u32 %u, fp4_sm;
+        add.u32 %st_n, %u, $(STAGE_B);
+        sub.u32 %st_n, %st_n, %st;
+        add.u32 %st_n, %st_n, %u;
+
+#rep k 0 3
+        @!%pwk$(k) bra L_swn_$(UID)_$(k);
+        shl.b32 %u, %th, 4;
+        add.u32 %u, %st_n, %u;
+        cp.async.cg.shared.global [%u + $(128 * 16 * k)], [%wsrc$(k)], 16;
+        add.u64 %wsrc$(k), %wsrc$(k), $(CELL_B);
+    L_swn_$(UID)_$(k):
+#endrep
+
+        shr.u32 %tok_i, %th, 2;
+        and.b32 %b_off, %th, 3;
+        mov.u32 %v, fp4_sm;
+        add.u32 %v, %v, $(2 * STAGE_B + 128);
+        shl.b32 %u, %tok_i, 2;
+        add.u32 %v, %v, %u;
+        ld.shared.u32 %xrow, [%v];
+        shr.u32 %u, %cols, 1;
+        mul.wide.u32 %off, %xrow, %u;
+        add.u64 %gaddr, %pxq, %off;
+        shl.b32 %u, %gn, 6;
+        shl.b32 %v, %b_off, 4;
+        add.u32 %u, %u, %v;
+        cvt.u64.u32 %off, %u;
+        add.u64 %gaddr, %gaddr, %off;
+        mad.lo.u32 %u, %tok_i, $(ACT_B), $(2 * CELL_B);
+        add.u32 %u, %st_n, %u;
+        add.u32 %u, %u, %v;
+        cp.async.ca.shared.global [%u], [%gaddr], 16;
+
+        setp.lt.u32 %p, %th, 32;
+        @!%p bra L_sn_done$(UID);
+        mov.u32 %v, fp4_sm;
+        add.u32 %v, %v, $(2 * STAGE_B + 128);
+        shl.b32 %u, %th, 2;
+        add.u32 %v, %v, %u;
+        ld.shared.u32 %xrow, [%v];
+#if MODE == 0
+        shr.u32 %u, %cols, 4;
+        shl.b32 %v, %gn, 3;
+#else
+        shr.u32 %u, %cols, 5;
+        shl.b32 %v, %gn, 2;
+#endif
+        mul.wide.u32 %off, %xrow, %u;
+        add.u64 %gaddr, %pxs, %off;
+        cvt.u64.u32 %off, %v;
+        add.u64 %gaddr, %gaddr, %off;
+        mad.lo.u32 %u, %th, $(ACT_B), $(2 * CELL_B + 64);
+        add.u32 %u, %st_n, %u;
+        cp.async.ca.shared.global [%u], [%gaddr], $(SB_BYTES);
+    L_sn_done$(UID):
+        cp.async.commit_group;
+    }
+L_no_next$(UID):
+
+    // Warp's weight cell base (%bsm) and local row within cell (0 or 16)
+    shr.u32 %t, %warp, 1;
+    mad.lo.u32 %bsm, %t, $(CELL_B), %st;
+    and.b32 %u, %warp, 1;
+    shl.b32 %u, %u, 4;                // 0 or 16 within cell
+    add.u32 %asm, %st, $(2 * CELL_B);
+
+    // Two K=64 OMMA.SF.16864 steps per 128-column group (b = 0, 1)
+#rep b 0 2
+    // Load A weights:
+    //   a0 = plane 2b+0, row u + r4,     byte 4*q4
+    //   a1 = plane 2b+0, row u + r4 + 8, byte 4*q4
+    //   a2 = plane 2b+1, row u + r4,     byte 4*q4
+    //   a3 = plane 2b+1, row u + r4 + 8, byte 4*q4
+    add.u32 %t, %u, %r4;
+    shl.b32 %t, %t, 4;
+    shl.b32 %v, %q4, 2;
+    add.u32 %t, %t, %v;
+    add.u32 %t, %t, %bsm;
+    ld.shared.u32 %a0, [%t + $((2 * b) * 512)];
+    ld.shared.u32 %a1, [%t + $((2 * b) * 512 + 8 * 16)];
+    ld.shared.u32 %a2, [%t + $((2 * b + 1) * 512)];
+    ld.shared.u32 %a3, [%t + $((2 * b + 1) * 512 + 8 * 16)];
+
+    // Load SFA scale word:
+    //   t = q4 & 1 selects row u + r4 (q4=0) or row u + r4 + 8 (q4=1)
+    and.b32 %v, %q4, 1;
+    shl.b32 %v, %v, 3;
+    add.u32 %t, %u, %r4;
+    add.u32 %t, %t, %v;
+#if MODE == 0
+    shl.b32 %t, %t, 3;                // 8 B/row (2 x u32 of 4 UE4M3 scales)
+    add.u32 %t, %t, %bsm;
+    ld.shared.u32 %sfa, [%t + $(2048 + 4 * b)];
+#else
+    shl.b32 %t, %t, 2;                // 4 B/row (1 x u32 of 4 UE8M0 scales)
+    add.u32 %t, %t, %bsm;
+    ld.shared.u32 %sfa, [%t + 2048];
+#endif
+
+    // 4 n8 sub-tiles = 32 pairs
+#rep j 0 4
+    mad.lo.u32 %t, %r4, $(ACT_B), %asm;
+    shl.b32 %v, %q4, 2;
+    add.u32 %v, %t, %v;
+    ld.shared.u32 %b0, [%v + $(j * 8 * ACT_B + 32 * b)];
+    ld.shared.u32 %b1, [%v + $(j * 8 * ACT_B + 32 * b + 16)];
+#if MODE == 0
+    ld.shared.u32 %sfb, [%t + $(j * 8 * ACT_B + 64 + 4 * b)];
+    mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3
+        {%tot$(4*j), %tot$(4*j+1), %tot$(4*j+2), %tot$(4*j+3)},
+        {%a0, %a1, %a2, %a3},
+        {%b0, %b1},
+        {%tot$(4*j), %tot$(4*j+1), %tot$(4*j+2), %tot$(4*j+3)},
+        %sfa, {0, 0},
+        %sfb, {0, 0};
+#else
+    ld.shared.u32 %sfb, [%t + $(j * 8 * ACT_B + 64)];
+    mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::2X.f32.e2m1.e2m1.f32.ue8m0
+        {%tot$(4*j), %tot$(4*j+1), %tot$(4*j+2), %tot$(4*j+3)},
+        {%a0, %a1, %a2, %a3},
+        {%b0, %b1},
+        {%tot$(4*j), %tot$(4*j+1), %tot$(4*j+2), %tot$(4*j+3)},
+        %sfa, {$(2 * b), 0},
+        %sfb, {$(2 * b), 0};
+#endif
+#endrep
+#endrep
+
+    add.u32 %g, %g, 1;
+    setp.lt.u32 %p, %g, %ng;
+    @!%p bra L_epi$(UID);
+    cp.async.wait_group 0;
+    bar.sync 0;
+    mov.u32 %u, fp4_sm;
+    add.u32 %t, %u, $(STAGE_B);
+    sub.u32 %st, %t, %st;
+    add.u32 %st, %st, %u;
+    bra.uni L_group$(UID);
+
+L_epi$(UID):
+    // Optional per-matrix scalar scale sc[expert]
+    ld.param.u64 %addr, [p_sc];
+    setp.ne.u64 %has_sc, %addr, 0;
+    mov.f32 %msc, $(f32 1.0);
+    @!%has_sc bra L_no_sc$(UID);
+    mul.wide.u32 %off, %expert, 4;
+    add.u64 %addr, %addr, %off;
+    ld.global.f32 %msc, [%addr];
+L_no_sc$(UID):
+    ld.param.u64 %py, [p_y];
+    mov.u32 %t, %ctaid.x;
+    shl.b32 %t, %t, 6;
+    add.u32 %row0, %row0, %t;
+    add.u32 %row0, %row0, %r4;        // row of tot[0,1]; tot[2,3] is row0 + 8
+    shl.b32 %v, %q4, 1;               // local pair col 2*q4 (+ 1)
+#rep j 0 4
+#rep i 0 4
+    {
+        .reg .u32 %pidx, %rr, %pair;
+        add.u32 %pidx, %v, $(8 * j + (i % 2));
+        setp.lt.u32 %p, %pidx, %np;
+        add.u32 %rr, %row0, $(8 * (i / 2));
+        setp.lt.and.u32 %p, %rr, %rows, %p;
+        @!%p bra L_st_$(UID)_$(j)_$(i);
+        mov.u32 %u, fp4_sm;
+        add.u32 %u, %u, $(2 * STAGE_B);
+        shl.b32 %t, %pidx, 2;
+        add.u32 %u, %u, %t;
+        ld.shared.u32 %pair, [%u];
+        mul.f32 %tot$(4*j+i), %tot$(4*j+i), %msc;
+        mad.lo.u32 %t, %pair, %rows, %rr;
+        mul.wide.u32 %off, %t, 4;
+        add.u64 %addr, %py, %off;
+        st.global.f32 [%addr], %tot$(4*j+i);
+    L_st_$(UID)_$(j)_$(i):
+    }
+#endrep
+#endrep
+L_exit$(UID):
+    ret;
+}
+#endmacro
+
+#FP4_OMMA_KERNEL nvfp4_omma_sm120, 0, 2304, 80, 8
+#FP4_OMMA_KERNEL mxfp4_omma_sm120, 1, 2176, 80, 4

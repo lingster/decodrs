@@ -29,8 +29,10 @@ pub(crate) fn mv_split_k(tiles: usize, ng: usize, nr: usize, sm_count: usize) ->
             return ng.div_ceil(gpk);
         }
     }
-    // Only split genuinely SM-starved dense shapes (<= 24 tiles, ng >= 16).
-    if tiles > 24 || ng < 16 {
+    // Only split genuinely SM-starved dense shapes (scale threshold with SM count:
+    // <= 27 tiles on 82-SM RTX 3090, <= 62 tiles on 188-SM RTX PRO 6000).
+    let max_starved = (sm_count / 3).max(24);
+    if tiles > max_starved || ng < 16 {
         return 1;
     }
     let target_ctas = sm_count.max(64);

@@ -37,6 +37,14 @@ const SM120_REG_OVERRIDES: &[(&str, u32)] = &[
     ("q4g_tcv_down1_p1", 104),
 ];
 
+/// Blackwell-only (`// arch: sm_120a`) kernels embedded only when
+/// `DECODRS_CUDA_ARCH` targets `sm_120*`.
+const SM120_ONLY_BUDGETS: &[(&str, u32, u32)] = &[
+    ("act_nvfp4_sm120", 42, 0),
+    ("act_mxfp4_sm120", 42, 0),
+    ("nvfp4_omma_sm120", 96, 0),
+    ("mxfp4_omma_sm120", 96, 0),
+];
 /// (kernel, max registers/thread, max static shared bytes/CTA). Stack must be 0 everywhere.
 const BUDGETS: &[(&str, u32, u32)] = &[
     // --- hot kernels: budgets are occupancy cliffs, not "current value + slack" ---
@@ -721,7 +729,11 @@ fn every_kernel_is_within_its_budget() {
             if k.name.starts_with("bench_ov_") || k.name.starts_with("bench_chain_") || k.name.starts_with("bench_ins_") {
                 continue; // tensor-core overhead probes (bench only), 24 generated variants
             }
-            let b = BUDGETS.iter().find(|b| b.0 == k.name).unwrap_or_else(|| panic!("kernel `{}` ({}.ptx) has no declared resource budget", k.name, module));
+            let b = BUDGETS
+                .iter()
+                .chain(if is_sm120 { SM120_ONLY_BUDGETS.iter() } else { [].iter() })
+                .find(|b| b.0 == k.name)
+                .unwrap_or_else(|| panic!("kernel `{}` ({}.ptx) has no declared resource budget", k.name, module));
             let reg_budget = if is_sm120 {
                 SM120_REG_OVERRIDES.iter().find(|o| o.0 == k.name).map(|o| o.1).unwrap_or(b.1)
             } else {
@@ -736,7 +748,8 @@ fn every_kernel_is_within_its_budget() {
             seen += 1;
         }
     }
-    assert_eq!(seen, BUDGETS.len(), "a budgeted kernel is missing from the embedded modules");
+    let expected = BUDGETS.len() + if is_sm120 { SM120_ONLY_BUDGETS.len() } else { 0 };
+    assert_eq!(seen, expected, "a budgeted kernel is missing from the embedded modules");
 }
 
 #[test]

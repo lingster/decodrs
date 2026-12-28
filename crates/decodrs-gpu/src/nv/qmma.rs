@@ -122,7 +122,7 @@ impl NvBackend {
         };
         let ng = w.cols / crate::qmat::GROUP;
         let tiles = if glu { w.rows / 64 } else { w.rows.div_ceil(32) };
-        let warps = if tiles <= 256 && ng >= 32 { 16 } else { 8 }.min(ng).max(1);
+        let warps = if tiles <= (self.info.sm_count as usize * 3).max(256) && ng >= 32 { 16 } else { 8 }.min(ng).max(1);
         let smem = (if glu { 2 * ng } else { ng } * 128) as u32;
         if glu {
             let nff = w.rows / 2;
@@ -233,6 +233,83 @@ impl NvBackend {
                 Arg::U32(n as u32),
             ],
         )
+    }
+
+    /// Native Blackwell (`sm_120a`) block-scaled FP4 Tensor Core path
+    /// (`fp4_sm120.ptx`): `act_nvfp4_sm120`/`act_mxfp4_sm120` +
+    /// `nvfp4_omma_sm120`/`mxfp4_omma_sm120` (`OMMA.SF.16864`).
+    /// Works for both dense projections and sorted MoE expert calls with zero
+    /// weight repacking.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn q_mma_fp4_sm120(&mut self, w: &QMat, x: crate::View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
+        let is_mx = w.fmt.image() == crate::qmat::QFmt::Mxfp4;
+        let px = self.ptr_f32(x, n_x * w.cols)?;
+        let q_bytes = n_x * (w.cols / 2);
+        let s_bytes = n_x * (w.cols / if is_mx { 32 } else { 16 });
+        let bq = self.scratch("fp4_act_q", q_bytes)?;
+        let bs = self.scratch("fp4_act_s", s_bytes)?;
+        let pq = self.ptr(bq.into(), q_bytes)?;
+        let ps = self.ptr(bs.into(), s_bytes)?;
+        let (act_name, gemm_name, cell_b) = if is_mx {
+            ("act_mxfp4_sm120", "mxfp4_omma_sm120", 2176usize)
+        } else {
+            ("act_nvfp4_sm120", "nvfp4_omma_sm120", 2304usize)
+        };
+        let n_threads = if is_mx { n_x * (w.cols / 32) * 16 } else { n_x * (w.cols / 16) * 8 };
+        self.launch_1d(act_name, n_threads, 256, &[Arg::Ptr(px), Arg::Ptr(pq), Arg::Ptr(ps), Arg::U32(n_x as u32), Arg::U32(w.cols as u32)])?;
+
+        let mb = w.fmt.device_mat_bytes(w.rows, w.cols);
+        let pw = self.ptr(w.buf.into(), w.n_mat * mb)?;
+        let psc = match w.scale {
+            Some(b) => self.ptr(b.into(), w.n_mat * 4)?,
+            None => 0,
+        };
+        // 2 stages * (2 weight cells + 32 * 80 activation bytes) + 256 B tok/xo tables
+        let smem = (2 * (2 * cell_b + 32 * 80) + 256) as u32;
+        let k = pairs.n / pairs.rows;
+        let per = if pairs.ids == 0 { pairs.rows } else { (sort_max(w.fmt, w.n_mat) / k).max(1) };
+        let mut r0 = 0;
+        while r0 < pairs.rows {
+            let r = per.min(pairs.rows - r0);
+            let n = r * k;
+            let x_row0 = r0 * k / pairs.xdiv;
+            let ids_slice = if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 };
+            let (plist, ptiles, grid_y) = if pairs.ids == 0 {
+                (0, 0, n.div_ceil(32))
+            } else {
+                let max_tiles = n.div_ceil(32) + n.min(w.n_mat);
+                let (pl, pt) = self.sort_buffers(n, max_tiles, 0)?;
+                self.sort_launch("moe_sort", w.n_mat, ids_slice, n, &[Arg::U32(32), Arg::Ptr(pl), Arg::Ptr(pt)])?;
+                (pl, pt, max_tiles)
+            };
+            let pq_slice = pq + (x_row0 * (w.cols / 2)) as u64;
+            let ps_slice = ps + (x_row0 * (w.cols / if is_mx { 32 } else { 16 })) as u64;
+            let py_slice = py + (r0 * k * w.rows * 4) as u64;
+            self.launch(
+                gemm_name,
+                (w.rows.div_ceil(64) as u32, grid_y as u32),
+                128,
+                smem,
+                &[
+                    Arg::Ptr(pw),
+                    Arg::Ptr(mb as u64),
+                    Arg::Ptr(ids_slice),
+                    Arg::U32(w.n_mat as u32),
+                    Arg::Ptr(pq_slice),
+                    Arg::Ptr(ps_slice),
+                    Arg::U32(pairs.xdiv as u32),
+                    Arg::Ptr(psc),
+                    Arg::Ptr(py_slice),
+                    Arg::U32(w.rows as u32),
+                    Arg::U32(w.cols as u32),
+                    Arg::U32(n as u32),
+                    Arg::Ptr(plist),
+                    Arg::Ptr(ptiles),
+                ],
+            )?;
+            r0 += r;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

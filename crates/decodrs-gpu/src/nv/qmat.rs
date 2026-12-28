@@ -202,6 +202,16 @@ impl NvBackend {
         {
             return self.q4k_mv1_fast(w, x, py, false);
         }
+        if super::CUDA_ARCH.starts_with("sm_120")
+            && kind == QKernels::Mma
+            && pairs.epi == Epi::None
+            && !pairs.gin
+            && pairs.act.is_none()
+            && matches!(w.fmt.image(), QFmt::Nvfp4 | QFmt::Mxfp4)
+            && std::env::var("DECODRS_SM120_FP4").is_ok_and(|v| v == "1")
+        {
+            return self.q_mma_fp4_sm120(w, x, n_x, pairs, py);
+        }
         if kind == QKernels::Mma
             && pairs.ids == 0
             && w.fmt.image() == QFmt::Q4K
