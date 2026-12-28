@@ -358,10 +358,10 @@ impl Gemma4Ops for NvBackend {
 
         let px = self.ptr_f32(x, n_tok * w.cols)?;
 
-        // Single-token skinny dense Split-K path: fills all SMs when tiles <= 64 and ng >= 16.
+        // Single-token skinny dense Split-K path: fills all SMs when tiles <= max(64, sm/2) and ng >= 16.
         let sk_enabled = !std::env::var("DECODRS_Q40_SK").is_ok_and(|v| v == "0");
-        if ids.is_none() && n_tok == 1 && w.scale.is_none() && sk_enabled && tiles <= 64 && ng >= 16 {
-            let sm = self.info.sm_count as usize;
+        let sm = self.info.sm_count as usize;
+        if ids.is_none() && n_tok == 1 && w.scale.is_none() && sk_enabled && tiles <= (sm / 2).max(64) && ng >= 16 {
             let ks = (sm.div_ceil(tiles)).clamp(1, (ng / 4).min(8));
             if ks > 1 {
                 let gpk = ng.div_ceil(ks);
