@@ -14,9 +14,8 @@ use crate::{QMat, Result};
 /// cut into slices of rows.
 pub(crate) const SORT_MAX: usize = 2048;
 
-/// A wide (64-pair) dense call needs at least this many CTAs (one per SM)
-/// to fill the card; smaller grids keep 32-pair tiles.
-const WIDE_MIN_CTAS: usize = 82;
+/// A wide (64-pair) dense call needs at least one CTA per SM to fill the card;
+/// smaller grids keep 32-pair tiles.
 
 /// Most pairs one sort of an `n_mat`-expert stack takes: Q8_0 / NVFP4
 /// keep [`SORT_MAX`]; the qwen4exp formats take as many 32-pair chunks as
@@ -54,7 +53,8 @@ impl NvBackend {
         // a wide dense call (a prompt chunk's projections) takes 64-pair
         // tiles where the format has them and the grid still fills the card
         // (each weight tile decoded for twice the pairs)
-        let wide = pairs.ids == 0 && n >= 64 && w.rows.div_ceil(64) * n.div_ceil(64) >= WIDE_MIN_CTAS && kernel(w.fmt, QVar::Mma(8)).is_some();
+        let min_wide = (self.info.sm_count as usize).max(1);
+        let wide = pairs.ids == 0 && n >= 64 && w.rows.div_ceil(64) * n.div_ceil(64) >= min_wide && kernel(w.fmt, QVar::Mma(8)).is_some();
         let nj = if wide { 8 } else { nj };
         let tn = 8 * nj;
         let (plist, ptiles, grid_y) = if pairs.ids == 0 {

@@ -26,7 +26,7 @@
 
 .shared .align 16 .f32 mp_red[128];
 // MoE slots whose loads are in flight together
-#def KG 10
+#def KG 8
 
 // ---------------------------------------------------------------------
 // q4g_mix_pre(n, res, out, wts, k, sh, sg, inj, norm, xn, eps)

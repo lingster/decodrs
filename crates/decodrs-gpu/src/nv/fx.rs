@@ -38,8 +38,9 @@ impl NvBackend {
     /// equal waves as possible, and what is left of the 32 warps splits
     /// each tile's blocks between several warps (`ks`, see the kernel).
     pub fn plan_fx(&self, rows: usize, bpr: usize, nfrag: usize) -> (usize, usize) {
-        // register budget of tests/resources.rs: 64, a full CTA of 1024 threads
-        let wmax: usize = 32;
+        // register budget of tests/resources.rs: 64 on sm_86 (32 warps),
+        // 72 on sm_120 where s4 MMA is lowered to s8 MMA (cap at 24 warps = 768 threads)
+        let wmax: usize = if super::CUDA_ARCH.starts_with("sm_120") { 24 } else { 32 };
         let _ = nfrag;
         let sms = self.info.sm_count as usize;
         let tiles = rows.div_ceil(16);
@@ -96,7 +97,8 @@ impl NvBackend {
         let blk_stride = if self.fx_tune.probe == 1 { 0 } else { blk_stride };
         // shared memory: the warps' tile areas, then per block of a chunk the
         // tiles' products (ks > 1) and the plane record: as many blocks as fit
-        let limit = (self.info.max_smem_optin as usize).min(99 * 1024);
+        let reserved = if super::CUDA_ARCH.starts_with("sm_120") { 1024 } else { 0 };
+        let limit = (self.info.max_smem_optin as usize).saturating_sub(reserved).min(99 * 1024 - reserved);
         let rec_c = nfrag * (256 * rp + 32);
         let per_block = rec_c + if ks > 1 { wt * nfrag * 256 * (rp / 2).max(1) } else { 0 };
         let mut chb = ((limit - warps * 448) / per_block).clamp(1, bpr);

@@ -106,7 +106,10 @@ impl NvBackend {
         // are contiguous 16-byte units (block-major layout, rows % 4 == 0);
         // otherwise each compute warp loads its own.
         let wshared = row_stride == BLOCK_BYTES as u64 && blk_stride == (rows * BLOCK_BYTES) as u64 && rows % 4 == 0 && pw % 16 == 0 && !self.fx_tune.no_wshared;
-        let warps = self.s4_warps(rows, tok_tiles).min(S4_WMAX);
+        // On sm_120, ptxas lowers s4 MMA to s8 MMA (~101 regs/thread), so cap
+        // compute warps at 16 (18 warps total = 576 threads <= 65536 regs/CTA).
+        let wmax = if super::CUDA_ARCH.starts_with("sm_120") { 16 } else { S4_WMAX };
+        let warps = self.s4_warps(rows, tok_tiles).min(wmax);
         let row_tiles = rows.div_ceil(16 * warps);
         // ring: 2 x (plane record of 8 fragments + 448 weight bytes per warp), counters
         let smem = (2 * (8 * (2 * planes * 256 + 32) + S4_WMAX * 448) + 16) as u32;

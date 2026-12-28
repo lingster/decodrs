@@ -75,7 +75,8 @@ pub fn resource_usage(image: &[u8]) -> Result<Vec<KernelRes>, String> {
     };
     let info = secs.iter().find(|s| s.name == ".nv.info").ok_or("cubin has no .nv.info")?;
     let mut out: Vec<KernelRes> = Vec::new();
-    let mut records = Vec::new();
+    let mut reg_records = Vec::new();
+    let mut stack_records = Vec::new();
     let mut o = info.off;
     let end = info.off + info.size;
     while o + 4 <= end {
@@ -83,25 +84,30 @@ pub fn resource_usage(image: &[u8]) -> Result<Vec<KernelRes>, String> {
         let n = u16le(image, o + 2).ok_or_else(bad)? as usize;
         o += 4;
         if fmt == 4 {
-            if (attr == 0x2f || attr == 0x23) && n >= 8 {
-                records.push((attr, u32le(image, o).ok_or_else(bad)?, u32le(image, o + 4).ok_or_else(bad)?));
+            if n >= 8 {
+                let sym = u32le(image, o).ok_or_else(bad)?;
+                let val = u32le(image, o + 4).ok_or_else(bad)?;
+                if attr == 0x2f {
+                    reg_records.push((sym, val));
+                } else if attr == 0x23 || attr == 0x12 {
+                    // 0x23 = EIATTR_MAX_STACK_SIZE (sm_86), 0x12 = EIATTR_MIN_STACK_SIZE (sm_120)
+                    stack_records.push((sym, val));
+                }
             }
             o += n;
         }
     }
-    for (attr, sym, val) in records {
+    for (sym, val) in reg_records {
         let name = sym_name(sym).ok_or_else(bad)?;
-        let i = match out.iter().position(|k| k.name == name) {
-            Some(i) => i,
-            None => {
-                out.push(KernelRes { name, regs: 0, shared: 0, stack: 0 });
-                out.len() - 1
-            }
-        };
-        if attr == 0x2f {
-            out[i].regs = val;
-        } else {
-            out[i].stack = val;
+        match out.iter().position(|k| k.name == name) {
+            Some(i) => out[i].regs = val,
+            None => out.push(KernelRes { name, regs: val, shared: 0, stack: 0 }),
+        }
+    }
+    for (sym, val) in stack_records {
+        let name = sym_name(sym).ok_or_else(bad)?;
+        if let Some(i) = out.iter().position(|k| k.name == name) {
+            out[i].stack = out[i].stack.max(val);
         }
     }
     for s in &secs {

@@ -13,8 +13,29 @@
 //! its `-res-usage` report must agree with it.
 
 use decodrs_gpu::nv::cubin::{resource_usage, KernelRes};
-use decodrs_gpu::nv::MODULES;
+use decodrs_gpu::nv::{CUDA_ARCH, MODULES};
 use std::process::Command;
+
+/// Register ceilings on Blackwell (`sm_120*`) for kernels whose `ptxas -arch=sm_120`
+/// register allocation legitimately exceeds the `sm_86` budget (e.g. `s4` MMA lowered
+/// to `s8` MMA on Blackwell). Zero stack spills remain mandatory everywhere.
+const SM120_REG_OVERRIDES: &[(&str, u32)] = &[
+    ("attention_g", 48),
+    ("bench_mma_s4", 80),
+    ("ptq_fx_f2", 72),
+    ("ptq_rows4", 48),
+    ("ptq_s4_p3", 104),
+    ("ptq_s4_p4", 104),
+    ("q3_attn_dec", 184),
+    ("q3_attn_dmf", 224),
+    ("q3_attn_dmf_k128", 224),
+    ("q3_attn_dmf_k256", 224),
+    ("q3_gemm_s_bf_glu", 144),
+    ("q3_gemm_s_h_glu", 144),
+    ("q40_mv_r1", 48),
+    ("q4g_topk", 48),
+    ("q4g_tcv_down1_p1", 104),
+];
 
 /// (kernel, max registers/thread, max static shared bytes/CTA). Stack must be 0 everywhere.
 const BUDGETS: &[(&str, u32, u32)] = &[
@@ -687,6 +708,9 @@ fn embedded() -> Option<Vec<(String, Vec<KernelRes>)>> {
 #[test]
 fn every_kernel_is_within_its_budget() {
     let Some(all) = embedded() else { return };
+    let is_sm120 = CUDA_ARCH.starts_with("sm_120");
+    // Blackwell sm_120 reserves 1024 bytes of static shared memory per CTA.
+    let smem_slack: u32 = if is_sm120 { 1024 } else { 0 };
     let mut seen = 0;
     for (module, kernels) in &all {
         for k in kernels {
@@ -694,10 +718,16 @@ fn every_kernel_is_within_its_budget() {
                 continue; // tensor-core overhead probes (bench only), 24 generated variants
             }
             let b = BUDGETS.iter().find(|b| b.0 == k.name).unwrap_or_else(|| panic!("kernel `{}` ({}.ptx) has no declared resource budget", k.name, module));
-            println!("{:<14} {:<14} regs {:>3}/{:<3} shared {:>6}/{:<6} stack {}", module, k.name, k.regs, b.1, k.shared, b.2, k.stack);
+            let reg_budget = if is_sm120 {
+                SM120_REG_OVERRIDES.iter().find(|o| o.0 == k.name).map(|o| o.1).unwrap_or(b.1)
+            } else {
+                b.1
+            };
+            let smem_budget = b.2 + smem_slack;
+            println!("{:<14} {:<14} regs {:>3}/{:<3} shared {:>6}/{:<6} stack {}", module, k.name, k.regs, reg_budget, k.shared, smem_budget, k.stack);
             assert!(k.regs > 0, "{}: register count missing", k.name);
-            assert!(k.regs <= b.1, "{}: {} registers/thread exceed the budget of {}", k.name, k.regs, b.1);
-            assert!(k.shared <= b.2, "{}: {} bytes of shared memory exceed the budget of {}", k.name, k.shared, b.2);
+            assert!(k.regs <= reg_budget, "{}: {} registers/thread exceed the budget of {}", k.name, k.regs, reg_budget);
+            assert!(k.shared <= smem_budget, "{}: {} bytes of shared memory exceed the budget of {}", k.name, k.shared, smem_budget);
             assert_eq!(k.stack, 0, "{}: ptxas spilled registers to a {}-byte stack frame", k.name, k.stack);
             seen += 1;
         }

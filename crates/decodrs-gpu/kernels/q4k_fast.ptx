@@ -514,7 +514,6 @@ L_dst_$(j)_$(i):
     .param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs,
     .param .u64 p_y, .param .u32 p_rows, .param .u32 p_cols, .param .u32 p_n)
 .maxntid 256, 1, 1
-.minnctapersm 2
 {
     #Q4K_MMA_128X64_BODY 0
 }
