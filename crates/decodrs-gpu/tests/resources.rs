@@ -55,6 +55,10 @@ const BUDGETS: &[(&str, u32, u32)] = &[
     ("ptq_s4_p4", 80, 0),
     ("act_s4_p3", 42, 0),
     ("act_s4_p4", 42, 0),
+    // Blackwell-optimised 2-plane native s8/u8 PTQ1_0 batch kernel: <= 80 regs
+    // on both sm_86 and sm_120 (all 22 compute + 2 copier warps fit on sm_120)
+    ("ptq_s8_p2", 80, 0),
+    ("act_s8_p2", 42, 0),
     // two-column decode mat-vec: its 63 KiB of (dynamic) shared memory allow
     // one CTA per SM whatever the registers; 85 keeps CTAs of up to 768
     // threads legal (the plans use 256 and 512)

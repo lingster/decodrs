@@ -38,6 +38,23 @@ pub fn s4_perm() -> [u8; QK] {
     perm
 }
 
+/// Column order for the 2-plane native `s8`/`u8` kernel (`kernels/ptq_s8.ptx`):
+/// reorders each 8-element `(t, r)` group of [`s4_perm`] into
+/// `[0, 2, 4, 6, 1, 3, 5, 7]` so `half=0` packs even nibbles into `b0` and
+/// `half=1` packs odd nibbles into `b1`.
+pub fn s8_perm() -> [u8; QK] {
+    let p4 = s4_perm();
+    let mut perm = [0u8; QK];
+    for g in 0..16 {
+        let base = g * 8;
+        let order = [0, 2, 4, 6, 1, 3, 5, 7];
+        for (dst, src) in order.into_iter().enumerate() {
+            perm[base + dst] = p4[base + src];
+        }
+    }
+    perm
+}
+
 /// Bench-only probes of the fixed-point linear (multi-sequence serving).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FxTune {
@@ -73,17 +90,33 @@ impl NvBackend {
             return self.linear_fx(pw, px, py, seg, rows, bpr, blk_stride, n_tok, add);
         }
         let planes = self.opts.act_planes as usize;
-        let (act, mma) = match planes {
-            3 => ("act_s4_p3", "ptq_s4_p3"),
-            4 => ("act_s4_p4", "ptq_s4_p4"),
-            _ => return Err(Error::Shape(format!("act_planes must be 3 or 4, not {planes}"))),
+        // On Blackwell (sm_120*), s4 MMA is lowered to 2x s8 MMA; use our native
+        // 2-plane s8/u8 tensor-core kernel (`ptq_s8_p2`) for 2x fewer IMMAs and
+        // full 22-warp occupancy. Also opt-in on sm_86 via `DECODRS_PTQ_S8=1` for
+        // cross-arch bit-exactness verification.
+        let use_s8 = planes == 4
+            && match std::env::var("DECODRS_PTQ_S8").as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => super::CUDA_ARCH.starts_with("sm_120"),
+            };
+        let (act, mma) = if use_s8 {
+            ("act_s8_p2", "ptq_s8_p2")
+        } else {
+            match planes {
+                3 => ("act_s4_p3", "ptq_s4_p3"),
+                4 => ("act_s4_p4", "ptq_s4_p4"),
+                _ => return Err(Error::Shape(format!("act_planes must be 3 or 4, not {planes}"))),
+            }
         };
-        let perm = match self.scratch.get("s4_perm").copied() {
+        let perm_key = if use_s8 { "s8_perm" } else { "s4_perm" };
+        let perm = match self.scratch.get(perm_key).copied() {
             Some(b) => b,
             None => {
                 let b = self.alloc_raw(QK, false)?;
-                self.upload(b.into(), &s4_perm())?;
-                self.scratch.insert("s4_perm", b);
+                let tbl = if use_s8 { s8_perm() } else { s4_perm() };
+                self.upload(b.into(), &tbl)?;
+                self.scratch.insert(perm_key, b);
                 b
             }
         };
@@ -107,13 +140,18 @@ impl NvBackend {
         // otherwise each compute warp loads its own.
         let wshared = row_stride == BLOCK_BYTES as u64 && blk_stride == (rows * BLOCK_BYTES) as u64 && rows % 4 == 0 && pw % 16 == 0 && !self.fx_tune.no_wshared;
         // On sm_120, ptxas lowers s4 MMA to s8 MMA (~101 regs/thread), so cap
-        // compute warps at 16 (18 warps total = 576 threads <= 65536 regs/CTA).
-        let wmax = if super::CUDA_ARCH.starts_with("sm_120") { 16 } else { S4_WMAX };
+        // compute warps at 16 for ptq_s4 (ptq_s8_p2 stays <= 80 regs and uses all 22).
+        let wmax = if !use_s8 && super::CUDA_ARCH.starts_with("sm_120") { 16 } else { S4_WMAX };
         let warps = self.s4_warps(rows, tok_tiles).min(wmax);
         let row_tiles = rows.div_ceil(16 * warps);
         // ring: 2 x (plane record of 8 fragments + 448 weight bytes per warp), counters
         let smem = (2 * (8 * (2 * planes * 256 + 32) + S4_WMAX * 448) + 16) as u32;
-        if !self.s4_smem_set[planes - 3] {
+        if use_s8 {
+            if !self.s8_smem_set {
+                self.set_max_smem(mma, smem)?;
+                self.s8_smem_set = true;
+            }
+        } else if !self.s4_smem_set[planes - 3] {
             self.set_max_smem(mma, smem)?;
             self.s4_smem_set[planes - 3] = true;
         }

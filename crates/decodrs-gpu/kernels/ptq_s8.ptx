@@ -1,0 +1,580 @@
+// PTQ1_0 linear for token batches (prompt prefill) on native 8-bit integer
+// tensor cores (`mma.sync.aligned.m16n8k32.row.col.s32.s8.{s8,u8}.s32`):
+//   Y[tok, row] = sum_k W[row, k] * X[tok, k].
+//
+// Designed for Blackwell (`sm_120`, RTX PRO 6000), where `ptxas` lowers the
+// deprecated 4-bit `mma...s4.s4` instruction into 2x `IMMA.16832.S8.S8` +
+// bit-unpack overhead (8 s8 IMMAs per 64 K and 101 regs/thread). Splitting
+// the exact same 16-bit fixed-point activation `q in [-32767, 32767]` into
+// two 8-bit planes:
+//   hi = q >> 8  (signed s8 in [-128, 127])
+//   lo = q & 255 (unsigned u8 in [0, 255])
+//   q  = 256 * hi + lo   (exact for all 16-bit signed q)
+// computes the bit-identical integer product using only 4 native `IMMA.16832`
+// instructions per 64 K (2x fewer tensor-core ops on Blackwell), zero s4
+// emulation, the exact same 2080-byte/fragment record size, and <= 80 regs
+// so all 22 compute warps fit on sm_120 with 0 stack spills.
+.version 8.0
+.target sm_86
+.address_size 64
+
+#include "common.inc"
+
+#def NCOP 2
+#def WMAX 22
+#def RECMAX $(8 * (4 * 2 * 256 + 32))
+#def BUFSZ $(RECMAX + WMAX * 448)
+
+.extern .shared .align 16 .b8 s8_sm[];
+
+#macro ROWLOAD W0, W1, W2, X
+    @%gload ld.global.u16 $(W0), [%a];
+    @%gload ld.global.u16 $(W1), [%a + 2];
+    @%gload ld.global.u16 $(W2), [%a + 4];
+    @%gload ld.global.u32 $(X), [%a24 + 24];
+#endmacro
+
+#macro ROWLOADS W0, W1, W2, X
+    @%sload ld.shared.u16 $(W0), [%x];
+    @%sload ld.shared.u16 $(W1), [%x + 2];
+    @%sload ld.shared.u16 $(W2), [%x + 4];
+    @%sload ld.shared.u32 $(X), [%z + 24];
+#endmacro
+
+// Decode one row's 32 trits into 4 packed registers R0..R3 holding unsigned
+// trits u in {0, 1, 2} (8 nibbles per register, exact same layout as ptq_s4
+// prior to the +7 ^ 8 bias), plus f32 scale D.
+#macro ROWDEC_U2 W0, W1, W2, X, R0, R1, R2, R3, D
+#rep w 0 3
+    shl.b32 %z, $(W$(w)), 8;
+    or.b32 %z, %z, $(W$(w));
+    and.b32 %v$(w), %z, 0x00FF00FF;
+#endrep
+#rep c 0 15
+    mul.lo.u32 %v$(c / 5), %v$(c / 5), 3;
+    and.b32 %z, %v$(c / 5), 0x03000300;
+    and.b32 %v$(c / 5), %v$(c / 5), 0x00FF00FF;
+#if c % 4 == 0
+    shr.u32 $(R$(c / 4)), %z, 8;
+#endif
+#if c % 4 == 1
+    shr.u32 %z, %z, 4;
+    or.b32 $(R$(c / 4)), $(R$(c / 4)), %z;
+#endif
+#if c % 4 == 2
+    or.b32 $(R$(c / 4)), $(R$(c / 4)), %z;
+#endif
+#if c % 4 == 3
+    shl.b32 %z, %z, 4;
+    or.b32 $(R$(c / 4)), $(R$(c / 4)), %z;
+#endif
+#endrep
+    and.b32 %z, $(X), 0xFF;
+    and.b32 %u, $(X), 0xFF00;
+    shl.b32 %u, %u, 8;
+    or.b32 %z, %z, %u;
+    mul.lo.u32 %z, %z, %pw3;
+    and.b32 %z, %z, 0x00FF00FF;
+    mul.lo.u32 %z, %z, 3;
+    and.b32 %z, %z, 0x03000300;
+    shl.b32 %z, %z, 4;
+    or.b32 $(R3), $(R3), %z;
+    shr.u32 %z, $(X), 16;
+    cvt.u16.u32 %h16, %z;
+    cvt.f32.f16 $(D), %h16;
+#endmacro
+
+// Unpack step ST (0..3) of unsigned trits {0,1,2} from %ra(ST), %rb(ST)
+// into m16n8k32 A-fragment {%a0, %a1, %a2, %a3} as signed s8 {-1, 0, +1}:
+//   %a0/%a1 = even nibbles (0, 2, 4, 6) of row a / row b
+//   %a2/%a3 = odd  nibbles (1, 3, 5, 7) of row a / row b
+#macro UNPACK_S8 ST
+    and.b32 %u, %ra$(ST), 0x03030303;
+    add.u32 %u, %u, 0x7F7F7F7F;
+    xor.b32 %a0, %u, 0x80808080;
+    shr.u32 %u, %ra$(ST), 4;
+    and.b32 %u, %u, 0x03030303;
+    add.u32 %u, %u, 0x7F7F7F7F;
+    xor.b32 %a2, %u, 0x80808080;
+    and.b32 %u, %rb$(ST), 0x03030303;
+    add.u32 %u, %u, 0x7F7F7F7F;
+    xor.b32 %a1, %u, 0x80808080;
+    shr.u32 %u, %rb$(ST), 4;
+    and.b32 %u, %u, 0x03030303;
+    add.u32 %u, %u, 0x7F7F7F7F;
+    xor.b32 %a3, %u, 0x80808080;
+#endmacro
+
+#macro S8MMA F, PL, ST, FIRST
+    ld.shared.v2.u32 {%b0, %b1}, [%rd + $(((F * 4 + ST) * 2 + PL) * 256)];
+#if FIRST
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%i$(4*(F%2)), %i$(4*(F%2)+1), %i$(4*(F%2)+2), %i$(4*(F%2)+3)}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%zr, %zr, %zr, %zr};
+#else
+#if PL == 1
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%i$(4*(F%2)), %i$(4*(F%2)+1), %i$(4*(F%2)+2), %i$(4*(F%2)+3)}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%i$(4*(F%2)), %i$(4*(F%2)+1), %i$(4*(F%2)+2), %i$(4*(F%2)+3)};
+#else
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 {%i$(4*(F%2)), %i$(4*(F%2)+1), %i$(4*(F%2)+2), %i$(4*(F%2)+3)}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%i$(4*(F%2)), %i$(4*(F%2)+1), %i$(4*(F%2)+2), %i$(4*(F%2)+3)};
+#endif
+#endif
+#endmacro
+
+#macro S8ACC F
+    ld.shared.v2.f32 {%s0, %s1}, [%sc + $(32 * F)];
+    mul.f32 %m0, %d0, %s0;
+    mul.f32 %m1, %d0, %s1;
+    mul.f32 %m2, %d1, %s0;
+    mul.f32 %m3, %d1, %s1;
+#rep v 0 4
+    cvt.rn.f32.s32 %fv, %i$(4*(F%2)+v);
+    fma.rn.f32 %c$(4*F+v), %fv, %m$(v), %c$(4*F+v);
+#endrep
+#endmacro
+
+.visible .entry ptq_s8_p2(
+    .param .u64 p_w, .param .u64 p_b,
+    .param .u64 p_y0, .param .u64 p_y1, .param .u64 p_y2, .param .u64 p_add,
+    .param .u32 p_rows, .param .u32 p_bpr,
+    .param .u64 p_row_stride, .param .u64 p_blk_stride,
+    .param .u32 p_ntok, .param .u32 p_nfrag,
+    .param .u32 p_r0, .param .u32 p_r1, .param .u32 p_wshared)
+.maxntid 768, 1, 1
+{
+    .reg .pred %p, %q, %hasadd, %more, %gload, %sload, %wsh, %ok<2>, %cv<8>;
+    .reg .b32 %lr<2>, %sr<2>;
+    .reg .b64 %yb<2>;
+    .reg .b32 %me, %T, %lane, %g, %t, %rows, %ntok, %nfrag, %k, %kend, %tok0, %nw, %warp;
+    .reg .b32 %rowa, %rowb, %x, %z, %e, %u, %s, %pw3, %zr, %row0;
+    .reg .b32 %rdbase, %rd, %sc, %scoff, %wsa;
+    .reg .b32 %wa<3>, %xa, %wb<3>, %xb, %v<3>;
+    .reg .b32 %tl<32>;
+    .reg .b16 %h16;
+    .reg .b32 %ra<4>, %rb<4>, %a<4>, %b0, %b1;
+    .reg .b32 %i<8>;
+    .reg .b64 %blk, %a, %a24, %off, %roffa, %roffb, %st, %bst, %tp, %rec, %addb;
+    .reg .f32 %c<32>, %d<2>, %s<2>, %m<4>, %fv;
+
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %nfrag, [p_nfrag];
+    ld.param.u32 %kend, [p_bpr];
+    mov.u32 %me, %tid.x;
+    mov.u32 %T, %ntid.x;
+    and.b32 %lane, %me, 31;
+    shr.u32 %warp, %me, 5;
+    shr.u32 %nw, %T, 5;
+    add.u32 %nw, %nw, $(0 - NCOP);
+    shr.u32 %g, %lane, 2;
+    and.b32 %t, %lane, 3;
+    mov.u32 %zr, 0;
+    ld.param.u32 %x, [p_wshared];
+    setp.ne.u32 %wsh, %x, 0;
+    mov.u32 %row0, %ctaid.x;
+    mul.lo.u32 %row0, %row0, %nw;
+    shl.b32 %row0, %row0, 4;
+
+    setp.lt.u32 %p, %me, $(NCOP);
+    shl.b32 %x, %me, 2;
+    mov.u32 %z, s8_sm;
+    add.u32 %x, %x, %z;
+    @%p st.shared.u32 [%x + $(2 * BUFSZ)], %zr;
+    bar.sync 0;
+
+    mul.lo.u32 %x, %nfrag, $(4 * 2 * 256 + 32);
+    cvt.u64.u32 %rec, %x;
+    mov.u32 %z, %ctaid.y;
+    mul.lo.u32 %z, %z, %kend;
+    cvt.u64.u32 %off, %z;
+    ld.param.u64 %tp, [p_b];
+    mul.lo.u64 %a, %off, %rec;
+    add.u64 %tp, %tp, %a;
+    ld.param.u64 %bst, [p_blk_stride];
+    ld.param.u64 %blk, [p_w];
+
+    setp.ge.u32 %p, %warp, %nw;
+    @%p bra L_copier;
+
+    // =================================================== compute warps
+    mov.u32 %pw3, 1;
+    setp.ge.u32 %p, %t, 1;
+    @%p mov.u32 %pw3, 3;
+    setp.ge.u32 %p, %t, 2;
+    @%p mov.u32 %pw3, 9;
+    setp.ge.u32 %p, %t, 3;
+    @%p mov.u32 %pw3, 27;
+    mov.u32 %tok0, %ctaid.y;
+    mul.lo.u32 %tok0, %tok0, %nfrag;
+    shl.b32 %tok0, %tok0, 3;
+    shl.b32 %x, %warp, 4;
+    add.u32 %rowa, %row0, %x;
+    add.u32 %rowa, %rowa, %g;
+    add.u32 %rowb, %rowa, 8;
+    add.u32 %u, %rows, -1;
+    ld.param.u64 %st, [p_row_stride];
+    min.u32 %x, %rowa, %u;
+    cvt.u64.u32 %off, %x;
+    mul.lo.u64 %roffa, %off, %st;
+    min.u32 %x, %rowb, %u;
+    cvt.u64.u32 %off, %x;
+    mul.lo.u64 %roffb, %off, %st;
+
+    mov.u32 %x, s8_sm;
+    shl.b32 %z, %lane, 3;
+    add.u32 %rdbase, %x, %z;
+    mul.lo.u32 %scoff, %nfrag, $(4 * 2 * 256);
+    shl.b32 %x, %t, 3;
+    add.u32 %scoff, %scoff, %x;
+    sub.u32 %scoff, %scoff, %z;
+    sub.u32 %x, %rowa, %row0;
+    mul.lo.u32 %x, %x, 28;
+    add.u32 %wsa, %x, $(RECMAX);
+    sub.u32 %wsa, %wsa, %z;
+#rep i 0 32
+    mov.f32 %c$(i), 0f00000000;
+#endrep
+    not.pred %gload, %wsh;
+    mov.pred %sload, %wsh;
+    mul.wide.u32 %off, %t, 6;
+    add.u64 %a24, %blk, %roffa;
+    add.u64 %a, %a24, %off;
+    #ROWLOAD %wa0, %wa1, %wa2, %xa
+    add.u64 %a24, %blk, %roffb;
+    add.u64 %a, %a24, %off;
+    #ROWLOAD %wb0, %wb1, %wb2, %xb
+
+    mov.u32 %k, 0;
+L_kloop:
+L_wait:
+    mov.u32 %u, s8_sm;
+    ld.volatile.shared.v2.u32 {%x, %z}, [%u + $(2 * BUFSZ)];
+    min.u32 %x, %x, %z;
+    setp.le.u32 %p, %x, %k;
+    @%p bra L_wait;
+    and.b32 %x, %k, 1;
+    mad.lo.u32 %rd, %x, $(BUFSZ), %rdbase;
+    add.u32 %sc, %rd, %scoff;
+    add.u32 %x, %rd, %wsa;
+    mul.lo.u32 %u, %t, 6;
+    add.u32 %z, %x, %zr;
+    add.u32 %x, %x, %u;
+    #ROWLOADS %wa0, %wa1, %wa2, %xa
+    add.u32 %z, %z, $(8 * 28);
+    add.u32 %x, %z, %u;
+    #ROWLOADS %wb0, %wb1, %wb2, %xb
+    #ROWDEC_U2 %wa0, %wa1, %wa2, %xa, %ra0, %ra1, %ra2, %ra3, %d0
+    #ROWDEC_U2 %wb0, %wb1, %wb2, %xb, %rb0, %rb1, %rb2, %rb3, %d1
+
+    add.u32 %x, %k, 1;
+    setp.lt.u32 %more, %x, %kend;
+    not.pred %gload, %wsh;
+    and.pred %gload, %gload, %more;
+    add.u64 %blk, %blk, %bst;
+    mul.wide.u32 %off, %t, 6;
+    add.u64 %a24, %blk, %roffa;
+    add.u64 %a, %a24, %off;
+    #ROWLOAD %wa0, %wa1, %wa2, %xa
+    add.u64 %a24, %blk, %roffb;
+    add.u64 %a, %a24, %off;
+    #ROWLOAD %wb0, %wb1, %wb2, %xb
+
+    // ---- block k on native s8/u8 tensor cores, two fragments at a time
+#rep fp 0 4
+    setp.le.u32 %p, %nfrag, $(2 * fp);
+    @%p bra L_kdone;
+    // hi plane (s8 x s8, 4 steps of k=32)
+#rep st 0 4
+    #UNPACK_S8 $(st)
+    #S8MMA $(2*fp), 1, $(st), $(st == 0)
+    #S8MMA $(2*fp+1), 1, $(st), $(st == 0)
+#endrep
+#rep v 0 8
+    shl.b32 %i$(v), %i$(v), 8;
+#endrep
+    // lo plane (s8 x u8, 4 steps of k=32)
+#rep st 0 4
+    #UNPACK_S8 $(st)
+    #S8MMA $(2*fp), 0, $(st), 0
+    #S8MMA $(2*fp+1), 0, $(st), 0
+#endrep
+    #S8ACC $(2*fp)
+    #S8ACC $(2*fp+1)
+#endrep
+L_kdone:
+    and.b32 %x, %k, 1;
+    setp.eq.u32 %p, %x, 0;
+    @%p bra L_even;
+    bar.arrive 2, %T;
+    bra L_arrived;
+L_even:
+    bar.arrive 1, %T;
+L_arrived:
+    add.u32 %k, %k, 1;
+    @%more bra L_kloop;
+
+    ld.param.u32 %x, [p_r0];
+    ld.param.u32 %z, [p_r1];
+    ld.param.u64 %addb, [p_add];
+    setp.ne.u64 %hasadd, %addb, 0;
+#rep i 0 2
+#if i == 0
+    mov.u32 %u, %rowa;
+#else
+    mov.u32 %u, %rowb;
+#endif
+    setp.lt.u32 %p, %u, %x;
+    setp.lt.u32 %q, %u, %z;
+    ld.param.u64 %yb$(i), [p_y2];
+    sub.u32 %lr$(i), %u, %z;
+    sub.u32 %sr$(i), %rows, %z;
+    ld.param.u64 %a, [p_y1];
+    sub.u32 %e, %u, %x;
+    sub.u32 %s, %z, %x;
+    selp.b64 %yb$(i), %a, %yb$(i), %q;
+    selp.b32 %lr$(i), %e, %lr$(i), %q;
+    selp.b32 %sr$(i), %s, %sr$(i), %q;
+    ld.param.u64 %a, [p_y0];
+    selp.b64 %yb$(i), %a, %yb$(i), %p;
+    selp.b32 %lr$(i), %u, %lr$(i), %p;
+    selp.b32 %sr$(i), %x, %sr$(i), %p;
+    setp.lt.u32 %ok$(i), %u, %rows;
+#endrep
+    shl.b32 %t, %t, 1;
+    add.u32 %t, %t, %tok0;
+#rep f 0 8
+    setp.le.u32 %p, %nfrag, $(f);
+    @%p bra L_end;
+#rep i 0 4
+    add.u32 %e, %t, $(8 * f + (i & 1));
+    setp.lt.u32 %p, %e, %ntok;
+    and.pred %p, %p, %ok$(i / 2);
+    mad.lo.u32 %e, %e, %sr$(i / 2), %lr$(i / 2);
+    mul.wide.u32 %off, %e, 4;
+    and.pred %q, %p, %hasadd;
+    add.u64 %a, %addb, %off;
+    @%q ld.global.f32 %fv, [%a];
+    @%q add.f32 %c$(4 * f + i), %c$(4 * f + i), %fv;
+    add.u64 %a, %yb$(i / 2), %off;
+    @%p st.global.f32 [%a], %c$(4 * f + i);
+#endrep
+#endrep
+L_end:
+    ret;
+
+    // ========================================================= copiers
+L_copier:
+    sub.u32 %g, %warp, %nw;
+    mul.lo.u32 %u, %nfrag, $((4 * 2 * 256 + 32) / 16);
+    shl.b32 %x, %nw, 4;
+    sub.u32 %z, %rows, %row0;
+    min.u32 %x, %x, %z;
+    mul.lo.u32 %x, %x, 28;
+    add.u32 %x, %x, 15;
+    shr.u32 %s, %x, 4;
+    @!%wsh mov.u32 %s, 0;
+    mul.wide.u32 %a, %lane, 16;
+    add.u64 %tp, %tp, %a;
+    mul.wide.u32 %off, %row0, 28;
+    add.u64 %blk, %blk, %off;
+    add.u64 %blk, %blk, %a;
+    mov.u32 %rdbase, s8_sm;
+    shl.b32 %z, %lane, 4;
+    add.u32 %rdbase, %rdbase, %z;
+    mov.u32 %k, 0;
+L_cloop:
+    setp.lt.u32 %p, %k, 2;
+    @%p bra L_cfree;
+    and.b32 %x, %k, 1;
+    setp.eq.u32 %p, %x, 0;
+    @%p bra L_ceven;
+    bar.sync 2, %T;
+    bra L_cfree;
+L_ceven:
+    bar.sync 1, %T;
+L_cfree:
+    and.b32 %x, %k, 1;
+    mad.lo.u32 %rd, %x, $(BUFSZ), %rdbase;
+    shl.b32 %e, %g, 5;
+    add.u32 %e, %e, %lane;
+    mul.wide.u32 %off, %g, 512;
+    add.u64 %a, %tp, %off;
+    shl.b32 %x, %g, 9;
+    add.u32 %x, %x, %rd;
+L_crec:
+#rep j 0 8
+    add.u32 %z, %e, $(32 * NCOP * j);
+    setp.lt.u32 %cv$(j), %z, %u;
+    @%cv$(j) ld.global.v4.u32 {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)}, [%a + $(512 * NCOP * j)];
+#endrep
+#rep j 0 8
+    @%cv$(j) st.shared.v4.u32 [%x + $(512 * NCOP * j)], {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)};
+#endrep
+    add.u64 %a, %a, $(512 * NCOP * 8);
+    add.u32 %x, %x, $(512 * NCOP * 8);
+    add.u32 %e, %e, $(32 * NCOP * 8);
+    sub.u32 %z, %e, %lane;
+    setp.lt.u32 %p, %z, %u;
+    @%p bra L_crec;
+    shl.b32 %e, %g, 5;
+    add.u32 %e, %e, %lane;
+    sub.u32 %z, %e, %lane;
+    setp.ge.u32 %p, %z, %s;
+    @%p bra L_cwdone;
+    mul.wide.u32 %off, %g, 512;
+    add.u64 %a, %blk, %off;
+    shl.b32 %x, %g, 9;
+    add.u32 %x, %x, %rd;
+L_cw:
+#rep j 0 8
+    add.u32 %z, %e, $(32 * NCOP * j);
+    setp.lt.u32 %cv$(j), %z, %s;
+    @%cv$(j) ld.global.v4.u32 {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)}, [%a + $(512 * NCOP * j)];
+#endrep
+#rep j 0 8
+    @%cv$(j) st.shared.v4.u32 [%x + $(RECMAX + 512 * NCOP * j)], {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)};
+#endrep
+    add.u64 %a, %a, $(512 * NCOP * 8);
+    add.u32 %x, %x, $(512 * NCOP * 8);
+    add.u32 %e, %e, $(32 * NCOP * 8);
+    sub.u32 %z, %e, %lane;
+    setp.lt.u32 %p, %z, %s;
+    @%p bra L_cw;
+L_cwdone:
+    add.u32 %k, %k, 1;
+    shl.b32 %x, %g, 2;
+    mov.u32 %z, s8_sm;
+    add.u32 %x, %x, %z;
+    st.volatile.shared.u32 [%x + $(2 * BUFSZ)], %k;
+    add.u64 %tp, %tp, %rec;
+    add.u64 %blk, %blk, %bst;
+    setp.lt.u32 %p, %k, %kend;
+    @%p bra L_cloop;
+    ret;
+}
+
+// ---------------------------------------------------------------------
+// act_s8_p2(x, records, perm, n_tok, bpr, nfrag, n_slots)
+// Quantises activations to 16-bit fixed point (QMAX = 32767.0, bit-exact
+// with act_s4_p4) and packs 2 byte planes per (f, step, consumer_lane, half):
+//   pl = 0: lo byte (u8 = q & 0xFF)
+//   pl = 1: hi byte (s8 = q >> 8)
+// perm has s4_perm's 8-element groups reordered to [0, 2, 4, 6, 1, 3, 5, 7].
+// ---------------------------------------------------------------------
+.visible .entry act_s8_p2(
+    .param .u64 p_x, .param .u64 p_b, .param .u64 p_perm,
+    .param .u32 p_ntok, .param .u32 p_bpr, .param .u32 p_nfrag, .param .u32 p_nslots)
+{
+    .reg .pred %p;
+    .reg .b32 %i, %tmp, %lane, %unit, %kb, %slot, %bpr, %nt8, %tile, %j, %tok, %pm, %e, %r, %x, %w, %lo, %hi;
+    .reg .b32 %q<4>;
+    .reg .b64 %a, %off, %xrow, %base;
+    .reg .f32 %x<4>, %m, %ft, %inv, %sc;
+    #GIDX %i, %tmp
+    and.b32 %lane, %i, 31;
+    shr.u32 %unit, %i, 5;
+    ld.param.u32 %bpr, [p_bpr];
+    div.u32 %slot, %unit, %bpr;
+    rem.u32 %kb, %unit, %bpr;
+    ld.param.u32 %tmp, [p_nslots];
+    setp.ge.u32 %p, %slot, %tmp;
+    @%p bra L_adone;
+    ld.param.u32 %nt8, [p_nfrag];
+    shl.b32 %nt8, %nt8, 3;
+    div.u32 %tile, %slot, %nt8;
+    rem.u32 %j, %slot, %nt8;
+    ld.param.u32 %tok, [p_ntok];
+    add.u32 %tok, %tok, -1;
+    min.u32 %tok, %tok, %slot;
+    ld.param.u64 %a, [p_perm];
+    mul.wide.u32 %off, %lane, 4;
+    add.u64 %a, %a, %off;
+    ld.global.u32 %pm, [%a];
+    mad.lo.u32 %e, %tok, %bpr, %kb;
+    mul.wide.u32 %off, %e, 512;
+    ld.param.u64 %xrow, [p_x];
+    add.u64 %xrow, %xrow, %off;
+#rep jj 0 4
+    shr.u32 %e, %pm, $(8 * jj);
+    and.b32 %e, %e, 0xFF;
+    mul.wide.u32 %off, %e, 4;
+    add.u64 %a, %xrow, %off;
+    ld.global.f32 %x$(jj), [%a];
+    min.f32 %x$(jj), %x$(jj), $(f32 65504.0);
+    max.f32 %x$(jj), %x$(jj), $(f32 -65504.0);
+#endrep
+    abs.f32 %m, %x0;
+#rep jj 1 4
+    abs.f32 %ft, %x$(jj);
+    max.f32 %m, %m, %ft;
+#endrep
+    #WARPMAX %m, %r, %ft
+    setp.gt.f32 %p, %m, 0f00000000;
+    div.rn.f32 %inv, $(f32 32767.0), %m;
+    selp.f32 %inv, %inv, 0f00000000, %p;
+    div.rn.f32 %sc, %m, $(f32 32767.0);
+
+    // record of (tile, kb): nfrag * (4 * 2 * 256 + 32) bytes
+    mad.lo.u32 %e, %tile, %bpr, %kb;
+    shr.u32 %x, %nt8, 3;
+    mul.lo.u32 %x, %x, $(4 * 2 * 256 + 32);
+    mul.wide.u32 %base, %e, %x;
+    ld.param.u64 %a, [p_b];
+    add.u64 %base, %base, %a;
+    shr.u32 %x, %nt8, 3;
+    mul.lo.u32 %x, %x, $(4 * 2 * 256);
+    mad.lo.u32 %x, %j, 4, %x;
+    cvt.u64.u32 %off, %x;
+    add.u64 %a, %base, %off;
+    setp.eq.u32 %p, %lane, 0;
+    @%p st.global.f32 [%a], %sc;
+
+#rep jj 0 4
+    mul.f32 %x$(jj), %x$(jj), %inv;
+    cvt.rni.s32.f32 %q$(jj), %x$(jj);
+#endrep
+
+    // lane L = t*8 + st*2 + half:
+    //   f    = j >> 3
+    //   g    = j & 7
+    //   t    = L >> 3
+    //   st   = (L >> 1) & 3
+    //   half = L & 1
+    // offset = ((f*4 + st)*2 + pl)*256 + (g*4 + t)*8 + half*4
+    shr.u32 %x, %j, 3;
+    shl.b32 %x, %x, 2;
+    shr.u32 %r, %lane, 1;
+    and.b32 %r, %r, 3;
+    add.u32 %x, %x, %r;
+    shl.b32 %x, %x, 9;
+    and.b32 %r, %j, 7;
+    shl.b32 %r, %r, 2;
+    shr.u32 %e, %lane, 3;
+    add.u32 %r, %r, %e;
+    shl.b32 %r, %r, 3;
+    add.u32 %x, %x, %r;
+    and.b32 %r, %lane, 1;
+    shl.b32 %r, %r, 2;
+    add.u32 %x, %x, %r;
+    cvt.u64.u32 %off, %x;
+    add.u64 %base, %base, %off;
+
+    // pl = 0: lo bytes (q & 0xFF)
+    and.b32 %lo, %q0, 0xFF;
+#rep jj 1 4
+    and.b32 %e, %q$(jj), 0xFF;
+    shl.b32 %e, %e, $(8 * jj);
+    or.b32 %lo, %lo, %e;
+#endrep
+    st.global.u32 [%base], %lo;
+
+    // pl = 1: hi bytes ((q >> 8) & 0xFF)
+    shr.s32 %hi, %q0, 8;
+    and.b32 %hi, %hi, 0xFF;
+#rep jj 1 4
+    shr.s32 %e, %q$(jj), 8;
+    and.b32 %e, %e, 0xFF;
+    shl.b32 %e, %e, $(8 * jj);
+    or.b32 %hi, %hi, %e;
+#endrep
+    st.global.u32 [%base + 256], %hi;
+L_adone:
+    ret;
+}
