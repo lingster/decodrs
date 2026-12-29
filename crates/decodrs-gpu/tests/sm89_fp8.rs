@@ -35,7 +35,7 @@ fn sm89_fp8_dense_and_experts() {
         eprintln!("skipping sm89_fp8 test (GPU cc {}.{})", nv.info().cc_major, nv.info().cc_minor);
         return;
     }
-    std::env::set_var("DECODRS_SM89_FP8", "1");
+    std::env::set_var("DECODRS_SM89_FP8", "all");
     nv.set_q_kernels(QKernels::Mma);
     let mut rng = Rng(89);
 
@@ -87,16 +87,17 @@ fn sm89_fp8_dense_and_experts() {
         }
     }
 
-    // Throughput comparison: Ada FP8 (E4M3 m16n8k32) vs INT8 q_mma on 4096x4096, n=512
-    for fmt in [QFmt::Nvfp4, QFmt::Mxfp4] {
-        let (rows, cols, n) = (4096usize, 4096usize, 512usize);
+    // Throughput comparison: Ada FP8 (E4M3 m16n8k32) vs INT8 q_mma on 4096x4096
+    // across token counts (decides where `DECODRS_SM89_FP8=1` turns FP8 on)
+    for (fmt, n) in [QFmt::Nvfp4, QFmt::Mxfp4].into_iter().flat_map(|f| [64usize, 128, 256, 512, 1024].map(|n| (f, n))) {
+        let (rows, cols) = (4096usize, 4096usize);
         let w = random_matrix(fmt, &mut rng, rows, cols, 1);
         let m = nv.load_qmat(fmt, &w, rows, cols, 1, None).unwrap();
         let x = x_for(&mut rng, n, cols);
         let bx = nv.alloc_f32(&x).unwrap();
         let by = nv.alloc_f32(&vec![0.0; n * rows]).unwrap();
         let flops = 2.0 * rows as f64 * cols as f64 * n as f64;
-        for &(label, env_val) in &[("q_mma (INT8)", "0"), ("FP8 E4M3 (sm_89)", "1")] {
+        for &(label, env_val) in &[("q_mma (INT8)", "0"), ("FP8 E4M3 (sm_89)", "all")] {
             std::env::set_var("DECODRS_SM89_FP8", env_val);
             for _ in 0..3 {
                 nv.linear_q(&m, bx.into(), by.into(), n).unwrap();
@@ -109,7 +110,7 @@ fn sm89_fp8_dense_and_experts() {
             }
             nv.sync().unwrap();
             let dt = t0.elapsed().as_secs_f64() / iters as f64;
-            eprintln!("bench {fmt:?} 4096x4096 n=512 {label:22}: {:.3} ms ({:.1} TFLOPS)", dt * 1e3, flops / dt / 1e12);
+            eprintln!("bench {fmt:?} 4096x4096 n={n:<4} {label:22}: {:.3} ms ({:.1} TFLOPS)", dt * 1e3, flops / dt / 1e12);
         }
         nv.free(bx).unwrap();
         nv.free(by).unwrap();

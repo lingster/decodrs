@@ -6,6 +6,7 @@
 
 use super::qmma::sort_max_with;
 use super::qnames::{kernel, QVar};
+use super::sm89_fp8::sm89_fp8_wanted;
 use super::{Arg, NvBackend};
 use crate::cpu::check_qmat_load;
 use crate::qmat::{self, QFmt};
@@ -217,8 +218,7 @@ impl NvBackend {
             && pairs.epi == Epi::None
             && !pairs.gin
             && pairs.act.is_none()
-            && matches!(w.fmt.image(), QFmt::Nvfp4 | QFmt::Mxfp4)
-            && std::env::var("DECODRS_SM89_FP8").is_ok_and(|v| v == "1")
+            && sm89_fp8_wanted(w.fmt.image(), pairs.ids != 0)
         {
             return self.q_mma_fp8_sm89(w, x, n_x, pairs, py);
         }

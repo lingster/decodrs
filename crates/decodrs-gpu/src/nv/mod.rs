@@ -133,6 +133,7 @@ pub mod graph;
 pub mod replay;
 mod stage;
 mod tuned;
+mod sm89_fp8;
 mod ink_stub;
 pub(crate) mod q4_stub;
 mod q4_glue;
