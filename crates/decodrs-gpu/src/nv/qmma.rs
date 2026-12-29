@@ -17,16 +17,19 @@ pub(crate) const SORT_MAX: usize = 2048;
 /// A wide (64-pair) dense call needs at least one CTA per SM to fill the card;
 /// smaller grids keep 32-pair tiles.
 
-/// Most pairs one sort of an `n_mat`-expert stack takes: Q8_0 / NVFP4
-/// keep [`SORT_MAX`]; the qwen4exp formats take as many 32-pair chunks as
-/// the sort's histogram (2 bytes per chunk and expert) fits in 96 KiB of
-/// shared memory, so that a 256-row prompt chunk of 10 of 512 experts is
-/// one sort and one pass over the experts' weights, not two.
-pub(crate) fn sort_max(fmt: crate::qmat::QFmt, n_mat: usize) -> usize {
+/// Most pairs one sort of an `n_mat`-expert stack takes with `smem_max` bytes
+/// of shared memory (96 KiB on 100 KiB SMs, up to 160 KiB on A100 sm_80).
+pub(crate) fn sort_max_with(fmt: crate::qmat::QFmt, n_mat: usize, smem_max: usize) -> usize {
     if matches!(fmt.image(), crate::qmat::QFmt::Q8_0 | crate::qmat::QFmt::Nvfp4) {
         return SORT_MAX;
     }
-    ((96 * 1024 - 12 * n_mat - 16) / (2 * n_mat) * 32).max(32)
+    ((smem_max.saturating_sub(12 * n_mat + 16)) / (2 * n_mat) * 32).max(32)
+}
+
+/// [`sort_max_with`] with the default 96 KiB ceiling.
+#[allow(dead_code)]
+pub(crate) fn sort_max(fmt: crate::qmat::QFmt, n_mat: usize) -> usize {
+    sort_max_with(fmt, n_mat, 96 * 1024)
 }
 
 impl NvBackend {
@@ -93,14 +96,21 @@ impl NvBackend {
         Ok((self.ptr(bl.into(), n * 4)?, self.ptr(bt.into(), tb)?))
     }
 
+    /// Dynamic shared-memory ceiling for MoE sort (`moe_sort`/`moe_sort2`):
+    /// 96 KiB on 100 KiB SMs, up to 160 KiB on A100 (`sm_80`).
+    pub(crate) fn sort_smem_max(&self) -> usize {
+        (self.info.max_smem_optin as usize).saturating_sub(4096).clamp(96 * 1024, 160 * 1024)
+    }
+
     /// The device counting sort of the pairs by expert (`moe_sort` /
     /// `moe_sort2`; `rest` are its arguments after `p_nmat`).
     fn sort_launch(&mut self, name: &'static str, n_mat: usize, ids: u64, n: usize, rest: &[Arg]) -> Result<()> {
         let nch = n.div_ceil(32);
         let smem = (nch * n_mat * 2).div_ceil(16) * 16 + 12 * n_mat;
         if smem > 48 * 1024 && !self.q_sort_smem_set {
-            self.set_max_smem("moe_sort", 96 * 1024)?;
-            self.set_max_smem("moe_sort2", 96 * 1024)?;
+            let lim = self.sort_smem_max() as u32;
+            self.set_max_smem("moe_sort", lim)?;
+            self.set_max_smem("moe_sort2", lim)?;
             self.q_sort_smem_set = true;
         }
         let mut args = vec![Arg::Ptr(ids), Arg::U32(n as u32), Arg::U32(n_mat as u32)];
@@ -192,13 +202,24 @@ impl NvBackend {
         n >= 80 && ctas >= sm && ctas * 4 >= waves * sm * 3
     }
 
-    /// Dense Q4_K fast tensor-core kernels (`q4k_fast.ptx`): 128x128 for wide
-    /// chunks (`n >= 80`, half the weight DRAM traffic + ntx=2 + Q8_1 `sx`) and
-    /// 128x64 otherwise.
+    /// Dense Q4_K fast tensor-core kernels (`q4k_fast.ptx`, and 4-stage `q4k_a100.ptx`
+    /// on A100 `sm_80`): 128x128 for wide chunks (`n >= 80`, half the weight DRAM
+    /// traffic + ntx=2 + Q8_1 `sx`) and 128x64 otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn q4k_mma_fast(&mut self, w: &QMat, pw: u64, xq: u64, xd: u64, xs: u64, py: u64, n: usize, glu: bool, wide128: bool) -> Result<()> {
         let gx = if glu { w.rows / 128 } else { w.rows.div_ceil(128) } as u32;
-        let (name, block, smem, gy) = if wide128 {
+        let use_a100_s4 = wide128
+            && super::CUDA_ARCH == "sm_80"
+            && self.info.max_smem_optin >= 122_880
+            && !std::env::var("DECODRS_A100_Q4K_S4").is_ok_and(|v| v == "0");
+        let (name, block, smem, gy) = if use_a100_s4 {
+            (
+                if glu { "q4k_mma_128x128_glu_s4" } else { "q4k_mma_128x128_s4" },
+                256u32,
+                4 * 30_208u32,
+                n.div_ceil(128) as u32,
+            )
+        } else if wide128 {
             (
                 if glu { "q4k_mma_128x128_glu" } else { "q4k_mma_128x128" },
                 256u32,
@@ -251,7 +272,7 @@ impl NvBackend {
         let pq = self.ptr(bq.into(), q_bytes)?;
         let ps = self.ptr(bs.into(), s_bytes)?;
         let (act_name, gemm_name, cell_b) = if is_mx {
-            ("act_mxfp4_sm120", "mxfp4_omma_sm120", 2176usize)
+            ("act_mxfp4_sm120", "mxfp4_omma_sm120", 2304usize)
         } else {
             ("act_nvfp4_sm120", "nvfp4_omma_sm120", 2304usize)
         };
@@ -267,7 +288,7 @@ impl NvBackend {
         // 2 stages * (2 weight cells + 32 * 80 activation bytes) + 256 B tok/xo tables
         let smem = (2 * (2 * cell_b + 32 * 80) + 256) as u32;
         let k = pairs.n / pairs.rows;
-        let per = if pairs.ids == 0 { pairs.rows } else { (sort_max(w.fmt, w.n_mat) / k).max(1) };
+        let per = if pairs.ids == 0 { pairs.rows } else { (sort_max_with(w.fmt, w.n_mat, self.sort_smem_max()) / k).max(1) };
         let mut r0 = 0;
         while r0 < pairs.rows {
             let r = per.min(pairs.rows - r0);
@@ -297,6 +318,83 @@ impl NvBackend {
                     Arg::U32(w.n_mat as u32),
                     Arg::Ptr(pq_slice),
                     Arg::Ptr(ps_slice),
+                    Arg::U32(pairs.xdiv as u32),
+                    Arg::Ptr(psc),
+                    Arg::Ptr(py_slice),
+                    Arg::U32(w.rows as u32),
+                    Arg::U32(w.cols as u32),
+                    Arg::U32(n as u32),
+                    Arg::Ptr(plist),
+                    Arg::Ptr(ptiles),
+                ],
+            )?;
+            r0 += r;
+        }
+        Ok(())
+    }
+
+    /// Native Ada Lovelace (`sm_89`: L40 / L40S / L4) FP8 (`E4M3`) Tensor Core
+    /// path (`fp8_sm89.ptx`): `act_e4m3_{nvfp4,mxfp4}_sm89` + `{nvfp4,mxfp4}_fp8_sm89`
+    /// (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`).
+    /// Works for both dense projections and sorted MoE expert calls with zero
+    /// weight repacking.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn q_mma_fp8_sm89(&mut self, w: &QMat, x: crate::View, n_x: usize, pairs: &Pairs, py: u64) -> Result<()> {
+        let is_mx = w.fmt.image() == crate::qmat::QFmt::Mxfp4;
+        let px = self.ptr_f32(x, n_x * w.cols)?;
+        let q_bytes = n_x * w.cols;
+        let d_bytes = n_x * (w.cols / 32) * 4;
+        let bq = self.scratch("fp8_act_q", q_bytes)?;
+        let bd = self.scratch("fp8_act_d", d_bytes)?;
+        let pq = self.ptr(bq.into(), q_bytes)?;
+        let pd = self.ptr(bd.into(), d_bytes)?;
+        let (act_name, gemm_name) = if is_mx {
+            ("act_e4m3_mxfp4_sm89", "mxfp4_fp8_sm89")
+        } else {
+            ("act_e4m3_nvfp4_sm89", "nvfp4_fp8_sm89")
+        };
+        let nblk = n_x * (w.cols / 32);
+        self.launch_1d(act_name, nblk * 8, 256, &[Arg::Ptr(px), Arg::Ptr(pq), Arg::Ptr(pd), Arg::U32(nblk as u32)])?;
+
+        let mb = w.fmt.device_mat_bytes(w.rows, w.cols);
+        let pw = self.ptr(w.buf.into(), w.n_mat * mb)?;
+        let psc = match w.scale {
+            Some(b) => self.ptr(b.into(), w.n_mat * 4)?,
+            None => 0,
+        };
+        // 2 stages * (2 weight cells [4608 B] + 32 * 144 B activations) + 256 B tok/xo tables = 18,688 B
+        let smem = (2 * (2 * 2304 + 32 * 144) + 256) as u32;
+        let k = pairs.n / pairs.rows;
+        let per = if pairs.ids == 0 { pairs.rows } else { (sort_max_with(w.fmt, w.n_mat, self.sort_smem_max()) / k).max(1) };
+        let mut r0 = 0;
+        while r0 < pairs.rows {
+            let r = per.min(pairs.rows - r0);
+            let n = r * k;
+            let x_row0 = r0 * k / pairs.xdiv;
+            let ids_slice = if pairs.ids == 0 { 0 } else { pairs.ids + (r0 * k * 4) as u64 };
+            let (plist, ptiles, grid_y) = if pairs.ids == 0 {
+                (0, 0, n.div_ceil(32))
+            } else {
+                let max_tiles = n.div_ceil(32) + n.min(w.n_mat);
+                let (pl, pt) = self.sort_buffers(n, max_tiles, 0)?;
+                self.sort_launch("moe_sort", w.n_mat, ids_slice, n, &[Arg::U32(32), Arg::Ptr(pl), Arg::Ptr(pt)])?;
+                (pl, pt, max_tiles)
+            };
+            let pq_slice = pq + (x_row0 * w.cols) as u64;
+            let pd_slice = pd + (x_row0 * (w.cols / 32) * 4) as u64;
+            let py_slice = py + (r0 * k * w.rows * 4) as u64;
+            self.launch(
+                gemm_name,
+                (w.rows.div_ceil(64) as u32, grid_y as u32),
+                128,
+                smem,
+                &[
+                    Arg::Ptr(pw),
+                    Arg::Ptr(mb as u64),
+                    Arg::Ptr(ids_slice),
+                    Arg::U32(w.n_mat as u32),
+                    Arg::Ptr(pq_slice),
+                    Arg::Ptr(pd_slice),
                     Arg::U32(pairs.xdiv as u32),
                     Arg::Ptr(psc),
                     Arg::Ptr(py_slice),

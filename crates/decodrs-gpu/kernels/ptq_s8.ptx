@@ -137,24 +137,24 @@
     .param .u64 p_row_stride, .param .u64 p_blk_stride,
     .param .u32 p_ntok, .param .u32 p_nfrag,
     .param .u32 p_r0, .param .u32 p_r1, .param .u32 p_wshared)
+#if ARCH_SM != 80
 .maxntid 768, 1, 1
+#endif
 {
-    .reg .pred %p, %q, %hasadd, %more, %gload, %sload, %wsh, %ok<2>, %cv<8>;
+    .reg .pred %p, %q, %hasadd, %more, %gload, %sload, %wsh, %ok<2>, %cv<4>;
     .reg .b32 %lr<2>, %sr<2>;
     .reg .b64 %yb<2>;
     .reg .b32 %me, %T, %lane, %g, %t, %rows, %ntok, %nfrag, %k, %kend, %tok0, %nw, %warp;
     .reg .b32 %rowa, %rowb, %x, %z, %e, %u, %s, %pw3, %zr, %row0;
     .reg .b32 %rdbase, %rd, %sc, %scoff, %wsa;
     .reg .b32 %wa<3>, %xa, %wb<3>, %xb, %v<3>;
-    .reg .b32 %tl<32>;
+    .reg .b32 %tl<16>;
     .reg .b16 %h16;
     .reg .b32 %ra<4>, %rb<4>, %a<4>, %b0, %b1;
     .reg .b32 %i<8>;
     .reg .b64 %blk, %a, %a24, %off, %roffa, %roffb, %st, %bst, %tp, %rec, %addb;
     .reg .f32 %c<32>, %d<2>, %s<2>, %m<4>, %fv;
 
-    ld.param.u32 %rows, [p_rows];
-    ld.param.u32 %ntok, [p_ntok];
     ld.param.u32 %nfrag, [p_nfrag];
     ld.param.u32 %kend, [p_bpr];
     mov.u32 %me, %tid.x;
@@ -201,13 +201,11 @@
     @%p mov.u32 %pw3, 9;
     setp.ge.u32 %p, %t, 3;
     @%p mov.u32 %pw3, 27;
-    mov.u32 %tok0, %ctaid.y;
-    mul.lo.u32 %tok0, %tok0, %nfrag;
-    shl.b32 %tok0, %tok0, 3;
     shl.b32 %x, %warp, 4;
     add.u32 %rowa, %row0, %x;
     add.u32 %rowa, %rowa, %g;
     add.u32 %rowb, %rowa, 8;
+    ld.param.u32 %rows, [p_rows];
     add.u32 %u, %rows, -1;
     ld.param.u64 %st, [p_row_stride];
     min.u32 %x, %rowa, %u;
@@ -310,6 +308,15 @@ L_arrived:
     add.u32 %k, %k, 1;
     @%more bra L_kloop;
 
+    ld.param.u32 %rows, [p_rows];
+    ld.param.u32 %ntok, [p_ntok];
+    mov.u32 %tok0, %ctaid.y;
+    mul.lo.u32 %tok0, %tok0, %nfrag;
+    shl.b32 %tok0, %tok0, 3;
+    shl.b32 %x, %warp, 4;
+    add.u32 %rowa, %row0, %x;
+    add.u32 %rowa, %rowa, %g;
+    add.u32 %rowb, %rowa, 8;
     ld.param.u32 %x, [p_r0];
     ld.param.u32 %z, [p_r1];
     ld.param.u64 %addb, [p_add];
@@ -361,6 +368,7 @@ L_end:
 
     // ========================================================= copiers
 L_copier:
+    ld.param.u32 %rows, [p_rows];
     sub.u32 %g, %warp, %nw;
     mul.lo.u32 %u, %nfrag, $((4 * 2 * 256 + 32) / 16);
     shl.b32 %x, %nw, 4;
@@ -399,17 +407,17 @@ L_cfree:
     shl.b32 %x, %g, 9;
     add.u32 %x, %x, %rd;
 L_crec:
-#rep j 0 8
+#rep j 0 4
     add.u32 %z, %e, $(32 * NCOP * j);
     setp.lt.u32 %cv$(j), %z, %u;
     @%cv$(j) ld.global.v4.u32 {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)}, [%a + $(512 * NCOP * j)];
 #endrep
-#rep j 0 8
+#rep j 0 4
     @%cv$(j) st.shared.v4.u32 [%x + $(512 * NCOP * j)], {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)};
 #endrep
-    add.u64 %a, %a, $(512 * NCOP * 8);
-    add.u32 %x, %x, $(512 * NCOP * 8);
-    add.u32 %e, %e, $(32 * NCOP * 8);
+    add.u64 %a, %a, $(512 * NCOP * 4);
+    add.u32 %x, %x, $(512 * NCOP * 4);
+    add.u32 %e, %e, $(32 * NCOP * 4);
     sub.u32 %z, %e, %lane;
     setp.lt.u32 %p, %z, %u;
     @%p bra L_crec;
@@ -423,17 +431,17 @@ L_crec:
     shl.b32 %x, %g, 9;
     add.u32 %x, %x, %rd;
 L_cw:
-#rep j 0 8
+#rep j 0 4
     add.u32 %z, %e, $(32 * NCOP * j);
     setp.lt.u32 %cv$(j), %z, %s;
     @%cv$(j) ld.global.v4.u32 {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)}, [%a + $(512 * NCOP * j)];
 #endrep
-#rep j 0 8
+#rep j 0 4
     @%cv$(j) st.shared.v4.u32 [%x + $(RECMAX + 512 * NCOP * j)], {%tl$(4*j), %tl$(4*j+1), %tl$(4*j+2), %tl$(4*j+3)};
 #endrep
-    add.u64 %a, %a, $(512 * NCOP * 8);
-    add.u32 %x, %x, $(512 * NCOP * 8);
-    add.u32 %e, %e, $(32 * NCOP * 8);
+    add.u64 %a, %a, $(512 * NCOP * 4);
+    add.u32 %x, %x, $(512 * NCOP * 4);
+    add.u32 %e, %e, $(32 * NCOP * 4);
     sub.u32 %z, %e, %lane;
     setp.lt.u32 %p, %z, %s;
     @%p bra L_cw;

@@ -141,7 +141,15 @@ impl NvBackend {
         let wshared = row_stride == BLOCK_BYTES as u64 && blk_stride == (rows * BLOCK_BYTES) as u64 && rows % 4 == 0 && pw % 16 == 0 && !self.fx_tune.no_wshared;
         // On sm_120, ptxas lowers s4 MMA to s8 MMA (~101 regs/thread), so cap
         // compute warps at 16 for ptq_s4 (ptq_s8_p2 stays <= 80 regs and uses all 22).
-        let wmax = if !use_s8 && super::CUDA_ARCH.starts_with("sm_120") { 16 } else { S4_WMAX };
+        // On sm_80 (A100), ptxas allocates 89 regs for ptq_s4 (rounds to 96 -> 21 warps/CTA
+        // = 19 compute + 2 copier warps).
+        let wmax = if !use_s8 && super::CUDA_ARCH.starts_with("sm_120") {
+            16
+        } else if super::CUDA_ARCH == "sm_80" {
+            19
+        } else {
+            S4_WMAX
+        };
         let warps = self.s4_warps(rows, tok_tiles).min(wmax);
         let row_tiles = rows.div_ceil(16 * warps);
         // ring: 2 x (plane record of 8 fragments + 448 weight bytes per warp), counters

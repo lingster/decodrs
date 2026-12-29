@@ -507,7 +507,7 @@ L_no_next$(UID):
     add.u32 %t, %t, %bsm;
     ld.shared.u32 %sfa, [%t + $(2048 + 4 * b)];
 #else
-    shl.b32 %t, %t, 2;                // 4 B/row (1 x u32 of 4 UE8M0 scales)
+    shl.b32 %t, %t, 3;                // 8 B/row (meta[0..3] = 4 UE8M0 scales)
     add.u32 %t, %t, %bsm;
     ld.shared.u32 %sfa, [%t + 2048];
 #endif
@@ -597,4 +597,4 @@ L_exit$(UID):
 #endmacro
 
 #FP4_OMMA_KERNEL nvfp4_omma_sm120, 0, 2304, 80, 8
-#FP4_OMMA_KERNEL mxfp4_omma_sm120, 1, 2176, 80, 4
+#FP4_OMMA_KERNEL mxfp4_omma_sm120, 1, 2304, 80, 4

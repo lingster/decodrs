@@ -37,6 +37,7 @@
     .param .u64 p_part, .param .u32 p_nh, .param .u32 p_nkv, .param .f32 p_scale,
     .param .u32 p_maxch, .param .u32 p_span, .param .u32 p_group)
 .maxntid 128, 1, 1
+.minnctapersm 3
 {
     .reg .pred %p, %ok, %gath, %vlo, %vhi, %w0t0, %p2r, %p2p;
     .reg .b32 %me, %lane, %warp, %g, %t, %r, %kl, %vl, %y, %kvh, %row, %s, %pos;
@@ -190,7 +191,6 @@ L_list_done:
     mul.lo.u32 %u, %u, %s;
     mul.wide.u32 %off, %u, 4;
     add.u64 %tbl, %tbl, %off;
-    ld.param.u64 %bb, [p_bb];
     mul.lo.u32 %rr, %nkv, 512;        // bytes of a K/V position row (nkv * 256 * 2)
     shl.b32 %u, %kvh, 9;
     cvt.u64.u32 %goff, %u;
@@ -268,6 +268,7 @@ L_ld_pos_$(it):
     add.u64 %a, %tbl, %off;
     ld.global.nc.u32 %e, [%a];
     cvt.u64.u32 %off, %e;
+    ld.param.u64 %bb, [p_bb];
     mul.lo.u64 %off, %off, %bb;
     mul.wide.u32 %src, %u, %rr;
     add.u64 %off, %off, %src;
@@ -350,6 +351,7 @@ L_ld_pos_$(it):
 #endrep
 
     // scale, mask keys > ib, online softmax
+    ld.param.f32 %scale, [p_scale];
     shl.b32 %u, %t, 1;
     add.u32 %e, %bk, %u;
     mov.f32 %nlo, 0fFF800000;
@@ -472,6 +474,7 @@ L_ld_pos_$(it):
 L_rec_end:
     // Write record ((row * nh + head) * maxch + rec) * REC: m, l, pad, pad, acc[256]
     ld.param.u64 %a, [p_part];
+    ld.param.u32 %nh, [p_nh];
     shr.u32 %c, %jsb, $(SUB_SH);
     ld.param.u32 %u, [p_maxch];
     mad.lo.u32 %e, %row, %nh, %h0;

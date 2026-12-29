@@ -343,8 +343,6 @@ L_exit:
     ld.param.u32 %ntok, [p_ntok];
     ld.param.u32 %nkv, [p_nkv];
     ld.param.u32 %topk, [p_topk];
-    ld.param.u32 %scs, [p_scs];
-    ld.param.f32 %wscale, [p_wscale];
 
     mov.u32 %t0, %ctaid.y;
     shl.b32 %t0, %t0, 4;                // t0 = ctaid.y * 16
@@ -370,6 +368,7 @@ L_exit:
     shl.b32 %t, %cnt, 2;
     setp.ge.u32 %p, %me, %t;
     @%p bra L16_init;
+    ld.param.f32 %wscale, [p_wscale];
     shl.b32 %u, %t0, 2;
     add.u32 %u, %u, %me;
     mul.wide.u32 %off, %u, 4;
@@ -384,7 +383,6 @@ L_exit:
 L16_init:
     ld.param.u64 %qbase, [p_q];
     ld.param.u64 %kbase, [p_k];
-    ld.param.u64 %scbase, [p_sc];
 
 #rep i 0 16
     mov.f32 %d$(i), 0f00000000;
@@ -469,7 +467,7 @@ L16_qst$(qb):
     mov.u32 %di, 0;
 L16_di:
     .pragma "nounroll";
-#rep u 0 4
+#rep u 0 2
     ld.shared.f32 %kv, [%pk_s + $(u * 132)];
 #rep r 0 4
 #rep h 0 4
@@ -478,9 +476,9 @@ L16_di:
 #endrep
 #endrep
 #endrep
-    add.u32 %pk_s, %pk_s, 528;          // 4 * 132 B
-    add.u32 %pq_s, %pq_s, 16;           // 4 * 4 B
-    add.u32 %di, %di, 4;
+    add.u32 %pk_s, %pk_s, 264;          // 2 * 132 B
+    add.u32 %pq_s, %pq_s, 8;            // 2 * 4 B
+    add.u32 %di, %di, 2;
     setp.lt.u32 %p, %di, 32;
     @%p bra L16_di;
 
@@ -490,6 +488,11 @@ L16_di:
     @%p bra L16_d0;
 
     // 4. Coalesced epilogue: 32 lanes write 32 consecutive keys
+    ld.param.u32 %ntok, [p_ntok];
+    ld.param.u32 %nkv, [p_nkv];
+    ld.param.u32 %topk, [p_topk];
+    ld.param.u32 %scs, [p_scs];
+    ld.param.u64 %scbase, [p_sc];
     add.u32 %ik, %ik0, %tx;
 #rep r 0 4
     shl.b32 %rt, %ty, 2;

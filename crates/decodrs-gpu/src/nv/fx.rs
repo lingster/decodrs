@@ -98,7 +98,7 @@ impl NvBackend {
         // shared memory: the warps' tile areas, then per block of a chunk the
         // tiles' products (ks > 1) and the plane record: as many blocks as fit
         let reserved = if super::CUDA_ARCH.starts_with("sm_120") { 1024 } else { 0 };
-        let limit = (self.info.max_smem_optin as usize).saturating_sub(reserved).min(99 * 1024 - reserved);
+        let limit = (self.info.max_smem_optin as usize).saturating_sub(reserved).min(163 * 1024 - reserved);
         let rec_c = nfrag * (256 * rp + 32);
         let per_block = rec_c + if ks > 1 { wt * nfrag * 256 * (rp / 2).max(1) } else { 0 };
         let mut chb = ((limit - warps * 448) / per_block).clamp(1, bpr);

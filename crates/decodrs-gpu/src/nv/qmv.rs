@@ -48,15 +48,19 @@ pub(crate) fn mv_split_k(tiles: usize, ng: usize, nr: usize, sm_count: usize) ->
 /// Pairs per pass of an expert call (more pairs on one expert: more passes).
 const MV_CHUNK_EXPERT: usize = 4;
 
-/// Dynamic shared memory a few-row CTA may use.
+/// Default dynamic shared memory ceiling for a few-row CTA (96 KiB on 100 KiB SMs).
 pub(crate) const MV_SMEM_MAX: usize = 96 * 1024;
 
-/// The largest chunk of pairs whose staging and group sums fit
-/// [`MV_SMEM_MAX`] for a CTA of `warps` warps over `ngl` groups with a grid
-/// table of `table` bytes (the chunk size does not change any result: pairs
-/// are independent).
+/// The largest chunk of pairs whose staging and group sums fit `smem_max`
+/// for a CTA of `warps` warps over `ngl` groups with a grid table of `table`
+/// bytes (the chunk size does not change any result: pairs are independent).
+pub(crate) fn mv_chunk_fit_with(smem_max: usize, warps: usize, ngl: usize, table: usize) -> usize {
+    ((smem_max - table - 256 * warps) / (144 * warps + 128 * ngl)).max(1)
+}
+
+/// [`mv_chunk_fit_with`] with the default 96 KiB ceiling.
 pub(crate) fn mv_chunk_fit(warps: usize, ngl: usize, table: usize) -> usize {
-    ((MV_SMEM_MAX - table - 256 * warps) / (144 * warps + 128 * ngl)).max(1)
+    mv_chunk_fit_with(MV_SMEM_MAX, warps, ngl, table)
 }
 
 /// The shape of a few-row call: warps per CTA, groups per CTA (gate/up:
@@ -77,7 +81,7 @@ impl MvShape {
 }
 
 /// The CTA shape and chunk of pairs of `w`'s few-row call for `pairs`.
-pub(crate) fn mv_shape(w: &QMat, pairs: &Pairs) -> MvShape {
+pub(crate) fn mv_shape_with(w: &QMat, pairs: &Pairs, smem_max: usize) -> MvShape {
     let ng = w.cols / qmat::GROUP;
     // SITU / GLU: a CTA computes the gate tile and the up tile (2 ng groups)
     let gated = pairs.epi != Epi::None;
@@ -97,9 +101,14 @@ pub(crate) fn mv_shape(w: &QMat, pairs: &Pairs) -> MvShape {
     // keeps the shared memory (and so the CTAs per SM) of expert calls
     let nt = if pairs.ids == 0 { pairs.n.min(MV_CHUNK) } else { pairs.rows.clamp(1, MV_CHUNK_EXPERT) };
     let tbl = table_bytes(w.fmt);
-    let nt = nt.min(mv_chunk_fit(warps, ngl, tbl));
+    let nt = nt.min(mv_chunk_fit_with(smem_max, warps, ngl, tbl));
     let tiles = if gated { w.rows / 2 / qmat::TILE } else { w.rows.div_ceil(qmat::TILE) };
     MvShape { warps, ngl, nt, tbl, tiles }
+}
+
+/// [`mv_shape_with`] with the default 96 KiB shared-memory ceiling.
+pub(crate) fn mv_shape(w: &QMat, pairs: &Pairs) -> MvShape {
+    mv_shape_with(w, pairs, MV_SMEM_MAX)
 }
 
 /// The few-row kernel's parameters before `p_nt` (q_mv.inc's MV_PARAMS).
@@ -122,12 +131,18 @@ pub(crate) fn mv_args(w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, 
 }
 
 impl NvBackend {
+    /// Dynamic shared-memory ceiling for few-row kernels: 96 KiB on 100 KiB SMs
+    /// (Ampere sm_86, Ada sm_89, Blackwell sm_120) and up to 160 KiB on A100 (sm_80).
+    pub(crate) fn mv_smem_max(&self) -> usize {
+        (self.info.max_smem_optin as usize).saturating_sub(4096).clamp(MV_SMEM_MAX, 160 * 1024)
+    }
+
     /// The few-row kernel (`kernels/q_mv.ptx`): a CTA per (tile, matrix),
     /// the groups split over its warps, up to [`MV_CHUNK`] pairs per pass
     /// over the weights.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn q_mv(&mut self, w: &QMat, pw: u64, mb: usize, psc: u64, xq: u64, xd: u64, pairs: &Pairs, py: u64) -> Result<()> {
-        let sh = mv_shape(w, pairs);
+        let sh = mv_shape_with(w, pairs, self.mv_smem_max());
         let var = match pairs.epi {
             Epi::None if pairs.gin => QVar::MvGin,
             Epi::None => QVar::Mv,
@@ -195,8 +210,9 @@ impl NvBackend {
     /// The few-row entries' dynamic shared memory limit, raised once.
     pub(crate) fn mv_smem_once(&mut self) -> Result<()> {
         if !self.q_mv_smem_set {
+            let max_smem = self.mv_smem_max() as u32;
             for n in mv_entries() {
-                self.set_max_smem(n, MV_SMEM_MAX as u32)?;
+                self.set_max_smem(n, max_smem)?;
             }
             self.q_mv_smem_set = true;
         }

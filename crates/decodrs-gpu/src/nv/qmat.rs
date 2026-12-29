@@ -4,7 +4,7 @@
 //! of kernel for a call. Every kernel computes the arithmetic of
 //! [`crate::qmat::arith`] bit for bit.
 
-use super::qmma::sort_max;
+use super::qmma::sort_max_with;
 use super::qnames::{kernel, QVar};
 use super::{Arg, NvBackend};
 use crate::cpu::check_qmat_load;
@@ -212,6 +212,16 @@ impl NvBackend {
         {
             return self.q_mma_fp4_sm120(w, x, n_x, pairs, py);
         }
+        if super::CUDA_ARCH == "sm_89"
+            && kind == QKernels::Mma
+            && pairs.epi == Epi::None
+            && !pairs.gin
+            && pairs.act.is_none()
+            && matches!(w.fmt.image(), QFmt::Nvfp4 | QFmt::Mxfp4)
+            && std::env::var("DECODRS_SM89_FP8").is_ok_and(|v| v == "1")
+        {
+            return self.q_mma_fp8_sm89(w, x, n_x, pairs, py);
+        }
         if kind == QKernels::Mma
             && pairs.ids == 0
             && w.fmt.image() == QFmt::Q4K
@@ -247,7 +257,7 @@ impl NvBackend {
             QKernels::Mma => {
                 // an expert call sorts at most sort_max pairs at a time: slices of rows
                 let k = pairs.n / pairs.rows;
-                let per = if pairs.ids == 0 { pairs.rows } else { (sort_max(w.fmt, w.n_mat) / k).max(1) };
+                let per = if pairs.ids == 0 { pairs.rows } else { (sort_max_with(w.fmt, w.n_mat, self.sort_smem_max()) / k).max(1) };
                 let mut r0 = 0;
                 while r0 < pairs.rows {
                     let r = per.min(pairs.rows - r0);

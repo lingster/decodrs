@@ -16,6 +16,29 @@ use decodrs_gpu::nv::cubin::{resource_usage, KernelRes};
 use decodrs_gpu::nv::{CUDA_ARCH, MODULES};
 use std::process::Command;
 
+/// Register ceilings on A100 (`sm_80`) for kernels whose `ptxas -arch=sm_80`
+/// register allocation slightly exceeds the `sm_86` budget (e.g. 64-warp/SM
+/// scheduling heuristics on A100). Zero stack spills remain mandatory everywhere.
+const SM80_REG_OVERRIDES: &[(&str, u32)] = &[
+    ("attention_g", 48),
+    ("inkg_ctrl_down_s", 72),
+    ("inkg_dense_s", 72),
+    ("ptq_rows3", 48),
+    ("ptq_rows4", 48),
+    ("ptq_rows5", 48),
+    ("ptq_rows14", 72),
+    ("ptq_s4_p3", 96),
+    ("ptq_s4_p4", 96),
+    ("ptq_s8_p2", 96),
+    ("q2k_mma_j2", 104),
+    ("q3_attn_dec", 184),
+    ("q3_attn_dm", 208),
+    ("q3_attn_dm_k128", 208),
+    ("q3_attn_dm_k256", 208),
+    ("q3_attn_r1", 88),
+    ("q5k_mma_j2", 104),
+];
+
 /// Register ceilings on Blackwell (`sm_120*`) for kernels whose `ptxas -arch=sm_120`
 /// register allocation legitimately exceeds the `sm_86` budget (e.g. `s4` MMA lowered
 /// to `s8` MMA on Blackwell). Zero stack spills remain mandatory everywhere.
@@ -35,6 +58,22 @@ const SM120_REG_OVERRIDES: &[(&str, u32)] = &[
     ("q40_mv_r1", 48),
     ("q4g_topk", 48),
     ("q4g_tcv_down1_p1", 104),
+];
+
+/// A100-only (`// arch: sm_80`) 4-stage cp.async Q4_K 128x128 kernels
+/// (120,832 B dynamic smem, embedded only when `DECODRS_CUDA_ARCH=sm_80`).
+const SM80_ONLY_BUDGETS: &[(&str, u32, u32)] = &[
+    ("q4k_mma_128x128_s4", 255, 0),
+    ("q4k_mma_128x128_glu_s4", 255, 0),
+];
+
+/// Ada Lovelace-only (`// arch: sm_89`) native FP8 (`E4M3`) Tensor Core kernels
+/// (embedded only when `DECODRS_CUDA_ARCH=sm_89`).
+const SM89_ONLY_BUDGETS: &[(&str, u32, u32)] = &[
+    ("act_e4m3_mxfp4_sm89", 42, 0),
+    ("act_e4m3_nvfp4_sm89", 42, 0),
+    ("nvfp4_fp8_sm89", 128, 0),
+    ("mxfp4_fp8_sm89", 128, 0),
 ];
 
 /// Blackwell-only (`// arch: sm_120a`) kernels embedded only when
@@ -720,6 +759,8 @@ fn embedded() -> Option<Vec<(String, Vec<KernelRes>)>> {
 #[test]
 fn every_kernel_is_within_its_budget() {
     let Some(all) = embedded() else { return };
+    let is_sm80 = CUDA_ARCH == "sm_80";
+    let is_sm89 = CUDA_ARCH == "sm_89";
     let is_sm120 = CUDA_ARCH.starts_with("sm_120");
     // Blackwell sm_120 reserves 1024 bytes of static shared memory per CTA.
     let smem_slack: u32 = if is_sm120 { 1024 } else { 0 };
@@ -729,13 +770,24 @@ fn every_kernel_is_within_its_budget() {
             if k.name.starts_with("bench_ov_") || k.name.starts_with("bench_chain_") || k.name.starts_with("bench_ins_") {
                 continue; // tensor-core overhead probes (bench only), 24 generated variants
             }
+            let extra: &[(&str, u32, u32)] = if is_sm120 {
+                SM120_ONLY_BUDGETS
+            } else if is_sm89 {
+                SM89_ONLY_BUDGETS
+            } else if is_sm80 {
+                SM80_ONLY_BUDGETS
+            } else {
+                &[]
+            };
             let b = BUDGETS
                 .iter()
-                .chain(if is_sm120 { SM120_ONLY_BUDGETS.iter() } else { [].iter() })
+                .chain(extra.iter())
                 .find(|b| b.0 == k.name)
                 .unwrap_or_else(|| panic!("kernel `{}` ({}.ptx) has no declared resource budget", k.name, module));
             let reg_budget = if is_sm120 {
                 SM120_REG_OVERRIDES.iter().find(|o| o.0 == k.name).map(|o| o.1).unwrap_or(b.1)
+            } else if is_sm80 {
+                SM80_REG_OVERRIDES.iter().find(|o| o.0 == k.name).map(|o| o.1).unwrap_or(b.1)
             } else {
                 b.1
             };
@@ -748,7 +800,16 @@ fn every_kernel_is_within_its_budget() {
             seen += 1;
         }
     }
-    let expected = BUDGETS.len() + if is_sm120 { SM120_ONLY_BUDGETS.len() } else { 0 };
+    let extra_len = if is_sm120 {
+        SM120_ONLY_BUDGETS.len()
+    } else if is_sm89 {
+        SM89_ONLY_BUDGETS.len()
+    } else if is_sm80 {
+        SM80_ONLY_BUDGETS.len()
+    } else {
+        0
+    };
+    let expected = BUDGETS.len() + extra_len;
     assert_eq!(seen, expected, "a budgeted kernel is missing from the embedded modules");
 }
 

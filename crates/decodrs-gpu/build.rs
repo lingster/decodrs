@@ -453,11 +453,12 @@ impl Pp {
     }
 }
 
-fn preprocess(path: &Path) -> String {
+fn preprocess(path: &Path, arch_sm: u32) -> String {
     let src = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {}", path.display(), e));
     let lines: Vec<String> = src.lines().map(|s| s.to_string()).collect();
     let mut pp = Pp { macros: HashMap::new(), uid: 0, file: path.display().to_string(), dir: path.parent().unwrap().to_path_buf() };
     let mut env = Env::new();
+    env.insert("ARCH_SM".to_string(), arch_sm.to_string());
     let mut out = Vec::new();
     pp.expand(&lines, &mut env, &mut out);
     let mut s = out.join("\n");
@@ -491,6 +492,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=kernels");
     let cuda_arch = env::var("DECODRS_CUDA_ARCH").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "sm_86".to_string());
+    let arch_sm: u32 = cuda_arch
+        .trim()
+        .strip_prefix("sm_")
+        .unwrap_or("86")
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+        .parse()
+        .unwrap_or(86);
     let arch_flag = format!("-arch={}", cuda_arch.trim());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let kdir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("kernels");
@@ -510,9 +518,10 @@ fn main() {
     for n in &names {
         println!("cargo:rerun-if-changed=kernels/{}", n);
         let stem = n.trim_end_matches(".ptx");
-        let expanded = preprocess(&kdir.join(n));
-        // Optional `// arch: sm_120a` header gates architecture-specific modules:
-        // only compiled and embedded when DECODRS_CUDA_ARCH matches the family prefix.
+        let expanded = preprocess(&kdir.join(n), arch_sm);
+        // Optional `// arch: sm_120a` (or `// arch: sm_80`, `// arch: sm_89`) header gates
+        // architecture-specific modules: only compiled and embedded when DECODRS_CUDA_ARCH
+        // matches the family prefix.
         let req_arch = expanded.lines().take(16).find_map(|l| l.trim().strip_prefix("// arch: ")).map(|a| a.trim().to_string());
         if let Some(ref req) = req_arch {
             let fam = req.trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -520,6 +529,13 @@ fn main() {
                 continue;
             }
         }
+        // Base PTX modules declare `.target sm_86`. When building for `sm_80` (A100),
+        // rewrite `.target sm_86` -> `.target sm_80` so `ptxas -arch=sm_80` accepts them.
+        let expanded = if req_arch.is_none() && cuda_arch.trim() == "sm_80" {
+            expanded.replace(".target sm_86", ".target sm_80")
+        } else {
+            expanded
+        };
         let ptx_path = out_dir.join(format!("{}.ptx", stem));
         fs::write(&ptx_path, &expanded).unwrap();
         let mut embedded = None;
