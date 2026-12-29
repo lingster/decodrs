@@ -677,7 +677,7 @@ L_gg_exit:
 // ---------------------------------------------------------------------
 // q40_mv_batch: multi-token Q4_0 GEMV for dense projections
 // (n_tok = 1..12 per CTA in y-tile, reading each weight cell ONCE across
-// up to 12 tokens — fits --parallel 9 in a SINGLE weight pass! Stages
+// up to 12 tokens - fits --parallel 9 in a SINGLE weight pass! Stages
 // pre-quantized (xq, xd, xs8) cooperatively into per-warp shared memory).
 //   grid = (tiles, ceil(n_tok / 12)), block = W * 32 (W <= 8 warps/CTA)
 //   static shared: 12288 B (reused: 8*12*80=7680 B staging, 8*12*128=12288 B reduce)
