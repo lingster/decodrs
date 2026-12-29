@@ -52,6 +52,7 @@ def one_request(url, model, req):
     u = urllib.parse.urlparse(url)
     res = {"id": req["id"], "max_tokens": req["max_tokens"], "error": None}
     t0 = time.perf_counter()
+    conn = None
     try:
         conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=3600)
         body = {"model": model, "prompt": req["prompt"], "max_tokens": req["max_tokens"], "temperature": 0,
@@ -64,9 +65,15 @@ def one_request(url, model, req):
         chunks, usage = 0, None
         for line in r:
             line = line.strip()
-            if not line.startswith(b"data:") or line == b"data: [DONE]":
+            if not line.startswith(b"data:"):
                 continue
-            d = json.loads(line[5:])
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            d = json.loads(data)
+            if d.get("error"):
+                error = d["error"]
+                raise RuntimeError(error.get("message", error) if isinstance(error, dict) else error)
             if d.get("usage"):
                 usage = d["usage"]
             ch = d.get("choices") or []
@@ -75,7 +82,8 @@ def one_request(url, model, req):
                 first = first or now
                 last = now
                 chunks += 1
-        conn.close()
+        else:
+            raise RuntimeError("stream ended without [DONE]")
         if first is None:
             raise RuntimeError("no tokens streamed")
         gen = (usage or {}).get("completion_tokens") or chunks
@@ -83,6 +91,9 @@ def one_request(url, model, req):
                    decode_tok_s=(gen - 1) / (last - first) if last > first and gen > 1 else None)
     except Exception as e:  # recorded, not fatal
         res["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        if conn:
+            conn.close()
     return res
 
 
