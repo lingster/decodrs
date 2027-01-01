@@ -34,5 +34,6 @@ directory per recording.
 | `ple_out` | 4 x n_embd | the streams after the n-gram block (that block only) |
 
 The MoE's summed output is not available: it is folded into the next mixer and never stored.
+For traces of the model answering coding prompts, see `evals/README.md`.
 From code, use `qwen4::record::Recorder` with `Qwen4Batch::set_trace` and `set_trace_filter`.
 Only requested points are downloaded, but pass replay is off while a trace is set.

@@ -1,0 +1,321 @@
+# Rust coding prompts. `pair` names the same task in python.toml.
+# `test` (optional) is the body of a #[test] compiled with the answer's code.
+
+[[prompt]]
+id = "rs-longest-unique"
+pair = "longest-unique"
+category = "algorithm"
+prompt = "Write a Rust function `fn longest_unique(s: &str) -> usize` that returns the length in characters of the longest substring of `s` without repeated characters, in O(n) time."
+test = '''
+for (s, n) in [("", 0), ("a", 1), ("abcabcbb", 3), ("bbbb", 1), ("pwwkew", 3), ("abba", 2), ("héé", 2)] {
+    assert_eq!(longest_unique(s), n, "{s}");
+}
+'''
+
+[[prompt]]
+id = "rs-merge-intervals"
+pair = "merge-intervals"
+category = "algorithm"
+prompt = "Write a Rust function `fn merge_intervals(v: Vec<(i32, i32)>) -> Vec<(i32, i32)>` that merges overlapping or touching closed intervals and returns them sorted by start. (1, 3) and (3, 5) merge; (1, 2) and (3, 4) do not."
+test = '''
+assert_eq!(merge_intervals(vec![]), vec![]);
+assert_eq!(merge_intervals(vec![(8, 10), (1, 3), (2, 6), (15, 18)]), vec![(1, 6), (8, 10), (15, 18)]);
+assert_eq!(merge_intervals(vec![(1, 3), (3, 5)]), vec![(1, 5)]);
+assert_eq!(merge_intervals(vec![(1, 2), (3, 4)]), vec![(1, 2), (3, 4)]);
+assert_eq!(merge_intervals(vec![(1, 10), (2, 3)]), vec![(1, 10)]);
+'''
+
+[[prompt]]
+id = "rs-toposort"
+pair = "toposort"
+category = "algorithm"
+prompt = "Write a Rust function `fn toposort(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize>>`. Nodes are 0..n and an edge (a, b) means a must come before b. Return any valid order, or None if there is a cycle."
+test = '''
+let e = [(0, 1), (0, 2), (1, 3), (2, 3), (4, 0)];
+let o = toposort(5, &e).unwrap();
+let at = |x: usize| o.iter().position(|&y| y == x).unwrap();
+assert!(o.len() == 5 && e.iter().all(|&(a, b)| at(a) < at(b)));
+assert!(toposort(3, &[(0, 1), (1, 2), (2, 0)]).is_none());
+assert!(toposort(1, &[(0, 0)]).is_none());
+assert_eq!(toposort(3, &[]).unwrap().len(), 3);
+'''
+
+[[prompt]]
+id = "rs-dijkstra"
+pair = "dijkstra"
+category = "algorithm"
+prompt = "Write a Rust function `fn shortest(n: usize, edges: &[(usize, usize, u64)], src: usize) -> Vec<Option<u64>>` that returns the shortest distance from `src` to every node 0..n of a directed graph with non-negative weights (edges are (from, to, weight)), using a binary heap. Unreachable nodes get None."
+test = '''
+assert_eq!(shortest(5, &[(0, 1, 4), (0, 2, 1), (2, 1, 2), (1, 3, 5)], 0), vec![Some(0), Some(3), Some(1), Some(8), None]);
+assert_eq!(shortest(2, &[(0, 1, 7), (0, 1, 3)], 0), vec![Some(0), Some(3)]);
+assert_eq!(shortest(1, &[], 0), vec![Some(0)]);
+'''
+
+[[prompt]]
+id = "rs-lru-cache"
+pair = "lru-cache"
+category = "data-structure"
+prompt = "Write a Rust struct `LruCache` with `fn new(capacity: usize) -> Self`, `fn get(&mut self, key: i32) -> Option<i32>` and `fn put(&mut self, key: i32, value: i32)`. Both `get` and `put` mark the key as most recently used; `put` evicts the least recently used key when the cache is over capacity. Capacity is at least 1. Use only the standard library and no unsafe."
+test = '''
+let mut c = LruCache::new(2);
+c.put(1, 1);
+c.put(2, 2);
+assert_eq!(c.get(1), Some(1));
+c.put(3, 3);
+assert_eq!((c.get(2), c.get(3)), (None, Some(3)));
+c.put(1, 10);
+c.put(4, 4);
+assert_eq!((c.get(3), c.get(1), c.get(4)), (None, Some(10), Some(4)));
+'''
+
+[[prompt]]
+id = "rs-expr-eval"
+pair = "expr-eval"
+category = "parsing"
+prompt = "Write a Rust function `fn evaluate(s: &str) -> Option<i64>` that evaluates an arithmetic expression with integers, + - * /, unary minus, parentheses and spaces, with the usual precedence. Division truncates toward zero. Return None on a syntax error or division by zero."
+test = '''
+for (s, v) in [("2*(3+4)-5", 9), (" 10 - 2 - 3 ", 5), ("-7/2", -3), ("2*-3", -6), ("1+2*3", 7)] {
+    assert_eq!(evaluate(s), Some(v), "{s}");
+}
+for s in ["", "1+", "(1", "1/0", "1 2", "a"] {
+    assert_eq!(evaluate(s), None, "{s}");
+}
+'''
+
+[[prompt]]
+id = "rs-run-length"
+pair = "run-length"
+category = "strings"
+prompt = "Write two Rust functions, `fn encode(s: &str) -> String` and `fn decode(s: &str) -> String`, for run-length encoding. \"aaab\" encodes to \"3a1b\". The input to `encode` never contains digits. `decode(&encode(s)) == s` must hold, including for runs of 10 or more."
+test = '''
+assert_eq!((encode("aaab").as_str(), encode("").as_str(), decode("").as_str()), ("3a1b", "", ""));
+for s in ["aaaaaaaaaaaab", "abc", "zz  é"] {
+    assert_eq!(decode(&encode(s)), s);
+}
+assert_eq!(encode("aaaaaaaaaaaa"), "12a");
+'''
+
+[[prompt]]
+id = "rs-fix-lower-bound"
+pair = "fix-lower-bound"
+category = "debug"
+prompt = '''
+This function should return the first index whose value is >= x, or a.len() if there is none. It sometimes loops forever, sometimes returns the wrong index, and panics on an empty slice. Explain the bugs briefly and give the corrected function.
+
+```rust
+fn lower_bound(a: &[i32], x: i32) -> usize {
+    let (mut lo, mut hi) = (0, a.len() - 1);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if a[mid] <= x {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+```
+'''
+test = '''
+for a in [&[][..], &[1], &[1, 3, 3, 3, 7], &[2, 4, 6, 8]] {
+    for x in -1..10 {
+        assert_eq!(lower_bound(a, x), a.partition_point(|&y| y < x), "{a:?} {x}");
+    }
+}
+'''
+
+[[prompt]]
+id = "rs-fix-moving-average"
+pair = "fix-moving-average"
+category = "debug"
+prompt = '''
+This should return the average of every full window of k values, in O(n). For [1, 2, 3, 4] and k = 2 it should give [1.5, 2.5, 3.5]. Find the bugs and give the corrected function. It must return an empty vector if k is 0 or larger than the input.
+
+```rust
+fn moving_average(v: &[f64], k: usize) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut total: f64 = v[..k].iter().sum();
+    for i in k..v.len() {
+        out.push(total / k as f64);
+        total += v[i] - v[i - k + 1];
+    }
+    out
+}
+```
+'''
+test = '''
+assert_eq!(moving_average(&[1.0, 2.0, 3.0, 4.0], 2), vec![1.5, 2.5, 3.5]);
+assert_eq!(moving_average(&[5.0], 1), vec![5.0]);
+assert_eq!(moving_average(&[1.0, 2.0], 2), vec![1.5]);
+assert!(moving_average(&[1.0, 2.0], 3).is_empty() && moving_average(&[1.0, 2.0], 0).is_empty() && moving_average(&[], 1).is_empty());
+'''
+
+[[prompt]]
+id = "rs-refactor-shipping"
+pair = "refactor-shipping"
+category = "refactor"
+prompt = '''
+Refactor this function to remove the nesting and duplication, without changing its name, signature or behaviour. Explain what you changed in two sentences.
+
+```rust
+fn shipping(weight: i32, express: bool, member: bool) -> i32 {
+    if weight > 0 {
+        if express {
+            if weight > 20 {
+                if member { return 30 - 5; } else { return 30; }
+            } else {
+                if member { return 15 - 5; } else { return 15; }
+            }
+        } else {
+            if weight > 20 {
+                if member { return 12 - 5; } else { return 12; }
+            } else {
+                if member { return 0; } else { return 4; }
+            }
+        }
+    } else {
+        return 0;
+    }
+}
+```
+'''
+test = '''
+for (express, weights, plain, member) in [(true, [21, 50], 30, 25), (true, [1, 20], 15, 10), (false, [21, 50], 12, 7), (false, [1, 20], 4, 0)] {
+    for w in weights {
+        assert_eq!((shipping(w, express, false), shipping(w, express, true)), (plain, member));
+    }
+}
+assert_eq!((shipping(0, true, false), shipping(-1, false, true)), (0, 0));
+'''
+
+[[prompt]]
+id = "rs-borrow-error"
+category = "debug"
+prompt = '''
+This does not compile. Explain the borrow checker's complaint and give a fixed version with the same name and signature.
+
+```rust
+fn double_first(v: &mut Vec<i32>) -> i32 {
+    let first = &v[0];
+    v.push(*first * 2);
+    *first
+}
+```
+'''
+test = '''
+let mut v = vec![3, 1];
+assert_eq!(double_first(&mut v), 3);
+assert_eq!(v, [3, 1, 6]);
+'''
+
+[[prompt]]
+id = "rs-lifetimes"
+category = "language"
+prompt = "Write a Rust function `longest_word` that takes a `&str` and returns the longest whitespace-separated word as a `&str` borrowed from the input (the first one on a tie, \"\" if there are none), measured in characters. Then explain which lifetimes the compiler infers and when you would have to write them."
+test = '''
+assert_eq!(longest_word("a quick brown fox"), "quick");
+assert_eq!(longest_word("  "), "");
+assert_eq!(longest_word("ééé abcd"), "abcd");
+'''
+
+[[prompt]]
+id = "rs-iterator-impl"
+category = "language"
+prompt = "Write a Rust struct `Fib` that implements `Iterator<Item = u64>` and yields the Fibonacci numbers 0, 1, 1, 2, ... It must end (return None) instead of overflowing, after yielding every Fibonacci number that fits in a u64. Construct it with `Fib::new()`."
+test = '''
+assert_eq!(Fib::new().take(8).collect::<Vec<_>>(), [0, 1, 1, 2, 3, 5, 8, 13]);
+assert_eq!((Fib::new().count(), Fib::new().last()), (94, Some(12200160415121876738)));
+'''
+
+[[prompt]]
+id = "rs-error-type"
+category = "language"
+prompt = "Write a Rust function `fn parse_pair(s: &str) -> Result<(String, i32), ParsePairError>` that parses \"name=42\" (spaces around both parts are allowed). Define the enum `ParsePairError` with the variants `MissingEquals`, `EmptyName` and `BadNumber(std::num::ParseIntError)`, implement `Display` and `std::error::Error`, and use the `?` operator where it fits."
+test = '''
+assert_eq!(parse_pair(" a = 42 ").unwrap(), ("a".to_string(), 42));
+assert!(matches!(parse_pair("a"), Err(ParsePairError::MissingEquals)));
+assert!(matches!(parse_pair("=1"), Err(ParsePairError::EmptyName)));
+let e: Box<dyn std::error::Error> = Box::new(parse_pair("a=x").err().unwrap());
+assert!(!e.to_string().is_empty());
+'''
+
+[[prompt]]
+id = "rs-parallel-sum"
+category = "concurrency"
+prompt = "Write a Rust function `fn parallel_sum(v: &[u64], threads: usize) -> u64` that splits the slice across at most `threads` threads with `std::thread::scope` and returns the total. It must work for an empty slice, for threads = 0 (treat it as 1) and for more threads than elements."
+test = '''
+let v: Vec<u64> = (1..=1000).collect();
+for t in [0, 1, 3, 8, 5000] {
+    assert_eq!(parallel_sum(&v, t), 500500);
+}
+assert_eq!(parallel_sum(&[], 4), 0);
+'''
+
+[[prompt]]
+id = "rs-trait-objects"
+category = "design"
+prompt = "In Rust, define a trait `Shape` with `fn area(&self) -> f64`, structs `Circle { r: f64 }` and `Rect { w: f64, h: f64 }`, and a function `fn total_area(shapes: &[Box<dyn Shape>]) -> f64`. Then explain when generics would be a better choice than trait objects here."
+test = '''
+let v: Vec<Box<dyn Shape>> = vec![Box::new(Circle { r: 1.0 }), Box::new(Rect { w: 2.0, h: 3.0 })];
+assert!((total_area(&v) - (std::f64::consts::PI + 6.0)).abs() < 1e-9 && total_area(&[]) == 0.0);
+'''
+
+[[prompt]]
+id = "rs-unsafe-review"
+category = "security"
+prompt = '''
+Review this Rust function for soundness. Say exactly what is undefined behaviour and for which inputs, then give a safe version with the same signature.
+
+```rust
+pub fn read_u32(buf: &[u8], offset: usize) -> u32 {
+    unsafe { *(buf.as_ptr().add(offset) as *const u32) }
+}
+```
+'''
+
+[[prompt]]
+id = "rs-predict-drop"
+category = "explain"
+prompt = '''
+What does this print, and why in that order?
+
+```rust
+struct D(&'static str);
+impl Drop for D {
+    fn drop(&mut self) { println!("drop {}", self.0); }
+}
+fn main() {
+    let _a = D("a");
+    let _ = D("b");
+    let c = D("c");
+    std::mem::drop(c);
+    let _d = D("d");
+    println!("end");
+}
+```
+'''
+
+[[prompt]]
+id = "rs-explain-rc-arc"
+category = "explain"
+prompt = "Explain when to use Box, Rc, Arc, RefCell and Mutex in Rust. Give a short example where Rc<RefCell<T>> is right and one where the compiler forces Arc<Mutex<T>>, and say which trait bounds are responsible."
+
+[[prompt]]
+id = "rs-write-tests"
+category = "testing"
+prompt = '''
+Write a Rust `#[cfg(test)]` module for this function. Cover the normal cases, the boundaries and the errors.
+
+```rust
+/// "#ff8000" -> (255, 128, 0)
+pub fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let at = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    Some((at(0)?, at(2)?, at(4)?))
+}
+```
+'''
