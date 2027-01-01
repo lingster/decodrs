@@ -123,6 +123,17 @@ class Test(unittest.TestCase):
             self.assertEqual(e.exception.code, 400)
             self.assertIn("error", json.load(e.exception))
 
+    def test_previews_skip_a_shared_template(self):
+        head = [f"<{i}>" for i in range(10)]
+        for texts, want in (
+            ([head + ["cat", "sat"], head + ["dog", "ran"]], ["catsat", "dogran"]),
+            ([["the", "cat"], ["the", "dog"]], ["thecat", "thedog"]),
+            ([head, head], ["<9>", "<9>"]),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                synthetic(d, texts)
+                self.assertEqual([x["preview"] for x in Api(Recording(d)).meta()["docs"]], want)
+
 
 if __name__ == "__main__":
     unittest.main()

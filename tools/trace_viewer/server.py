@@ -83,6 +83,17 @@ class Recording:
             raise BadRequest(f"no document {doc}")
         return self.docs[doc]
 
+    def shared_prefix(self):
+        """Tokens every document starts with (a chat template), 0 if only a few."""
+        spans = list(self.docs.values())
+        if len(spans) < 2:
+            return 0
+        head = self.token[slice(*spans[0])]
+        n = min(b - a for a, b in spans) - 1
+        for a, _ in spans[1:]:
+            n = min(n, next(iter(np.flatnonzero(self.token[a : a + n] != head[:n])), n))
+        return int(n) if n >= 8 else 0
+
     def check_row(self, row):
         if not 0 <= row < self.n:
             raise BadRequest(f"no row {row}")
@@ -110,8 +121,8 @@ class Api:
         self.r = rec
 
     def meta(self):
-        r = self.r
-        docs = [{"doc": d, "n": b - a, "preview": "".join(r.tok(i) for i in range(a, min(b, a + 14)))} for d, (a, b) in list(r.docs.items())[:5000]]
+        r, skip = self.r, self.r.shared_prefix()
+        docs = [{"doc": d, "n": b - a, "preview": "".join(r.tok(i) for i in range(a + skip, min(b, a + skip + 14)))} for d, (a, b) in list(r.docs.items())[:5000]]
         return {"rows": r.n, "n_docs": len(r.docs), "docs": docs, "points": {n: {str(l): w for l, w in sorted(v.items())} for n, v in r.points.items()}, "text": bool(r.text)}
 
     def doc(self, doc):
