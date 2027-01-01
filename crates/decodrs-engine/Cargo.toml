@@ -13,3 +13,4 @@ decodrs-tok = { path = "../decodrs-tok" }
 
 [dev-dependencies]
 decodrs-gpu = { path = "../decodrs-gpu" }
+serde_json = "1"

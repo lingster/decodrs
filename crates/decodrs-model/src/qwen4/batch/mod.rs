@@ -41,7 +41,7 @@ use arena::Arena;
 pub use layout::Q4Layout;
 use memory::{dev, PassSeq, Pool, RowTable};
 use pass::{Pass, Prof};
-pub use pass::Tracer;
+pub use pass::{TraceFilter, Tracer};
 use seqs::SeqState;
 use weights::DevWeights;
 
@@ -93,6 +93,7 @@ pub struct Qwen4Batch<B: Qwen4Ops> {
     recent: HashMap<u32, Vec<u32>>,
     prof: Option<Prof>,
     trace: Option<Box<Tracer>>,
+    want: Option<Box<TraceFilter>>,
 }
 
 impl<B: Qwen4Ops> Qwen4Batch<B> {
@@ -124,7 +125,7 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
         let lay = Q4Layout::new_with_kv(&hp, split, o.n_ctx, o.page_rows, o.max_rows, o.max_seq_rows.min(o.max_rows), o.max_seqs, budget, o.kv_q4)?;
         let meta = be.alloc(lay.meta_words() * 4).map_err(dev)?;
         let pool = Pool::new(&mut be, &lay)?;
-        Ok(Qwen4Batch { be, model, w, lay, pool, arena, meta, seqs: HashMap::new(), recent: HashMap::new(), prof: None, trace: None })
+        Ok(Qwen4Batch { be, model, w, lay, pool, arena, meta, seqs: HashMap::new(), recent: HashMap::new(), prof: None, trace: None, want: None })
     }
 
     /// After the upload (of every replica sharing this host model): drop
@@ -222,6 +223,11 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
         self.trace = f;
     }
 
+    /// Limit the trace to the checkpoints `f(block, name)` accepts (`None`: all).
+    pub fn set_trace_filter(&mut self, f: Option<Box<TraceFilter>>) {
+        self.want = f;
+    }
+
     /// Time every op of the following passes (a device sync after each), or stop.
     pub fn set_profiling(&mut self, on: bool) {
         self.prof = on.then(Prof::default);
@@ -271,6 +277,7 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
             n: row,
             prof: self.prof.as_mut(),
             trace: self.trace.as_deref_mut(),
+            want: self.want.as_deref(),
             capture: None,
             rollback: None,
         };

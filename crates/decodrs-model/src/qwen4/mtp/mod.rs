@@ -272,6 +272,7 @@ impl MtpDevice {
             n,
             prof: None,
             trace: None,
+            want: None,
             capture: None,
             rollback: None,
         };
