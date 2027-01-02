@@ -13,7 +13,7 @@ from http.server import ThreadingHTTPServer
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(__file__))
-from server import Api, Recording, handler
+from server import Api, BadRequest, Recording, handler
 
 CODE = {"float16": "F16", "float32": "F32", "int32": "I32"}
 
@@ -122,6 +122,26 @@ class Test(unittest.TestCase):
                 self.get("/api/" + q)
             self.assertEqual(e.exception.code, 400)
             self.assertIn("error", json.load(e.exception))
+
+    def test_features(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as s:
+            synthetic(d, [["a", "b", "c"], ["a", "c"]])
+            ids = np.array([[0, 1], [2, 1], [3, 0], [0, 2], [2, 3]], np.int32)
+            val = np.array([[1, 2], [5, 0], [1, 4], [3, 1], [6, 0]], np.float16)
+            write_shard(os.path.join(s, "features.safetensors"), {"ids": ids, "values": val})
+            with open(os.path.join(s, "features.json"), "w") as f:
+                json.dump({"n_features": 4, "lists": {"most used": [[0, 0.6]]}}, f)
+            a = Api(Recording(d), s)
+            self.assertTrue(a.meta()["sae"])
+            r = a.feature(0)
+            self.assertEqual([(h["row"], h["value"]) for h in r["hits"]], [(2, 4.0), (3, 3.0)])
+            self.assertAlmostEqual(r["share"], 0.6)
+            self.assertEqual(a.metric(0, 10, "hc_mixed_attn", "feature", 2)["values"], [0, 5, 0])
+            self.assertEqual(a.token(1, 10, "hc_mixed_attn")["features"], [[2, 5.0]])
+            with self.assertRaises(BadRequest):
+                a.feature(4)
+            with self.assertRaises(BadRequest):
+                Api(Recording(d)).features()
 
     def test_previews_skip_a_shared_template(self):
         head = [f"<{i}>" for i in range(10)]

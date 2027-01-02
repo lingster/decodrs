@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Browse activations recorded by the q4_record example. Needs numpy only.
 
-  python3 tools/trace_viewer/server.py OUT_DIR [--port 8090]
+  python3 tools/trace_viewer/server.py OUT_DIR [--sae SAE_DIR] [--port 8090]
 
 Listens on 127.0.0.1. From another machine: ssh -L 8090:127.0.0.1:8090 SERVER
 """
@@ -15,6 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlparse
 
 import numpy as np
+
+from sae import Features
 
 DTYPES = {"F16": "<f2", "F32": "<f4", "I32": "<i4"}
 BLOCK = 8192  # rows read at a time in a scan over the whole recording
@@ -117,13 +119,25 @@ class Recording:
 
 
 class Api:
-    def __init__(self, rec):
+    def __init__(self, rec, sae=None):
         self.r = rec
+        self.sae = Features(sae, rec, open_shard, BadRequest) if sae else None
+
+    def need_sae(self):
+        if not self.sae:
+            raise BadRequest("start the viewer with --sae to see features")
+        return self.sae
+
+    def features(self):
+        return self.need_sae().lists()
+
+    def feature(self, feature):
+        return self.need_sae().top(feature)
 
     def meta(self):
         r, skip = self.r, self.r.shared_prefix()
         docs = [{"doc": d, "n": b - a, "preview": "".join(r.tok(i) for i in range(a + skip, min(b, a + skip + 14)))} for d, (a, b) in list(r.docs.items())[:5000]]
-        return {"rows": r.n, "n_docs": len(r.docs), "docs": docs, "points": {n: {str(l): w for l, w in sorted(v.items())} for n, v in r.points.items()}, "text": bool(r.text)}
+        return {"rows": r.n, "n_docs": len(r.docs), "docs": docs, "points": {n: {str(l): w for l, w in sorted(v.items())} for n, v in r.points.items()}, "text": bool(r.text), "sae": bool(self.sae)}
 
     def doc(self, doc):
         a, b = self.r.span(doc)
@@ -135,6 +149,8 @@ class Api:
         if metric == "experts":  # effective number of experts: exp(entropy of the weights)
             w = r.read(layer, "moe_wts", a, b)
             return {"values": np.exp(-(w * np.log(np.maximum(w, 1e-12))).sum(1)).tolist()}
+        if metric == "feature":
+            return {"values": self.need_sae().column(self.sae.check(dim), a, b).tolist()}
         x = r.read(layer, name, a, b)
         if metric == "norm":
             v = np.linalg.norm(x, axis=1)
@@ -215,10 +231,10 @@ class Api:
             routes.append({"layer": l, "ids": ids, "weights": w})
         x = r.read(layer, name, row, row + 1)[0]
         top = np.argsort(-np.abs(x))[:12]
-        return {"hit": r.hit(row, np.linalg.norm(x)), "id": int(r.token[row]), "routes": routes, "dims": [[int(i), float(x[i])] for i in top]}
+        return {"hit": r.hit(row, np.linalg.norm(x)), "id": int(r.token[row]), "routes": routes, "dims": [[int(i), float(x[i])] for i in top], "features": self.sae.active(row) if self.sae else []}
 
 
-ROUTES = ("meta", "doc", "metric", "layers", "experts", "expert", "top", "similar", "token")
+ROUTES = ("meta", "doc", "metric", "layers", "experts", "expert", "top", "similar", "token", "features", "feature")
 TEXT = ("name", "metric")
 
 
@@ -258,10 +274,11 @@ def handler(api):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir")
+    p.add_argument("--sae", help="output of tools/sae/features.py for this recording")
     p.add_argument("--port", type=int, default=8090)
     a = p.parse_args()
     rec = Recording(a.dir)
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), handler(Api(rec)))
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), handler(Api(rec, a.sae)))
     print(f"{rec.n} tokens in {len(rec.docs)} documents: http://127.0.0.1:{srv.server_port}", flush=True)
     try:
         srv.serve_forever()

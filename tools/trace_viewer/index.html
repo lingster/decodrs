@@ -39,7 +39,7 @@ tr.go { cursor: pointer } tr.go:hover { background: var(--page) }
   <label>Document <select id="doc"></select></label>
   <label>Point <select id="name"></select></label>
   <label>Layer <select id="layer"></select></label>
-  <nav role="tablist"><button role="tab" data-tab="tokens">Tokens</button><button role="tab" data-tab="layers">Layers</button><button role="tab" data-tab="experts">Experts</button><button role="tab" data-tab="search">Search</button></nav>
+  <nav role="tablist"><button role="tab" data-tab="tokens">Tokens</button><button role="tab" data-tab="layers">Layers</button><button role="tab" data-tab="experts">Experts</button><button role="tab" data-tab="search">Search</button><button role="tab" data-tab="features" id="ftab" hidden>Features</button></nav>
 </header>
 <p id="err" role="alert" hidden></p>
 <main>
@@ -64,6 +64,10 @@ tr.go { cursor: pointer } tr.go:hover { background: var(--page) }
     <div class="row"><button id="sim">Find tokens similar to the selected one</button><label>or dimension <input id="sdim" type="number" min="0" value="0"></label>
       <button data-sign="1">Highest</button><button data-sign="-1">Lowest</button></div>
     <p class="note">Searches every recorded token at the point and layer chosen at the top.</p><div id="shits"></div>
+  </section>
+  <section id="features">
+    <div class="row"><label>List <select id="flist"></select></label><label>or feature <input id="fid" type="number" min="0" value="0"></label><button id="fgo">Show</button><button id="fcol">Colour the text by it</button></div>
+    <p class="note" id="fnote"></p><div id="fchips"></div><div id="fhits"></div>
   </section>
   <aside id="side"><h2>Selected token</h2><p class="note">Click a token to see its experts and strongest dimensions.</p></aside>
 </main>
@@ -149,17 +153,17 @@ function grid(cv, vals, labels, sc, { cw, ch, text, click }) {
 const DRAW = {
   async tokens() {
     const m = $('metric').value, name = $('name').value, layer = $('layer').value
-    $('dimbox').hidden = m !== 'dim'
+    $('dimbox').hidden = m !== 'dim' && m !== 'feature'
     $('text').replaceChildren()
     $('tl').replaceChildren()
     if (m === 'cos' && S.row < 0) { $('tnote').textContent = 'Select a token first, with another colouring.'; return }
     if (m === 'experts' && !S.meta.points.moe_wts?.[layer]) { $('tnote').textContent = 'Expert weights (moe_wts) were not recorded at this layer.'; return }
-    $('tnote').textContent = { norm: 'Length of each token\'s activation vector. The first token is often far larger than the rest.', dim: 'Value of one dimension: blue is positive, red is negative.',
+    $('tnote').textContent = { norm: 'Length of each token\'s activation vector. The first token is often far larger than the rest.', dim: 'Value of one dimension: blue is positive, red is negative.', feature: 'How strongly the chosen autoencoder feature fires on each token; most are zero.',
       cos: 'Cosine similarity to the selected token, which may be in another document: blue is similar, red is opposite.', experts: 'How many experts share the work: near 1 means one expert dominates.' }[m] + ' Colours stop at the 2nd and 98th percentile.'
     const q = { doc: S.doc, layer, name, metric: m }
-    if (m === 'dim') q.dim = $('dim').value || 0
+    if (m === 'dim' || m === 'feature') q.dim = $('dim').value || 0
     if (m === 'cos') q.row = S.row
-    const { values } = await api('metric', q), sc = scale([...values], { diverging: m === 'dim' || m === 'cos' })
+    const { values } = await api('metric', q), sc = scale(m === 'feature' ? [0, Math.max(...values)] : [...values], { diverging: m === 'dim' || m === 'cos', zero: m === 'feature' })
     legend($('tl'), sc)
     $('text').replaceChildren(...S.d.tokens.map((t, i) => {
       const s = el('span', t.replace(/\n/g, '↵\n'), { 'data-row': S.d.start + i })
@@ -198,11 +202,25 @@ const DRAW = {
     }))
   },
   async search() { $('sim').disabled = S.row < 0 },
+  async features() {
+    S.lists ??= await api('features')
+    const f = $('flist'), { n, lists } = S.lists
+    if (!f.options.length) f.append(...Object.keys(lists).map(k => el('option', k, { value: k })))
+    $('fid').max = n - 1
+    const used = f.value === 'most used'
+    $('fnote').textContent = used ? `${n} features. Share of tokens on which each fires.` : 'How well each feature separates the two groups of documents: 1 or 0 is perfectly, 0.5 not at all. Above 0.5 means it fires more in the first group. In brackets: the same on held-out problems.'
+    $('fchips').replaceChildren(...lists[f.value].map(([i, v, h]) => el('button', `${i}: ${used ? (100 * v).toFixed(1) + '%' : v.toFixed(2)}${h == null ? '' : ` (${h.toFixed(2)})`}`, { class: 'chip', onclick: () => go(() => feature(i)) })))
+  },
 }
 async function expert(layer, e) {
   const r = await api('expert', { layer, expert: e })
   $('ehits').replaceChildren(el('h3', `Layer ${layer}, expert ${e}`), hits(r.hits, 'Weight'))
   $('ehits').scrollIntoView({ block: 'nearest' })
+}
+async function feature(i) {
+  $('fid').value = i
+  const r = await api('feature', { feature: i })
+  $('fhits').replaceChildren(el('h3', `Feature ${i}`), el('p', `Fires on ${(100 * r.share).toFixed(2)}% of tokens, in ${r.docs} documents. The strongest token of each document:`, { class: 'note' }), hits(r.hits, 'Strength'))
 }
 function mark() { document.querySelectorAll('.text span').forEach(s => s.classList.toggle('sel', +s.dataset.row === S.row)) }
 async function select(row) {
@@ -212,6 +230,10 @@ async function select(row) {
   box.push(el('h3', `Strongest dimensions at L${$('layer').value}`), el('p', `Vector length ${nice(h.value)}. Click one to colour the text by it.`, { class: 'note' }))
   const d = el('div'); r.dims.forEach(([i, v]) => d.append(el('button', `${i}: ${nice(v)}`, { class: 'chip', onclick: () => go(() => { $('dim').value = $('sdim').value = i; $('metric').value = 'dim'; setTab('tokens'); return render() }) })))
   box.push(d)
+  if (r.features.length) {
+    const b = el('div'); box.push(el('h3', 'Active features'), b)
+    r.features.forEach(([i, v]) => b.append(el('button', `${i}: ${nice(v)}`, { class: 'chip', onclick: () => go(async () => { setTab('features'); await render(); await feature(i) }) })))
+  }
   if (r.routes.length) {
     const t = el('table'); box.push(el('h3', 'Experts per layer, with weights'), t)
     r.routes.forEach(l => { const tr = el('tr'), c = el('td'); l.ids.forEach((e, i) => c.append(el('button', l.weights ? `${e}: ${l.weights[i].toFixed(2)}` : e, { class: 'chip', onclick: () => go(async () => { setTab('experts'); await render(); await expert(l.layer, e) }) }))); tr.append(el('td', 'L' + l.layer), c); t.append(tr) })
@@ -246,6 +268,7 @@ go(async () => {
   if (!names.length) throw new Error('This recording has only expert data. Record hc_mixed_attn as well to use the viewer.')
   $('name').append(...names.map(n => el('option', `${n}${LABEL[n] ? ' (' + LABEL[n] + ')' : ''}`, { value: n })))
   if (names.includes('hc_mixed_attn')) $('name').value = 'hc_mixed_attn'
+  if (m.sae) { $('ftab').hidden = false; $('metric').append(el('option', 'one feature', { value: 'feature' })) }
   fillLayers(); setTab('tokens'); await openDoc(m.docs[0].doc); await render()
 })
 const again = () => go(async () => { if (S.row >= 0) await select(S.row); await render() })
@@ -257,6 +280,9 @@ document.querySelectorAll('nav button').forEach(b => b.onclick = () => go(() => 
 const where = () => ({ layer: $('layer').value, name: $('name').value })
 $('sim').onclick = () => go(async () => $('shits').replaceChildren(hits((await api('similar', { row: S.row, ...where() })).hits, 'Similarity')))
 document.querySelectorAll('[data-sign]').forEach(b => b.onclick = () => go(async () => $('shits').replaceChildren(hits((await api('top', { dim: $('sdim').value || 0, sign: b.dataset.sign, ...where() })).hits, 'Value'))))
+$('flist').onchange = () => go(render)
+$('fgo').onclick = () => go(() => feature($('fid').value || 0))
+$('fcol').onclick = () => go(() => { $('dim').value = $('fid').value || 0; $('metric').value = 'feature'; setTab('tokens'); return render() })
 dark.onchange = () => go(render)
 </script>
 </html>
