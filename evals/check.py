@@ -24,9 +24,9 @@ LIMITS = "ulimit -v 4000000 -t 15 -f 200000; "
 
 
 def candidates(row):
-    """All blocks of the language together, then each alone, last first."""
+    """The blocks of the language, and what to try: all together, then each alone, last first."""
     code = [b for name, b in BLOCK.findall(row["answer"]) if name.lower() in NAMES[row["lang"]]]
-    return list(dict.fromkeys((["\n".join(code)] if code else []) + code[::-1]))
+    return code, (["\n".join(code)] if len(code) > 1 else []) + code[::-1]
 
 
 def sandbox(cmd, work, extra=()):
@@ -54,14 +54,17 @@ def rust(code, test, work):
 def check(row):
     if "test" not in row:
         return None, ""
-    first = "no code block"
-    for i, code in enumerate(candidates(row)):
+    failed, size = "no code block", 0
+    blocks, tries = candidates(row)
+    for code in tries:
         with tempfile.TemporaryDirectory() as d:
-            ok, log = {"python": python, "rust": rust}[row["lang"]](code, row["test"], Path(d))
+            ok, log = {"python": python, "rust": rust}[row["lang"]](row.get("setup", "") + code, row["test"], Path(d))
         if ok:
             return True, ""
-        first = log if i == 0 else first
-    return False, first
+        # report the longest block on its own: joined blocks may only clash
+        if code in blocks and len(code) > size:
+            failed, size = log, len(code)
+    return False, failed
 
 
 def main():

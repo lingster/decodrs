@@ -40,7 +40,9 @@ def python_humaneval():
     for r in rows(HUMANEVAL, "openai_humaneval/test"):
         n = r["task_id"].split("/")[1]
         prompt = f"Complete this Python function.\n\n```python\n{r['prompt'].strip()}\n```"
-        yield item("python", "humaneval", f"humaneval-{n}", prompt, f"{r['test']}\ncheck({r['entry_point']})\n")
+        row = item("python", "humaneval", f"humaneval-{n}", prompt, f"{r['test']}\ncheck({r['entry_point']})\n")
+        # imports and helpers the answer may leave out
+        yield row | {"setup": r["prompt"][: r["prompt"].rindex(f"def {r['entry_point']}")]}
 
 
 def python_mbpp():
