@@ -13,6 +13,7 @@ cargo run --release -p decodrs-engine --example q4_record -- \
 python3 tools/trace_viewer/server.py OUT/acts
 ```
 
+- A larger set, from public benchmarks: `fetch.py`, then `generate.py --prompts` (`docs/sae-dataset.md`).
 - Any other OpenAI-compatible server: `generate.py OUT --chat --url URL --model NAME`, with
   `EVAL_API_KEY` in the environment if it needs a key. That gives answers but no `docs.jsonl`.
 - `docs.jsonl` holds token ids of the model that answered: record it with the same model.
