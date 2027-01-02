@@ -23,10 +23,14 @@ pub struct Prof {
 
 /// A trace hook: `(block, name, [R][width])`, names as the CPU reference's
 /// trace (`hc_mixed_attn`, `attn_out`, `hc_mixed_ffn`, `ple_out`), `moe_ids`
-/// (`[R][k]` u32 expert ids as f32 bit patterns), and
+/// (`[R][k]` u32 expert ids as f32 bit patterns), `moe_wts` (`[R][k]` their
+/// weights), `streams_out` (last block only: the streams after it), and
 /// `streams_in`: the streams entering block `il`'s mixer (the reference's
 /// `l_last` of block `il - 1`, or `ple_out` on the n-gram block).
 pub type Tracer = dyn FnMut(usize, &'static str, &[f32]) + Send;
+
+/// Which `(block, name)` checkpoints a trace wants; the others are not downloaded.
+pub type TraceFilter = dyn Fn(usize, &str) -> bool + Send;
 
 /// What one pass works with.
 pub struct Pass<'a, B: Qwen4Ops> {
@@ -41,6 +45,8 @@ pub struct Pass<'a, B: Qwen4Ops> {
     pub n: usize,
     pub prof: Option<&'a mut Prof>,
     pub trace: Option<&'a mut Tracer>,
+    /// `None`: every checkpoint.
+    pub want: Option<&'a TraceFilter>,
     pub capture: Option<&'a mut PassCapture>,
     pub rollback: Option<&'a mut PassRollback>,
 }
@@ -62,6 +68,9 @@ impl<B: Qwen4Ops> Pass<'_, B> {
 
     /// Hand `[R][width]` at `v` to the trace hook, if any.
     pub fn emit(&mut self, il: usize, name: &'static str, v: View, width: usize) -> Result<(), String> {
+        if self.want.is_some_and(|w| !w(il, name)) {
+            return Ok(());
+        }
         if let Some(t) = self.trace.as_mut() {
             let data = self.be.download_f32(v, self.n * width).map_err(dev)?;
             t(il, name, &data);
@@ -137,6 +146,8 @@ impl<B: Qwen4Ops> Pass<'_, B> {
             turn ^= 1;
         }
         self.mix(&w.hc_head, add, a.inj[turn])?;
+        // the head mixer applied the last block's combine to the streams
+        self.emit(w.blocks.len() - 1, "streams_out", a.res, hd)?;
         if let Some(cap) = self.capture.as_mut() {
             cap.maybe_record_nextn(self.be, a.res, self.n, hd)?;
         }

@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>decodrs trace viewer</title>
+<style>
+:root { color-scheme: light dark;
+  --page: light-dark(#f6f6f5, #111); --surface: light-dark(#fff, #191919); --ink: light-dark(#191919, #efefef);
+  --ink2: light-dark(#666, #9c9c9c); --line: light-dark(#e2e2e0, #333); --accent: light-dark(#1b64be, #6aabf1); }
+* { box-sizing: border-box }
+body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, sans-serif }
+header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--line) }
+h1 { font-size: 15px; margin: 0 } h2 { font-size: 14px; margin: 0 0 4px } h3 { font-size: 13px; margin: 16px 0 4px }
+label { color: var(--ink2); font-size: 12px; display: inline-flex; gap: 6px; align-items: center }
+select, input, button { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px }
+select { max-width: 260px } input[type=number] { width: 84px } button { cursor: pointer }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+nav { display: flex; gap: 4px } nav button[aria-selected=true] { border-color: var(--accent); color: var(--accent); font-weight: 600 }
+main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 12px; padding: 12px 16px; align-items: start }
+section, aside { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0 }
+aside { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto }
+.row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin: 6px 0 10px }
+.note { color: var(--ink2); font-size: 12px; margin: 0 0 8px; max-width: 75ch }
+.text { font: 14px/2 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere }
+.text span { padding: 2px 0; border-radius: 2px; cursor: pointer } .text span:hover, .text span.sel { outline: 2px solid var(--ink) }
+.scroll { overflow: auto; max-height: 70vh } canvas { display: block; cursor: crosshair }
+table { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums }
+th { text-align: left; color: var(--ink2); font-weight: 500 } th, td { padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top }
+td.ctx { font-family: ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere } td.ctx b { color: var(--accent) }
+tr.go { cursor: pointer } tr.go:hover { background: var(--page) }
+.chip { display: inline-block; border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin: 1px 3px 1px 0; font-size: 12px; background: none; color: inherit }
+.legend { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; color: var(--ink2) } .legend i { width: 120px; height: 10px; border-radius: 2px }
+#tip { position: fixed; pointer-events: none; z-index: 9; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; font-size: 12px; box-shadow: 0 2px 8px #0003; max-width: 320px; white-space: pre-wrap }
+#err { color: light-dark(#b32020, #eb6263); padding: 0 16px } [hidden] { display: none !important }
+@media (max-width: 900px) { main { grid-template-columns: minmax(0, 1fr) } aside { position: static; max-height: none } }
+</style>
+<header>
+  <h1>Trace viewer</h1>
+  <label>Document <select id="doc"></select></label>
+  <label>Point <select id="name"></select></label>
+  <label>Layer <select id="layer"></select></label>
+  <nav role="tablist"><button role="tab" data-tab="tokens">Tokens</button><button role="tab" data-tab="layers">Layers</button><button role="tab" data-tab="experts">Experts</button><button role="tab" data-tab="search">Search</button><button role="tab" data-tab="features" id="ftab" hidden>Features</button></nav>
+</header>
+<p id="err" role="alert" hidden></p>
+<main>
+  <section id="tokens">
+    <div class="row"><label>Colour by <select id="metric">
+      <option value="norm">activation size</option><option value="dim">one dimension</option>
+      <option value="cos">similarity to selected token</option><option value="experts">experts in use</option></select></label>
+      <label id="dimbox">Dimension <input id="dim" type="number" min="0" value="0"></label><span class="legend" id="tl"></span></div>
+    <p class="note" id="tnote"></p><div class="text" id="text"></div>
+  </section>
+  <section id="layers">
+    <div class="row"><label>Show <select id="lmetric"><option value="norm">activation size</option><option value="change">change since the previous recorded layer</option></select></label><span class="legend" id="ll"></span></div>
+    <p class="note" id="lnote"></p><div class="scroll"><canvas id="lc"></canvas></div>
+  </section>
+  <section id="experts">
+    <div class="row"><label>Tokens from <select id="escope"><option value="all">all documents</option><option value="doc">this document</option></select></label><span class="legend" id="el"></span></div>
+    <p class="note">Share of tokens sent to each expert. One row per layer, one column per expert. Click a cell to see the tokens that gave that expert the most weight, across all documents.</p>
+    <div class="scroll"><canvas id="ec"></canvas></div><div id="ehits"></div>
+    <h3>Balance per layer</h3><p class="note">Effective experts: the number of equally busy experts that would be this uneven. Low means a few experts do most of the work.</p><table id="etab"></table>
+  </section>
+  <section id="search">
+    <div class="row"><button id="sim">Find tokens similar to the selected one</button><label>or dimension <input id="sdim" type="number" min="0" value="0"></label>
+      <button data-sign="1">Highest</button><button data-sign="-1">Lowest</button></div>
+    <p class="note">Searches every recorded token at the point and layer chosen at the top.</p><div id="shits"></div>
+  </section>
+  <section id="features">
+    <div class="row"><label>List <select id="flist"></select></label><label>or feature <input id="fid" type="number" min="0" value="0"></label><button id="fgo">Show</button><button id="fcol">Colour the text by it</button></div>
+    <p class="note" id="fnote"></p><div id="fchips"></div><div id="fhits"></div>
+  </section>
+  <aside id="side"><h2>Selected token</h2><p class="note">Click a token to see its experts and strongest dimensions.</p></aside>
+</main>
+<div id="tip" hidden></div>
+<script>
+const $ = id => document.getElementById(id)
+const SEQ = ['#cce3fd','#b6d5f8','#9dc8f7','#84b9f3','#6aabf1','#519ced','#338ced','#257de0','#2370cd','#1b64be','#1757ac','#0f4a96','#0e3d7e']
+const dark = matchMedia('(prefers-color-scheme: dark)')
+const LABEL = { hc_mixed_attn: 'attention input', attn_out: 'attention output', hc_mixed_ffn: 'MoE input', streams_in: 'streams in', streams_out: 'streams out', ple_out: 'after n-gram block' }
+const S = { tab: 'tokens', row: -1, meta: null, d: null }
+const nice = v => v === 0 ? '0' : Math.abs(v) >= 1000 || Math.abs(v) < 0.001 ? v.toExponential(2) : v.toPrecision(3)
+const shown = t => t.replace(/\n/g, '↵').replace(/\t/g, '⇥').replace(/ /g, '·')
+
+async function api(route, q = {}) {
+  const r = await fetch(`/api/${route}?${new URLSearchParams(q)}`), j = await r.json()
+  if (!r.ok) throw new Error(j.error)
+  return j
+}
+function el(tag, text, attrs = {}) {
+  const e = document.createElement(tag)
+  if (text != null) e.textContent = text
+  for (const [k, v] of Object.entries(attrs)) k.startsWith('on') ? e[k] = v : e.setAttribute(k, v)
+  return e
+}
+const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16))
+function mix(stops, t) {
+  const x = Math.min(Math.max(t, 0), 1) * (stops.length - 1), i = Math.min(Math.floor(x), stops.length - 2), a = rgb(stops[i]), b = rgb(stops[i + 1])
+  return a.map((v, k) => Math.round(v + (b[k] - v) * (x - i)))
+}
+// A colour scale over `vals`. Ends at the 2nd and 98th percentile, so one outlier cannot wash out the rest.
+function scale(vals, { diverging = false, zero = false } = {}) {
+  const s = vals.filter(Number.isFinite).sort((a, b) => a - b), at = p => s[Math.round(p * (s.length - 1))] ?? 0
+  let lo = zero ? 0 : at(.02), hi = at(.98)
+  if (diverging) { hi = Math.max(Math.abs(at(.02)), Math.abs(hi)); lo = -hi }
+  if (hi <= lo) hi = lo + 1
+  const stops = diverging ? ['#dc3c3d', dark.matches ? '#383838' : '#efefef', '#257de0'] : dark.matches ? [...SEQ].reverse() : SEQ
+  const c = v => mix(stops, (v - lo) / (hi - lo))
+  return { lo, hi, css: v => `rgb(${c(v)})`, ink: v => { const [r, g, b] = c(v).map(x => (x /= 255) <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b > .18 ? '#000' : '#fff' } }
+}
+function legend(box, sc, fmt = nice) {
+  const bar = el('i'), n = 12
+  bar.style.background = `linear-gradient(90deg, ${Array.from({ length: n + 1 }, (_, i) => sc.css(sc.lo + (sc.hi - sc.lo) * i / n))})`
+  box.replaceChildren(el('span', fmt(sc.lo)), bar, el('span', fmt(sc.hi)))
+}
+function tip(ev, text) {
+  const t = $('tip')
+  t.hidden = !text
+  if (!text) return
+  t.textContent = text
+  t.style.left = Math.min(ev.clientX + 12, innerWidth - t.offsetWidth - 8) + 'px'
+  t.style.top = Math.min(ev.clientY + 14, innerHeight - t.offsetHeight - 8) + 'px'
+}
+function hits(list, head) {
+  const t = el('table'), h = el('tr')
+  h.append(el('th', head), el('th', 'Document : position'), el('th', 'Context'))
+  t.append(h)
+  for (const x of list) {
+    const r = el('tr', null, { class: 'go', tabindex: 0 }), c = el('td', null, { class: 'ctx' })
+    c.append(x.before, el('b', x.token), x.after)
+    r.append(el('td', nice(x.value)), el('td', `${x.doc} : ${x.pos}`), c)
+    r.onclick = () => go(async () => { await openDoc(x.doc); await select(x.row); setTab('tokens'); await render() })
+    r.onkeydown = e => { if (e.key === 'Enter') r.click() }
+    t.append(r)
+  }
+  return list.length ? t : el('p', 'No tokens found.', { class: 'note' })
+}
+// A grid of cells with row labels: rows of `vals`, hover text and click by (row, column).
+function grid(cv, vals, labels, sc, { cw, ch, text, click }) {
+  const left = 40, n = vals[0]?.length ?? 0, w = left + n * cw, h = vals.length * ch, k = devicePixelRatio
+  cv.width = w * k; cv.height = h * k; cv.style.width = w + 'px'; cv.style.height = h + 'px'
+  const g = cv.getContext('2d'), gap = cw > 3 ? 1 : 0
+  g.scale(k, k); g.font = '11px system-ui'; g.textBaseline = 'middle'
+  vals.forEach((r, y) => {
+    g.fillStyle = getComputedStyle(document.body).getPropertyValue('color'); g.fillText('L' + labels[y], 4, y * ch + ch / 2)
+    r.forEach((v, x) => { g.fillStyle = sc.css(v); g.fillRect(left + x * cw, y * ch, cw - gap, ch - 1) })
+  })
+  const cell = e => { const b = cv.getBoundingClientRect(), x = Math.floor((e.clientX - b.left - left) / cw), y = Math.floor((e.clientY - b.top) / ch); return x >= 0 && x < n && y >= 0 && y < vals.length ? [y, x] : null }
+  cv.onmousemove = e => { const c = cell(e); tip(e, c && text(...c)) }
+  cv.onmouseleave = e => tip(e)
+  cv.onclick = e => { const c = cell(e); if (c) go(() => click(...c)) }
+}
+
+const DRAW = {
+  async tokens() {
+    const m = $('metric').value, name = $('name').value, layer = $('layer').value
+    $('dimbox').hidden = m !== 'dim' && m !== 'feature'
+    $('text').replaceChildren()
+    $('tl').replaceChildren()
+    if (m === 'cos' && S.row < 0) { $('tnote').textContent = 'Select a token first, with another colouring.'; return }
+    if (m === 'experts' && !S.meta.points.moe_wts?.[layer]) { $('tnote').textContent = 'Expert weights (moe_wts) were not recorded at this layer.'; return }
+    $('tnote').textContent = { norm: 'Length of each token\'s activation vector. The first token is often far larger than the rest.', dim: 'Value of one dimension: blue is positive, red is negative.', feature: 'How strongly the chosen autoencoder feature fires on each token; most are zero.',
+      cos: 'Cosine similarity to the selected token, which may be in another document: blue is similar, red is opposite.', experts: 'How many experts share the work: near 1 means one expert dominates.' }[m] + ' Colours stop at the 2nd and 98th percentile.'
+    const q = { doc: S.doc, layer, name, metric: m }
+    if (m === 'dim' || m === 'feature') q.dim = $('dim').value || 0
+    if (m === 'cos') q.row = S.row
+    const { values } = await api('metric', q), sc = scale(m === 'feature' ? [0, Math.max(...values)] : [...values], { diverging: m === 'dim' || m === 'cos', zero: m === 'feature' })
+    legend($('tl'), sc)
+    $('text').replaceChildren(...S.d.tokens.map((t, i) => {
+      const s = el('span', t.replace(/\n/g, '↵\n'), { 'data-row': S.d.start + i })
+      s.style.background = sc.css(values[i]); s.style.color = sc.ink(values[i])
+      s.onmousemove = e => tip(e, `${shown(t)}\nposition ${S.d.pos[i]}: ${nice(values[i])}`)
+      s.onmouseleave = e => tip(e)
+      s.onclick = () => go(async () => { await select(S.d.start + i); if (m === 'cos') await render() })
+      return s
+    }))
+    mark()
+  },
+  async layers() {
+    const m = $('lmetric').value, r = await api('layers', { doc: S.doc, name: $('name').value, metric: m })
+    $('ll').replaceChildren()
+    $('lnote').textContent = !r.layers.length ? 'This needs at least two recorded layers of the chosen point.' : m === 'norm' ? 'One row per layer, one column per token. Click a cell to select the token.'
+      : 'How far each token\'s direction turned since the layer above it in the list: 0 is no change, 1 is unrelated. Click a cell to select the token.'
+    const sc = scale(r.values.flat(), { zero: m !== 'norm' })
+    if (r.layers.length) legend($('ll'), sc)
+    grid($('lc'), r.values, r.layers, sc, { cw: Math.min(24, Math.max(4, Math.floor(($('layers').clientWidth - 70) / S.d.tokens.length))), ch: 18,
+      text: (y, x) => `L${r.layers[y]}, position ${S.d.pos[x]}: ${shown(S.d.tokens[x])}\n${nice(r.values[y][x])}`, click: (y, x) => select(S.d.start + x) })
+  },
+  async experts() {
+    const r = await api('experts', { doc: $('escope').value === 'doc' ? S.doc : -1 }), L = r.layers, pct = v => (100 * v).toFixed(1) + '%'
+    $('ehits').replaceChildren()
+    $('el').replaceChildren()
+    const sc = scale(L.flatMap(l => l.share), { zero: true })
+    if (L.length) legend($('el'), sc, pct)
+    grid($('ec'), L.map(l => l.share), L.map(l => l.layer), sc, { cw: Math.min(24, Math.max(4, Math.floor(($('experts').clientWidth - 70) / (L[0]?.share.length || 1)))), ch: 18,
+      text: (y, x) => `L${L[y].layer}, expert ${x}\n${pct(L[y].share[x])} of ${r.tokens} tokens`, click: (y, x) => expert(L[y].layer, x) })
+    const h = el('tr'); ['Layer', 'Experts used', 'Effective experts', 'Busiest (share of tokens)'].forEach(t => h.append(el('th', t)))
+    $('etab').replaceChildren(h, ...L.map(l => {
+      const t = el('tr'), top = el('td')
+      l.share.map((v, i) => [v, i]).sort((a, b) => b[0] - a[0]).slice(0, 5).filter(x => x[0]).forEach(([v, i]) => top.append(el('button', `${i}: ${pct(v)}`, { class: 'chip', onclick: () => go(() => expert(l.layer, i)) })))
+      t.append(el('td', 'L' + l.layer), el('td', `${l.used} of ${l.share.length}`), el('td', l.effective.toFixed(1)), top)
+      return t
+    }))
+  },
+  async search() { $('sim').disabled = S.row < 0 },
+  async features() {
+    S.lists ??= await api('features')
+    const f = $('flist'), { n, lists } = S.lists
+    if (!f.options.length) f.append(...Object.keys(lists).map(k => el('option', k, { value: k })))
+    $('fid').max = n - 1
+    const used = f.value === 'most used'
+    $('fnote').textContent = used ? `${n} features. Share of tokens on which each fires.` : 'How well each feature separates the two groups of documents: 1 or 0 is perfectly, 0.5 not at all. Above 0.5 means it fires more in the first group. In brackets: the same on held-out problems.'
+    $('fchips').replaceChildren(...lists[f.value].map(([i, v, h]) => el('button', `${i}: ${used ? (100 * v).toFixed(1) + '%' : v.toFixed(2)}${h == null ? '' : ` (${h.toFixed(2)})`}`, { class: 'chip', onclick: () => go(() => feature(i)) })))
+  },
+}
+async function expert(layer, e) {
+  const r = await api('expert', { layer, expert: e })
+  $('ehits').replaceChildren(el('h3', `Layer ${layer}, expert ${e}`), hits(r.hits, 'Weight'))
+  $('ehits').scrollIntoView({ block: 'nearest' })
+}
+async function feature(i) {
+  $('fid').value = i
+  const r = await api('feature', { feature: i })
+  $('fhits').replaceChildren(el('h3', `Feature ${i}`), el('p', `Fires on ${(100 * r.share).toFixed(2)}% of tokens, in ${r.docs} documents. The strongest token of each document:`, { class: 'note' }), hits(r.hits, 'Strength'))
+}
+function mark() { document.querySelectorAll('.text span').forEach(s => s.classList.toggle('sel', +s.dataset.row === S.row)) }
+async function select(row) {
+  S.row = row; mark(); $('sim').disabled = false
+  const r = await api('token', { row, layer: $('layer').value, name: $('name').value }), h = r.hit
+  const box = [el('h2', `Selected token: ${shown(h.token)}`), el('p', `Document ${h.doc}, position ${h.pos}, token id ${r.id}`, { class: 'note' })]
+  box.push(el('h3', `Strongest dimensions at L${$('layer').value}`), el('p', `Vector length ${nice(h.value)}. Click one to colour the text by it.`, { class: 'note' }))
+  const d = el('div'); r.dims.forEach(([i, v]) => d.append(el('button', `${i}: ${nice(v)}`, { class: 'chip', onclick: () => go(() => { $('dim').value = $('sdim').value = i; $('metric').value = 'dim'; setTab('tokens'); return render() }) })))
+  box.push(d)
+  if (r.features.length) {
+    const b = el('div'); box.push(el('h3', 'Active features'), b)
+    r.features.forEach(([i, v]) => b.append(el('button', `${i}: ${nice(v)}`, { class: 'chip', onclick: () => go(async () => { setTab('features'); await render(); await feature(i) }) })))
+  }
+  if (r.routes.length) {
+    const t = el('table'); box.push(el('h3', 'Experts per layer, with weights'), t)
+    r.routes.forEach(l => { const tr = el('tr'), c = el('td'); l.ids.forEach((e, i) => c.append(el('button', l.weights ? `${e}: ${l.weights[i].toFixed(2)}` : e, { class: 'chip', onclick: () => go(async () => { setTab('experts'); await render(); await expert(l.layer, e) }) }))); tr.append(el('td', 'L' + l.layer), c); t.append(tr) })
+  }
+  $('side').replaceChildren(...box)
+}
+async function openDoc(doc) {
+  if (S.doc === doc && S.d) return
+  S.d = await api('doc', { doc }); S.doc = doc
+  if (![...$('doc').options].some(o => +o.value === doc)) $('doc').append(el('option', `${doc}`, { value: doc }))
+  $('doc').value = doc
+}
+function fillLayers() {
+  const old = $('layer').value, p = S.meta.points[$('name').value]
+  $('layer').replaceChildren(...Object.keys(p).map(l => el('option', l, { value: l })))
+  if (old in p) $('layer').value = old
+  $('dim').max = $('sdim').max = p[$('layer').value] - 1
+}
+function setTab(t) {
+  S.tab = t
+  for (const id in DRAW) $(id).hidden = id !== t
+  document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === t))
+}
+const render = () => DRAW[S.tab]()
+let queue = Promise.resolve()  // one action at a time: a slow answer never overwrites a newer view
+function go(f) {
+  queue = queue.then(async () => { document.body.style.cursor = 'progress'; try { await f(); $('err').hidden = true } catch (e) { $('err').textContent = e.message; $('err').hidden = false } document.body.style.cursor = '' })
+}
+go(async () => {
+  const m = S.meta = await api('meta'), names = Object.keys(m.points).filter(n => !n.startsWith('moe_'))
+  $('doc').append(...m.docs.map(d => el('option', `${d.doc}: ${shown(d.preview).slice(0, 40)} (${d.n})`, { value: d.doc })))
+  if (!names.length) throw new Error('This recording has only expert data. Record hc_mixed_attn as well to use the viewer.')
+  $('name').append(...names.map(n => el('option', `${n}${LABEL[n] ? ' (' + LABEL[n] + ')' : ''}`, { value: n })))
+  if (names.includes('hc_mixed_attn')) $('name').value = 'hc_mixed_attn'
+  if (m.sae) { $('ftab').hidden = false; $('metric').append(el('option', 'one feature', { value: 'feature' })) }
+  fillLayers(); setTab('tokens'); await openDoc(m.docs[0].doc); await render()
+})
+const again = () => go(async () => { if (S.row >= 0) await select(S.row); await render() })
+$('doc').onchange = () => go(async () => { await openDoc(+$('doc').value); await render() })
+$('name').onchange = () => { fillLayers(); again() }
+$('layer').onchange = () => { fillLayers(); again() }
+for (const id of ['metric', 'dim', 'lmetric', 'escope']) $(id).onchange = () => go(render)
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => go(() => { setTab(b.dataset.tab); return render() }))
+const where = () => ({ layer: $('layer').value, name: $('name').value })
+$('sim').onclick = () => go(async () => $('shits').replaceChildren(hits((await api('similar', { row: S.row, ...where() })).hits, 'Similarity')))
+document.querySelectorAll('[data-sign]').forEach(b => b.onclick = () => go(async () => $('shits').replaceChildren(hits((await api('top', { dim: $('sdim').value || 0, sign: b.dataset.sign, ...where() })).hits, 'Value'))))
+$('flist').onchange = () => go(render)
+$('fgo').onclick = () => go(() => feature($('fid').value || 0))
+$('fcol').onclick = () => go(() => { $('dim').value = $('fid').value || 0; $('metric').value = 'feature'; setTab('tokens'); return render() })
+dark.onchange = () => go(render)
+</script>
+</html>

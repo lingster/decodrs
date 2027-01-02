@@ -192,6 +192,7 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
             n,
             prof: self.prof.as_mut(),
             trace: self.trace.as_deref_mut(),
+            want: self.want.as_deref(),
             capture: Some(cap),
             rollback: None,
         };
@@ -246,6 +247,7 @@ impl<B: Qwen4Ops> Qwen4Batch<B> {
             n: k_rows,
             prof: self.prof.as_mut(),
             trace: self.trace.as_deref_mut(),
+            want: self.want.as_deref(),
             capture: Some(cap),
             rollback: Some(rb),
         };

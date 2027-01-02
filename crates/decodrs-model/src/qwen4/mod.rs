@@ -39,6 +39,7 @@ pub mod mtp;
 pub mod norm;
 pub mod ple;
 pub mod qsa;
+pub mod record;
 pub mod split;
 pub mod state;
 pub mod weights;

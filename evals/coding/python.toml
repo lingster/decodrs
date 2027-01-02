@@ -1,0 +1,331 @@
+# Python coding prompts. `pair` names the same task in rust.toml.
+# `test` (optional) runs after the answer's code and must not raise.
+
+[[prompt]]
+id = "py-longest-unique"
+pair = "longest-unique"
+category = "algorithm"
+prompt = "Write a Python function `longest_unique(s: str) -> int` that returns the length of the longest substring of `s` without repeated characters, in O(n) time."
+test = '''
+assert [longest_unique(s) for s in ("", "a", "abcabcbb", "bbbb", "pwwkew", "abba", "héé")] == [0, 1, 3, 1, 3, 2, 2]
+'''
+
+[[prompt]]
+id = "py-merge-intervals"
+pair = "merge-intervals"
+category = "algorithm"
+prompt = "Write a Python function `merge_intervals(v: list[tuple[int, int]]) -> list[tuple[int, int]]` that merges overlapping or touching closed intervals and returns them sorted by start. (1, 3) and (3, 5) merge; (1, 2) and (3, 4) do not."
+test = '''
+f = lambda v: [tuple(x) for x in merge_intervals(v)]
+assert f([]) == []
+assert f([(8, 10), (1, 3), (2, 6), (15, 18)]) == [(1, 6), (8, 10), (15, 18)]
+assert f([(1, 3), (3, 5)]) == [(1, 5)]
+assert f([(1, 2), (3, 4)]) == [(1, 2), (3, 4)]
+assert f([(1, 10), (2, 3)]) == [(1, 10)]
+'''
+
+[[prompt]]
+id = "py-toposort"
+pair = "toposort"
+category = "algorithm"
+prompt = "Write a Python function `toposort(n: int, edges: list[tuple[int, int]]) -> list[int] | None`. Nodes are 0..n-1 and an edge (a, b) means a must come before b. Return any valid order, or None if there is a cycle."
+test = '''
+e = [(0, 1), (0, 2), (1, 3), (2, 3), (4, 0)]
+o = toposort(5, e)
+assert sorted(o) == list(range(5)) and all(o.index(a) < o.index(b) for a, b in e)
+assert toposort(3, [(0, 1), (1, 2), (2, 0)]) is None
+assert toposort(1, [(0, 0)]) is None
+assert sorted(toposort(3, [])) == [0, 1, 2]
+'''
+
+[[prompt]]
+id = "py-dijkstra"
+pair = "dijkstra"
+category = "algorithm"
+prompt = "Write a Python function `shortest(n: int, edges: list[tuple[int, int, int]], src: int) -> list[int | None]` that returns the shortest distance from `src` to every node 0..n-1 of a directed graph with non-negative weights (edges are (from, to, weight)), using a binary heap. Unreachable nodes get None."
+test = '''
+assert shortest(5, [(0, 1, 4), (0, 2, 1), (2, 1, 2), (1, 3, 5)], 0) == [0, 3, 1, 8, None]
+assert shortest(2, [(0, 1, 7), (0, 1, 3)], 0) == [0, 3]
+assert shortest(1, [], 0) == [0]
+'''
+
+[[prompt]]
+id = "py-lru-cache"
+pair = "lru-cache"
+category = "data-structure"
+prompt = "Write a Python class `LruCache` with `__init__(self, capacity: int)`, `get(self, key: int) -> int | None` and `put(self, key: int, value: int) -> None`. Both `get` and `put` mark the key as most recently used; `put` evicts the least recently used key when the cache is over capacity. Capacity is at least 1."
+test = '''
+c = LruCache(2)
+c.put(1, 1); c.put(2, 2)
+assert c.get(1) == 1
+c.put(3, 3)
+assert c.get(2) is None and c.get(3) == 3
+c.put(1, 10); c.put(4, 4)
+assert c.get(3) is None and c.get(1) == 10 and c.get(4) == 4
+'''
+
+[[prompt]]
+id = "py-expr-eval"
+pair = "expr-eval"
+category = "parsing"
+prompt = "Write a Python function `evaluate(s: str) -> int | None` that evaluates an arithmetic expression with integers, + - * /, unary minus, parentheses and spaces, with the usual precedence. Division truncates toward zero. Return None on a syntax error or division by zero. Do not use eval."
+test = '''
+assert evaluate("2*(3+4)-5") == 9
+assert evaluate(" 10 - 2 - 3 ") == 5
+assert evaluate("-7/2") == -3
+assert evaluate("2*-3") == -6
+assert evaluate("1+2*3") == 7
+for bad in ("", "1+", "(1", "1/0", "1 2", "a"):
+    assert evaluate(bad) is None, bad
+'''
+
+[[prompt]]
+id = "py-run-length"
+pair = "run-length"
+category = "strings"
+prompt = "Write two Python functions, `encode(s: str) -> str` and `decode(s: str) -> str`, for run-length encoding. \"aaab\" encodes to \"3a1b\". The input to `encode` never contains digits. `decode(encode(s)) == s` must hold, including for runs of 10 or more."
+test = '''
+assert encode("aaab") == "3a1b" and encode("") == "" and decode("") == ""
+for s in ("a" * 12 + "b", "abc", "zz  é"):
+    assert decode(encode(s)) == s
+assert encode("a" * 12) == "12a"
+'''
+
+[[prompt]]
+id = "py-fix-lower-bound"
+pair = "fix-lower-bound"
+category = "debug"
+prompt = '''
+This function should return the first index whose value is >= x, or len(a) if there is none. It sometimes loops forever and sometimes returns the wrong index. Explain the bugs briefly and give the corrected function.
+
+```python
+def lower_bound(a, x):
+    lo, hi = 0, len(a) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if a[mid] <= x:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+```
+'''
+test = '''
+import bisect
+for a in ([], [1], [1, 3, 3, 3, 7], [2, 4, 6, 8]):
+    for x in range(-1, 10):
+        assert lower_bound(a, x) == bisect.bisect_left(a, x), (a, x)
+'''
+
+[[prompt]]
+id = "py-fix-moving-average"
+pair = "fix-moving-average"
+category = "debug"
+prompt = '''
+This should return the average of every full window of k values, in O(n). For [1, 2, 3, 4] and k = 2 it should give [1.5, 2.5, 3.5]. Find the bugs and give the corrected function. It must return an empty list if k is 0 or larger than the input.
+
+```python
+def moving_average(v: list[float], k: int) -> list[float]:
+    out = []
+    total = sum(v[:k])
+    for i in range(k, len(v)):
+        out.append(total / k)
+        total += v[i] - v[i - k + 1]
+    return out
+```
+'''
+test = '''
+assert moving_average([1, 2, 3, 4], 2) == [1.5, 2.5, 3.5]
+assert moving_average([5], 1) == [5] and moving_average([1, 2], 2) == [1.5]
+assert moving_average([1, 2], 3) == [] and moving_average([1, 2], 0) == [] and moving_average([], 1) == []
+'''
+
+[[prompt]]
+id = "py-refactor-shipping"
+pair = "refactor-shipping"
+category = "refactor"
+prompt = '''
+Refactor this function to remove the nesting and duplication, without changing its name, signature or behaviour. Explain what you changed in two sentences.
+
+```python
+def shipping(weight: int, express: bool, member: bool) -> int:
+    if weight > 0:
+        if express:
+            if weight > 20:
+                if member:
+                    return 30 - 5
+                else:
+                    return 30
+            else:
+                if member:
+                    return 15 - 5
+                else:
+                    return 15
+        else:
+            if weight > 20:
+                if member:
+                    return 12 - 5
+                else:
+                    return 12
+            else:
+                if member:
+                    return 0
+                else:
+                    return 4
+    else:
+        return 0
+```
+'''
+test = '''
+want = {(1, 1): (30, 25), (1, 0): (15, 10), (0, 1): (12, 7), (0, 0): (4, 0)}
+for (ex, heavy), (plain, member) in want.items():
+    for w in ((21, 50) if heavy else (1, 20)):
+        assert shipping(w, bool(ex), False) == plain and shipping(w, bool(ex), True) == member
+assert shipping(0, True, False) == 0 and shipping(-1, False, True) == 0
+'''
+
+[[prompt]]
+id = "py-mutable-default"
+category = "debug"
+prompt = '''
+Calling this twice gives a surprising result. Say why, and give a fixed version with the same name that still lets the caller pass their own list.
+
+```python
+def add_tag(tag, tags=[]):
+    tags.append(tag)
+    return tags
+```
+'''
+test = '''
+assert add_tag("a") == ["a"] and add_tag("b") == ["b"]
+assert add_tag("c", ["x"]) == ["x", "c"]
+'''
+
+[[prompt]]
+id = "py-flatten-generator"
+category = "language"
+prompt = "Write a Python generator `flatten(x)` that lazily yields the leaves of arbitrarily nested lists and tuples, in order. Strings are leaves. It must not build an intermediate list."
+test = '''
+import itertools, types
+assert list(flatten([1, [2, (3, "ab")], [], [[4]]])) == [1, 2, 3, "ab", 4]
+assert isinstance(flatten([1]), types.GeneratorType)
+'''
+
+[[prompt]]
+id = "py-retry-decorator"
+category = "language"
+prompt = "Write a Python decorator `retry(times, exceptions=(Exception,), delay=0.0)` that calls the function up to `times` times in total, sleeping `delay` seconds (doubling each time) between attempts, and re-raises the last exception. Only the listed exceptions are retried. Keep the wrapped function's name and docstring."
+test = '''
+calls = []
+@retry(3, (ValueError,))
+def f(n):
+    "doc"
+    calls.append(n)
+    if len(calls) < n:
+        raise ValueError(len(calls))
+    return "ok"
+assert f(3) == "ok" and len(calls) == 3 and f.__name__ == "f" and f.__doc__ == "doc"
+calls.clear()
+try:
+    f(9); assert False
+except ValueError:
+    assert len(calls) == 3
+@retry(3, (ValueError,))
+def g():
+    calls.append(0); raise KeyError
+calls.clear()
+try:
+    g(); assert False
+except KeyError:
+    assert len(calls) == 1
+'''
+
+[[prompt]]
+id = "py-bounded-gather"
+category = "concurrency"
+prompt = "Write `async def bounded_gather(factories, limit)` in Python with asyncio. `factories` is a list of zero-argument functions that each return a coroutine. Run them with at most `limit` in flight and return the results in input order."
+test = '''
+import asyncio
+now = peak = 0
+def make(i):
+    async def work():
+        global now, peak
+        now += 1; peak = max(peak, now)
+        await asyncio.sleep(0.01 * (5 - i % 5))
+        now -= 1
+        return i
+    return work
+assert asyncio.run(bounded_gather([make(i) for i in range(10)], 3)) == list(range(10)) and peak == 3
+'''
+
+[[prompt]]
+id = "py-sql-injection"
+category = "security"
+prompt = '''
+Review this function for security problems, then give a fixed version with the same name and signature.
+
+```python
+import sqlite3
+
+def find_user(conn: sqlite3.Connection, name: str):
+    cur = conn.execute("SELECT id, name FROM users WHERE name = '" + name + "'")
+    return cur.fetchall()
+```
+'''
+test = '''
+import sqlite3
+db = sqlite3.connect(":memory:")
+db.execute("CREATE TABLE users (id INTEGER, name TEXT)")
+db.executemany("INSERT INTO users VALUES (?, ?)", [(1, "ann"), (2, "o'neil")])
+assert [tuple(r) for r in find_user(db, "o'neil")] == [(2, "o'neil")]
+assert list(find_user(db, "x' OR '1'='1")) == []
+'''
+
+[[prompt]]
+id = "py-group-by-pandas-free"
+category = "data"
+prompt = "Write a Python function `totals(rows: list[dict]) -> dict[str, float]` using only the standard library. Each row has \"customer\" and \"amount\" (a number or a numeric string); skip rows where either is missing or the amount is not a number. Return the total per customer, ordered from largest to smallest total."
+test = '''
+r = totals([{"customer": "a", "amount": 1}, {"customer": "b", "amount": "2.5"}, {"customer": "a", "amount": "x"}, {"amount": 3}, {"customer": "c", "amount": None}, {"customer": "a", "amount": 1}])
+assert list(r.items()) == [("b", 2.5), ("a", 2)]
+'''
+
+[[prompt]]
+id = "py-write-tests"
+category = "testing"
+prompt = '''
+Write pytest tests for this function. Cover the normal cases, the boundaries and the errors.
+
+```python
+def parse_duration(s: str) -> int:
+    """'1h30m' -> 5400, '45s' -> 45. Raises ValueError on anything else."""
+    import re
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", s)
+    if not s or not m:
+        raise ValueError(s)
+    h, mi, sec = (int(x or 0) for x in m.groups())
+    return h * 3600 + mi * 60 + sec
+```
+'''
+
+[[prompt]]
+id = "py-predict-closures"
+category = "explain"
+prompt = '''
+What does this print, and why? Then show the smallest change that makes it print 0 1 2.
+
+```python
+fs = [lambda: i for i in range(3)]
+print(*(f() for f in fs))
+```
+'''
+
+[[prompt]]
+id = "py-explain-gil"
+category = "explain"
+prompt = "I have a Python function that parses large JSON files and a second one that downloads them. Should I use threads, processes or asyncio for each, and why? Explain the role of the GIL, with a short example for each."
+
+[[prompt]]
+id = "py-design-rate-limiter"
+category = "design"
+prompt = "Design a token-bucket rate limiter in Python for a web API: per-key limits, safe to call from several threads, testable without sleeping. Show the class and explain the main design choices."

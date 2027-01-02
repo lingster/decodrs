@@ -502,6 +502,8 @@ Notes: on Qwen4-35B-A3B, RustingStrata accepted `--draft-model Qwen4-35B-A3B-Dfl
 
 - Every model's measurements side by side, and how to add one: [`docs/model-benchmarks.md`](docs/model-benchmarks.md).
 - All server options, API keys and troubleshooting: [`docs/serving.md`](docs/serving.md).
+- Recording Qwen4 activations for interpretability, with a browser viewer:
+  [`docs/recording-activations.md`](docs/recording-activations.md).
 - How the kernels were tuned: [`docs/kernel-optimisation.md`](docs/kernel-optimisation.md). A learner's
   reference to every PTX kernel and the decode and prefill flows: open
   `docs/ptx-kernels/decodrs-ptx-kernels.html` in a browser (regenerate with `python3 docs/ptx-kernels/gen.py`).

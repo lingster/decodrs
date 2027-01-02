@@ -184,6 +184,7 @@ impl<B: Qwen4Ops> Pass<'_, B> {
         self.tick("moe: router")?;
         // u32 expert ids, handed over as their f32 bit patterns
         self.emit(il, "moe_ids", a.ids, k)?;
+        self.emit(il, "moe_wts", a.wts, k)?;
         if let Some(pe) = &m.paged {
             pe.run_moe(self.be, m.sh_gate, m.sh_up, m.shared_down, a.cur, a.ids, k, a.act, a.src, a.sh_gu, a.shared, n, hp.n_embd, hp.n_ff_exp, m.sh_gate.rows)?;
             self.tick("moe: paged experts (routed + shared)")?;
